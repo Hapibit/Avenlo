@@ -6,11 +6,11 @@ import {
   closeAudioContext,
   closeSocketQuietly,
   createMonoWorkletNode,
+  createScriptProcessorCapture,
   detachWorkletPort,
   disconnectAudioNode,
   linkAbortSignal,
   logAudioFallback,
-  Pcm16CaptureResampler,
   stopMediaStream,
 } from './audio-utils.js'
 import { rmsFromAnalyser, rmsFromPcm16 } from './levels.js'
@@ -19,6 +19,7 @@ import { captureMicrophone } from './microphone.js'
 const DEFAULT_MAX_DURATION_MS = 45_000
 const MAX_PCM_BYTES = 1_920_000
 const RESUME_TIMEOUT_MS = 1_500
+const MIC_ACQUIRE_TIMEOUT_MS = 15_000
 const WS_CONNECT_TIMEOUT_MS = 8_000
 const DEFAULT_FINISH_TIMEOUT_MS = 8_000
 const MAX_SOCKET_BACKLOG_BYTES = 512_000
@@ -92,20 +93,61 @@ export function streamingAsrSocketUrl(route: string = LIVE_ASR_STREAM_ROUTE): st
 
 async function acquireStream(deviceId: string | undefined, signal: AbortSignal): Promise<MediaStream> {
   if (!deviceId) return captureMicrophone(signal)
+  if (signal.aborted) {
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new StreamingAsrError('Streaming ASR was cancelled.', 'CANCELLED')
+  }
   const devices = (navigator as Partial<Navigator>).mediaDevices
   if (devices === undefined || typeof devices.getUserMedia !== 'function') {
     throw new StreamingAsrError('Microphone capture is unavailable.', 'MIC_UNAVAILABLE')
   }
-  return devices.getUserMedia({
-    audio: {
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true,
-      channelCount: { ideal: 1 },
-      sampleRate: { ideal: 16_000 },
-      deviceId: { exact: deviceId },
-    },
-    video: false,
+  return new Promise<MediaStream>((resolve, reject) => {
+    let settled = false
+    const finish = (result: { readonly stream: MediaStream } | { readonly error: Error }): void => {
+      if (settled) {
+        if ('stream' in result) stopMediaStream(result.stream)
+        return
+      }
+      settled = true
+      globalThis.clearTimeout(timer)
+      detachAbort()
+      if ('stream' in result) resolve(result.stream)
+      else reject(result.error)
+    }
+    const timer = globalThis.setTimeout(() => {
+      finish({ error: new StreamingAsrError('Microphone permission timed out.', 'MIC_TIMEOUT') })
+    }, MIC_ACQUIRE_TIMEOUT_MS)
+    const detachAbort = linkAbortSignal(signal, () => {
+      finish({
+        error: signal.reason instanceof Error
+          ? signal.reason
+          : new StreamingAsrError('Streaming ASR was cancelled.', 'CANCELLED'),
+      })
+    })
+    let rawRequest: Promise<MediaStream>
+    try {
+      rawRequest = devices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: { ideal: 1 },
+          sampleRate: { ideal: 16_000 },
+          deviceId: { exact: deviceId },
+        },
+        video: false,
+      })
+    } catch (error: unknown) {
+      finish({ error: error instanceof Error ? error : new StreamingAsrError(String(error), 'MIC_UNAVAILABLE') })
+      return
+    }
+    rawRequest.then(
+      (stream) => { finish({ stream }) },
+      (error: unknown) => {
+        finish({ error: error instanceof Error ? error : new StreamingAsrError(String(error), 'MIC_UNAVAILABLE') })
+      },
+    )
   })
 }
 
@@ -153,7 +195,7 @@ export async function startStreamingAsrSession(
   let analyserBuffer: Uint8Array<ArrayBuffer> | undefined
   let captureNode: AudioNode | undefined
   let sinkNode: GainNode | undefined
-  let resampler: Pcm16CaptureResampler | undefined
+  let flushFallbackCapture: (() => void) | undefined
   let workletPort: MessagePort | undefined
   let detachCaptureHandlers: (() => void) | undefined
   let detachSocketHandlers: (() => void) | undefined
@@ -466,17 +508,10 @@ export async function startStreamingAsrSession(
       }
     }
     if (captureNode === undefined) {
-      /* oxlint-disable typescript/no-deprecated -- Legacy Web Audio fallback when AudioWorklet is unavailable. */
-      const scriptNode = ctx.createScriptProcessor(4096, 1, 1)
-      resampler = new Pcm16CaptureResampler(ctx.sampleRate, sendPcmFrame)
-      scriptNode.onaudioprocess = (event) => {
-        resampler?.push(event.inputBuffer.getChannelData(0))
-      }
-      detachCaptureHandlers = () => {
-        scriptNode.onaudioprocess = null
-      }
-      captureNode = scriptNode
-      /* oxlint-enable typescript/no-deprecated */
+      const fallback = createScriptProcessorCapture(ctx, sendPcmFrame)
+      flushFallbackCapture = fallback.flushPartial
+      detachCaptureHandlers = fallback.detach
+      captureNode = fallback.node
     }
     sourceNode.connect(captureNode)
     captureNode.connect(sinkNode)
@@ -507,7 +542,7 @@ export async function startStreamingAsrSession(
       state.stopped = true
       if (autoTimer !== undefined) { clearTimeout(autoTimer); autoTimer = undefined }
       stopPromise = (async (): Promise<string> => {
-        resampler?.flushPartial()
+        flushFallbackCapture?.()
         if (workletPort !== undefined) {
           const port = workletPort
           workletPort = undefined

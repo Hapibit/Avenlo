@@ -340,17 +340,32 @@ describe('Companion Diversity & Persona Coherence Acceptance Suite', () => {
     expect(r1.hit).toBe(false)
     expect(cache.getOrRenderExpression('s1', fp1, t0 + 10_000, () => 'stale').hit).toBe(true)
 
+    // Urgent style edits invalidate immediately inside freeze window
     for (const [label, fp] of [
       ['length', fpChangedLength],
       ['cute', fpChangedCute],
       ['custom', fpChangedCustom],
+    ] as const) {
+      const res = cache.getOrRenderExpression('s1', fp, t0 + 15_000, () => `updated-${label}`)
+      expect(res.hit, `expected urgent cache invalidation on ${label}`).toBe(false)
+      expect(res.reason).toBe('urgent-change')
+      expect(res.text).toBe(`updated-${label}`)
+    }
+
+    // Passive-decay moodLabel & bodyCueKey live in ambientKey: frozen inside freeze window, refreshed cleanly after
+    cache.getOrRenderExpression('s-ambient', fp1, t0, () => 'base')
+    for (const [label, fp] of [
       ['moodLabel', fpChangedMood],
       ['bodyCueKey', fpChangedBody],
     ] as const) {
-      const res = cache.getOrRenderExpression('s1', fp, t0 + 15_000, () => `updated-${label}`)
-      expect(res.hit, `expected cache invalidation on ${label}`).toBe(false)
-      expect(res.text).toBe(`updated-${label}`)
+      const frozen = cache.getOrRenderExpression('s-ambient', fp, t0 + 15_000, () => `stale-${label}`)
+      expect(frozen.hit, `expected freeze-window hit on passive ${label}`).toBe(true)
+      expect(frozen.reason).toBe('frozen-ambient')
     }
+    const afterCooldown = cache.getOrRenderExpression('s-ambient', fpChangedBody, t0 + DEFAULT_AMBIENT_FREEZE_WINDOW_MS, () => 'refreshed-body')
+    expect(afterCooldown.hit).toBe(false)
+    expect(afterCooldown.reason).toBe('ambient-refresh')
+    expect(afterCooldown.text).toBe('refreshed-body')
   })
 
   it('deduplicates near-duplicate activeSubjectiveInsights within the 3-item cap', async () => {

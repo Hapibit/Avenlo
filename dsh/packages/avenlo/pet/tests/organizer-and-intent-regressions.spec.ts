@@ -911,6 +911,11 @@ describe('pet organizer, cloud-placeholder, undo-ledger, and Chinese intent dedu
     throwOnLens = true
     expect(readPetSessionMemoryLens(ctx, 'incog-root')).toBe('incognito')
     throwOnLens = false
+    // Unknown/unexpected lens return values also fail closed to 'incognito'
+    for (const unexpected of ['strict', '', null, undefined, 123]) {
+      const weirdCtx = { get: (name: string) => (name === 'avenloMemoryContext' ? { getSessionLens: () => unexpected } : undefined) } as never
+      expect(readPetSessionMemoryLens(weirdCtx, 'incog-root')).toBe('incognito')
+    }
 
     const now = new Date('2026-11-26T10:00:00+08:00').getTime()
     const profile: PetProfile = {

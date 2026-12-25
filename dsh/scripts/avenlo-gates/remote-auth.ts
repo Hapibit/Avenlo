@@ -198,6 +198,17 @@ export function findRemoteAuthViolationsFromAst(
         remoteClasses += 1
         remoteMethods += remotes.length
 
+        for (const member of node.members) {
+          if (member.name !== undefined && ts.isPrivateIdentifier(member.name)) {
+            violations.push({
+              file: norm,
+              line: lineOf(sf, member),
+              rule: 'remote-no-es-private-member',
+              what: `ES private member "${member.name.text}" on @Remote service breaks Cordis/Typert Proxy dispatch (use TypeScript private instead)`,
+            })
+          }
+        }
+
         // Separate real auth-enforcing guards from per-method exemptions: exemptions NEVER propagate.
         const authGuarded = new Set<string>()
         const exemptMethods = new Set<string>()

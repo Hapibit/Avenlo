@@ -6,12 +6,19 @@ import type { PetDesktopAppearance, PetDesktopMessage, PetRendererApi } from '@d
 import { createPetLayoutController } from '../src/client/pet-document-layout.ts'
 import { createPetAudioController } from '../src/client/pet-document-dom.ts'
 import { createInitialPetDocumentState, type DesktopPetHudMessage, type Shape } from '../src/client/pet-document-types.ts'
+import type { DesktopPetLocaleMessage } from '../src/client/pet-document-protocol.ts'
+import { PET_DOCUMENT_URL, syncPetWindowLocale } from '../src/ipc.ts'
 import type { PlaybackIdentity } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type {
   PetPlayer, PetPlayerOptions, PetPlayerReceipt, PetPlayerAppearance, PetPlayerCommand,
 } from '@deepseek-ai/dsh-client-ui-avenlo-pet/player'
 import { mountPetDocument } from '../src/client/pet-document.ts'
 import { createPetBubbleTimerController } from '../src/client/pet-bubble-controller.ts'
+import {
+  createPetBubbleHistoryPanel,
+  createPetBubbleHistoryStore,
+  resolveDesktopPetLocale,
+} from '../src/client/pet-bubble-history.ts'
 import { createPetBubbleViewController } from '../src/client/pet-bubble-view.ts'
 import { createPetChatOverlayController } from '../src/client/pet-chat-overlay.ts'
 import { createPetTactileReactionHelper } from '../src/client/pet-tactile-reactions.ts'
@@ -140,6 +147,13 @@ it('reports initial sleep and visibility facts in a legacy window without an own
   expect(fixture.api.report).toHaveBeenCalledWith({ type: 'sleep-state', generation: 1, sleeping: false })
   expect(fixture.api.report).toHaveBeenCalledWith({ type: 'visibility-state', generation: 1, visible: false })
 })
+
+function dispatchHud(dispatch: (message: PetDesktopMessage) => void, message: DesktopPetHudMessage): void {
+  Reflect.apply(dispatch, undefined, [message])
+}
+function dispatchLocale(dispatch: (message: PetDesktopMessage) => void, message: DesktopPetLocaleMessage): void {
+  Reflect.apply(dispatch, undefined, [message])
+}
 
 function openMenu(container: HTMLElement): void {
   container.querySelector('[data-pet-body]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))
@@ -857,7 +871,7 @@ it.each(['click', 'work', 'speech'] as const)('lets %s interrupt idle immediatel
   else dispatch({ type: 'command', command: { kind: 'speaking', generation: 1, speaking: true } })
   const reaction = lastLocalCommand(players)
   expect(reaction.name).toBe(event === 'click' ? 'wave' : 'talk')
-  expect(players[0]!.cancel).toHaveBeenCalledWith(idle.commandId)
+  expect(players[0]!.cancel).not.toHaveBeenCalled()
   vi.advanceTimersByTime(8500)
   expect(lastLocalCommand(players)).toBe(reaction)
 })
@@ -990,9 +1004,10 @@ it('requires the 5px threshold before entering drag motion or switching the drag
   const body = container.querySelector('[data-pet-body]')!
   body.dispatchEvent(pointer('pointerdown', 40, 50, 1))
   window.dispatchEvent(pointer('pointermove', 43, 52, 1))
-  expect(container.dataset.petMotion).toBe('drag')
+  expect(container.dataset.petMotion).toBe('idle')
   expect(apiMotion(container).dragging).toBe(false)
   window.dispatchEvent(pointer('pointermove', 60, 70, 1))
+  expect(container.dataset.petMotion).toBe('drag')
   expect(apiMotion(container).dragging).toBe(true)
   window.dispatchEvent(pointer('pointerup', 60, 70, 0))
 })
@@ -1186,7 +1201,8 @@ it('grabs a flying pet without waiting for it to land', async () => {
   await dragTo(container, 40, 50, 260, 60, 30)
   expect(container.dataset.petMotion).toBe('flight')
   container.querySelector('[data-pet-body]')!.dispatchEvent(pointer('pointerdown', 300, 80, 1))
-  expect(container.dataset.petMotion).toBe('drag')
+  expect(container.dataset.petMotion).toBe('idle')
+  expect(apiMotion(container)).toMatchObject({ kind: 'drag', dragging: false })
   window.dispatchEvent(pointer('pointerup', 300, 80, 0))
   await sleep(60)
   expect(container.dataset.petMotion).toBe('idle')
@@ -1577,6 +1593,38 @@ it('keeps the todo draft open through native overlay cancellation and blur', asy
   expect(draft.value).toBe('中文待办')
   document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }))
   expect(draft.isConnected).toBe(false)
+})
+
+it('closes composer and todo panels on overlay-cancel with includePanel: true while preserving them without includePanel', async () => {
+  const { container, dispatch, api } = await activated()
+
+  // Open composer with an active IME draft: overlay-cancel without includePanel preserves it, includePanel: true closes it.
+  container.querySelector<HTMLButtonElement>('[data-pet-chat]')?.click()
+  const editor = container.querySelector<HTMLInputElement>('[data-pet-input]')
+  const composer = container.querySelector<HTMLFormElement>('.pet-composer')
+  if (!editor || !composer) throw new Error('missing chat composer')
+  editor.value = '未发送草稿'
+  editor.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
+  dispatch({ type: 'overlay-cancel' })
+  expect(composer.hidden).toBe(false)
+  expect(editor.value).toBe('未发送草稿')
+
+  dispatch({ type: 'overlay-cancel', includePanel: true })
+  expect(composer.hidden).toBe(true)
+  expect(api.input.mock.calls.at(-1)?.[1].panelOpen).toBeUndefined()
+
+  // Open todo panel: overlay-cancel without includePanel preserves it, includePanel: true closes and detaches it.
+  openMenu(container)
+  clickMenu(container, '[data-pet-todo]')
+  const todoPanel = container.querySelector<HTMLElement>('.pet-todo-panel')
+  expect(todoPanel).not.toBeNull()
+  dispatch({ type: 'overlay-cancel' })
+  expect(todoPanel?.isConnected).toBe(true)
+
+  dispatch({ type: 'overlay-cancel', includePanel: true })
+  expect(todoPanel?.isConnected).toBe(false)
+  expect(container.querySelector('.pet-todo-panel')).toBeNull()
+  expect(api.input.mock.calls.at(-1)?.[1].panelOpen).toBeUndefined()
 })
 
 it('shows the catch score popup instead of a click reaction for a fast flying pet', async () => {
@@ -2373,7 +2421,7 @@ it('keeps the dock hittable for two seconds and cancels hiding on re-entry', asy
   body.dispatchEvent(new Event('pointerenter'))
   body.dispatchEvent(new Event('pointerleave'))
   expect(dock.classList.contains('is-visible')).toBe(true)
-  expect(vi.mocked(api.input).mock.calls.at(-1)![1].rects).toContainEqual({ x: 5, y: 6, width: 80, height: 40 })
+  expect(vi.mocked(api.input).mock.calls.at(-1)![1].rects).toContainEqual({ x: 5, y: 0, width: 80, height: 46 })
   vi.advanceTimersByTime(1900)
   dock.dispatchEvent(new Event('pointerenter'))
   vi.advanceTimersByTime(500)
@@ -2382,7 +2430,7 @@ it('keeps the dock hittable for two seconds and cancels hiding on re-entry', asy
   vi.advanceTimersByTime(2000)
   expect(dock.classList.contains('is-visible')).toBe(false)
   const last = vi.mocked(api.input).mock.calls.at(-1)![1]
-  expect(last.rects).not.toContainEqual({ x: 5, y: 6, width: 80, height: 40 })
+  expect(last.rects).not.toContainEqual({ x: 5, y: 0, width: 80, height: 46 })
 })
 
 it('shows and hides the dock on two consecutive body hover cycles', async () => {
@@ -2394,13 +2442,13 @@ it('shows and hides the dock on two consecutive body hover cycles', async () => 
   for (let cycle = 0; cycle < 2; cycle++) {
     body.dispatchEvent(new MouseEvent('pointerenter'))
     expect(dock.classList.contains('is-visible')).toBe(true)
-    expect(vi.mocked(api.input).mock.calls.at(-1)![1].rects).toContainEqual({ x: 5, y: 6, width: 80, height: 40 })
+    expect(vi.mocked(api.input).mock.calls.at(-1)![1].rects).toContainEqual({ x: 5, y: 0, width: 80, height: 46 })
     body.dispatchEvent(new MouseEvent('pointerleave'))
     vi.advanceTimersByTime(1999)
     expect(dock.classList.contains('is-visible')).toBe(true)
     vi.advanceTimersByTime(1)
     expect(dock.classList.contains('is-visible')).toBe(false)
-    expect(vi.mocked(api.input).mock.calls.at(-1)![1].rects).not.toContainEqual({ x: 5, y: 6, width: 80, height: 40 })
+    expect(vi.mocked(api.input).mock.calls.at(-1)![1].rects).not.toContainEqual({ x: 5, y: 0, width: 80, height: 46 })
   }
 })
 
@@ -2420,7 +2468,7 @@ it('keeps the remaining dock delay when the window blurs after pointer exit', as
     expect(dock.classList.contains('is-visible')).toBe(true)
     vi.advanceTimersByTime(1)
     expect(dock.classList.contains('is-visible')).toBe(false)
-    expect(vi.mocked(api.input).mock.calls.at(-1)![1].rects).not.toContainEqual({ x: 5, y: 6, width: 80, height: 40 })
+    expect(vi.mocked(api.input).mock.calls.at(-1)![1].rects).not.toContainEqual({ x: 5, y: 0, width: 80, height: 46 })
   }
 })
 
@@ -2482,7 +2530,7 @@ it('hides after pointer-clicking chat open and closed while the button retains f
   body.dispatchEvent(new Event('pointerleave'))
   vi.advanceTimersByTime(2000)
   expect(dock.classList.contains('is-visible')).toBe(false)
-  expect(vi.mocked(api.input).mock.calls.at(-1)![1].rects).not.toContainEqual({ x: 5, y: 6, width: 80, height: 40 })
+  expect(vi.mocked(api.input).mock.calls.at(-1)![1].rects).not.toContainEqual({ x: 5, y: 0, width: 80, height: 46 })
 })
 
 it('maps original work states by name despite the packaged catalog order', async () => {
@@ -5680,5 +5728,795 @@ it('suppresses shatter tactile SFX while a voice call or PTT session is active',
   } finally {
     audio.dispose()
     Object.defineProperty(window, 'AudioContext', { configurable: true, writable: true, value: originalAudioContext })
+  }
+})
+
+it('keeps petMotion idle and dock visible on plain left-click while switching to drag only past DRAG_THRESHOLD', async () => {
+  const { container, api, dispatch } = await activated(dragAppearance())
+  dispatch(singleScreen)
+  const body = container.querySelector<HTMLElement>('[data-pet-body]')!
+  const dock = container.querySelector<HTMLElement>('[data-pet-dock]')!
+
+  body.dispatchEvent(new MouseEvent('pointerenter', { bubbles: true }))
+  expect(dock.classList.contains('is-visible')).toBe(true)
+
+  // Plain left-click press must keep data-pet-motion="idle" (so CSS does not hide .pet-dock) while keeping api.input dragging=true
+  body.dispatchEvent(pointer('pointerdown', 100, 100, 1))
+  expect(container.dataset.petMotion).toBe('idle')
+  expect(apiMotion(container)).toMatchObject({ kind: 'drag', dragging: false })
+  expect(dock.classList.contains('is-visible')).toBe(true)
+  expect(api.input).toHaveBeenLastCalledWith(1, expect.objectContaining({ interactive: true, dragging: true }))
+
+  window.dispatchEvent(pointer('pointerup', 100, 100, 0))
+  body.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0, clientX: 100, clientY: 100 }))
+  expect(container.dataset.petMotion).toBe('idle')
+  expect(dock.classList.contains('is-visible')).toBe(true)
+
+  // Real drag past DRAG_THRESHOLD (>= 5px) switches data-pet-motion to "drag"
+  body.dispatchEvent(pointer('pointerdown', 100, 100, 1))
+  expect(container.dataset.petMotion).toBe('idle')
+  window.dispatchEvent(pointer('pointermove', 112, 106, 1))
+  expect(container.dataset.petMotion).toBe('drag')
+  expect(apiMotion(container)).toMatchObject({ kind: 'drag', dragging: true })
+  window.dispatchEvent(pointer('pointercancel', 112, 106, 0))
+  expect(container.dataset.petMotion).toBe('idle')
+})
+
+it('extends dock input hit region upward by 14px to eliminate the hover gap below pet-body', async () => {
+  const { container, api } = await activated()
+  const body = container.querySelector<HTMLElement>('[data-pet-body]')!
+  const dock = container.querySelector<HTMLElement>('[data-pet-dock]')!
+
+  vi.spyOn(body, 'getBoundingClientRect').mockReturnValue(new DOMRect(120, 50, 120, 285))
+  const dockRectSpy = vi.spyOn(dock, 'getBoundingClientRect').mockReturnValue(new DOMRect(80, 343, 200, 36))
+
+  body.dispatchEvent(new MouseEvent('pointerenter', { bubbles: true }))
+  const lastRects = vi.mocked(api.input).mock.calls.at(-1)![1].rects ?? []
+  const bodyBottom = 50 + 285
+  const dockHit = lastRects.find(r => r.x === 80 && r.width === 200)
+  expect(dockHit).toEqual({ x: 80, y: 329, width: 200, height: 50 })
+  expect(dockHit!.y).toBeLessThanOrEqual(bodyBottom)
+
+  // Even at 14px fade-in/DPI rounding offset (335 + 14 = 349), upward bridge still meets body.bottom with zero gap
+  dockRectSpy.mockReturnValue(new DOMRect(80, 349, 200, 36))
+  dock.dispatchEvent(new Event('transitionend'))
+  const fadeRects = vi.mocked(api.input).mock.calls.at(-1)![1].rects ?? []
+  expect(fadeRects).toContainEqual({ x: 80, y: 335, width: 200, height: 50 })
+
+  // Near top edge (y < 14), upward padding clamps at y = 0
+  dockRectSpy.mockReturnValue(new DOMRect(80, 4, 200, 36))
+  dock.dispatchEvent(new Event('transitionend'))
+  const clampedRects = vi.mocked(api.input).mock.calls.at(-1)![1].rects ?? []
+  expect(clampedRects).toContainEqual({ x: 80, y: 0, width: 200, height: 40 })
+})
+
+it('restores dock visibility on body pointermove or click after blur clears bodyHovered without pointerenter', async () => {
+  vi.useFakeTimers()
+  try {
+    const { container, api } = await activated()
+    const body = container.querySelector<HTMLElement>('[data-pet-body]')!
+    const dock = container.querySelector<HTMLElement>('[data-pet-dock]')!
+    const status = container.querySelector<HTMLElement>('.pet-bubble')!
+    vi.spyOn(dock, 'getBoundingClientRect').mockReturnValue(new DOMRect(80, 343, 200, 36))
+
+    // 0. Pressed pointermove (buttons=1) at startup does not prematurely reveal dock; unpressed pointermove (buttons=0) does
+    body.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, buttons: 1, clientX: 120, clientY: 160 }))
+    expect(dock.classList.contains('is-visible')).toBe(false)
+
+    // 1. After blur + dock hide timer, moving inside .pet-body (buttons=0) restores dock & bodyHovered without leaving/re-entering
+    body.dispatchEvent(new MouseEvent('pointerenter', { bubbles: true }))
+    expect(dock.classList.contains('is-visible')).toBe(true)
+    window.dispatchEvent(new Event('blur'))
+    vi.advanceTimersByTime(2000)
+    expect(dock.classList.contains('is-visible')).toBe(false)
+
+    body.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, buttons: 0, clientX: 120, clientY: 160 }))
+    expect(dock.classList.contains('is-visible')).toBe(true)
+    vi.advanceTimersByTime(2500)
+    expect(dock.classList.contains('is-visible')).toBe(true)
+
+    // 2. After blur + dock hide timer, clicking inside .pet-body restores dock for a fresh 2s grace window without freezing bubbles
+    window.dispatchEvent(new Event('blur'))
+    vi.advanceTimersByTime(2000)
+    expect(dock.classList.contains('is-visible')).toBe(false)
+
+    body.dispatchEvent(pointer('pointerdown', 120, 160, 1))
+    window.dispatchEvent(pointer('pointerup', 120, 160, 0))
+    body.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0, clientX: 120, clientY: 160 }))
+    expect(dock.classList.contains('is-visible')).toBe(true)
+    expect(status.dataset.bubblePaused).toBeUndefined()
+    expect(vi.mocked(api.input).mock.calls.at(-1)![1].rects).toContainEqual({ x: 80, y: 329, width: 200, height: 50 })
+    vi.advanceTimersByTime(1900)
+    expect(dock.classList.contains('is-visible')).toBe(true)
+    vi.advanceTimersByTime(100)
+    expect(dock.classList.contains('is-visible')).toBe(false)
+
+    // 3. During the 2s post-blur grace window, clicking refreshes the 2s window and subsequent pointermove holds it indefinitely
+    body.dispatchEvent(new MouseEvent('pointerenter', { bubbles: true }))
+    window.dispatchEvent(new Event('blur'))
+    vi.advanceTimersByTime(1000)
+    expect(dock.classList.contains('is-visible')).toBe(true)
+    body.dispatchEvent(pointer('pointerdown', 120, 160, 1))
+    window.dispatchEvent(pointer('pointerup', 120, 160, 0))
+    body.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0, clientX: 120, clientY: 160 }))
+    vi.advanceTimersByTime(1500)
+    expect(dock.classList.contains('is-visible')).toBe(true)
+    body.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, buttons: 0, clientX: 121, clientY: 160 }))
+    vi.advanceTimersByTime(2500)
+    expect(dock.classList.contains('is-visible')).toBe(true)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('P0-1: restricts menuKeepAlive corridors to narrow adjacent gaps and prevents mouseleave/pointerleave from insta-killing open menus', async () => {
+  const { container, api, dispatch } = await activated()
+  vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockImplementation(function (this: HTMLElement) {
+    return this.classList.contains('pet-menu-column') ? 212 : 0
+  })
+  vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
+    return this.classList.contains('pet-menu-column') ? 260 : 0
+  })
+  // Narrow right space fits root (212px) on right; make room on left for 2nd col so submenu wraps across .pet-body if non-compact,
+  // or place root near right edge where child wraps to opposite side of body (wide gap > 16px)
+  dispatch({ type: 'displays', displays: [{ bounds: { x: 0, y: 0, width: 1200, height: 768 }, workArea: { x: 0, y: 0, width: 1200, height: 768 } }] })
+  dispatch({ type: 'layout', generation: 1, layout: { bounds: { x: 640, y: 200, width: 240, height: 240 }, viewport: { x: 0, y: 0, width: 1200, height: 768 } } })
+  const body = container.querySelector<HTMLElement>('[data-pet-body]')!
+  vi.spyOn(body, 'getBoundingClientRect').mockReturnValue(new DOMRect(690, 219, 120, 197))
+
+  openMenu(container)
+  const menu = container.querySelector<HTMLDetailsElement>('.pet-menu')!
+  expect(menu.open).toBe(true)
+
+  // Adjacent root corridor (6px gap between body.right=810 and root.left=816) is included and narrow (<= 16px)
+  const rootOverlayRects = api.input.mock.calls.at(-1)?.[1].overlayRects ?? []
+  expect(rootOverlayRects.length).toBeGreaterThan(0)
+  expect(rootOverlayRects.every(r => r.width <= 16 || r.height <= 16)).toBe(true)
+
+  // Force a wide gap (>16px) when body is partially off-screen left or child wraps across .pet-body
+  dispatch({ type: 'displays', displays: [{ bounds: { x: 0, y: 0, width: 1040, height: 768 }, workArea: { x: 0, y: 0, width: 1040, height: 768 } }] })
+  dispatch({ type: 'layout', generation: 1, layout: { bounds: { x: 450, y: 200, width: 240, height: 240 }, viewport: { x: 0, y: 0, width: 1040, height: 768 } } })
+  // Submenu width increases during layout so level-1 wraps across .pet-body (x=500..700) to the left side
+  let childReads = 0
+  vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockImplementation(function (this: HTMLElement) {
+    if (!this.classList.contains('pet-menu-column')) return 0
+    if (this.querySelector('[data-pet-menu-back]') !== null) return ++childReads === 1 ? 160 : 210
+    return 160
+  })
+  vi.spyOn(body, 'getBoundingClientRect').mockReturnValue(new DOMRect(500, 219, 200, 197))
+  openMenu(container)
+  clickMenu(container, '[data-pet-submenu="动作"]')
+  const cols = [...container.querySelectorAll<HTMLElement>('.pet-menu-column')].filter(c => !c.hidden)
+  expect(cols).toHaveLength(2)
+  // Verify child genuinely wrapped to opposite (left) side of .pet-body while root remained on right side
+  expect(parseFloat(cols[0]!.style.left)).toBeGreaterThanOrEqual(700)
+  expect(parseFloat(cols[1]!.style.left) + 210).toBeLessThanOrEqual(500)
+  const wrappedOverlayRects = api.input.mock.calls.at(-1)?.[1].overlayRects ?? []
+  // Wrapping across .pet-body must NEVER emit a wide screen-blocking corridor (>16px in both dimensions)
+  expect(wrappedOverlayRects.every(r => r.width <= 16 || r.height <= 16)).toBe(true)
+
+  // Moving cursor across corridor: dom.menu pointerleave and window mouseleave must NOT insta-kill .pet-menu or drop interactive
+  menu.dispatchEvent(new MouseEvent('pointerleave', { bubbles: true }))
+  expect(api.input.mock.calls.at(-1)?.[1].interactive).toBe(true)
+  window.dispatchEvent(new Event('mouseleave'))
+  expect(menu.open).toBe(true)
+
+  // Main-process overlay-cancel (after OVERLAY_OUTSIDE_MS grace) closes .pet-menu cleanly
+  dispatch({ type: 'overlay-cancel' })
+  expect(menu.open).toBe(false)
+})
+
+it('P0-2: clamps floor-resting dock/composer/callPanel/feedTray inside workBottom, drops non-finite rects, and re-layouts todoPanel on layout/viewport', async () => {
+  const { container, api, dispatch } = await activated()
+  const dock = container.querySelector<HTMLElement>('[data-pet-dock]')!
+  const feedTray = container.querySelector<HTMLElement>('[data-pet-feed-tray]')!
+  const composerStack = container.querySelector<HTMLElement>('[data-pet-composer]')!.parentElement!
+  const callPanel = container.querySelector<HTMLElement>('[data-pet-call-panel]')!
+  const shape = container.querySelector<HTMLElement>('[data-pet-shape="current"]')!
+  const video = document.createElement('video')
+  video.className = 'is-front'
+  Object.defineProperties(video, { videoWidth: { value: 1 }, videoHeight: { value: 2 } })
+  shape.append(video)
+
+  vi.spyOn(dock, 'getBoundingClientRect').mockImplementation(() => new DOMRect(420, 480 + parseFloat(dock.style.top), 200, 38))
+  vi.spyOn(composerStack, 'getBoundingClientRect').mockImplementation(() => new DOMRect(400, 480 + parseFloat(composerStack.style.top), 224, 42))
+  vi.spyOn(callPanel, 'getBoundingClientRect').mockImplementation(() => new DOMRect(420, 480 + parseFloat(callPanel.style.top), 200, 40))
+  vi.spyOn(feedTray, 'getBoundingClientRect').mockImplementation(() => new DOMRect(430, 480 + parseFloat(feedTray.style.top), 180, 34))
+
+  dispatch({ type: 'displays', displays: [{ bounds: { x: 0, y: 0, width: 1280, height: 720 }, workArea: { x: 0, y: 0, width: 1280, height: 720 } }] })
+  // Pet resting directly on bottom floor: y=480, height=240 -> anchor bottom=720, workBottom=716
+  dispatch({ type: 'layout', generation: 1, layout: { bounds: { x: 400, y: 480, width: 240, height: 240 }, viewport: { x: 0, y: 0, width: 1280, height: 720 } } })
+
+  expect(480 + parseFloat(dock.style.top) + 38).toBeLessThanOrEqual(716)
+  expect(480 + parseFloat(composerStack.style.top) + 42).toBeLessThanOrEqual(716)
+  expect(480 + parseFloat(callPanel.style.top) + 40).toBeLessThanOrEqual(716)
+  const dockTopVp = 480 + parseFloat(dock.style.top)
+  const feedTopVp = 480 + parseFloat(feedTray.style.top)
+  expect(feedTopVp).toBeGreaterThanOrEqual(4)
+  expect(feedTopVp + 34).toBeLessThanOrEqual(dockTopVp - 4 + 0.01)
+
+  // Non-finite and non-positive rects must be strictly filtered out before calling api.input
+  dock.classList.add('is-visible')
+  vi.spyOn(dock, 'getBoundingClientRect').mockReturnValue(new DOMRect(Number.NaN, 100, 200, 38))
+  dock.dispatchEvent(new Event('transitionend'))
+  const sanitizedRects = api.input.mock.calls.at(-1)?.[1].rects ?? []
+  expect(sanitizedRects.every(r =>
+    Number.isFinite(r.x) && Number.isFinite(r.y) && Number.isFinite(r.width) && Number.isFinite(r.height)
+    && r.width > 0 && r.height > 0)).toBe(true)
+
+  // Open todoPanel and verify layout & viewport messages re-position it
+  openMenu(container)
+  clickMenu(container, '[data-pet-todo]')
+  const todoEl = container.querySelector<HTMLElement>('.pet-todo-panel')!
+  expect(todoEl).not.toBeNull()
+  Object.defineProperty(todoEl, 'offsetWidth', { configurable: true, value: 300 })
+  Object.defineProperty(todoEl, 'offsetHeight', { configurable: true, value: 200 })
+  const anchor = container.querySelector<HTMLElement>('[data-pet-anchor]')!
+  const body = container.querySelector<HTMLElement>('[data-pet-body]')!
+  vi.spyOn(anchor, 'getBoundingClientRect').mockReturnValue(new DOMRect(100, 100, 240, 240))
+  vi.spyOn(body, 'getBoundingClientRect').mockReturnValue(new DOMRect(160, 120, 120, 180))
+  dispatch({ type: 'layout', generation: 1, layout: { bounds: { x: 100, y: 100, width: 240, height: 240 }, viewport: { x: 0, y: 0, width: 1280, height: 720 } } })
+  const leftAfterLayout = todoEl.style.left
+  expect(leftAfterLayout).not.toBe('')
+
+  vi.spyOn(anchor, 'getBoundingClientRect').mockReturnValue(new DOMRect(300, 100, 240, 240))
+  vi.spyOn(body, 'getBoundingClientRect').mockReturnValue(new DOMRect(360, 120, 120, 180))
+  dispatchHud(dispatch, { type: 'viewport', generation: 1, viewport: { x: -200, y: 0, width: 1280, height: 720 } })
+  expect(todoEl.style.left).not.toBe(leftAfterLayout)
+})
+
+it('P0-5: never permanently blacklists idle in failedLocals and avoids double-load thrash when playLocal replaces idle', async () => {
+  vi.useFakeTimers()
+  const { container, dispatch, players } = await activated()
+  dispatch({ type: 'command', command: homeBehavior() })
+  vi.advanceTimersByTime(8500)
+  const firstIdle = lastLocalCommand(players)
+  expect(firstIdle.name).toBe('idle')
+  // Failing idle must NOT blacklist idle permanently
+  players[0]!.options.onReceipt({ ...firstIdle, status: 'failed', reason: 'decode-error' })
+  // Next click -> wave -> wave ends -> enterDwell must still be able to schedule idle again
+  container.querySelector('[data-pet-body]')!.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0 }))
+  const waveCmd = lastLocalCommand(players)
+  expect(waveCmd.name).toBe('wave')
+  // playLocal must NOT call player.cancel(idle) before player.play(wave) (prevents restoreIdle double-load thrash)
+  expect(players[0]!.cancel).not.toHaveBeenCalled()
+  // Real createPetPlayer integration: replacing running idle via playLocal calls back.load() ONCE (zero double-load thrash)
+  // and keeps the old frame .is-front until the replacement commits
+  const realContainer = document.createElement('main')
+  document.body.append(realContainer)
+  let realListener: ((message: PetDesktopMessage) => void) | undefined
+  const realApi: PetRendererApi = {
+    ready: vi.fn(async () => ({ generation: 1, identity: { petId: 'alpha', ownerEpoch: 'epoch-one' } })),
+    report: vi.fn<PetRendererApi['report']>(async () => {}),
+    input: vi.fn<PetRendererApi['input']>(async () => {}),
+    move: vi.fn<PetRendererApi['move']>(async () => {}),
+    subscribe: vi.fn((cb: Parameters<PetRendererApi['subscribe']>[0]) => { realListener = cb; return () => { realListener = undefined } }),
+  }
+  let urlSeq = 0
+  vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:real-${++urlSeq}`)
+  vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+  const loadCounts = new WeakMap<HTMLVideoElement, number>()
+  const pausedState = new WeakMap<HTMLVideoElement, boolean>()
+  const loadSpy = vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(function (this: HTMLMediaElement) {
+    if (this instanceof HTMLVideoElement) loadCounts.set(this, (loadCounts.get(this) ?? 0) + 1)
+  })
+  const pauseSpy = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(function (this: HTMLMediaElement) {
+    if (this instanceof HTMLVideoElement) pausedState.set(this, true)
+  })
+  const playSpy = vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(function (this: HTMLMediaElement) {
+    if (this instanceof HTMLVideoElement) pausedState.set(this, false)
+    return Promise.resolve()
+  })
+  const origPaused = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'paused')
+  Object.defineProperty(HTMLMediaElement.prototype, 'paused', {
+    configurable: true,
+    get(this: HTMLMediaElement) { return this instanceof HTMLVideoElement ? (pausedState.get(this) ?? true) : true },
+  })
+  const realMounted = mountPetDocument(realContainer, realApi, { loadTimeoutMs: 500 })
+  try {
+    await flush()
+    realListener?.({ type: 'appearance', appearance: appearance() })
+    const [frontV, backV] = [...realContainer.querySelectorAll<HTMLVideoElement>('video')]
+    expect(frontV).toBeDefined(); expect(backV).toBeDefined()
+    backV!.dispatchEvent(new Event('loadeddata'))
+    await flush()
+    realListener?.({ type: 'activate', generation: 1, requestId: 'prepare-1', appearanceRevision: 1 })
+    realListener?.({ type: 'command', command: homeBehavior() })
+    vi.advanceTimersByTime(8500)
+    // Dwell starts local idle on frontV
+    frontV!.dispatchEvent(new Event('loadeddata'))
+    await flush()
+    expect(frontV!.classList.contains('is-front')).toBe(true)
+    const backLoadsBefore = loadCounts.get(backV!) ?? 0
+    // Clicking pet calls playLocal(wave) -> must load backV ONCE (no cancel -> restoreIdle double load!) while keeping frontV visible
+    realContainer.querySelector('[data-pet-body]')!.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0 }))
+    expect((loadCounts.get(backV!) ?? 0) - backLoadsBefore).toBe(1)
+    expect(frontV!.classList.contains('is-front')).toBe(true)
+    backV!.dispatchEvent(new Event('loadeddata'))
+    await flush()
+    expect(backV!.classList.contains('is-front')).toBe(true)
+  } finally {
+    realMounted.dispose()
+    loadSpy.mockRestore(); pauseSpy.mockRestore(); playSpy.mockRestore()
+    if (origPaused) Object.defineProperty(HTMLMediaElement.prototype, 'paused', origPaused)
+  }
+})
+
+it('P1-3: prevents dockFeed hover-then-click self-cancel, eliminates focusable ping-pong & refocuses composer, resets PTT flag on cancel/lostpointercapture, and uses CSS translate for tail-shake', async () => {
+  vi.useFakeTimers()
+  const rich = appearance()
+  rich.catalog = {
+    ...rich.catalog,
+    actions: [
+      ...rich.catalog.actions,
+      { name: '吃西瓜', role: 'action', pool: 'category', category: '吃什么' },
+      { name: '吃白饭', role: 'action', pool: 'baifan' },
+    ],
+  }
+  const { container, api, dispatch } = await activated(rich)
+
+  // 1. dockFeed: hover opens feedTray; clicking within 500ms keeps it open instead of immediately toggling it closed
+  const feedBtn = container.querySelector<HTMLButtonElement>('[data-pet-dock-feed]')!
+  const feedTray = container.querySelector<HTMLElement>('[data-pet-feed-tray]')!
+  feedBtn.dispatchEvent(new MouseEvent('pointerenter', { bubbles: true }))
+  expect(feedTray.hidden).toBe(false)
+  vi.advanceTimersByTime(120)
+  feedBtn.click()
+  expect(feedTray.hidden).toBe(false)
+  // Second click toggles closed cleanly
+  feedBtn.click()
+  expect(feedTray.hidden).toBe(true)
+
+  // 2. Opening chat or todo from an open menu must NEVER ping-pong panelOpen=undefined, and refocuses input after api.input resolves
+  let resolveInput!: () => void
+  const deferredInput = new Promise<void>((resolve) => { resolveInput = resolve })
+  openMenu(container)
+  api.input.mockClear()
+  api.input.mockImplementationOnce(() => deferredInput).mockImplementation(async () => {})
+  const chatBtn = container.querySelector<HTMLButtonElement>('[data-pet-chat]')!
+  chatBtn.click()
+  const chatTransitions = api.input.mock.calls.map(([, s]) => s)
+  expect(chatTransitions.some(s => !s.menuOpen && s.panelOpen !== true)).toBe(false)
+  const input = container.querySelector<HTMLInputElement>('[data-pet-input]')!
+  input.blur()
+  expect(document.activeElement).not.toBe(input)
+  resolveInput()
+  await flush()
+  expect(document.activeElement).toBe(input)
+
+  openMenu(container)
+  api.input.mockClear()
+  clickMenu(container, '[data-pet-todo]')
+  const todoTransitions = api.input.mock.calls.map(([, s]) => s)
+  expect(todoTransitions.some(s => !s.menuOpen && s.panelOpen !== true)).toBe(false)
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+
+  // 3. dom.call PTT: pointercancel / lostpointercapture after hold activation must reset suppressNextCallClick so keyboard clicks work
+  const callBtn = container.querySelector<HTMLButtonElement>('[data-pet-call]')!
+  for (const abortEvent of ['pointercancel', 'lostpointercapture'] as const) {
+    api.report.mockClear()
+    callBtn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 44 }))
+    await vi.advanceTimersByTimeAsync(240)
+    expect(api.report).toHaveBeenCalledWith({ type: 'ptt-voice', generation: 1, active: true })
+    callBtn.dispatchEvent(new Event(abortEvent))
+    api.report.mockClear()
+    callBtn.click()
+    expect(api.report).toHaveBeenCalledWith(expect.objectContaining({ type: 'call-request', generation: 1 }))
+    // End call via notice so state.callRequested resets cleanly for next iteration
+    dispatch({ type: 'notice', generation: 1, text: '通话已结束', call: 'ended' })
+  }
+
+  // 4. pet.css tail-shake keyframe uses independent `translate` property instead of overriding `transform`
+  const css = readFileSync(new FileURL('../src/client/pet.css', import.meta.url), 'utf8')
+  const tailShakeBlock = /@keyframes petAnchorTailShake\s*\{[\s\S]*?\}/u.exec(css)?.[0] ?? ''
+  expect(tailShakeBlock).toContain('translate:')
+  expect(tailShakeBlock).not.toContain('transform:')
+})
+
+it('P1-4: keeps peeking pet clickable on hover without ping-pong, preserves edgePeekWindowX on layout, syncs input on viewport, and clamps onRestore', async () => {
+  vi.useFakeTimers()
+  const { container, api, dispatch } = await activated()
+  const body = container.querySelector<HTMLElement>('[data-pet-body]')!
+  const stage = container.querySelector<HTMLElement>('.pet-stage')!
+  const anchor = container.querySelector<HTMLElement>('[data-pet-anchor]')!
+  const dock = container.querySelector<HTMLElement>('[data-pet-dock]')!
+
+  dispatch({
+    type: 'displays',
+    displays: [
+      { bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1040 } },
+      { bounds: { x: 1920, y: 0, width: 1920, height: 1080 }, workArea: { x: 1920, y: 0, width: 1920, height: 1040 } },
+    ],
+  })
+  dispatch({
+    type: 'layout',
+    generation: 1,
+    layout: { bounds: { x: -100, y: 120, width: 320, height: 320 }, viewport: { x: -160, y: 0, width: 1920, height: 1080 } },
+  })
+  dispatch({
+    type: 'command',
+    command: { kind: 'companion-state', generation: 1, activity: '摸鱼中', moodLabel: '开心' },
+  })
+  dispatch({ type: 'notice', generation: 1, text: '' })
+  dispatch({ type: 'command', command: { kind: 'edge-peek', generation: 1, enabled: true, side: 'left' } })
+  await vi.advanceTimersByTimeAsync(450)
+  expect(stage.style.transform).toContain('rotateZ(45.00deg)')
+  const peekMove = api.move.mock.calls.at(-1)?.[1]
+  expect(peekMove).toBeDefined()
+
+  // 1. Hovering a PEEKING pet reveals dock/statusPill without suppressing edgePeek or teleporting the window away
+  body.dispatchEvent(new MouseEvent('pointerenter', { bubbles: true }))
+  expect(dock.classList.contains('is-visible')).toBe(true)
+  expect(stage.style.transform).toContain('rotateZ(45.00deg)')
+
+  // 2. Stale !sizeChanged layout while PEEKING preserves edgePeekWindowX transform instead of snapping to normalScreen
+  dispatch({
+    type: 'layout',
+    generation: 1,
+    layout: { bounds: { x: -100, y: 120, width: 320, height: 320 }, viewport: { x: -160, y: 0, width: 1920, height: 1080 } },
+  })
+  expect(anchor.style.transform).toContain(`translate3d(${peekMove!.x - (-100)}px, 0px, 0)`)
+
+  // 3. Viewport shift while PEEKING triggers api.input so main-process hit rect follows the new viewport
+  api.input.mockClear()
+  dispatchHud(dispatch, { type: 'viewport', generation: 1, viewport: { x: -200, y: 0, width: 1920, height: 1080 } })
+  expect(api.input).toHaveBeenCalled()
+
+  // 4. Unplugging monitor 2 while peeking on monitor 2 right edge clamps restoreX strictly inside remaining monitor 1
+  dispatch({ type: 'command', command: { kind: 'edge-peek', generation: 1, enabled: false } })
+  body.dispatchEvent(new MouseEvent('pointerleave', { bubbles: true }))
+  vi.advanceTimersByTime(2500)
+  dispatch({
+    type: 'layout',
+    generation: 1,
+    layout: { bounds: { x: 3620, y: 120, width: 320, height: 320 }, viewport: { x: 1920, y: 0, width: 1920, height: 1080 } },
+  })
+  dispatch({ type: 'command', command: { kind: 'edge-peek', generation: 1, enabled: true, side: 'right' } })
+  await vi.advanceTimersByTimeAsync(450)
+  expect(stage.style.transform).toContain('rotateZ(-45.00deg)')
+  api.move.mockClear()
+  dispatch({
+    type: 'displays',
+    displays: [{ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1040 } }],
+  })
+  const restoredX = api.move.mock.calls.at(-1)?.[1].x
+  expect(restoredX).toBeDefined()
+  // Monitor 1 right edge with bodyHitRect (x=100, width=120) -> maxX = 1920 - 220 = 1700
+  expect(restoredX!).toBeLessThanOrEqual(1700)
+  expect(restoredX!).toBeGreaterThanOrEqual(-100)
+})
+
+it('closes open menus/panels, releases hit regions with empty rects on panic-hide(true), and restores live body hits on panic-hide(false)', async () => {
+  const { container, dispatch, api } = await activated()
+  openMenu(container)
+  const menu = container.querySelector<HTMLDetailsElement>('details.pet-menu')!
+  expect(menu.open).toBe(true)
+  expect(api.input.mock.calls.at(-1)?.[1]).toMatchObject({ menuOpen: true })
+
+  // 1. panic-hide(true) closes menu, sets data-panic-hidden, and sends explicit empty rects with no body/panelOpen/menuOpen.
+  api.input.mockClear()
+  dispatch({ type: 'command', command: { kind: 'panic-hide', generation: 1, hidden: true } })
+  expect(container.dataset.panicHidden).toBe('true')
+  expect(menu.open).toBe(false)
+  expect(api.input).toHaveBeenLastCalledWith(1, { interactive: false, dragging: false, menuOpen: false, rects: [] })
+
+  // Stray layout/displays syncs while panic-hidden must NOT fabricate a fallback body hit rect.
+  api.input.mockClear()
+  dispatch({
+    type: 'displays',
+    displays: [{ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1040 } }],
+  })
+  expect(api.input).toHaveBeenLastCalledWith(1, { interactive: false, dragging: false, menuOpen: false, rects: [] })
+  expect(api.input.mock.calls.at(-1)?.[1].body).toBeUndefined()
+
+  // 2. panic-hide(false) removes data-panic-hidden and immediately syncs a valid live body hit rect.
+  api.input.mockClear()
+  dispatch({ type: 'command', command: { kind: 'panic-hide', generation: 1, hidden: false } })
+  expect(container.dataset.panicHidden).toBeUndefined()
+  const restored = api.input.mock.calls.at(-1)?.[1]
+  expect(restored?.body).toBeDefined()
+  expect(restored?.body?.width).toBeGreaterThan(0)
+  expect(restored?.body?.height).toBeGreaterThan(0)
+})
+
+it('P3-2a: skips ephemeral bubbles regardless of language across store and mounted pet protocol while preserving legacy placeholder filtering', async () => {
+  const store = createPetBubbleHistoryStore(20, () => 10_000)
+  expect(store.record({ text: 'Thinking…', ttl: 4500, ephemeral: true })).toBeUndefined()
+  expect(store.record({ text: 'Listening…', ttl: 4500, source: 'system', ephemeral: true })).toBeUndefined()
+  expect(store.record({ text: '正在想…', ttl: 4500 })).toBeUndefined()
+  expect(store.record({ text: 'Ready to help!', ttl: 4500, source: 'reply' })?.text).toBe('Ready to help!')
+  expect(store.count()).toBe(1)
+
+  const { container, dispatch } = await activated()
+  const body = container.querySelector<HTMLElement>('[data-pet-body]')!
+
+  // Ephemeral thinking, listening, and sending notices (in English) must not pollute history
+  dispatch({ type: 'notice', generation: 1, text: 'Thinking…', actionHint: 'think' })
+  dispatch({
+    type: 'notice',
+    generation: 1,
+    text: 'Listening…',
+    actionHint: 'listen',
+    priority: 'interactive',
+    actions: [{ id: 'voice-reply-send', label: 'Send', primary: true }],
+  })
+  // Menu whisper & balance requests also emit ephemeral placeholders
+  openMenu(container)
+  clickMenu(container, '[data-pet-balance]')
+  // Real non-ephemeral reply and proactive notice ARE retained in history
+  dispatch({ type: 'notice', generation: 1, noticeId: 'chat-reply-en-1', text: 'Here is your summary.' })
+  dispatch({ type: 'notice', generation: 1, noticeId: 'proactive-en-1', text: 'Time to stretch!' })
+
+  body.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientY: 120 }))
+  container.querySelector<HTMLButtonElement>('[data-pet-history]')!.click()
+  const panel = container.querySelector<HTMLElement>('[data-pet-history-panel]')!
+  const texts = [...panel.querySelectorAll<HTMLElement>('.pet-history-text')].map(node => node.textContent)
+  expect(texts).toEqual(['Time to stretch!', 'Here is your summary.'])
+})
+
+it('P3-2a: renders pet-bubble-history in both English and Chinese based on <html lang> and stubbed navigator.language', () => {
+  const prevLang = document.documentElement.lang
+  try {
+    // 1. Explicit <html lang="en-US"> selects English
+    document.documentElement.lang = 'en-US'
+    expect(resolveDesktopPetLocale(document)).toBe('en')
+
+    const nowMs = 1_700_000_000_000
+    const entries = [
+      { id: 'e1', text: 'Stand up for a break', timestamp: nowMs - 10_000, source: 'proactive' as const, ttl: 8000 },
+      { id: 'e2', text: 'Build finished cleanly', timestamp: nowMs - 5 * 60_000, source: 'reply' as const, ttl: 8000 },
+      { id: 'e3', text: 'Soft ocean breeze', timestamp: nowMs - 12 * 60_000, source: 'whisper' as const, ttl: 8000 },
+      { id: 'e4', text: 'Design review at 3pm', timestamp: nowMs - 20 * 60_000, source: 'reminder' as const, ttl: 8000 },
+      { id: 'e5', text: 'Connected', timestamp: nowMs - 30 * 60_000, source: 'system' as const, ttl: 8000 },
+    ]
+    let currentEntries = entries
+    const panel = createPetBubbleHistoryPanel({
+      document,
+      getEntries: () => currentEntries,
+      onSelect: () => {},
+      onClear: () => { currentEntries = [] },
+      onClose: () => {},
+      now: () => nowMs,
+    })
+    document.body.append(panel.el)
+    cleanups.push(() => { panel.dispose() })
+
+    expect(panel.el.getAttribute('aria-label')).toBe('Recent messages')
+    expect(panel.el.querySelector('.pet-history-title')?.textContent).toBe('Recent messages (5)')
+    expect(panel.el.querySelector('[data-pet-history-clear]')?.textContent).toBe('Clear')
+    expect(panel.el.querySelector('[data-pet-history-clear]')?.getAttribute('aria-label')).toBe('Clear recent messages')
+    expect(panel.el.querySelector('[data-pet-history-close]')?.getAttribute('aria-label')).toBe('Close recent messages')
+    expect([...panel.el.querySelectorAll('.pet-history-source')].map(n => n.textContent)).toEqual([
+      'Reminder', 'Reply', 'Whisper', 'Schedule', 'Status',
+    ])
+    expect([...panel.el.querySelectorAll('.pet-history-time')].slice(0, 2).map(n => n.textContent)).toEqual([
+      'Just now', '5 min ago',
+    ])
+    expect(panel.el.textContent ?? '').not.toMatch(/[\u4e00-\u9fff]/u)
+
+    currentEntries = []
+    panel.refresh()
+    expect(panel.el.querySelector('.pet-history-empty')?.textContent).toBe('No recent pet messages yet')
+    expect(panel.el.querySelector('.pet-history-title')?.textContent).toBe('Recent messages')
+
+    // 2. Switching <html lang="zh-CN"> renders Chinese copy on refresh
+    document.documentElement.lang = 'zh-CN'
+    expect(resolveDesktopPetLocale(document)).toBe('zh')
+    currentEntries = entries.slice(0, 2)
+    panel.refresh()
+    expect(panel.el.querySelector('.pet-history-title')?.textContent).toBe('最近消息 (2)')
+    expect(panel.el.querySelector('[data-pet-history-clear]')?.textContent).toBe('清空')
+    expect([...panel.el.querySelectorAll('.pet-history-source')].map(n => n.textContent)).toEqual([
+      '主动提醒', '对话回复',
+    ])
+    expect([...panel.el.querySelectorAll('.pet-history-time')].map(n => n.textContent)).toEqual([
+      '刚刚', '5 分钟前',
+    ])
+    currentEntries = []
+    panel.refresh()
+    expect(panel.el.querySelector('.pet-history-empty')?.textContent).toBe('最近还没有桌宠消息～')
+
+    // 3. Empty <html lang=""> honors explicitly stubbed navigator.language
+    document.documentElement.lang = ''
+    const navSpy = vi.spyOn(window.navigator, 'language', 'get').mockReturnValue('en-GB')
+    try {
+      expect(resolveDesktopPetLocale(document)).toBe('en')
+    } finally {
+      navSpy.mockRestore()
+    }
+  } finally {
+    document.documentElement.lang = prevLang
+  }
+})
+
+it('P3-2b: renders pet-todo panel cleanly in English with zero hardcoded Chinese copy and preserves Chinese in zh-CN', async () => {
+  const prevLang = document.documentElement.lang
+  try {
+    document.documentElement.lang = 'en'
+    let failUpdate = false
+    let rows = [{ id: 't1', text: 'Buy milk', done: false, dueAt: Date.UTC(2030, 0, 2, 12, 30), updatedAt: 1 }]
+    const panelEn = createPetTodoPanel({
+      list: async () => rows,
+      add: async () => {},
+      update: async () => { if (failUpdate) throw 'raw-error' },
+      remove: async () => {},
+    })
+    document.body.append(panelEn.el)
+    cleanups.push(() => { panelEn.dispose() })
+
+    expect(panelEn.el.querySelector('h3')?.textContent).toBe('Personal Todos')
+    const textInput = panelEn.el.querySelector<HTMLInputElement>('[name="text"]')!
+    const dueInput = panelEn.el.querySelector<HTMLInputElement>('[name="due"]')!
+    const submitBtn = panelEn.el.querySelector<HTMLButtonElement>('[type="submit"]')!
+    const cancelBtn = panelEn.el.querySelector<HTMLButtonElement>('[data-action="cancel"]')!
+    const rebaseBtn = panelEn.el.querySelector<HTMLButtonElement>('[data-action="rebase"]')!
+    expect(textInput.getAttribute('aria-label')).toBe('Todo text')
+    expect(textInput.placeholder).toBe('Add a todo')
+    expect(dueInput.getAttribute('aria-label')).toBe('Due time')
+    expect(submitBtn.textContent).toBe('Add')
+    expect(cancelBtn.textContent).toBe('Cancel edit')
+    expect(rebaseBtn.textContent).toBe('Refresh version, keep draft')
+    expect(panelEn.el.querySelector('.empty')?.textContent).toBe('Loading…')
+
+    await panelEn.refresh()
+    expect(panelEn.el.querySelector<HTMLInputElement>('[type="checkbox"]')?.getAttribute('aria-label')).toBe('Complete Buy milk')
+    expect(panelEn.el.querySelector('.todo-content small')?.textContent).toContain('Due:')
+    expect(panelEn.el.querySelector('[data-action="edit"]')?.textContent).toBe('Edit')
+    expect(panelEn.el.querySelector('[data-action="delete"]')?.textContent).toBe('Delete')
+
+    // Confirm-delete flow & edit/error flow stay 100% English
+    panelEn.el.querySelector<HTMLButtonElement>('[data-action="delete"]')!.click()
+    expect(panelEn.el.querySelector('[data-action="confirm-delete"]')?.textContent).toBe('Confirm delete')
+    expect(panelEn.el.querySelector('[data-action="cancel-delete"]')?.textContent).toBe('Cancel')
+    panelEn.el.querySelector<HTMLButtonElement>('[data-action="cancel-delete"]')!.click()
+
+    panelEn.el.querySelector<HTMLButtonElement>('[data-action="edit"]')!.click()
+    expect(submitBtn.textContent).toBe('Save')
+    failUpdate = true
+    panelEn.el.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flush()
+    expect(panelEn.el.querySelector('[role="alert"]')?.textContent).toBe('Operation failed, please retry')
+    rebaseBtn.click()
+    await flush()
+    expect(panelEn.el.querySelector('[role="alert"]')?.textContent).toBe('Version refreshed. Review the list and your draft before saving.')
+    cancelBtn.click()
+
+    rows = []
+    await panelEn.refresh()
+    expect(panelEn.el.querySelector('.empty')?.textContent).toBe('No todos yet')
+    expect(panelEn.el.textContent ?? '').not.toMatch(/[\u4e00-\u9fff]/u)
+
+    // Chinese locale keeps Chinese labels
+    document.documentElement.lang = 'zh-CN'
+    const panelZh = createPetTodoPanel({
+      list: async () => [{ id: 't2', text: '喝水', done: false, dueAt: null, updatedAt: 1 }],
+      add: async () => {},
+      update: async () => {},
+      remove: async () => {},
+    })
+    document.body.append(panelZh.el)
+    cleanups.push(() => { panelZh.dispose() })
+    await panelZh.refresh()
+    expect(panelZh.el.querySelector('h3')?.textContent).toBe('个人待办')
+    expect(panelZh.el.querySelector<HTMLInputElement>('[name="text"]')?.getAttribute('aria-label')).toBe('待办内容')
+    expect(panelZh.el.querySelector<HTMLInputElement>('[type="checkbox"]')?.getAttribute('aria-label')).toBe('完成 喝水')
+  } finally {
+    document.documentElement.lang = prevLang
+  }
+})
+
+it('P1/P2: syncs live locale (zh -> en -> zh) to mounted pet-todo & pet-bubble-history panels and preserves keyboard focus across delete/cancel and locale re-renders', async () => {
+  const prevLang = document.documentElement.lang
+  try {
+    document.documentElement.lang = 'zh-CN'
+    const { container, api, dispatch } = await activated()
+
+    // 1. Mount pet-todo panel in zh-CN, populate two rows via Host todo notice
+    openMenu(container)
+    clickMenu(container, '[data-pet-todo]')
+    const todoReq = api.report.mock.calls.find(([event]) => event.type === 'todo-request')?.[0]
+    expect(todoReq).toBeDefined()
+    if (todoReq === undefined || todoReq.type !== 'todo-request') throw new Error('missing todo-request')
+    dispatch({
+      type: 'notice',
+      generation: 1,
+      identity: { petId: 'alpha', ownerEpoch: 'epoch-one' },
+      text: '',
+      todo: {
+        requestId: todoReq.requestId,
+        ok: true,
+        items: [
+          { id: 't1', text: 'Ship release', done: false, dueAt: Date.UTC(2030, 0, 2, 12, 30), updatedAt: 1 },
+          { id: 't2', text: 'Review notes', done: false, dueAt: null, updatedAt: 2 },
+        ],
+      },
+    })
+    await flush()
+
+    const todoEl = container.querySelector<HTMLElement>('.pet-todo-panel')!
+    expect(todoEl.querySelector('h3')?.textContent).toBe('个人待办')
+    expect(todoEl.querySelector<HTMLInputElement>('[name="text"]')?.placeholder).toBe('添加一件待办')
+    expect(todoEl.querySelector<HTMLInputElement>('[name="text"]')?.getAttribute('aria-label')).toBe('待办内容')
+    expect(todoEl.querySelector<HTMLInputElement>('[name="due"]')?.getAttribute('aria-label')).toBe('截止时间')
+    expect(todoEl.querySelector('[type="submit"]')?.textContent).toBe('添加')
+    expect(todoEl.querySelector('li[data-todo-id="t1"] [data-action="delete"]')?.textContent).toBe('删除')
+
+    // 2. Focus preservation on delete -> confirm-delete -> live locale switch (zh -> en -> zh) -> cancel-delete -> delete
+    const deleteBtn1 = todoEl.querySelector<HTMLButtonElement>('li[data-todo-id="t1"] [data-action="delete"]')!
+    deleteBtn1.focus()
+    expect(document.activeElement).toBe(deleteBtn1)
+    deleteBtn1.click()
+    const confirmBtnZh = todoEl.querySelector<HTMLButtonElement>('li[data-todo-id="t1"] [data-action="confirm-delete"]')!
+    expect(confirmBtnZh.textContent).toBe('确认删除')
+    expect(document.activeElement).toBe(confirmBtnZh)
+
+    // Switch locale zh -> en while confirm-delete is focused: copy updates dynamically AND focus stays on confirm-delete!
+    dispatchLocale(dispatch, { type: 'locale', locale: 'en' })
+    expect(document.documentElement.lang).toBe('en')
+    expect(todoEl.querySelector('h3')?.textContent).toBe('Personal Todos')
+    expect(todoEl.querySelector<HTMLInputElement>('[name="text"]')?.placeholder).toBe('Add a todo')
+    expect(todoEl.querySelector<HTMLInputElement>('[name="text"]')?.getAttribute('aria-label')).toBe('Todo text')
+    expect(todoEl.querySelector<HTMLInputElement>('[name="due"]')?.getAttribute('aria-label')).toBe('Due time')
+    expect(todoEl.querySelector('[type="submit"]')?.textContent).toBe('Add')
+    expect(todoEl.querySelector('li[data-todo-id="t1"] .todo-content small')?.textContent).toContain('Due:')
+    expect(todoEl.querySelector('li[data-todo-id="t2"] [data-action="edit"]')?.textContent).toBe('Edit')
+    const confirmBtnEn = todoEl.querySelector<HTMLButtonElement>('li[data-todo-id="t1"] [data-action="confirm-delete"]')!
+    expect(confirmBtnEn.textContent).toBe('Confirm delete')
+    expect(document.activeElement).toBe(confirmBtnEn)
+
+    // Focus cancel-delete, switch en -> zh -> en, then click cancel-delete: focus restores to row t1's delete button!
+    const cancelDeleteEn = todoEl.querySelector<HTMLButtonElement>('li[data-todo-id="t1"] [data-action="cancel-delete"]')!
+    cancelDeleteEn.focus()
+    expect(document.activeElement).toBe(cancelDeleteEn)
+    dispatchLocale(dispatch, { type: 'locale', locale: 'zh' })
+    expect(document.documentElement.lang).toBe('zh-CN')
+    expect(todoEl.querySelector('h3')?.textContent).toBe('个人待办')
+    const cancelDeleteZh = todoEl.querySelector<HTMLButtonElement>('li[data-todo-id="t1"] [data-action="cancel-delete"]')!
+    expect(cancelDeleteZh.textContent).toBe('取消')
+    expect(document.activeElement).toBe(cancelDeleteZh)
+    cancelDeleteZh.click()
+    const restoredDeleteBtn = todoEl.querySelector<HTMLButtonElement>('li[data-todo-id="t1"] [data-action="delete"]')!
+    expect(document.activeElement).toBe(restoredDeleteBtn)
+
+    // Focus row t2 edit button and switch zh -> en: focus stays on row t2's edit button!
+    const editBtn2Zh = todoEl.querySelector<HTMLButtonElement>('li[data-todo-id="t2"] [data-action="edit"]')!
+    editBtn2Zh.focus()
+    dispatchLocale(dispatch, { type: 'locale', locale: 'en' })
+    const editBtn2En = todoEl.querySelector<HTMLButtonElement>('li[data-todo-id="t2"] [data-action="edit"]')!
+    expect(editBtn2En.textContent).toBe('Edit')
+    expect(document.activeElement).toBe(editBtn2En)
+
+    // 3. Mounted pet-bubble-history panel also updates dynamically on live locale switch (en -> zh -> en)
+    dispatch({ type: 'notice', generation: 1, noticeId: 'chat-reply-live-locale', text: 'Live sync check' })
+    openMenu(container)
+    clickMenu(container, '[data-pet-history]')
+    const historyPanel = container.querySelector<HTMLElement>('[data-pet-history-panel]')!
+    expect(historyPanel.querySelector('.pet-history-title')?.textContent).toBe('Recent messages (1)')
+    expect(historyPanel.querySelector('[data-pet-history-clear]')?.textContent).toBe('Clear')
+    expect(historyPanel.querySelector('.pet-history-source')?.textContent).toBe('Reply')
+
+    dispatchLocale(dispatch, { type: 'locale', locale: 'zh' })
+    expect(document.documentElement.lang).toBe('zh-CN')
+    expect(historyPanel.querySelector('.pet-history-title')?.textContent).toBe('最近消息 (1)')
+    expect(historyPanel.querySelector('[data-pet-history-clear]')?.textContent).toBe('清空')
+    expect(historyPanel.querySelector('.pet-history-source')?.textContent).toBe('对话回复')
+
+    dispatchLocale(dispatch, { type: 'locale', locale: 'en' })
+    expect(document.documentElement.lang).toBe('en')
+    expect(historyPanel.querySelector('.pet-history-title')?.textContent).toBe('Recent messages (1)')
+    expect(historyPanel.querySelector('[data-pet-history-clear]')?.textContent).toBe('Clear')
+
+    // 4. Main-process helper syncPetWindowLocale only targets non-destroyed trusted dsh-app://pet/index.html frames
+    const petSend = vi.fn()
+    const appSend = vi.fn()
+    const destroyedSend = vi.fn()
+    expect(syncPetWindowLocale({ mainFrame: { url: PET_DOCUMENT_URL }, isDestroyed: () => false, send: petSend }, 'dsh:pet:message', 'en')).toBe(true)
+    expect(petSend).toHaveBeenCalledExactlyOnceWith('dsh:pet:message', { type: 'locale', locale: 'en' })
+    expect(syncPetWindowLocale({ mainFrame: { url: 'dsh-app://app/' }, isDestroyed: () => false, send: appSend }, 'dsh:pet:message', 'en')).toBe(false)
+    expect(appSend).not.toHaveBeenCalled()
+    expect(syncPetWindowLocale({ mainFrame: { url: PET_DOCUMENT_URL }, isDestroyed: () => true, send: destroyedSend }, 'dsh:pet:message', 'zh')).toBe(false)
+    expect(destroyedSend).not.toHaveBeenCalled()
+  } finally {
+    document.documentElement.lang = prevLang
   }
 })

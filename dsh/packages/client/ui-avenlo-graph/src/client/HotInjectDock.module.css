@@ -1,0 +1,279 @@
+/* HotInject steering and honest revocable queue dock inside `conversation.composer.dock`. */
+
+.dock {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex: 0 1 420px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 5px 8px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+  line-height: 17px;
+  --hot-ink-business: color-mix(in srgb, var(--dsw-alias-state-business-primary) 70%, var(--dsw-alias-label-primary));
+  --hot-ink-success: color-mix(in srgb, var(--dsw-alias-state-success-primary) 72%, var(--dsw-alias-label-primary));
+  --hot-ink-error: color-mix(in srgb, var(--dsw-alias-state-error-primary) 72%, var(--dsw-alias-label-primary));
+  --hot-control-border: color-mix(in srgb, var(--dsw-alias-label-secondary) 62%, var(--dsw-alias-bg-layer-1));
+}
+
+.formRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  border: 0;
+  white-space: nowrap;
+}
+
+.input {
+  flex: 1 1 160px;
+  min-width: 0;
+  min-block-size: 28px;
+  box-sizing: border-box;
+  padding: 4px 8px;
+  border: 1px solid var(--hot-control-border);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-settings-input-fill);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.input::placeholder {
+  color: var(--dsw-alias-label-secondary);
+  opacity: 1;
+}
+
+.input:disabled {
+  opacity: 0.58;
+  cursor: default;
+}
+
+.sendBtn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  min-block-size: 28px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-button-primary-fill);
+  color: var(--dsw-alias-label-primary-foreground);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, opacity 120ms ease;
+}
+
+.sendBtn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.queueToggleBtn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  min-block-size: 28px;
+  padding: 3px 8px;
+  border: 1px solid var(--hot-control-border);
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.ack {
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  color: var(--hot-ink-success);
+}
+
+.ack[data-kind='failed'] {
+  color: var(--hot-ink-error);
+}
+
+.queueList {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0;
+  padding: 5px 0 0;
+  list-style: none;
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+}
+
+.queueRow {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.queueMain {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.statusReadout {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.statusDot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--dsw-alias-state-warn-primary);
+}
+
+.statusReadout[data-status='steering'] {
+  color: var(--hot-ink-business);
+}
+
+.statusReadout[data-status='steering'] .statusDot {
+  background: var(--dsw-alias-state-business-primary);
+}
+
+.queueText {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+  line-height: 17px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.revokeBtn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  min-block-size: 26px;
+  padding: 3px 9px;
+  border: 1px solid var(--hot-control-border);
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.revokeBtn:disabled {
+  opacity: 0.72;
+  cursor: default;
+}
+
+.rowError {
+  color: var(--hot-ink-error);
+  font-size: 12px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+}
+
+.input:focus-visible,
+.sendBtn:focus-visible,
+.queueToggleBtn:focus-visible,
+.revokeBtn:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sendBtn:hover:not(:disabled) {
+    background: var(--dsw-alias-button-primary-hover);
+  }
+
+  .queueToggleBtn:hover,
+  .revokeBtn:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+    border-color: var(--dsw-alias-border-l4);
+  }
+}
+
+@media (max-width: 560px) {
+  .dock[data-avenlo-hot-inject-dock] {
+    order: -1;
+    flex: 1 1 100%;
+    padding: 6px;
+  }
+
+  .formRow {
+    flex-wrap: wrap;
+  }
+}
+
+@media (pointer: coarse) {
+  .input,
+  .sendBtn,
+  .queueToggleBtn,
+  .revokeBtn {
+    min-block-size: 40px;
+  }
+}
+
+@media (forced-colors: active) {
+  .dock,
+  .input,
+  .sendBtn,
+  .queueToggleBtn,
+  .revokeBtn {
+    border: 1px solid CanvasText;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .input,
+  .sendBtn,
+  .queueToggleBtn,
+  .revokeBtn {
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+}

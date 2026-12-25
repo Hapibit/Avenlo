@@ -28,6 +28,7 @@ import {
 import {
   resolveCompactSpec,
   resolveConfig,
+  resolveProactiveFoldThresholdTokens,
   resolveTargetPolicy,
   TargetPressureConfigError,
 } from './config.ts'
@@ -526,9 +527,7 @@ export class BasicCompactionEngine extends CompactionEngine {
     )
     if (measurement.totalTokens < spec.thresholdTokens) {
       const proactive = this.config.proactiveFold
-      const proactiveThreshold = proactive !== undefined && proactive.enabled
-        ? Math.floor(spec.thresholdTokens * proactive.triggerRatio)
-        : undefined
+      const proactiveThreshold = resolveProactiveFoldThresholdTokens(spec.thresholdTokens, proactive)
       const atOrAboveProactive = proactiveThreshold !== undefined && measurement.totalTokens >= proactiveThreshold
 
       let ranDedupInPass = false

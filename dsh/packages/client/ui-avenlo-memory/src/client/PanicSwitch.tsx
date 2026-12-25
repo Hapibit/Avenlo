@@ -4,6 +4,8 @@
 export const PANIC_TOGGLE_EVENT = 'avenlo:panic-toggle'
 /** Transient pet-visibility window event (does not mutate persistent `pet.json`). */
 export const PANIC_HIDE_PET_EVENT = 'avenlo:panic-hide-pet'
+/** Internal non-enumerable handshake symbol carrying the toggle result promise on `PANIC_TOGGLE_EVENT`. */
+export const PANIC_TOGGLE_RESULT_SYMBOL = Symbol.for('avenlo.panicToggleResult')
 
 /** Reactive state snapshot exposed by {@link PanicController}. */
 export interface PanicState {
@@ -16,8 +18,22 @@ export interface PanicController {
   getState(): PanicState
   subscribe(listener: () => void): () => void
   syncMuted(muted: boolean, options?: { readonly syncPetHide?: boolean }): void
-  toggle(nextMuted?: boolean): Promise<void>
+  toggle(nextMuted?: boolean): Promise<boolean>
   dispose(): void
+}
+
+/**
+ * Dispatch an incoming `PANIC_TOGGLE_EVENT` to {@link PanicController} and attach its completion promise
+ * on the event via {@link PANIC_TOGGLE_RESULT_SYMBOL} without mutating `event.detail`.
+ * @param event - Window custom event carrying optional `{ muted?: boolean }` detail.
+ * @param controller - Active panic silence coordinator.
+ */
+export function handlePanicToggleEvent(event: Event, controller: PanicController): void {
+  const custom = event as CustomEvent<{ muted?: unknown } | null | undefined>
+  const rawMuted = custom.detail !== null && typeof custom.detail === 'object' ? custom.detail.muted : undefined
+  const muted = typeof rawMuted === 'boolean' ? rawMuted : undefined
+  Reflect.set(event, PANIC_TOGGLE_RESULT_SYMBOL, controller.toggle(muted))
+  event.preventDefault()
 }
 
 function dispatchPetHide(hidden: boolean): void {
@@ -66,7 +82,7 @@ export function createPanicController(deps: {
       if (options?.syncPetHide === true) dispatchPetHide(muted)
     },
     toggle: async (nextMuted) => {
-      if (disposed) return
+      if (disposed) return false
       const target = nextMuted ?? !state.muted
       opController?.abort()
       const controller = new AbortController()
@@ -81,7 +97,7 @@ export function createPanicController(deps: {
           deps.stopAllVoice?.(controller.signal) ?? Promise.resolve(),
           deps.revokeAllObservation?.(controller.signal) ?? Promise.resolve(),
         ])
-        if (isCancelled(controller.signal)) return
+        if (isCancelled(controller.signal)) return false
         const failed = settled.some(item => item.status === 'rejected')
         if (failed) {
           let rollbackSucceeded = true
@@ -94,24 +110,26 @@ export function createPanicController(deps: {
           } else if (settled[0].status === 'rejected') {
             rollbackSucceeded = !prevMuted
           }
-          if (isCancelled(controller.signal)) return
+          if (isCancelled(controller.signal)) return false
           const restoredMuted = prevMuted || !rollbackSucceeded
           if (!restoredMuted) dispatchPetHide(false)
           update({ pending: false, muted: restoredMuted })
-          return
+          return false
         }
         update({ pending: false, muted: true })
-        return
+        return true
       }
 
       try {
         await deps.setCompanionSilent?.(false, controller.signal)
-        if (isCancelled(controller.signal)) return
+        if (isCancelled(controller.signal)) return false
         dispatchPetHide(false)
         update({ pending: false, muted: false })
+        return true
       } catch {
-        if (isCancelled(controller.signal)) return
+        if (isCancelled(controller.signal)) return false
         update({ pending: false, muted: prevMuted })
+        return false
       }
     },
     dispose: () => {

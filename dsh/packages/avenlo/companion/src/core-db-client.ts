@@ -21,6 +21,95 @@ const MAX_OPEN_COMPANION_DB_HANDLES = 8
 const DEFAULT_COMPANION_DB_IDLE_CLOSE_MS = 15_000
 const MAX_CACHED_STATEMENTS = 96
 
+const TRG_COMPANION_CASCADE_UPDATE_NAME = 'trg_memories_cascade_persona_evidence_update'
+const TRG_COMPANION_CASCADE_DELETE_NAME = 'trg_memories_cascade_persona_evidence_delete'
+
+const TRG_COMPANION_CASCADE_UPDATE_SQL = `CREATE TRIGGER ${TRG_COMPANION_CASCADE_UPDATE_NAME}
+AFTER UPDATE OF status ON memories
+WHEN NEW.status IN ('deleted', 'invalidated')
+BEGIN
+  UPDATE persona_insights
+  SET evidence_status = CASE
+        WHEN pinned = 0 AND has_memory_evidence = 1 AND NOT EXISTS (
+          SELECT 1 FROM persona_insight_evidence e2
+          WHERE e2.insight_id = persona_insights.id AND e2.memory_id != NEW.id
+        ) THEN 'demoted'
+        WHEN evidence_status = 'demoted' THEN 'demoted'
+        ELSE 'needs_review'
+      END,
+      weight = CASE
+        WHEN pinned = 0 AND has_memory_evidence = 1 AND NOT EXISTS (
+          SELECT 1 FROM persona_insight_evidence e2
+          WHERE e2.insight_id = persona_insights.id AND e2.memory_id != NEW.id
+        ) AND weight > 0.5 THEN 0.5
+        ELSE weight
+      END
+  WHERE id IN (
+    SELECT insight_id FROM persona_insight_evidence WHERE memory_id = NEW.id
+  );
+  DELETE FROM persona_insight_evidence WHERE memory_id = NEW.id;
+END`
+
+const TRG_COMPANION_CASCADE_DELETE_SQL = `CREATE TRIGGER ${TRG_COMPANION_CASCADE_DELETE_NAME}
+AFTER DELETE ON memories
+BEGIN
+  UPDATE persona_insights
+  SET evidence_status = CASE
+        WHEN pinned = 0 AND has_memory_evidence = 1 AND NOT EXISTS (
+          SELECT 1 FROM persona_insight_evidence e2
+          WHERE e2.insight_id = persona_insights.id AND e2.memory_id != OLD.id
+        ) THEN 'demoted'
+        WHEN evidence_status = 'demoted' THEN 'demoted'
+        ELSE 'needs_review'
+      END,
+      weight = CASE
+        WHEN pinned = 0 AND has_memory_evidence = 1 AND NOT EXISTS (
+          SELECT 1 FROM persona_insight_evidence e2
+          WHERE e2.insight_id = persona_insights.id AND e2.memory_id != OLD.id
+        ) AND weight > 0.5 THEN 0.5
+        ELSE weight
+      END
+  WHERE id IN (
+    SELECT insight_id FROM persona_insight_evidence WHERE memory_id = OLD.id
+  );
+  DELETE FROM persona_insight_evidence WHERE memory_id = OLD.id;
+END`
+
+function normalizeCompanionTriggerSql(sql: string): string {
+  return sql
+    .replace(/^CREATE\s+TRIGGER\s+IF\s+NOT\s+EXISTS\s+/iu, 'CREATE TRIGGER ')
+    .replace(/;\s*$/u, '')
+    .replace(/\s+/gu, ' ')
+    .trim()
+}
+
+function initCompanionCoreSchema(db: DatabaseSync): void {
+  db.exec(COMPANION_CORE_SCHEMA_SQL)
+  const rows = db.prepare(
+    `SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name IN ('${TRG_COMPANION_CASCADE_UPDATE_NAME}', '${TRG_COMPANION_CASCADE_DELETE_NAME}')`,
+  ).all() as { name?: unknown; sql?: unknown }[]
+  const existing = new Map<string, string>()
+  for (const row of rows) {
+    if (typeof row.name === 'string' && typeof row.sql === 'string') {
+      existing.set(row.name, normalizeCompanionTriggerSql(row.sql))
+    }
+  }
+  const updateMatches = existing.get(TRG_COMPANION_CASCADE_UPDATE_NAME) === normalizeCompanionTriggerSql(TRG_COMPANION_CASCADE_UPDATE_SQL)
+  const deleteMatches = existing.get(TRG_COMPANION_CASCADE_DELETE_NAME) === normalizeCompanionTriggerSql(TRG_COMPANION_CASCADE_DELETE_SQL)
+  if (updateMatches && deleteMatches) return
+  db.exec('SAVEPOINT sp_companion_upgrade_triggers')
+  try {
+    db.exec(`DROP TRIGGER IF EXISTS ${TRG_COMPANION_CASCADE_UPDATE_NAME};`)
+    db.exec(`${TRG_COMPANION_CASCADE_UPDATE_SQL};`)
+    db.exec(`DROP TRIGGER IF EXISTS ${TRG_COMPANION_CASCADE_DELETE_NAME};`)
+    db.exec(`${TRG_COMPANION_CASCADE_DELETE_SQL};`)
+    db.exec('RELEASE SAVEPOINT sp_companion_upgrade_triggers')
+  } catch (error: unknown) {
+    db.exec('ROLLBACK TO SAVEPOINT sp_companion_upgrade_triggers; RELEASE SAVEPOINT sp_companion_upgrade_triggers;')
+    throw error
+  }
+}
+
 /**
  * 与 `packages/avenlo/memory/src/core-db-schema.ts` 逐列一致的幂等建表、索引与物理级联触发器 DDL。
  */
@@ -109,25 +198,51 @@ CREATE TRIGGER IF NOT EXISTS trg_memories_cascade_persona_evidence_update
 AFTER UPDATE OF status ON memories
 WHEN NEW.status IN ('deleted', 'invalidated')
 BEGIN
-  DELETE FROM persona_insight_evidence WHERE memory_id = NEW.id;
-  DELETE FROM persona_insights
+  UPDATE persona_insights
+  SET evidence_status = CASE
+        WHEN pinned = 0 AND has_memory_evidence = 1 AND NOT EXISTS (
+          SELECT 1 FROM persona_insight_evidence e2
+          WHERE e2.insight_id = persona_insights.id AND e2.memory_id != NEW.id
+        ) THEN 'demoted'
+        WHEN evidence_status = 'demoted' THEN 'demoted'
+        ELSE 'needs_review'
+      END,
+      weight = CASE
+        WHEN pinned = 0 AND has_memory_evidence = 1 AND NOT EXISTS (
+          SELECT 1 FROM persona_insight_evidence e2
+          WHERE e2.insight_id = persona_insights.id AND e2.memory_id != NEW.id
+        ) AND weight > 0.5 THEN 0.5
+        ELSE weight
+      END
   WHERE id IN (
-    SELECT pi.id FROM persona_insights pi
-    WHERE pi.has_memory_evidence = 1
-      AND NOT EXISTS (SELECT 1 FROM persona_insight_evidence e WHERE e.insight_id = pi.id)
+    SELECT insight_id FROM persona_insight_evidence WHERE memory_id = NEW.id
   );
+  DELETE FROM persona_insight_evidence WHERE memory_id = NEW.id;
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_memories_cascade_persona_evidence_delete
 AFTER DELETE ON memories
 BEGIN
-  DELETE FROM persona_insight_evidence WHERE memory_id = OLD.id;
-  DELETE FROM persona_insights
+  UPDATE persona_insights
+  SET evidence_status = CASE
+        WHEN pinned = 0 AND has_memory_evidence = 1 AND NOT EXISTS (
+          SELECT 1 FROM persona_insight_evidence e2
+          WHERE e2.insight_id = persona_insights.id AND e2.memory_id != OLD.id
+        ) THEN 'demoted'
+        WHEN evidence_status = 'demoted' THEN 'demoted'
+        ELSE 'needs_review'
+      END,
+      weight = CASE
+        WHEN pinned = 0 AND has_memory_evidence = 1 AND NOT EXISTS (
+          SELECT 1 FROM persona_insight_evidence e2
+          WHERE e2.insight_id = persona_insights.id AND e2.memory_id != OLD.id
+        ) AND weight > 0.5 THEN 0.5
+        ELSE weight
+      END
   WHERE id IN (
-    SELECT pi.id FROM persona_insights pi
-    WHERE pi.has_memory_evidence = 1
-      AND NOT EXISTS (SELECT 1 FROM persona_insight_evidence e WHERE e.insight_id = pi.id)
+    SELECT insight_id FROM persona_insight_evidence WHERE memory_id = OLD.id
   );
+  DELETE FROM persona_insight_evidence WHERE memory_id = OLD.id;
 END;
 
 CREATE TABLE IF NOT EXISTS companion_diary (
@@ -304,14 +419,14 @@ function openFreshHandle(
   let db: DatabaseSync | undefined
   try {
     if (mode === 'readonly') {
-      db = new DatabaseSync(filePath, { readOnly: true })
+      db = new DatabaseSync(filePath, { readOnly: true, timeout: 5000 })
       db.exec('PRAGMA busy_timeout = 5000;')
       db.exec('PRAGMA temp_store = MEMORY;')
     } else {
       mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 })
-      db = new DatabaseSync(filePath)
+      db = new DatabaseSync(filePath, { timeout: 5000 })
       applyWritablePragmas(db)
-      db.exec(COMPANION_CORE_SCHEMA_SQL)
+      initCompanionCoreSchema(db)
     }
     const identity = readFileIdentity(filePath)
     if (identity === undefined) {
@@ -398,9 +513,10 @@ export function closeAllCompanionCoreDbs(): number {
  */
 export class CompanionCoreDb implements AvenloCoreDbPort {
   readonly dbPath: string
-  private readonly port: AvenloCoreDbPort | undefined
+  private port: AvenloCoreDbPort | undefined
   private readonly idleCloseMs: number
   private readonly domainListeners = new Set<AvenloCoreDomainListener>()
+  private readonly portListenerUnsubs = new Map<AvenloCoreDomainListener, () => void>()
   private localCommitSeq = 0
   private closed = false
 
@@ -425,12 +541,38 @@ export class CompanionCoreDb implements AvenloCoreDbPort {
   /** 是否委托外部注入的宿主 `avenloCoreDb` 服务。 */
   isSharedPort(): boolean { return this.port !== undefined }
 
+  /** 动态绑定后挂载的宿主 `avenloCoreDb`（校验路径一致、释放临时独立句柄并迁移监听）。 */
+  attachExternalPort(port: AvenloCoreDbPort): boolean {
+    if (this.closed || canonicalDbKey(port.dbPath) !== canonicalDbKey(this.dbPath)) return false
+    if (port === this || this.port === port) return true
+    const key = canonicalDbKey(this.dbPath)
+    const existing = companionDbPool.get(key)
+    if (existing !== undefined && existing.txDepth > 0) return false
+    for (const unsub of this.portListenerUnsubs.values()) unsub()
+    this.portListenerUnsubs.clear()
+    if (existing !== undefined) disposeHandle(existing)
+    this.port = port
+    for (const listener of this.domainListeners) {
+      this.portListenerUnsubs.set(listener, port.subscribeDomainChanged(listener))
+    }
+    return true
+  }
+
+  /** 解绑先前挂载的宿主 `avenloCoreDb`（保留监听集合以便回退至独立模式）。 */
+  detachExternalPort(port: AvenloCoreDbPort): void {
+    if (this.port !== port) return
+    for (const unsub of this.portListenerUnsubs.values()) unsub()
+    this.portListenerUnsubs.clear()
+    this.port = undefined
+  }
+
   isClosed(): boolean { return this.closed }
 
   /** 纯只读查询（库缺失时零落盘返回 `fallback`）。 */
   withRead<T>(fn: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T, fallback: T): T {
+    if (this.closed) return fallback
     if (this.port !== undefined) return this.port.withRead(fn, fallback)
-    if (this.closed || !existsSync(this.dbPath)) return fallback
+    if (!existsSync(this.dbPath)) return fallback
     let handle: PooledDbHandle | undefined
     try {
       handle = acquirePooledHandle(this.dbPath, 'readonly', this.idleCloseMs)
@@ -452,12 +594,12 @@ export class CompanionCoreDb implements AvenloCoreDbPort {
 
   /** 在单个 `BEGIN IMMEDIATE` 事务内原子执行回调（嵌套自动降级为 `SAVEPOINT`）。 */
   withImmediateTx<T>(fn: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T): T {
+    if (this.closed) throw new Error('companion-core-db: database client is closed')
     if (this.port !== undefined) {
       const value = this.port.withImmediateTx(fn)
       this.localCommitSeq += 1
       return value
     }
-    if (this.closed) throw new Error('companion-core-db: database client is closed')
     let openError: unknown
     const handle = acquirePooledHandle(this.dbPath, 'write-create', this.idleCloseMs, (err) => { openError = err })
     if (handle === undefined) {
@@ -498,6 +640,7 @@ export class CompanionCoreDb implements AvenloCoreDbPort {
 
   /** 读取 SQLite 跨连接递增的 `PRAGMA data_version`。 */
   getSqliteDataVersion(): number {
+    if (this.closed) return 0
     if (this.port !== undefined) return this.port.getSqliteDataVersion()
     return this.withRead((_db, prepare) => {
       const row = prepare('PRAGMA data_version').get() as { data_version?: number } | undefined
@@ -507,6 +650,7 @@ export class CompanionCoreDb implements AvenloCoreDbPort {
 
   /** 读取包含跨连接 `PRAGMA data_version`、句柄代数与本客户端提交序号的变更指纹。 */
   getChangeStamp(): string {
+    if (this.closed) return `closed:${String(this.localCommitSeq)}`
     if (this.port !== undefined) {
       return `p:${String(this.port.getSqliteDataVersion())}:${String(this.localCommitSeq)}`
     }
@@ -521,6 +665,7 @@ export class CompanionCoreDb implements AvenloCoreDbPort {
 
   /** 广播领域状态变更事件。 */
   notifyDomainChanged(domain: AvenloCoreDomain, detail?: Record<string, unknown>): void {
+    if (this.closed) return
     if (this.port !== undefined) { this.port.notifyDomainChanged(domain, detail); return }
     const event: AvenloCoreDomainEvent = detail === undefined ? { domain } : { domain, detail }
     for (const listener of [...this.domainListeners]) {
@@ -532,9 +677,19 @@ export class CompanionCoreDb implements AvenloCoreDbPort {
 
   /** 订阅同库跨领域变更事件，返回退订函数。 */
   subscribeDomainChanged(listener: AvenloCoreDomainListener): () => void {
-    if (this.port !== undefined) return this.port.subscribeDomainChanged(listener)
+    if (this.closed) return () => {}
     this.domainListeners.add(listener)
-    return () => { this.domainListeners.delete(listener) }
+    if (this.port !== undefined && !this.portListenerUnsubs.has(listener)) {
+      this.portListenerUnsubs.set(listener, this.port.subscribeDomainChanged(listener))
+    }
+    return () => {
+      this.domainListeners.delete(listener)
+      const unsub = this.portListenerUnsubs.get(listener)
+      if (unsub !== undefined) {
+        this.portListenerUnsubs.delete(listener)
+        unsub()
+      }
+    }
   }
 
   /** 读取 `companion_kv` 原始 JSON 文本（不存在时返回 `undefined`）。 */
@@ -557,8 +712,12 @@ export class CompanionCoreDb implements AvenloCoreDbPort {
 
   /** 仅当独立打开连接时关闭池化句柄；外部注入的共享 `avenloCoreDb` 由宿主拥有者负责关闭。 */
   close(): void {
+    this.closed = true
+    for (const unsub of this.portListenerUnsubs.values()) unsub()
+    this.portListenerUnsubs.clear()
+    this.domainListeners.clear()
     if (this.port !== undefined) return
-    this.closed = true; this.domainListeners.clear(); closeCompanionCoreDb(this.dbPath)
+    closeCompanionCoreDb(this.dbPath)
   }
 }
 

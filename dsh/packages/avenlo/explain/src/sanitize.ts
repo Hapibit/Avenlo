@@ -782,8 +782,11 @@ export function prepareExplainWidgetMeta(
     )
   }
 
+  const normalizedWidgetId = input.widgetId?.trim()
+
   return {
     kind: EXPLAIN_META_KIND,
+    ...(normalizedWidgetId !== undefined && normalizedWidgetId.length > 0 ? { widgetId: normalizedWidgetId } : {}),
     title: normalizedTitle,
     ...(normalizedSummary !== undefined && normalizedSummary.length > 0 ? { summary: normalizedSummary } : {}),
     html,

@@ -15,6 +15,8 @@ async function setupVoicePlugin(apiKey?: string): Promise<Context> {
   cleanups.push(() => rm(home, { recursive: true, force: true, maxRetries: 5 }))
   vi.stubEnv('DSH_HOME', home)
   vi.stubEnv('DASHSCOPE_API_KEY', apiKey ?? '')
+  vi.stubEnv('AI_DASHSCOPE_API_KEY', '')
+  vi.stubEnv('QWEN_API_KEY', '')
 
   const ctx = new Context()
   cleanups.push(() => ctx.fiber.dispose())

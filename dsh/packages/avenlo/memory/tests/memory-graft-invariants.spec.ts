@@ -34,7 +34,7 @@ import type { MemoryView } from '../src/types.ts'
 import {
   buildTargetScopedWriteGate,
   captureStoreWriteGateSnapshot,
-  checkWriteGate,
+  checkWriteGateSync,
   commitWithWriteGate,
   verifyStoreWriteGateBeforeAsyncCommit,
   WriteGateStaleError,
@@ -1098,9 +1098,14 @@ describe('Avenlo Memory 5 surgical grafts invariants', () => {
     // PolicyEpoch bump (forget / incognito) STILL rejects any target-scoped gate inside the lock
     const freshGate = buildTargetScopedWriteGate(captureStoreWriteGateSnapshot(store), store.listApproved(view), [])
     store.setSessionLens(sessionId, 'incognito')
-    await expect(
-      checkWriteGate(freshGate, dir, store.getCommitSeq(), { records: store.listApproved(view) }, store.policyEpoch),
-    ).rejects.toMatchObject({ reason: 'policy-epoch-mismatch' })
+    let caughtPolicyErr: unknown
+    try {
+      checkWriteGateSync(freshGate, store.getCommitSeq(), store.getCommitSeq(), { records: store.listApproved(view) }, store.policyEpoch)
+    } catch (error: unknown) {
+      caughtPolicyErr = error
+    }
+    expect(caughtPolicyErr).toBeInstanceOf(WriteGateStaleError)
+    expect(caughtPolicyErr).toMatchObject({ reason: 'policy-epoch-mismatch' })
 
     // End-to-end consolidateCues: unrelated concurrent write during LLM call does NOT abort consolidation,
     // while same-target concurrent mutation DOES abort with stale-write-gate.

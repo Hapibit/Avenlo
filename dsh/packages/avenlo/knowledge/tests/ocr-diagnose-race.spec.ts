@@ -115,4 +115,48 @@ describe('inspectLocalPdfOcr timeout-vs-exit race', () => {
 
     await expect(promise).rejects.toThrow('Local PDF OCR failed.')
   })
+
+  it.each(['ESRCH', 'EPERM'] as const)(
+    'ignores %s from child.kill during inspectLocalPdfOcr abort, timeout, and spawn error cleanup without throwing synchronously',
+    async (killCode) => {
+      const makeKillError = () => Object.assign(new Error(`kill ${killCode}`), { code: killCode })
+
+      // 1. Abort cleanup
+      const controller = new AbortController()
+      const abortPromise = inspectLocalPdfOcr({
+        runtimeDirectory: resolve(process.cwd(), 'mock-ocr-runtime'),
+        modelDirectory: resolve(process.cwd(), 'mock-ocr-models'),
+      }, controller.signal)
+      expect(activeChild).toBeDefined()
+      activeChild?.kill.mockImplementation(() => { throw makeKillError() })
+      expect(() => { controller.abort(new DOMException('cancelled', 'AbortError')) }).not.toThrow()
+      activeChild?.emit('close', null)
+      await expect(abortPromise).rejects.toThrow(/Abort|cancelled/iu)
+
+      // 2. Timeout cleanup
+      vi.useFakeTimers()
+      const timeoutPromise = inspectLocalPdfOcr({
+        runtimeDirectory: resolve(process.cwd(), 'mock-ocr-runtime'),
+        modelDirectory: resolve(process.cwd(), 'mock-ocr-models'),
+      })
+      expect(activeChild).toBeDefined()
+      activeChild?.kill.mockImplementation(() => { throw makeKillError() })
+      expect(() => { vi.advanceTimersByTime(5_000) }).not.toThrow()
+      activeChild?.emit('close', null)
+      await expect(timeoutPromise).resolves.toMatchObject({ ready: false, failureReason: 'timeout' })
+      vi.useRealTimers()
+
+      // 3. Spawn error cleanup
+      const errorPromise = inspectLocalPdfOcr({
+        runtimeDirectory: resolve(process.cwd(), 'mock-ocr-runtime'),
+        modelDirectory: resolve(process.cwd(), 'mock-ocr-models'),
+      })
+      expect(activeChild).toBeDefined()
+      activeChild?.kill.mockImplementation(() => { throw makeKillError() })
+      expect(() => {
+        activeChild?.emit('error', Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }))
+      }).not.toThrow()
+      await expect(errorPromise).resolves.toMatchObject({ ready: false, failureReason: 'subprocess_crashed' })
+    },
+  )
 })

@@ -52,7 +52,6 @@ import type {
   OcrProvider,
   OcrTextLine,
   ScreenInspectionResult,
-  UiElementNode,
   UiTreeSnapshot,
   VisionGrounderProvider,
   VisionGrounderResult,
@@ -84,6 +83,15 @@ const MAX_COMPACT_ELEMENTS_SUMMARY_CHARS = 280
 const MAX_COMPACT_WINDOWS = 8
 const MAX_TEXT_ONLY_NO_TREE_OCR_LINES = 60
 
+function sliceUtf16Safe(text: string, maxUnits: number): string {
+  const limit = Math.trunc(maxUnits)
+  if (limit <= 0 || text.length === 0) return ''
+  if (text.length <= limit) return text
+  const hi = text.charCodeAt(limit - 1)
+  const lo = text.charCodeAt(limit)
+  return text.slice(0, hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff ? limit - 1 : limit)
+}
+
 function compactObservedWindows(windows: readonly ObservedWindow[] | undefined): readonly ObservedWindow[] | undefined {
   if (windows === undefined || windows.length === 0) return windows
   const sorted = [...windows].sort((a, b) => Number(b.isForeground === true) - Number(a.isForeground === true))
@@ -105,22 +113,6 @@ function compactObservedWindows(windows: readonly ObservedWindow[] | undefined):
  */
 export function isExtendedBackend(backend: ObservationBackend): backend is ExtendedObservationBackend {
   return 'performExtendedAction' in backend || 'zoomRegion' in backend || 'verifyState' in backend
-}
-
-/**
- * Convert an OCR text line into a synthetic {@link UiElementNode} for guard and fusion indexing.
- * @param line - Recognized OCR text line with bounding box and center coordinates.
- * @returns Synthetic read-only `text` element node.
- */
-export function ocrLineToUiElement(line: OcrTextLine): UiElementNode {
-  return {
-    id: line.id,
-    role: 'text',
-    name: line.text,
-    bounds: line.bounds,
-    center: line.center,
-    enabled: true,
-  }
 }
 
 /**
@@ -385,7 +377,7 @@ export function scopeScreenInspection(options: {
   }
   const boundedWindows = includeUiTree === false ? compactObservedWindows(scopedWindows) : scopedWindows
   if (includeUiTree === false && scopedElementsSummary !== undefined && scopedElementsSummary.length > MAX_COMPACT_ELEMENTS_SUMMARY_CHARS) {
-    scopedElementsSummary = `${scopedElementsSummary.slice(0, MAX_COMPACT_ELEMENTS_SUMMARY_CHARS - 1)}…`
+    scopedElementsSummary = `${sliceUtf16Safe(scopedElementsSummary, MAX_COMPACT_ELEMENTS_SUMMARY_CHARS - 1)}…`
   }
 
   let scopedUiTree: UiTreeSnapshot | undefined

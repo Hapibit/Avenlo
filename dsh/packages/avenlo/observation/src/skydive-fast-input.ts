@@ -72,6 +72,7 @@ export interface ActionEnvelope {
   readonly leaseId: string
   readonly targetLabel: string
   readonly targetIdentity: PreparedTargetIdentity
+  readonly targetWindowHandle?: StableWindowHandle
   readonly perceptionGeneration: number
   readonly securityGeneration?: number
   readonly action: ObservationAtomicAction
@@ -154,6 +155,7 @@ export interface FastDispatchOptions {
   readonly skipUiaProbe?: boolean
   readonly settleMs?: number
   readonly callId?: string
+  readonly callerSignal?: AbortSignal
 }
 
 /** Event emitted immediately upon native OS input acknowledgement, strictly before verification. */
@@ -249,7 +251,7 @@ export class FastInputDispatcher {
 
     if (options.isReadOnly === true || options.isDryRun === true) return failUnavailable('read_only')
     if ((this.deps.platform ?? process.platform) !== 'win32') return failUnavailable('unsupported_platform')
-    if (this.deps.isHeld(envelope.sessionId) || this.deps.isUnavailable(envelope.sessionId)) {
+    if (options.callerSignal?.aborted || this.deps.isHeld(envelope.sessionId) || this.deps.isUnavailable(envelope.sessionId)) {
       return failUnavailable('control_stopped')
     }
     if ((this.deps.redirector.hasUnsettledInput?.(envelope.sessionId)
@@ -306,28 +308,42 @@ export class FastInputDispatcher {
         deadlineCtrl.abort(new Error(`fast input exceeded hard deadline (${String(hardBudgetMs)}ms)`))
       }, remainingBudgetMs)
       deadlineTimer.unref()
-      const dispatchSignal = AbortSignal.any([controlSignal, inFlight.signal, deadlineCtrl.signal])
+      const dispatchSignal = AbortSignal.any([
+        controlSignal,
+        inFlight.signal,
+        deadlineCtrl.signal,
+        ...(options.callerSignal ? [options.callerSignal] : []),
+      ])
 
-      // Screen-scoped clicks stay unbound from a single window PID while skydivePointer still blocks Avenlo overlays.
+      // Screen-scoped clicks stay unbound unless the caller supplied a verified target window handle;
+      // skydivePointer always blocks Avenlo overlays and enforces Z-order cross-PID checks when bound.
       const capScreen = parseScreenScope(cap.targetLabel)
       const requestedTarget = envelope.action.target ?? envelope.targetLabel
       const isScreenScoped = parseScreenScope(requestedTarget) !== undefined || capScreen !== undefined
       const multiMonitorConsented = capScreen !== undefined
         && capScreen.kind !== 'primary'
         && normalizeObservationTarget(requestedTarget).key === cap.targetKey
-      const targetWindowHandle: StableWindowHandle | undefined = !isScreenScoped
-        && cap.target.windowId !== undefined
-        && cap.target.pid !== undefined
-        && cap.target.pid > 0
-        ? {
-          windowId: cap.target.windowId,
-          pid: cap.target.pid,
-          exePath: cap.target.exePath ?? '',
-          processName: cap.target.processName ?? '',
-          lastTitle: '',
-          isForeground: true,
-        }
+      const explicitHandle = envelope.targetWindowHandle !== undefined
+        && envelope.targetWindowHandle.windowId.length > 0
+        && Number.isSafeInteger(envelope.targetWindowHandle.pid)
+        && envelope.targetWindowHandle.pid > 0
+        ? envelope.targetWindowHandle
         : undefined
+      const targetWindowHandle: StableWindowHandle | undefined = explicitHandle ?? (
+        !isScreenScoped
+          && cap.target.windowId !== undefined
+          && cap.target.pid !== undefined
+          && cap.target.pid > 0
+          ? {
+            windowId: cap.target.windowId,
+            pid: cap.target.pid,
+            exePath: cap.target.exePath ?? '',
+            processName: cap.target.processName ?? '',
+            lastTitle: '',
+            isForeground: true,
+          }
+          : undefined
+      )
       const isClickAction = envelope.action.kind === 'click'
         || envelope.action.kind === 'double_click'
         || envelope.action.kind === 'triple_click'
@@ -498,7 +514,7 @@ export class FastInputDispatcher {
         }
         const reason = deadlineCtrl.signal.aborted
           ? 'deadline_exceeded'
-          : (error instanceof Error ? error.message : 'unconfirmed_input')
+          : (dispatchSignal.aborted ? 'control_stopped' : (error instanceof Error ? error.message : 'unconfirmed_input'))
         if (reason.startsWith('focus_lost')) {
           this.deps.onFocusLost?.(envelope.sessionId, envelope.action.kind, reason)
         }

@@ -2,74 +2,26 @@ import { randomUUID } from 'node:crypto'
 import { isAbsolute } from 'node:path'
 import { ipcMain, Notification, screen, type BrowserWindow, type IpcMainInvokeEvent } from 'electron'
 import type {
-  PetCallState,
-  PetChatState,
-  PetDesktopAppearance,
-  PetDesktopAsset,
-  PetDesktopBounds,
-  PetDesktopCommand,
-  PetDesktopEvent,
-  PetDesktopHome,
-  PetDesktopMessage,
-  PetFeedingTreat,
-  PetGestureKind,
-  PetTodoResult,
-  PetWhisperNotice,
+  PetCallState, PetChatState, PetDesktopAppearance, PetDesktopAsset, PetDesktopBounds, PetDesktopCommand,
+  PetDesktopEvent, PetDesktopHome, PetDesktopMessage, PetFeedingTreat, PetGestureKind, PetTodoResult, PetWhisperNotice,
 } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import type { PetPlaybackReceipt, PlaybackIdentity } from '@deepseek-ai/dsh-avenlo-pet/types'
 import { assertDesktopSender } from './ipc.ts'
 import { convertPhysicalRectToDip, createPetWindow, petDisplayLayout, type PetWindowHandle } from './pet-window.ts'
+import { readNativeWindowHandle } from './pet-window-win32.ts'
 import {
-  PET_IPC,
-  runDesktopTeardown,
-  type DesktopPetHudMessage,
-  type PetCoDriveHudEvent,
-  type PetR2ConfirmPayload,
-  type PetR2DecisionEvent,
+  PET_IPC, runDesktopTeardown,
+  type DesktopPetHudMessage, type PetCoDriveHudEvent,
 } from './pet-ipc.ts'
 export { PET_IPC } from './pet-ipc.ts'
 import {
-  ALLOWED_NOTICE_ACTION_HINTS,
-  ASSET_MIMES,
-  ASSET_ROLES,
-  appearancePayload,
-  bool,
-  bounds,
-  canonical,
-  enumChoice,
-  hasControlCharacter,
-  identity,
-  identityKeys,
-  inputRectangle,
-  inputRectangles,
-  noticeText,
-  numInRange,
-  object,
-  opt,
-  parsePetAssetBytes,
-  parseR2ConfirmPayload,
-  pickDefined,
-  positive,
-  recordBoundedSeen,
-  sanitizeWorkText,
-  text,
-  validateAssetDigest,
-  validateBehaviorCommand,
-  validateBubbleActions,
-  validateBubbleCapsule,
-  validateChatAffectCommand,
-  validateCompanionStateCommand,
-  validateCursorGazeMessage,
-  validateDropFilesEvent,
-  validateEdgePeekCommand,
-  validateHome,
-  validateNoticeImageName,
-  validateSpeakingCommand,
-  validateTodoNoticeItems,
-  validateTodoRequestPayload,
-  validateWalkToCommand,
-  validateWindowSupervisorCommand,
-  validatedTransferAppearance,
+  ALLOWED_NOTICE_ACTION_HINTS, ASSET_MIMES, ASSET_ROLES, appearancePayload, bool, bounds, canonical, enumChoice,
+  hasControlCharacter, identity, identityKeys, inputRectangle, inputRectangles, noticeText, numInRange, object, opt,
+  parsePetAssetBytes, pickDefined, positive, recordBoundedSeen, sanitizeWorkText, text,
+  validateAssetDigest, validateBehaviorCommand, validateBubbleActions, validateBubbleCapsule, validateChatAffectCommand,
+  validateCompanionStateCommand, validateCursorGazeMessage, validateDropFilesEvent, validateEdgePeekCommand,
+  validateHome, validateNoticeImageName, validateSpeakingCommand, validateTodoNoticeItems, validateTodoRequestPayload,
+  validateWalkToCommand, validateWindowSupervisorCommand, validatedTransferAppearance,
 } from './pet-ipc-validators.ts'
 
 /** 装配根拥有主窗口、固定 preload 与资源限额。 */
@@ -82,8 +34,6 @@ export interface DesktopPetOptions {
   onSetVoiceHotkey?(hotkey: string): void
   /** Optional callback fired whenever aggregate desktop pet window visibility changes. */
   onVisibilityChange?(): void
-  /** Optional callback invoked when the user clicks Approve/Deny on an R2 confirmation card on Pet HUD. */
-  onR2Decision?(decision: PetR2DecisionEvent): void
 }
 
 interface CachedPetAsset {
@@ -102,10 +52,10 @@ export interface DesktopPetBroker {
   toggleVisibility(): boolean
   /** Push CoDrive gaze/phase & interrupt HUD state to live desktop pet windows. */
   publishCoDrive(event: PetCoDriveHudEvent): boolean
-  /** Render or dismiss an R2 high-risk confirmation card on live desktop pet windows. */
-  presentR2Confirm(payload: PetR2ConfirmPayload | null): boolean
   /** Lock live desktop pet windows into passive click-through/non-focusing mode while Skydive is active. */
   setSkydivePassive(passive: boolean): void
+  /** Exclude or restore live desktop pet windows from OS screen capture while Skydive is active. */
+  setCaptureExcluded(excluded: boolean): void
 }
 
 interface ReadyWaiter { resolve(): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
@@ -144,7 +94,9 @@ interface Lease {
   reminderPending: Map<string, number>
   reminderSeen: Set<string>
   commands: Map<string, PlaybackIdentity>
-  /** 用户配置的普通宠物锚点；transient move 不改它。 */
+  /** 用户原始配置的普通宠物逻辑尺寸与位置（未被小屏/sizePercent 截断）。 */
+  configuredBounds: PetDesktopBounds
+  /** 当前生效的普通宠物锚点（已按目标显示器工作区适配）；transient move 不改它。 */
   normalBounds: PetDesktopBounds
   lastPrimarySide?: 'left' | 'right' | 'center' | undefined
   home?: PetDesktopHome
@@ -167,11 +119,6 @@ const GESTURE_KINDS: readonly PetGestureKind[] = ['petting', 'poke', 'tickle', '
 const FEEDING_TREATS: readonly PetFeedingTreat[] = ['meal', 'drink', 'token']
 const RECEIPT_STATUSES = ['playing', 'ended', 'failed', 'cancelled'] as const
 const CALL_ACTIONS = ['hangup', 'mute', 'interrupt'] as const
-const R2_DECISIONS: Record<string, PetR2DecisionEvent['decision']> = {
-  'r2-approve-once': 'allow-once',
-  'r2-approve-session': 'allow-session',
-  'r2-deny': 'deny',
-}
 const SIMPLE_REPORT_EVENTS = ['stop-request', 'hide-request', 'panic-toggle', 'balance-request'] as const
 const SHA256_HEX = /^[a-f0-9]{64}$/u
 const UUID_V4 = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u
@@ -266,8 +213,8 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
   let nativeReminder: { requestId: string; cancel(): void } | undefined
   const nativeReminderSeen = new Map<string, number>()
   let lastReportedVisible = false
-  let pendingR2Confirm: PetR2ConfirmPayload | null = null
   let skydivePassive = false
+  let captureExcluded = false
 
   const liveLeases = (): Lease[] => [...leases.values()].filter(
     lease => !lease.handle.window.isDestroyed() && !lease.owner.isDestroyed(),
@@ -286,7 +233,8 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
     lease.owner.webContents.send(PET_IPC.event, lease.ownerToken === undefined ? tagged : { ...tagged, ownerToken: lease.ownerToken })
   }
   const send = (lease: Lease, message: PetDesktopMessage | DesktopPetHudMessage): void => {
-    if (leases.get(lease.petId) !== lease || lease.handle.window.isDestroyed()) throw new Error('pet window closed')
+    if (leases.get(lease.petId) !== lease || lease.handle.window.isDestroyed()
+      || lease.handle.window.webContents.isDestroyed()) throw new Error('pet window closed')
     lease.handle.window.webContents.send(PET_IPC.message, message)
   }
   const pushDisplays = (): void => {
@@ -299,7 +247,8 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
   }
   const commitLayoutAndNotify = (lease: Lease): void => {
     const layout = lease.handle.getLayout()
-    lease.normalBounds = { ...lease.normalBounds, x: layout.bounds.x, y: layout.bounds.y }
+    lease.configuredBounds = { ...lease.configuredBounds, x: layout.bounds.x, y: layout.bounds.y }
+    lease.normalBounds = { ...layout.bounds }
     send(lease, { type: 'layout', generation: lease.generation, layout })
     notify(lease, { type: 'placement', generation: lease.generation, bounds: layout.bounds })
   }
@@ -309,7 +258,7 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
   const onDisplayChange = (): void => {
     for (const lease of leases.values()) {
       try {
-        if (!lease.handle.configureBounds(lease.normalBounds, undefined, lease.home)) continue
+        if (!lease.handle.configureBounds(lease.configuredBounds, lease.sizePercent, lease.home)) continue
         commitLayoutAndNotify(lease)
       } catch (error) {
         console.warn('pet: display layout delivery failed', error instanceof Error ? error.name : typeof error)
@@ -402,7 +351,8 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
       if (!(details.isMainFrame ?? mainFrame)) return
       if (details.isSameDocument ?? inPlace) {
         const destination = URL.parse(details.url ?? url ?? '')
-        const current = URL.parse(ownerContents.mainFrame.url)
+        const mainFrame: Electron.WebFrameMain | null = ownerContents.isDestroyed() ? null : ownerContents.mainFrame
+        const current = mainFrame === null ? null : URL.parse(mainFrame.url)
         if (current && destination && !destination.username && !destination.password
           && current.protocol === destination.protocol && current.host === destination.host) return
       }
@@ -444,10 +394,9 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
     if (leases.get(lease.petId) !== lease || !lease.loaded || !lease.rendererReady) return
     settle(lease)
     if (!lease.readyAnnounced) { lease.readyAnnounced = true; notify(lease, { type: 'ready', generation: lease.generation }) }
-    if (pendingR2Confirm !== null) {
-      const r2Confirm = pendingR2Confirm
-      runDesktopTeardown('pet-ready-r2-confirm', () => {
-        send(lease, { type: 'r2-confirm', generation: lease.generation, payload: r2Confirm })
+    if (skydivePassive) {
+      runDesktopTeardown('pet-ready-skydive-passive', () => {
+        send(lease, { type: 'skydive-passive', generation: lease.generation, passive: true })
       })
     }
   }
@@ -552,7 +501,7 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
       return validated.command
     },
     'soft-sleep': (l, i) => ({ kind: 'soft-sleep', generation: l.generation, sleeping: bool(i.sleeping, 'invalid pet soft-sleep state') }),
-    'panic-hide': (l, i) => ({ kind: 'panic-hide', generation: l.generation, hidden: bool(i.hidden, 'invalid pet panic-hide state') }),
+    'panic-hide': (l, i) => { const hidden = bool(i.hidden, 'invalid pet panic-hide state'); l.handle.setPanicHidden?.(hidden); return { kind: 'panic-hide', generation: l.generation, hidden } },
     speaking: (l, i) => validateSpeakingCommand(i, l.generation),
     behavior: (l, i) => {
       const cmd = validateBehaviorCommand(i, l.generation)
@@ -613,16 +562,6 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
       const noticeId = opt(i.noticeId, v => text(v, 'noticeId', 128))
       const sessionId = opt(i.sessionId, v => text(v, 'sessionId', 128))
       const draft = opt(i.draft, v => text(v, 'draft', 512))
-      const r2Decision = noticeId?.startsWith('r2-confirm:') && Object.hasOwn(R2_DECISIONS, actionId) ? R2_DECISIONS[actionId] : undefined
-      if (noticeId !== undefined && r2Decision !== undefined) {
-        const token = noticeId.slice('r2-confirm:'.length)
-        if (token.length === 0 || pendingR2Confirm?.token !== token) return
-        const matched = pendingR2Confirm; pendingR2Confirm = null
-        options.onR2Decision?.(pickDefined({
-          token: matched.token, eventId: matched.eventId, sessionId: matched.sessionId, decision: r2Decision,
-        }))
-        return
-      }
       notify(l, pickDefined({ type: 'bubble-action' as const, generation: l.generation, actionId, noticeId, sessionId, draft }))
     },
     'asset-ack': (l, i) => {
@@ -844,19 +783,33 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
         if (input.petId !== undefined) current.tagged = true
         const sameGeneration = nextGeneration === current.generation
         if (rectangle || sizePercent !== undefined || home !== undefined) {
-          const requested = rectangle ?? current.normalBounds
+          const echoedClampedSize = rectangle !== undefined
+            && sizePercent !== undefined
+            && sizePercent !== current.sizePercent
+            && rectangle.width === current.normalBounds.width
+            && rectangle.height === current.normalBounds.height
+            && (current.normalBounds.width !== current.configuredBounds.width
+              || current.normalBounds.height !== current.configuredBounds.height)
+          const requested = rectangle === undefined
+            ? current.configuredBounds
+            : echoedClampedSize
+              ? { ...rectangle, width: current.configuredBounds.width, height: current.configuredBounds.height }
+              : rectangle
           if (home !== undefined) current.home = home
           else if (rectangle && (rectangle.x !== current.normalBounds.x || rectangle.y !== current.normalBounds.y)) delete current.home
           if (sizePercent !== undefined) current.sizePercent = sizePercent
           current.handle.configureBounds(requested, sizePercent, current.home)
           const b = current.handle.getLayout().bounds
-          current.normalBounds = { ...requested, x: b.x, y: b.y }
+          current.configuredBounds = { ...requested, x: b.x, y: b.y }
+          current.normalBounds = { ...b }
         } else if (!sameGeneration) {
-          current.handle.setBounds(current.normalBounds)
+          current.handle.setBounds(current.configuredBounds)
+          current.normalBounds = { ...current.handle.getLayout().bounds }
         }
         if (!sameGeneration) {
           resetLeaseChannel(current, 'pet generation replaced')
           current.generation = nextGeneration
+          current.handle.setWindowSupervisor?.(false); current.handle.setPanicHidden?.(false)
           current.handle.setInputState({ interactive: false, dragging: false, menuOpen: false })
           send(current, { type: 'init', generation: nextGeneration, layout: current.handle.getLayout(), ...rendererIdentity(current) })
           pushDisplays()
@@ -877,6 +830,19 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
           sizePercent,
           home,
           displayHint,
+          isExcludedForegroundHandle: (hwnd: bigint) => {
+            const primaryWin = options.primary()
+            if (primaryWin === undefined || primaryWin.isDestroyed()) return false
+            const primaryHwnd = readNativeWindowHandle(primaryWin)
+            return primaryHwnd !== undefined && primaryHwnd !== 0n && hwnd === primaryHwnd
+          },
+          onViewportChange: (viewport: PetDesktopBounds) => {
+            const activeLease = leases.get(petId)
+            if (!activeLease || !activeLease.loaded || activeLease.handle.window.isDestroyed()) return
+            runDesktopTeardown('pet-viewport-sync', () => {
+              send(activeLease, { type: 'viewport', generation: activeLease.generation, viewport })
+            })
+          },
           onCursorGaze: (gaze: { nx: number; ny: number }) => {
             const activeLease = leases.get(petId)
             if (!activeLease?.active || !activeLease.loaded || !activeLease.rendererReady || activeLease.handle.window.isDestroyed()) return
@@ -887,17 +853,20 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
         }))
         if (!visible) handle.hide()
         if (skydivePassive) handle.setSkydivePassive(true)
+        if (captureExcluded) handle.setCaptureExcluded?.(true)
         const petContents = handle.window.webContents
         const ownerContents = owner.webContents
         const onClosed = (): void => { close(lease) }
         const onVisibility = (): void => { syncVisibilityChange() }
+        const appliedBounds = handle.getLayout().bounds
         const lease: Lease = {
           petId, ownerToken, ownerEpoch, tagged: input.petId !== undefined, handle, petContents, owner,
           ownerContents, generation: nextGeneration, loaded: false, rendererReady: false, readyAnnounced: false,
           waiters: new Set(), candidateAssets: new Map(), candidateAssetsGeneration: 0,
           candidateDelivered: false, candidatePrepared: false, activationRequested: false,
           commands: new Map(), todoRequests: new Map(), todoSeen: new Set(), reminderPending: new Map(), reminderSeen: new Set(),
-          normalBounds: { ...requested, x: handle.getLayout().bounds.x, y: handle.getLayout().bounds.y },
+          configuredBounds: { ...requested, x: appliedBounds.x, y: appliedBounds.y },
+          normalBounds: { ...appliedBounds },
           ...pickDefined({ home, sizePercent }),
           unbind: () => {
             safeUnbind('pet-window-unbind', !handle.window.isDestroyed(), () => {
@@ -1309,7 +1278,7 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
       if (input.transient === true) {
         const prev = lease.handle.getLayout()
         const target = lease.sizePercent !== undefined && lease.menuOpen !== true
-          ? { x: next.x, y: next.y, width: lease.normalBounds.width, height: lease.normalBounds.height }
+          ? { x: next.x, y: next.y, width: lease.configuredBounds.width, height: lease.configuredBounds.height }
           : next
         lease.handle.setBounds(target)
         const curr = lease.handle.getLayout()
@@ -1324,7 +1293,7 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
       // 真实移动之后以新位置为准。临时浮层移动不会解除角落锚点。
       delete lease.home
       // 普通运动只采纳位移；宽高恒定取用户配置尺寸，菜单展开尺寸不会经拖拽/飞行落盘。
-      lease.handle.setBounds({ x: next.x, y: next.y, width: lease.normalBounds.width, height: lease.normalBounds.height })
+      lease.handle.setBounds({ x: next.x, y: next.y, width: lease.configuredBounds.width, height: lease.configuredBounds.height })
       commitLayoutAndNotify(lease)
       syncLeasePrimarySide(lease)
     })
@@ -1416,20 +1385,22 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
         }
       })
     },
-    presentR2Confirm(payload: PetR2ConfirmPayload | null): boolean {
-      if (disposed) return false
-      const sanitized = parseR2ConfirmPayload(payload)
-      pendingR2Confirm = sanitized
-      return broadcastHud('pet-r2-confirm-send', (lease) => { send(lease, { type: 'r2-confirm', generation: lease.generation, payload: sanitized }) })
-    },
     setSkydivePassive(passive: boolean): void {
       if (disposed || skydivePassive === passive) return
       skydivePassive = passive
       for (const lease of liveLeases()) lease.handle.setSkydivePassive(passive)
+      broadcastHud('pet-skydive-passive-send', (lease) => {
+        send(lease, { type: 'skydive-passive', generation: lease.generation, passive })
+      })
+    },
+    setCaptureExcluded(excluded: boolean): void {
+      if (disposed) return
+      captureExcluded = excluded
+      for (const lease of liveLeases()) lease.handle.setCaptureExcluded?.(excluded)
     },
     dispose() {
       if (disposed) return
-      disposed = true; pendingR2Confirm = null; skydivePassive = false
+      disposed = true; skydivePassive = false; captureExcluded = false
       nativeReminder?.cancel(); nativeReminderSeen.clear(); cleanupCore()
       ownerToken = undefined; ownerEpoch = undefined; latestGenerations.clear()
     },

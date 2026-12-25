@@ -140,6 +140,9 @@ export const en = {
   onboardingSave: 'Save and continue',
   onboardingSaving: 'Saving…',
   onboardingOtherProvider: 'Use another model provider',
+  onboardingProviderLabel: 'Model provider',
+  onboardingProviderDeepSeek: 'DeepSeek',
+  onboardingProviderBailian: 'Alibaba Bailian (Skydive)',
   keyRequired: 'Enter an API key to continue.',
 }
 
@@ -286,5 +289,8 @@ export const zh: { [Key in keyof typeof en]: string } = {
   onboardingSave: '保存并继续',
   onboardingSaving: '保存中…',
   onboardingOtherProvider: '配置其他模型提供商',
+  onboardingProviderLabel: '模型提供商',
+  onboardingProviderDeepSeek: 'DeepSeek',
+  onboardingProviderBailian: '阿里云百炼（Skydive 推荐）',
   keyRequired: '请输入 API 密钥后继续。',
 }

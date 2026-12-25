@@ -18,8 +18,10 @@ import {
   assertSafeWarehouseRealPath,
   atomicSafeMoveFile,
   isUncOrDevicePath,
+  pathDedupKey,
   resolveSafeParentBackedSourcePath,
   resolveSafeSourceRealPath,
+  splitNameAndExt,
   validateExplicitWarehouseDir,
   type AtomicSafeMoveFsOps,
 } from './file-organizer-security.ts'
@@ -59,6 +61,7 @@ import {
 export {
   PET_ORGANIZE_CATEGORIES,
   classifySniffedFile,
+  pathDedupKey,
   resolveDefaultWarehouseDir,
   resolveOrganizeTarget,
   sniffFilenameOnly,
@@ -212,17 +215,6 @@ export function classifyRestrictedPath(filePath: string): 'restricted' | 'transi
  */
 export function isRestrictedOrganizerPath(filePath: string): boolean {
   return classifyRestrictedPath(filePath) !== undefined
-}
-
-export function pathDedupKey(filePath: string): string {
-  const norm = normalize(filePath)
-  return process.platform === 'win32' ? norm.toLowerCase() : norm
-}
-
-function splitNameAndExt(fileName: string): { readonly stem: string; readonly ext: string } {
-  const ext = extname(fileName)
-  const stem = ext ? fileName.slice(0, -ext.length) : fileName
-  return { stem, ext }
 }
 
 export async function resolveNonOverwritingDest(

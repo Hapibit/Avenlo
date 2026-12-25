@@ -28,7 +28,7 @@ import { enrichLiveProjectionSnapshot, SessionControlController } from './contro
 import { SessionHistoryController } from './history.ts'
 import { SessionFileReferences } from './file-references.ts'
 import { ApiSessionList } from './list.ts'
-import { buildModelCatalog, hasProviderApiKey } from './catalog.ts'
+import { buildModelCatalog, hasProviderApiKey, modelAvailable } from './catalog.ts'
 import { installModelSelectionProjection } from './model-selection-projection.ts'
 import { SessionSkillCatalog } from './skill-catalog.ts'
 import { SessionMediaReferences } from './media-references.ts'
@@ -36,6 +36,7 @@ import { ArchivedSessionGate } from './archived-session-gate.ts'
 import { isControllerSessionId } from './types.ts'
 import type {
   ModelCatalog,
+  ModelSelection,
   SessionWorkspacePathApplication,
   SessionAddress,
   SessionAttachmentRequest,
@@ -342,6 +343,37 @@ export class SessionController extends TypertRemoteService {
       ...model.reasoning?.defaultEffort === undefined ? {} : { reasoningEffort: ReasoningEffortId(model.reasoning.defaultEffort) },
     }
     await this.ctx.agentDefaultModel.saveSelection(selection)
+  }
+
+  /**
+   * Persist the default model selection used by subsequently created Sessions.
+   * Rejects blank or unavailable provider/model pairs before updating the default.
+   * @param selection - requested provider route id and model id.
+   * @returns after persisting the validated default model selection.
+   */
+  @Remote('setDefaultModel')
+  async setDefaultModel(selection: Pick<ModelSelection, 'provider' | 'model'>): Promise<void> {
+    const provider = selection.provider.trim()
+    const model = selection.model.trim()
+    if (provider.length === 0 || model.length === 0) {
+      throw new RemoteError('gateway/bad-request', 'provider and model must be non-empty strings', {})
+    }
+    if (!await modelAvailable(this.ctx, { provider, model })) {
+      throw new RemoteError(
+        'session/model-unavailable',
+        `model "${model}" is not available for provider "${provider}"`,
+        { provider, model },
+      )
+    }
+    const catalog = await buildModelCatalog(this.ctx)
+    const entry = catalog.groups.find(group => group.id === provider)?.models.find(item => item.id === model)
+    await this.ctx.agentDefaultModel.saveSelection({
+      provider,
+      model,
+      ...entry?.reasoning?.defaultEffort === undefined
+        ? {}
+        : { reasoningEffort: ReasoningEffortId(entry.reasoning.defaultEffort) },
+    })
   }
 
   /**

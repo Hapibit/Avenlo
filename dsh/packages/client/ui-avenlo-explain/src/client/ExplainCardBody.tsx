@@ -25,10 +25,12 @@ import {
   type ExplainReactionKind,
 } from './frame.ts'
 import type { ExplainUiKey } from './locales.ts'
+import type { PartialExplainArgs } from './streaming-preview.ts'
 
 /** Props for {@link ExplainPhaseStatusCard}. */
 export interface ExplainPhaseStatusCardProps {
   readonly call: ExplainChatCallStage
+  readonly partialArgs?: PartialExplainArgs | undefined
   readonly t: ExplainTranslate
 }
 
@@ -37,6 +39,8 @@ function areExplainPhaseStatusPropsEqual(
   next: ExplainPhaseStatusCardProps,
 ): boolean {
   if (prev.t !== next.t) return false
+  if (prev.partialArgs?.action !== next.partialArgs?.action) return false
+  if (prev.partialArgs?.title !== next.partialArgs?.title) return false
   if (prev.call === next.call) return true
   if (prev.call.phase !== next.call.phase || prev.call.callId !== next.call.callId) return false
   if (prev.call.phase === 'preparing') return true
@@ -50,11 +54,25 @@ function areExplainPhaseStatusPropsEqual(
 
 /**
  * Fallback status card for `preparing`, streaming `start`, and error/malformed `result` tool phases.
- * @param props - Normalized call stage and localized translator.
+ * @param props - Normalized call stage, optional streamed partial args, and localized translator.
  * @returns Status or alert card element.
  */
-export const ExplainPhaseStatusCard = memo(function ExplainPhaseStatusCard({ call, t }: ExplainPhaseStatusCardProps): React.JSX.Element {
+export const ExplainPhaseStatusCard = memo(function ExplainPhaseStatusCard({
+  call,
+  partialArgs,
+  t,
+}: ExplainPhaseStatusCardProps): React.JSX.Element {
   if (call.phase === 'preparing') {
+    if (partialArgs?.action === 'update') {
+      const statusText = partialArgs.title !== undefined && partialArgs.title.length > 0
+        ? t('updatingStatus', { name: partialArgs.title })
+        : t('updatingStatusGeneric')
+      return (
+        <div className={css.card} data-avenlo-explain-card="preparing">
+          <div className={css.statusRow} role="status">{statusText}</div>
+        </div>
+      )
+    }
     return (
       <div className={css.card} data-avenlo-explain-card="preparing">
         <div className={css.statusRow} role="status">{t('preparingStatus')}</div>
@@ -62,10 +80,15 @@ export const ExplainPhaseStatusCard = memo(function ExplainPhaseStatusCard({ cal
     )
   }
   if (call.phase === 'start') {
-    const runningName = readStreamedWidgetTitle(call.argsRaw, t('fallbackTitle'))
+    const runningName = partialArgs?.title ?? readStreamedWidgetTitle(call.argsRaw, t('fallbackTitle'))
+    const statusText = partialArgs?.action === 'update'
+      ? (partialArgs.title !== undefined && partialArgs.title.length > 0
+        ? t('updatingStatus', { name: partialArgs.title })
+        : t('updatingStatusGeneric'))
+      : t('runningStatus', { name: runningName })
     return (
       <div className={css.card} data-avenlo-explain-card="running">
-        <div className={css.statusRow} role="status">{t('runningStatus', { name: runningName })}</div>
+        <div className={css.statusRow} role="status">{statusText}</div>
       </div>
     )
   }

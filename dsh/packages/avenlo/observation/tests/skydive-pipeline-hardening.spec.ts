@@ -1,7 +1,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { describe, expect, it, vi } from 'vitest'
-import { norm1000ToPixel, pixelToNorm1000 } from '../src/capture-geometry-utils.ts'
+import { norm1000ToPixel } from '../src/capture-geometry-utils.ts'
 import { ObservationCaptureStore } from '../src/capture-store.ts'
 import { ObservationConsentManager } from '../src/consent.ts'
 import { InFlightControlRedirector } from '../src/in-flight-redirect.ts'
@@ -153,12 +153,11 @@ describe('Skydive observation pipeline hardening (A5/A6/coords/driver)', () => {
     }
   })
 
-  it('keeps norm1000ToPixel and pixelToNorm1000 bounded within <=1 grid unit across standard resolutions', () => {
+  it('keeps norm1000ToPixel bounded and monotonic across standard resolutions', () => {
     for (const [w, h] of [[1920, 1080], [1280, 720], [2560, 1440]] as const) {
-      for (const n of [0, 1, 125, 333, 500, 750, 999]) {
-        expect(Math.abs(pixelToNorm1000(norm1000ToPixel(n, w), w) - n)).toBeLessThanOrEqual(1)
-        expect(Math.abs(pixelToNorm1000(norm1000ToPixel(n, h), h) - n)).toBeLessThanOrEqual(1)
-      }
+      expect(norm1000ToPixel(0, w)).toBe(0)
+      expect(norm1000ToPixel(999, w)).toBe(Math.floor((999 * w) / 1000))
+      expect(norm1000ToPixel(999, h)).toBe(Math.floor((999 * h) / 1000))
     }
     expect(norm1000ToPixel(1000, 1920)).toBe(norm1000ToPixel(999, 1920))
   })

@@ -62,6 +62,54 @@ describe('knowledge backend hardening regressions', () => {
     expect(activeKnowledgeWorkerCount()).toBe(1)
   })
 
+  it('tracks idle worker recycle through trackDispose so concurrent tasks and disposeAll await shutdown cleanly', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'avenlo-kb-worker-idle-recycle-'))
+    cleanupDirs.push(dir)
+    const dbPath = join(dir, 'raglite-sqlite-v1.sqlite')
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      await runSqliteWorkerTask(dbPath, {
+        kind: 'raglite-replace',
+        request: {
+          dbPath,
+          source: {
+            path: 'idle.txt',
+            sha256: 'b'.repeat(64),
+            format: 'text',
+            chunks: [{ text: 'idle recycle serialization verification' }],
+          },
+        },
+      })
+      expect(activeKnowledgeWorkerCount()).toBe(1)
+
+      // Trigger the 15s idle recycle timer; recycle enters tracked disposingWorkers immediately
+      vi.advanceTimersByTime(15_000)
+
+      // Immediately launch a concurrent task on the same dbPath while recycle is in flight
+      const searchPromise = runSqliteWorkerTask(dbPath, {
+        kind: 'raglite-search',
+        request: {
+          dbPath,
+          query: 'serialization',
+          active: [{ path: 'idle.txt', sha256: 'b'.repeat(64) }],
+          limit: 5,
+        },
+      })
+      const result = await searchPromise
+      expect(result.hits).toHaveLength(1)
+      expect(result.hits[0]?.path).toBe('idle.txt')
+      expect(activeKnowledgeWorkerCount()).toBe(1)
+
+      // Trigger another idle recycle and immediately verify disposeAllKnowledgeWorkers awaits it cleanly
+      vi.advanceTimersByTime(15_000)
+      await disposeAllKnowledgeWorkers()
+      expect(activeKnowledgeWorkerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('cancels unread HTTP response body when local embedding endpoint returns non-OK status', async () => {
     const cancel = vi.fn(async () => undefined)
     vi.stubGlobal('fetch', vi.fn(async () => new Response(new ReadableStream({ cancel }), { status: 503 })))
@@ -126,7 +174,7 @@ describe('knowledge backend hardening regressions', () => {
 
     const first = await publishKnowledgeOriginal(workspace, 1024 * 1024, {
       name: 'guide.md',
-      linkedRelativePath: 'docs/specs/guide.md',
+      linkedRelativePath: 'notes/specs/guide.md',
       body: makeStream('same-payload'),
       signal: new AbortController().signal,
       validateWorkspace: async () => {},
@@ -136,7 +184,7 @@ describe('knowledge backend hardening regressions', () => {
 
     const duplicate = await publishKnowledgeOriginal(workspace, 1024 * 1024, {
       name: 'guide.md',
-      linkedRelativePath: 'docs/specs/guide.md',
+      linkedRelativePath: 'notes/specs/guide.md',
       body: makeStream('same-payload'),
       signal: new AbortController().signal,
       validateWorkspace: async () => {},

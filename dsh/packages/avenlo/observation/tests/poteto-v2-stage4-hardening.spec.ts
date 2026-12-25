@@ -278,4 +278,69 @@ describe('Poteto v2 Stage 4 Observation Hardening (BRK-2, BRK-3, BRK-4, Cluster 
     expect(await runCase({ abortDuringSetGeo: true })).toEqual({ res: undefined, controlGranted: false })
     expect(await runCase({ disableDuringSave: true })).toEqual({ res: undefined, controlGranted: false })
   })
+
+  it('propagates original capturedAtMs on both fresh initial-frame captures and warm-cache hits', async () => {
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(PluginState)
+    ctx.llm.registerAdapter(['warm-ts-vision'], new (class extends LlmAdapter {
+      override async resolveModel(provider: string, model: string) {
+        return { provider, id: model, name: model, context: { contextWindow: 8192 }, inputModalities: ['text', 'image'] as const }
+      }
+      override async *stream(): AsyncIterable<StreamChunk> {
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    })())
+    const loop = await mountAgentLoopTestHarness(ctx)
+    const sid = SessionId('warm-ts-sess')
+    await loop.create(sid, { provider: 'warm-ts-vision', model: 'v1' })
+    const consent = new ObservationConsentManager(ctx, { canControl: () => true })
+    const states = new ObservationStateRegistry(ctx, 4096)
+    await states.attach(sid)
+    const store = new ObservationCaptureStore()
+    const warmCache = new SkydiveInitialFrameCache()
+    const png = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=',
+      'base64',
+    )
+    ctx.provide('attachments', {
+      saveImage: async () => ({
+        attachmentId: AttachmentId('warm-ts-att'), mediaType: 'image/png' as const, bytes: png.byteLength, width: 1, height: 1,
+      }),
+    } as never)
+    let clock = 10_000
+    const inspectScreen = vi.fn(async () => ({
+      target: 'screen',
+      windows: [],
+      screenshotPng: png,
+      captureGeometry: {
+        captureLeft: 0, captureTop: 0, cropWidth: 1, cropHeight: 1,
+        outputWidth: 1, outputHeight: 1, capturedAt: new Date(clock).toISOString(),
+      },
+    }))
+    const deps = {
+      ctx,
+      consent,
+      states,
+      resolveBackend: () => ({ listWindows: async () => [], inspectScreen }),
+      getCaptureStore: () => store,
+      getGuardStore: () => new ObservationGuardStore(),
+      getOcrProvider: () => undefined,
+      isPanicSilent: () => false,
+      isPrivacyPaused: () => false,
+      isSkydiveControlEnabled: () => true,
+      signal: new AbortController().signal,
+      warmCache,
+      now: () => clock,
+    }
+    const fresh = await captureSkydiveInitialFrame(deps, sid)
+    expect(fresh?.capturedAtMs).toBe(10_000)
+    const callsAfterFresh = inspectScreen.mock.calls.length
+    expect(callsAfterFresh).toBeGreaterThan(0)
+    clock = 10_900
+    const warm = await captureSkydiveInitialFrame(deps, sid)
+    expect(warm?.capturedAtMs).toBe(10_000)
+    expect(inspectScreen).toHaveBeenCalledTimes(callsAfterFresh)
+  })
 })

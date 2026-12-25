@@ -846,4 +846,48 @@ describe('MemoryEntry structured JSON backup export & safe draft import UI', () 
     pendingRender.unmount()
     expect(capturedSignal?.aborted).toBe(true)
   })
+
+  it('renders duplicate preview.after entries in CompanionPage confirmation modal without duplicate React key warnings', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const view = makeMemoryPageView([])
+      const duplicateRecord = sampleRecord('dup-after-1', '同一条重复预览记忆', 'daily')
+      const prepareMemory = vi.fn(async (command: MemoryOwnerCommand): Promise<MemoryOwnerPlan> => ({
+        id: 'plan-dup-after',
+        command,
+        requiresConfirmation: true,
+        before: [],
+        after: [duplicateRecord, { ...duplicateRecord }],
+      }))
+      const pageProps = {
+        t,
+        useResource: () => ({ status: 'live', value: view, failure: undefined }),
+        useSessions: (selector: (state: { byId: Record<string, never> }) => unknown) => selector({ byId: {} }),
+        useWorkspaces: (selector: (state: { items: readonly never[] }) => unknown) => selector({ items: [] }),
+        prepareMemory,
+        commitMemory: vi.fn(async () => ({ write: { state: 'active' as const } })),
+        cancelMemory: vi.fn(async () => {}),
+      } as never as CompanionPageProps
+      render(<CompanionPage {...pageProps} />)
+
+      const backupJson = exportMemoriesToJson([duplicateRecord], { exportedAt: '2026-12-07T00:00:00.000Z' })
+      const fileInput = screen.getByLabelText(zh.memoryImportInputAria) as HTMLInputElement
+      await act(async () => {
+        fireEvent.change(fileInput, {
+          target: { files: [new File([backupJson], 'dup-after.json', { type: 'application/json' })] },
+        })
+      })
+      const previewDialog = await screen.findByRole('dialog', { name: zh.memoryImportModalTitle })
+      fireEvent.click(within(previewDialog).getByRole('button', { name: t('memoryImportConfirmAction', { count: 1 }) }))
+
+      const confirmDialog = await screen.findByRole('dialog', { name: zh.ownerConfirmTitle })
+      expect(within(confirmDialog).getAllByText('同一条重复预览记忆')).toHaveLength(2)
+      const duplicateKeyWarnings = errorSpy.mock.calls.filter(args =>
+        args.some(arg => typeof arg === 'string' && arg.includes('same key')),
+      )
+      expect(duplicateKeyWarnings).toHaveLength(0)
+    } finally {
+      errorSpy.mockRestore()
+    }
+  })
 })

@@ -116,6 +116,7 @@
     "@deepseek-ai/dsh-avenlo-observation": "workspace:*",
     "@deepseek-ai/dsh-avenlo-explain": "workspace:*",
     "@deepseek-ai/dsh-avenlo-practice": "workspace:*",
+    "@deepseek-ai/dsh-avenlo-qq": "workspace:*",
     "@deepseek-ai/dsh-client-ui-settings": "workspace:*",
     "@deepseek-ai/dsh-client-ui-settings-general": "workspace:*",
     "@deepseek-ai/dsh-client-ui-settings-models": "workspace:*",

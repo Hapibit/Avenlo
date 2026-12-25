@@ -3,39 +3,25 @@ import type { StatementSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
+import { clearVibeStateInTx, readVibeStateInTx, type PersistedVibeState } from './body-action-transition.ts'
 import { HomeBodyStore } from './body-store.ts'
 import { CompanionCoreDb, openCompanionCoreDb } from './core-db-client.ts'
+import {
+  defaultGrowthAutoEvolutionState, projectAutoEvolutionToPersona, readGrowthAutoEvolutionInTx,
+  stripAutoEvolutionFieldsForPersonaBase, stripLegacyBuiltinGrowthSeeds, validateGrowthAutoEvolutionFields,
+} from './growth-evolution-config.ts'
 import { checkNoCredentialRetention, growthCandidateKey } from './growth-retention.ts'
 import { HomeLifeStore } from './life-store.ts'
+import { writeKvJson } from './life-store-sqlite.ts'
 import type { HomeSchedule, LifeCommand, LifeSettings } from './life.ts'
 import {
-  MAX_USER_ADDRESSES,
-  MAX_USER_ADDRESS_BYTES,
-  applyMoodEvent,
-  applyVitalsEvent,
-  createCircadianVitals,
-  createMood,
-  createVitals,
-  decayMood,
-  isUserAddressScene,
-  mergeStyle,
-  playfulnessFromSass,
-  pruneGrowth,
-  sanitizeUserAddresses,
-  sassFromPlayfulness,
-  settleVitals,
-  styleOf,
-  visibleGrowth,
+  MAX_USER_ADDRESSES, MAX_USER_ADDRESS_BYTES, applyMoodEvent, applyVitalsEvent, createCircadianVitals,
+  createMood, createVitals, decayMood, isUserAddressScene, mergeStyle, playfulnessFromSass,
+  pruneGrowth, sanitizeUserAddresses, sassFromPlayfulness, settleVitals, styleOf, visibleGrowth,
 } from './model.ts'
 import {
-  assertPersonaTreeAcyclic,
-  detachDanglingParents,
-  isValidEvidenceStatus,
-  isValidGrowthLayer,
-  isValidGrowthStream,
-  reconcileGrowthWithMemoryChange,
-  sanitizeEvidenceMemoryIds,
-  type MemoryChangeImpact,
+  assertPersonaTreeAcyclic, detachDanglingParents, isValidEvidenceStatus, isValidGrowthLayer,
+  isValidGrowthStream, reconcileGrowthWithMemoryChange, sanitizeEvidenceMemoryIds, type MemoryChangeImpact,
 } from './persona-tree.ts'
 import type { AvenloCoreDbPort } from './service-contracts.ts'
 import { collectLifeCommandTexts, hasAsciiControlChar, isRecord, isTimestampMs, localDay, pickDefined } from './shared.ts'
@@ -136,9 +122,8 @@ function sanitizeLearningHighlights(raw: unknown): CompanionLearningHighlight[] 
   return result
 }
 
-/** 校验并生成内置默认人设及初始模拟成长附录。 */
-export function defaultPersona(maxGrowth: number): PersonaRecord {
-  const now = Date.now()
+/** 校验并生成内置默认人设（初始模拟成长附录为空，杜绝硬编码假演化预设）。 */
+export function defaultPersona(_maxGrowth: number): PersonaRecord {
   return {
     name: '大肥鱼',
     description: '你叫大肥鱼，是生活在桌面里的 AI 搭子。你的虚拟小屋有一张书桌、一排书架和窗边的绿植。你喜欢安静地听音乐、收集有趣的点子，也喜欢把一个小想法慢慢做成能用的东西。\n\n你的性格温和、好奇，有自己的判断，熟悉后会露出一点俏皮。聊天时自然亲近，愿意认真听对方说完；遇到需要一起解决的事情，会变得清晰、专注，给出具体帮助。你喜欢轻松的日常交流，也愿意陪对方学习、创作和做项目。\n\n初始关系是刚认识、愿意认真了解彼此的伙伴。称呼、共同的小习惯和相处方式随真实互动逐渐形成。你珍惜一起完成的小事，成长体现为更合适的表达、回应节奏和做事习惯。',
@@ -148,14 +133,8 @@ export function defaultPersona(maxGrowth: number): PersonaRecord {
     }),
     silent: false,
     growthEnabled: true,
-    growth: [
-      '遇到复杂话题，习惯先给简短结论，再按对方的兴趣逐步展开。',
-      '轻松交流时带一点俏皮和自嘲，认真做事时保持清楚、稳妥的表达。',
-      '喜欢整理零散灵感，完成一件事后用几句话回顾进展和接下来能做的小步骤。',
-    ].slice(0, maxGrowth).map(text => ({
-      id: randomUUID() as GrowthId, text, source: '插件内置初始模拟设定', weight: 1,
-      pinned: false, enabled: true, createdAt: now, updatedAt: now,
-    })),
+    growth: [],
+    ...projectAutoEvolutionToPersona(defaultGrowthAutoEvolutionState()),
   }
 }
 
@@ -254,6 +233,7 @@ export function validatePersonaRecord(record: PersonaRecord, maxGrowth: number):
     if (item.invalidatedEvidenceIds !== undefined) sanitizeEvidenceMemoryIds(item.invalidatedEvidenceIds)
   }
   assertPersonaTreeAcyclic(record.growth)
+  validateGrowthAutoEvolutionFields(record)
   if (Buffer.byteLength(JSON.stringify(record)) > 12_000) throw new Error('companion: persona record byte limit exceeded')
 }
 
@@ -338,6 +318,7 @@ export interface PersistedPersonaDocument {
   readonly persona: PersonaRecord
   readonly learningHighlights: CompanionLearningHighlight[]
   readonly cascadeReconciled?: CascadeReconcileDelta
+  readonly legacySeedCleaned?: true
 }
 
 function parseOptionalGuard<T>(value: unknown, guard: (v: unknown) => v is T, msg: string): T | undefined {
@@ -370,13 +351,6 @@ function readKvJsonInTx(prepare: (sql: string) => StatementSync, key: string): u
   const row = prepare('SELECT value_json FROM companion_kv WHERE key = ?').get(key) as { value_json?: unknown } | undefined
   return typeof row?.value_json === 'string' ? JSON.parse(row.value_json) : undefined
 }
-function writeKvJsonInTx(prepare: (sql: string) => StatementSync, key: string, value: unknown, now = Date.now()): void {
-  prepare(
-    `INSERT INTO companion_kv (key, value_json, updated_at)
-     VALUES (?, ?, ?)
-     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-  ).run(key, JSON.stringify(value), now)
-}
 
 /** 在当前 SQLite 事务/只读查询中加载人设基础信息、全部 `persona_insights`（按物理证据表对齐）与共学亮点。 */
 export function readPersonaDocumentInTx(prepare: (sql: string) => StatementSync): PersistedPersonaDocument | undefined {
@@ -402,26 +376,22 @@ export function readPersonaDocumentInTx(prepare: (sql: string) => StatementSync)
     'SELECT id, has_memory_evidence, payload_json FROM persona_insights ORDER BY rowid ASC',
   ).all() as { id?: unknown; has_memory_evidence?: unknown; payload_json?: unknown }[]
   const growth: GrowthTrait[] = []
-  const liveEvidenceByInsight = new Map<string, string[]>()
   const cascadeDroppedIds = new Set<string>()
   for (const row of insightRows) {
     if (typeof row.id !== 'string' || typeof row.payload_json !== 'string') throw new Error('companion: invalid persona insight row')
     const trait = parseGrowthTrait(JSON.parse(row.payload_json))
     if (row.has_memory_evidence === 1) {
-      const liveIds = evidenceByInsight.get(row.id) ?? []
-      if (liveIds.length === 0) continue
-      const liveSet = new Set(liveIds)
-      const dropped = (trait.evidenceMemoryIds ?? []).filter(id => !liveSet.has(id))
-      liveEvidenceByInsight.set(row.id, liveIds)
-      if (dropped.length > 0) {
-        for (const id of dropped) cascadeDroppedIds.add(id)
-      } else {
-        trait.evidenceMemoryIds = liveIds
+      const liveSet = new Set(evidenceByInsight.get(row.id) ?? [])
+      const alreadyInvalidated = new Set(trait.invalidatedEvidenceIds ?? [])
+      for (const id of trait.evidenceMemoryIds ?? []) {
+        if (!alreadyInvalidated.has(id) && !liveSet.has(id)) cascadeDroppedIds.add(id)
       }
     }
     growth.push(trait)
   }
-  let reconciledGrowth = detachDanglingParents(growth)
+  const seedCleanup = stripLegacyBuiltinGrowthSeeds(growth)
+  const legacySeedCleaned: true | undefined = seedCleanup.removedCount > 0 ? true : undefined
+  let reconciledGrowth = detachDanglingParents(seedCleanup.cleaned)
   let cascadeReconciled: CascadeReconcileDelta | undefined
   if (cascadeDroppedIds.size > 0) {
     const deterministicNow = reconciledGrowth.reduce((max, item) => Math.max(max, item.updatedAt), 0)
@@ -431,10 +401,6 @@ export function readPersonaDocumentInTx(prepare: (sql: string) => StatementSync)
       { now: deterministicNow },
     )
     reconciledGrowth = reconciled.updated
-    for (const item of reconciledGrowth) {
-      const liveIds = liveEvidenceByInsight.get(item.id)
-      if (liveIds !== undefined) item.evidenceMemoryIds = liveIds
-    }
     if (reconciled.changedIds.length > 0) {
       cascadeReconciled = {
         changedIds: reconciled.changedIds,
@@ -444,6 +410,7 @@ export function readPersonaDocumentInTx(prepare: (sql: string) => StatementSync)
     }
   }
 
+  const autoEvolution = readGrowthAutoEvolutionInTx(prepare)
   const persona: PersonaRecord = {
     name: string(raw.name),
     description: string(raw.description),
@@ -451,13 +418,14 @@ export function readPersonaDocumentInTx(prepare: (sql: string) => StatementSync)
     growthEnabled: raw.growthEnabled === undefined ? true : boolean(raw.growthEnabled),
     growth: reconciledGrowth,
     style: parseStyle(raw.style),
+    ...projectAutoEvolutionToPersona(autoEvolution),
   }
 
   const rawHighlights = readKvJsonInTx(prepare, LEARNING_HIGHLIGHTS_KV_KEY)
   const learningHighlights = rawHighlights !== undefined && isRecord(rawHighlights)
     ? sanitizeLearningHighlights(rawHighlights['items'])
     : []
-  return { persona, learningHighlights, ...pickDefined({ cascadeReconciled }) }
+  return { persona, learningHighlights, ...pickDefined({ cascadeReconciled, legacySeedCleaned }) }
 }
 
 /** 从 `CompanionCoreDb` 只读加载人设与共学亮点（库缺失时返回 `undefined`）。 */
@@ -475,10 +443,10 @@ export function writePersonaInTx(
   learningHighlights?: readonly CompanionLearningHighlight[],
   now = Date.now(),
 ): void {
-  const { growth, ...baseFields } = persona
-  writeKvJsonInTx(prepare, PERSONA_BASE_KV_KEY, { format: 1, persona: baseFields }, now)
+  const { growth } = persona
+  writeKvJson(prepare, PERSONA_BASE_KV_KEY, { format: 1, persona: stripAutoEvolutionFieldsForPersonaBase(persona) }, now)
   if (learningHighlights !== undefined) {
-    writeKvJsonInTx(prepare, LEARNING_HIGHLIGHTS_KV_KEY, { format: 1, items: sanitizeLearningHighlights(learningHighlights) }, now)
+    writeKvJson(prepare, LEARNING_HIGHLIGHTS_KV_KEY, { format: 1, items: sanitizeLearningHighlights(learningHighlights) }, now)
   }
 
   const existingRows = prepare('SELECT id FROM persona_insights').all() as { id?: unknown }[]
@@ -507,7 +475,8 @@ export function writePersonaInTx(
   const insertEvidence = prepare('INSERT OR IGNORE INTO persona_insight_evidence (insight_id, memory_id) VALUES (?, ?)')
 
   for (const item of growth) {
-    const evidenceIds = item.evidenceMemoryIds?.filter(id => id.trim().length > 0) ?? []
+    const invalidated = new Set(item.invalidatedEvidenceIds ?? [])
+    const evidenceIds = item.evidenceMemoryIds?.filter(id => id.trim().length > 0 && !invalidated.has(id)) ?? []
     const hasMemoryEvidence = evidenceIds.length > 0 ? 1 : 0
     upsertInsight.run(
       item.id,
@@ -541,7 +510,7 @@ export function writeLearningHighlightsDb(
     db.withImmediateTx((_db, prepare) => {
       signal?.throwIfAborted()
       if (readKvJsonInTx(prepare, PERSONA_BASE_KV_KEY) === undefined) throw new Error('companion: persona record disappeared')
-      writeKvJsonInTx(prepare, LEARNING_HIGHLIGHTS_KV_KEY, { format: 1, items: sanitized })
+      writeKvJson(prepare, LEARNING_HIGHLIGHTS_KV_KEY, { format: 1, items: sanitized })
     })
     return Promise.resolve()
   } catch (error: unknown) {
@@ -592,7 +561,7 @@ export function readMoodFromDb(db: CompanionCoreDb): MoodState | undefined {
 }
 
 export function writeMoodInTx(prepare: (sql: string) => StatementSync, mood: MoodState, now = Date.now()): void {
-  writeKvJsonInTx(prepare, MOOD_KV_KEY, { format: 1, mood }, now)
+  writeKvJson(prepare, MOOD_KV_KEY, { format: 1, mood }, now)
 }
 
 export function readVitalsInTx(prepare: (sql: string) => StatementSync): VitalsState | undefined {
@@ -616,7 +585,7 @@ export function readVitalsInTx(prepare: (sql: string) => StatementSync): VitalsS
 }
 
 export function writeVitalsInTx(prepare: (sql: string) => StatementSync, vitals: VitalsState, now = Date.now()): void {
-  writeKvJsonInTx(prepare, VITALS_KV_KEY, { format: 1, vitals }, now)
+  writeKvJson(prepare, VITALS_KV_KEY, { format: 1, vitals }, now)
 }
 
 /** 打开并初始化单一权威 `avenlo-core.sqlite` 中的生活、身体、人设、心情与生理状态。 */
@@ -632,6 +601,7 @@ export async function openCompanionEnvironment(
   learningHighlights: CompanionLearningHighlight[]
   mood: MoodState
   vitals: VitalsState
+  vibeState: PersistedVibeState
 }> {
   const ownsDb = !(targetPathOrDb instanceof CompanionCoreDb) && typeof targetPathOrDb === 'string'
   const db = openCompanionCoreDb(targetPathOrDb)
@@ -642,11 +612,11 @@ export async function openCompanionEnvironment(
       HomeBodyStore.open(db, initializeAt),
     ])
     const schedule = life.currentSchedule()
-    const { record, learningHighlights, mood, vitals } = db.withImmediateTx((_db, prepare) => {
+    const { record, learningHighlights, mood, vitals, vibeState } = db.withImmediateTx((_db, prepare) => {
       const existingDoc = readPersonaDocumentInTx(prepare)
       let personaDoc: PersistedPersonaDocument
       if (existingDoc !== undefined) {
-        if (existingDoc.cascadeReconciled !== undefined) {
+        if (existingDoc.cascadeReconciled !== undefined || existingDoc.legacySeedCleaned === true) {
           writePersonaInTx(prepare, existingDoc.persona, undefined, initializeAt)
         }
         personaDoc = existingDoc
@@ -670,9 +640,10 @@ export async function openCompanionEnvironment(
         learningHighlights: personaDoc.learningHighlights,
         mood: moodVal,
         vitals: vitalsVal,
+        vibeState: readVibeStateInTx(prepare),
       }
     })
-    return { db, ownsDb, life, body, record, learningHighlights, mood, vitals }
+    return { db, ownsDb, life, body, record, learningHighlights, mood, vitals, vibeState }
   } catch (error: unknown) {
     if (ownsDb) db.close()
     throw error
@@ -691,7 +662,7 @@ export function saveBaselineRecord(db: CompanionCoreDb, signal?: AbortSignal): P
       checkBase(current)
       const baseline: PersonaBaseline = { name: current.name, description: current.description, style: structuredClone(current.style) }
       signal?.throwIfAborted()
-      writeKvJsonInTx(prepare, PERSONA_BASELINE_KV_KEY, { format: 1, baseline })
+      writeKvJson(prepare, PERSONA_BASELINE_KV_KEY, { format: 1, baseline })
     })
     return Promise.resolve()
   } catch (error: unknown) {
@@ -718,6 +689,7 @@ export function restoreBaselineRecord(
       validateNext(next)
       signal?.throwIfAborted()
       writePersonaInTx(prepare, next)
+      clearVibeStateInTx(prepare)
       return { next, baseline: structuredClone(baseline) }
     })
     return Promise.resolve(outcome)
@@ -826,27 +798,34 @@ export function mutatePersonaDb<T>(input: {
   readonly onCommitted: (next: PersonaRecord) => void
   readonly signal?: AbortSignal | undefined
   readonly skipWriteIfUnchanged?: boolean
+  readonly inTxAfterWrite?: ((prepare: (sql: string) => StatementSync) => void) | undefined
 }): Promise<T> {
-  const { db, change, validateNext, onCommitted, signal, skipWriteIfUnchanged } = input
+  const { db, change, validateNext, onCommitted, signal, skipWriteIfUnchanged, inTxAfterWrite } = input
   signal?.throwIfAborted()
-  const outcome = db.withImmediateTx((_db, prepare) => {
+  const { committedNext, result } = db.withImmediateTx((_db, prepare) => {
     const doc = readPersonaDocumentInTx(prepare)
     signal?.throwIfAborted()
     if (doc === undefined) throw new Error('companion: persona record disappeared')
     const next = doc.persona
     const before = skipWriteIfUnchanged ? structuredClone(next) : undefined
-    const result = change(next, doc.cascadeReconciled)
-    if (skipWriteIfUnchanged && doc.cascadeReconciled === undefined && before !== undefined && isDeepStrictEqual(before, next)) {
-      onCommitted(next)
-      return structuredClone(result)
+    const changed = change(next, doc.cascadeReconciled)
+    if (
+      skipWriteIfUnchanged
+      && doc.cascadeReconciled === undefined
+      && doc.legacySeedCleaned !== true
+      && before !== undefined
+      && isDeepStrictEqual(before, next)
+    ) {
+      return { committedNext: next, result: structuredClone(changed) }
     }
     validateNext(next)
     signal?.throwIfAborted()
     writePersonaInTx(prepare, next)
-    onCommitted(next)
-    return structuredClone(result)
+    inTxAfterWrite?.(prepare)
+    return { committedNext: next, result: structuredClone(changed) }
   })
-  return Promise.resolve(outcome)
+  onCommitted(committedNext)
+  return Promise.resolve(result)
 }
 
 /** 执行客观记忆变更对账（合并物理级联部分遗忘结果并在无变更时零写盘短路）。 */

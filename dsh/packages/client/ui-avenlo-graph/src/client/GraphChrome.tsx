@@ -4,6 +4,15 @@
  * arrives through props, and nothing here reads ctx or stores.
  */
 import type * as React from 'react'
+import {
+  BoltIcon,
+  CopyIcon,
+  FitIcon,
+  PlusIcon,
+  SparkleIcon,
+  SubgraphOpenIcon,
+  TrashIcon,
+} from './icons.tsx'
 import css from './GraphChrome.module.css'
 
 export interface SelectionToolbarProps {
@@ -70,102 +79,11 @@ function AskChatIcon(): React.JSX.Element {
   )
 }
 
-function SubgraphIcon(): React.JSX.Element {
-  return (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-      <path d="M5 4v7a3 3 0 0 0 3 3h11" />
-      <path d="m15 10 4 4-4 4" />
-    </svg>
-  )
-}
-
-function SparkleIcon(): React.JSX.Element {
-  return (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-      <path d="m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9Z" />
-      <path d="M19 17v4M17 19h4" />
-    </svg>
-  )
-}
-
-function BoltIcon(): React.JSX.Element {
-  return (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-      <path d="M13 2 4 14h7l-1 8 9-12h-7z" />
-    </svg>
-  )
-}
-
 function PracticeIcon(): React.JSX.Element {
   return (
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
       <path d="m14.7 6.3 3 3L8 19l-4 1 1-4Z" />
       <path d="m12.5 8.5 3 3" />
-    </svg>
-  )
-}
-
-function CopyIcon(): React.JSX.Element {
-  return (
-    <svg
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.75"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      focusable="false"
-    >
-      <rect x="8" y="8" width="14" height="14" rx="2" ry="2" />
-      <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
-    </svg>
-  )
-}
-
-function FitIcon(): React.JSX.Element {
-  return (
-    <svg
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.75"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      focusable="false"
-    >
-      <path d="M8 3H5a2 2 0 0 0-2 2v3" />
-      <path d="M21 8V5a2 2 0 0 0-2-2h-3" />
-      <path d="M3 16v3a2 2 0 0 0 2 2h3" />
-      <path d="M16 21h3a2 2 0 0 0 2-2v-3" />
-    </svg>
-  )
-}
-
-function TrashIcon(): React.JSX.Element {
-  return (
-    <svg
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.75"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      focusable="false"
-    >
-      <path d="M3 6h18" />
-      <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
-      <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-      <path d="M10 11v6" />
-      <path d="M14 11v6" />
     </svg>
   )
 }
@@ -276,7 +194,7 @@ export function SelectionToolbar(props: SelectionToolbarProps): React.JSX.Elemen
           aria-label={labels.openSubgraph}
           onClick={onOpenSubgraph}
         >
-          <SubgraphIcon />
+          <SubgraphOpenIcon size={14} />
           <span className={css.askText}>{labels.openSubgraph}</span>
         </button>
       )}
@@ -288,7 +206,7 @@ export function SelectionToolbar(props: SelectionToolbarProps): React.JSX.Elemen
           aria-label={labels.expandSubgraph}
           onClick={onExpandSubgraph}
         >
-          <SparkleIcon />
+          <SparkleIcon size={14} />
           <span className={css.askText}>{labels.expandSubgraph}</span>
         </button>
       )}
@@ -313,7 +231,7 @@ export function SelectionToolbar(props: SelectionToolbarProps): React.JSX.Elemen
           aria-label={labels.interactiveExplain}
           onClick={onInteractiveExplain}
         >
-          <BoltIcon />
+          <BoltIcon size={14} />
           <span className={css.askText}>{labels.interactiveExplain}</span>
         </button>
       )}
@@ -337,7 +255,7 @@ export function SelectionToolbar(props: SelectionToolbarProps): React.JSX.Elemen
         aria-label={labels.duplicate}
         onClick={onDuplicate}
       >
-        <CopyIcon />
+        <CopyIcon size={14} />
       </button>
       <button
         type="button"
@@ -346,7 +264,7 @@ export function SelectionToolbar(props: SelectionToolbarProps): React.JSX.Elemen
         aria-label={labels.fit}
         onClick={onFit}
       >
-        <FitIcon />
+        <FitIcon size={14} />
       </button>
       {count > 1 && (
         <span className={css.arrangeGroup}>
@@ -386,7 +304,7 @@ export function SelectionToolbar(props: SelectionToolbarProps): React.JSX.Elemen
         aria-label={labels.delete}
         onClick={onDelete}
       >
-        <TrashIcon />
+        <TrashIcon size={14} />
       </button>
     </div>
   )
@@ -420,26 +338,6 @@ function MinusIcon(): React.JSX.Element {
   )
 }
 
-function PlusIcon(): React.JSX.Element {
-  return (
-    <svg
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.75"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      focusable="false"
-    >
-      <path d="M12 5v14" />
-      <path d="M5 12h14" />
-    </svg>
-  )
-}
-
 /**
  * Compact zoom cluster for the canvas bottom-left corner: percent readout,
  * zoom steps, then fit.
@@ -467,7 +365,7 @@ export function ZoomBar(props: ZoomBarProps): React.JSX.Element {
         aria-label={labels.zoomIn}
         onClick={onZoomIn}
       >
-        <PlusIcon />
+        <PlusIcon size={14} />
       </button>
       <span className={css.divider} aria-hidden="true" />
       <button
@@ -477,7 +375,7 @@ export function ZoomBar(props: ZoomBarProps): React.JSX.Element {
         aria-label={labels.fit}
         onClick={onFit}
       >
-        <FitIcon />
+        <FitIcon size={14} />
       </button>
     </fieldset>
   )

@@ -8,11 +8,16 @@ import { DesktopUpdatePreparationError } from '../src/update-error.ts'
 import { zh } from '../src/locale.ts'
 
 vi.mock('electron', () => ({ app: { isPackaged: false } }))
-vi.mock('electron-updater', () => ({
-  default: { autoUpdater: { autoDownload: true, autoInstallOnAppQuit: true } },
-}))
+vi.mock('electron-updater', async () => {
+  const { EventEmitter: EE } = await import('node:events')
+  return {
+    default: {
+      autoUpdater: Object.assign(new EE(), { autoDownload: true, autoInstallOnAppQuit: true }),
+    },
+  }
+})
 
-const { DesktopUpdateCoordinator } = await import('../src/update-coordinator.ts')
+const { DesktopUpdateCoordinator, resolveUpdateHttpIdleTimeoutMs } = await import('../src/update-coordinator.ts')
 
 describe('desktop release metadata', () => {
   it('accepts one exact release identity for Electron and dsh', () => {
@@ -256,4 +261,33 @@ it('keeps a stable-version nightly installation on nightly and rejects prereleas
   expect(latest.updater.allowDowngrade).toBe(false)
   expect((await latest.coordinator.check()).phase).toBe('error')
   expect(latest.downloadUpdate).not.toHaveBeenCalled()
+})
+
+it('treats empty or whitespace DSH_DESKTOP_UPDATE_HTTP_IDLE_TIMEOUT_MS as unset default without crashing', () => {
+  expect(resolveUpdateHttpIdleTimeoutMs(undefined)).toBe(60_000)
+  expect(resolveUpdateHttpIdleTimeoutMs('')).toBe(60_000)
+  expect(resolveUpdateHttpIdleTimeoutMs('   \t\n ')).toBe(60_000)
+  expect(resolveUpdateHttpIdleTimeoutMs('15000')).toBe(15_000)
+  expect(resolveUpdateHttpIdleTimeoutMs(' 15000 ')).toBe(15_000)
+  expect(resolveUpdateHttpIdleTimeoutMs('0')).toBe(0)
+  expect(Number.isNaN(resolveUpdateHttpIdleTimeoutMs('invalid'))).toBe(true)
+
+  const previous = process.env.DSH_DESKTOP_UPDATE_HTTP_IDLE_TIMEOUT_MS
+  try {
+    for (const raw of ['', '   ']) {
+      process.env.DSH_DESKTOP_UPDATE_HTTP_IDLE_TIMEOUT_MS = raw
+      const coordinator = new DesktopUpdateCoordinator(
+        state => state,
+        async () => true,
+        undefined,
+        () => false,
+        () => '1.0.0',
+      )
+      coordinators.push(coordinator)
+      expect(coordinator.state).toEqual({ phase: 'idle' })
+    }
+  } finally {
+    if (previous === undefined) delete process.env.DSH_DESKTOP_UPDATE_HTTP_IDLE_TIMEOUT_MS
+    else process.env.DSH_DESKTOP_UPDATE_HTTP_IDLE_TIMEOUT_MS = previous
+  }
 })

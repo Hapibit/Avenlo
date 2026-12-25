@@ -439,6 +439,8 @@ export function createMemoryEmbeddingSettings(
               ...(dims === undefined ? {} : { dimensions: dims }),
             },
           })
+        } else {
+          return Promise.resolve(false)
         }
       }
 
@@ -487,6 +489,8 @@ export function createMemoryEmbeddingSettings(
               workspaceIds: remoteWsIds,
             },
           })
+        } else {
+          return Promise.resolve(false)
         }
       }
 
@@ -573,10 +577,42 @@ export function createMemoryEmbeddingSettings(
 
     const showLocal = mode === 'local'
     const showRemote = mode === 'remote'
-    const hasEndpoint = endpoint.text.trim() !== ''
-    const hasModel = model.text.trim() !== ''
+    const savedFields = embeddingSection(saved)
+    const localEndpointText = endpoint.text.trim()
+    const localModelText = model.text.trim()
+    const localDimsValue = parseOptionalDimensions(dimensions.text)
+    const hasEndpoint = localEndpointText !== ''
+    const hasModel = localModelText !== ''
     const incomplete = showLocal && (!hasEndpoint || !hasModel)
-    const remoteIncomplete = showRemote && (remoteEndpoint.text.trim() === '' || remoteModel.text.trim() === '')
+    const localDirty = endpoint.text !== (savedFields.endpoint ?? '')
+      || model.text !== (savedFields.model ?? '')
+      || dimensions.text !== (savedFields.dimensions ?? '')
+    const localAllEmpty = !hasEndpoint && !hasModel && localDimsValue === undefined
+    const localComplete = hasEndpoint && hasModel && !Number.isNaN(localDimsValue)
+    const localPartialDirty = localDirty && !localAllEmpty && !localComplete
+
+    const remoteEndpointText = remoteEndpoint.text.trim()
+    const remoteModelText = remoteModel.text.trim()
+    const remoteApiKeyEnvText = remoteApiKeyEnv.text.trim()
+    const remoteDimsValue = parseOptionalDimensions(remoteDimensions.text)
+    const remoteIncomplete = showRemote && (remoteEndpointText === '' || remoteModelText === '')
+    const remoteDirty = remoteEndpoint.text !== (savedFields.remoteEndpoint ?? '')
+      || remoteModel.text !== (savedFields.remoteModel ?? '')
+      || remoteApiKeyEnv.text !== (savedFields.remoteApiKeyEnv ?? '')
+      || remoteDimensions.text !== (savedFields.remoteDimensions ?? '')
+      || form.field('remoteAuthorizeGlobal').text !== (savedFields.remoteAuthorizeGlobal ?? 'false')
+      || form.field('remoteAuthorizeSession').text !== (savedFields.remoteAuthorizeSession ?? 'false')
+      || form.field('remoteWorkspaceIds').text !== (savedFields.remoteWorkspaceIds ?? '[]')
+    const remoteAllEmpty = remoteEndpointText === ''
+      && remoteModelText === ''
+      && remoteApiKeyEnvText === ''
+      && remoteDimsValue === undefined
+      && !remoteAuthorizeGlobal
+      && !remoteAuthorizeSession
+      && remoteWorkspaceIds.length === 0
+    const remoteComplete = remoteEndpointText !== '' && remoteModelText !== '' && !Number.isNaN(remoteDimsValue)
+    const remotePartialDirty = remoteDirty && !remoteAllEmpty && !remoteComplete
+
     const invalidBailian = mode === 'bailian'
       && (!Object.hasOwn(REGION_OPTIONS, rawRegion) || !Object.hasOwn(MODEL_OPTIONS, rawBailianModel))
 
@@ -617,6 +653,8 @@ export function createMemoryEmbeddingSettings(
       invalid: shell.invalid
         || incomplete
         || remoteIncomplete
+        || localPartialDirty
+        || remotePartialDirty
         || invalidBailian
         || (showLocal && dimensions.invalid)
         || (showRemote && (remoteEndpoint.invalid || remoteApiKeyEnv.invalid || remoteDimensions.invalid)),
@@ -624,6 +662,15 @@ export function createMemoryEmbeddingSettings(
   })
 
   const actions = form.actions()
+  const clearableTextFields = new Set([
+    'endpoint',
+    'model',
+    'dimensions',
+    'remoteEndpoint',
+    'remoteModel',
+    'remoteApiKeyEnv',
+    'remoteDimensions',
+  ])
   return {
     store,
     actions: {
@@ -633,31 +680,46 @@ export function createMemoryEmbeddingSettings(
           const targetMode = normalizeMode(text || 'lexical')
           const saved = embeddingSection(profile.getSnapshot().value)
           if (targetMode !== 'local') {
-            for (const localField of ['endpoint', 'model', 'dimensions'] as const) {
-              if (form.field(localField).invalid) {
+            const localEp = form.field('endpoint').text.trim()
+            const localMo = form.field('model').text.trim()
+            const localDm = parseOptionalDimensions(form.field('dimensions').text)
+            const localInvalidOrPartial = (['endpoint', 'model', 'dimensions'] as const).some(f => form.field(f).invalid)
+              || (!(localEp === '' && localMo === '' && localDm === undefined)
+                && !(localEp !== '' && localMo !== '' && !Number.isNaN(localDm)))
+            if (localInvalidOrPartial) {
+              for (const localField of ['endpoint', 'model', 'dimensions'] as const) {
                 actions.edit(localField, saved[localField] ?? '')
                 if (form.field(localField).invalid) actions.edit(localField, '')
               }
             }
           }
           if (targetMode !== 'remote') {
-            for (const remoteField of ['remoteEndpoint', 'remoteModel', 'remoteApiKeyEnv', 'remoteDimensions'] as const) {
-              if (form.field(remoteField).invalid) {
+            const remoteEp = form.field('remoteEndpoint').text.trim()
+            const remoteMo = form.field('remoteModel').text.trim()
+            const remoteKey = form.field('remoteApiKeyEnv').text.trim()
+            const remoteDm = parseOptionalDimensions(form.field('remoteDimensions').text)
+            const remoteAuthG = form.field('remoteAuthorizeGlobal').text === 'true'
+            const remoteAuthS = form.field('remoteAuthorizeSession').text === 'true'
+            const remoteWs = parseWorkspaceIds(form.field('remoteWorkspaceIds').text)
+            const remoteAllEmptyNow = remoteEp === '' && remoteMo === '' && remoteKey === ''
+              && remoteDm === undefined && !remoteAuthG && !remoteAuthS && remoteWs.length === 0
+            const remoteCompleteNow = remoteEp !== '' && remoteMo !== '' && !Number.isNaN(remoteDm)
+            const remoteInvalidOrPartial = (['remoteEndpoint', 'remoteModel', 'remoteApiKeyEnv', 'remoteDimensions'] as const)
+              .some(f => form.field(f).invalid)
+              || (!remoteAllEmptyNow && !remoteCompleteNow)
+            if (remoteInvalidOrPartial) {
+              for (const remoteField of ['remoteEndpoint', 'remoteModel', 'remoteApiKeyEnv', 'remoteDimensions'] as const) {
                 actions.edit(remoteField, saved[remoteField] ?? '')
                 if (form.field(remoteField).invalid) actions.edit(remoteField, '')
               }
+              actions.edit('remoteAuthorizeGlobal', saved.remoteAuthorizeGlobal ?? 'false')
+              actions.edit('remoteAuthorizeSession', saved.remoteAuthorizeSession ?? 'false')
+              actions.edit('remoteWorkspaceIds', saved.remoteWorkspaceIds ?? '[]')
             }
           }
         }
-        if (text.trim() === '' && (field === 'endpoint' || field === 'model' || field === 'dimensions' || field === 'remoteEndpoint' || field === 'remoteModel' || field === 'remoteApiKeyEnv' || field === 'remoteDimensions')) {
-          const snapshot = profile.getSnapshot()
-          const userFields = embeddingSection(snapshot.user)
-          const valueFields = embeddingSection(snapshot.value)
-          if (Object.hasOwn(userFields, field) || !Object.hasOwn(valueFields, field)) {
-            actions.resetField(field)
-          } else {
-            actions.edit(field, '')
-          }
+        if (text.trim() === '' && clearableTextFields.has(field)) {
+          actions.edit(field, '')
         } else {
           actions.edit(field, text)
         }

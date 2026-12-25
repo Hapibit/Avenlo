@@ -148,18 +148,6 @@ export function makeFile(file: MaterialInput, content?: string): DroppedMaterial
 }
 
 /**
- * 人类可读的大小：B / KB / MB，1 KB 以上保留一位小数；负数或非有限值按 0 处理。
- * @param bytes Bytes supplied for validation or decoding.
- * @returns The compact label for a file size.
- */
-export function formatBytes(bytes: number): string {
-  const value = Number.isFinite(bytes) && bytes > 0 ? bytes : 0
-  if (value < 1024) return `${value} B`
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`
-  return `${(value / (1024 * 1024)).toFixed(1)} MB`
-}
-
-/**
  * 粘贴文本是否为链接的廉价判断：忽略首尾空白，最长 1024 字符，只认 http(s)。
  * @param text Text to validate, format, or display in the current operation.
  * @returns Whether the string has a supported URL shape.

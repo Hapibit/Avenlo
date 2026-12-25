@@ -5,6 +5,7 @@
  * @module @deepseek-ai/dsh-avenlo-practice/store
  */
 
+import { createHash } from 'node:crypto'
 import {
   closeSync, copyFileSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync,
 } from 'node:fs'
@@ -103,11 +104,26 @@ function serializeBoundary(state: PracticeBoundaryState): string {
   return `${JSON.stringify(payload, null, 2)}\n`
 }
 
+const SAFE_FILE_STEM_WHITELIST = /^[a-z0-9_-]{1,180}$/u
+const WINDOWS_RESERVED_DEVICE_STEM = /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9\u00b9\u00b2\u00b3])\s*(?:\.|$)/iu
+const ENCODED_STEM_PREFIX = 'enc_'
+const MAX_REVERSIBLE_HEX_LEN = 180
+
 function safeFileStem(sessionId: SessionId): string {
-  if (sessionId.length > 0 && !/[\\/\0]/u.test(sessionId) && sessionId !== '.' && sessionId !== '..' && !sessionId.includes('..')) {
-    return sessionId
+  const raw: string = sessionId
+  if (
+    SAFE_FILE_STEM_WHITELIST.test(raw)
+    && !WINDOWS_RESERVED_DEVICE_STEM.test(raw)
+    && !raw.toLowerCase().startsWith(ENCODED_STEM_PREFIX)
+  ) {
+    return raw
   }
-  return encodeURIComponent(sessionId)
+  const hex = Buffer.from(raw, 'utf8').toString('hex')
+  if (hex.length <= MAX_REVERSIBLE_HEX_LEN) {
+    return `${ENCODED_STEM_PREFIX}${hex}`
+  }
+  const digest = createHash('sha256').update(raw, 'utf8').digest('hex')
+  return `${ENCODED_STEM_PREFIX}h_${digest}`
 }
 
 let cachedStoreConfigured: string | undefined

@@ -35,8 +35,8 @@ import { assertSignalNotAborted, detectImageMediaType } from './ui-tree-utils.ts
 
 /** Upper bound in milliseconds for capturing a fresh initial Skydive handoff screenshot. */
 export const SKYDIVE_INITIAL_FRAME_TIMEOUT_MS = 800
-/** Warm frame reuse TTL in milliseconds for pre-captured `speech_started`/`speech_stopped` frames. */
-export const SKYDIVE_INITIAL_FRAME_WARM_TTL_MS = 2_500
+/** Warm frame reuse TTL in milliseconds for pre-captured `speech_started`/`speech_stopped` frames (aligned with voice router). */
+export const SKYDIVE_INITIAL_FRAME_WARM_TTL_MS = 1_500
 
 interface WarmInitialFrameEntry {
   readonly result: SkydiveInitialFrameResult
@@ -70,7 +70,9 @@ export class SkydiveInitialFrameCache {
       this.entries.delete(sessionId)
       return undefined
     }
-    return entry.result
+    return entry.result.capturedAtMs !== undefined
+      ? entry.result
+      : { ...entry.result, capturedAtMs: entry.cachedAtMs }
   }
 
   set(sessionId: SessionId, entry: WarmInitialFrameEntry): void {
@@ -212,6 +214,7 @@ export async function captureSkydiveInitialFrame(
       assertSignalNotAborted(captureSignal)
       const expectedGeneration = deps.states.generation(sessionId)
       const backend = deps.resolveBackend()
+      const frameCapturedAtMs = (deps.now ?? Date.now)()
       const elementsPromise = fetchSkydiveElements(backend, captureSignal, 400)
       const inspection = await runWithAbortSignal(captureSignal, () =>
         backend.inspectScreen({
@@ -415,11 +418,12 @@ export async function captureSkydiveInitialFrame(
         height: screenshotRef.height,
         ...(activeWin ? { activeWindow: { processName: activeWin.processName, title: activeWin.title } } : {}),
         captureMs: Math.round(performance.now() - startedAt),
+        capturedAtMs: frameCapturedAtMs,
         ...(elementsText === undefined ? {} : { elementsText }),
       }
       warmCache.set(sessionId, {
         result,
-        cachedAtMs: (deps.now ?? Date.now)(),
+        cachedAtMs: frameCapturedAtMs,
         stateGen: deps.states.generation(sessionId),
         perceptionGen: captureStore.perceptionGeneration(sessionId),
         attachmentsOwner,

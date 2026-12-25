@@ -10,9 +10,10 @@ import type { LiveClientMessage } from '../protocol.js'
 import type { VoiceProviderEvents, VoiceProviderSession, VoiceProviderStart } from '../provider/types.js'
 import type { AliyunConfig } from './config.js'
 import {
-  functionCallText,
+  asError,
   isBenignCancelError,
   isBusyResponseError,
+  resolveEffectiveAliyunVoice,
   safeWireTag,
   stringField,
   summarizeSessionUpdatedConfig,
@@ -24,15 +25,13 @@ import {
   type UnknownRecord,
 } from './client-wire-helpers.js'
 import {
-  ALIYUN_VOICE_END_CALL_TOOL,
-  buildAliyunFunctionCallOutput,
   buildAliyunResponseCancel,
   buildAliyunResponseCreate,
   buildAliyunSessionUpdate,
   buildAliyunTextMessage,
 } from './protocol.js'
 import { AliyunResponseTracker } from './response-tracker.js'
-import { ALIYUN_TTS_SYSTEM_VOICES, QWEN_OMNI_DEFAULT_VOICE } from './voices-catalog.js'
+import { AliyunToolCallTracker, requestAliyunToolContinuationCreate, resolveAliyunResponseSpeechItemId, type AliyunToolCallHost } from './skydive-tool-calls.js'
 import { WebRtcOutboundRelay } from './webrtc-outbound.js'
 import {
   exchangeAliyunWebRtcSdp,
@@ -74,19 +73,18 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
   #closeNotified = false
   #currentInstructions: string
   readonly #responses = new AliyunResponseTracker()
+  #pendingSpeakableWarnOnly = false
   #speechSeq = 0
   #speechItemId: string | undefined
+  #latestVerifiedTranscript: string | undefined
   #speechAsrCompleted = false
   #speechResponseEnded = false
   readonly #pendingSpeechItems = new Set<string>()
   readonly #completedSpeechItems = new Set<string>()
   readonly #responseSpeechItems = new Map<string, { readonly itemId: string; readonly speechSeq: number }>()
   readonly #clientResponseIds = new Set<string>()
-  readonly #finishedResponses = new Set<string>()
   #asrPreview = ''
-  readonly #pendingFunctionCalls = new Map<string, string[]>()
-  readonly #callToolMeta = new Map<string, { readonly name: string; readonly responseId?: string; readonly speechSeq: number }>()
-  readonly #acknowledgedCalls = new Set<string>()
+  readonly #toolCalls = new AliyunToolCallTracker()
   readonly #t0 = Date.now()
   #completedResponses = new Set<string>()
   #assistantTurns = new Set<string>()
@@ -160,11 +158,13 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
           return
         }
         if (this.#responses.isServerBusy() || this.#responses.hasPendingSpeakable()) {
+          this.#pendingSpeakableWarnOnly = false
           this.#responses.resetBusyAttempts()
           this.#enqueueOutbound(buildAliyunTextMessage(text))
           this.#scheduleSpeakableRetry()
           return
         }
+        this.#pendingSpeakableWarnOnly = false
         this.#responses.clearPendingSpeakable()
         this.#responses.resetBusyAttempts()
         this.#dispatchCreateSlot(false, [buildAliyunTextMessage(text), buildAliyunResponseCreate()])
@@ -195,15 +195,18 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
     if (!this.#outbound.isOpen) return Promise.resolve()
     this.#pendingAudioClears++
     this.#enqueueOutbound({ type: 'input_audio_buffer.clear' })
-    if (this.#pendingAudioClears && !this.#clearDeadline) {
-      this.#clearDeadline = setTimeout(() => {
-        if (this.#pendingAudioClears && !this.#closed) {
-          this.#resetInputBarrier()
-        }
-      }, 1_200)
-      this.#clearDeadline.unref()
-    }
+    this.#armClearDeadline()
     return Promise.resolve()
+  }
+
+  #armClearDeadline(): void {
+    clearTimeout(this.#clearDeadline)
+    this.#clearDeadline = setTimeout(() => {
+      if (this.#pendingAudioClears && !this.#closed) {
+        this.#resetInputBarrier()
+      }
+    }, 1_200)
+    this.#clearDeadline.unref()
   }
 
   resumeInputAudio(): void {
@@ -212,13 +215,16 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
 
   cancelSpeech(): Promise<void> {
     const hasResponseToCancel = this.#responses.hasActiveResponseToCancel()
-    const cancelledId = this.#responses.cancelInFlightResponses(true)
+    const { primaryId: cancelledId, cancelledIds } = this.#responses.cancelInFlightResponsesDetailed(true)
+    this.#toolCalls.abortInFlightTools(cancelledIds, true)
     if (this.#speechAsrCompleted && this.#speechItemId !== undefined) {
       addBoundedSetEntry(this.#completedSpeechItems, this.#speechItemId, MAX_DEDUP_SET_SIZE)
       this.#speechItemId = undefined
       this.#speechResponseEnded = true
     }
-    if (hasResponseToCancel) this.#enqueueOutbound(buildAliyunResponseCancel(cancelledId))
+    if (hasResponseToCancel) {
+      this.#enqueueOutbound(buildAliyunResponseCancel(cancelledId))
+    }
     return Promise.resolve()
   }
 
@@ -236,11 +242,9 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
     this.#closeNotified = true
     this.#outbound.clear()
     this.#responses.close()
-    this.#pendingFunctionCalls.clear()
-    this.#callToolMeta.clear()
-    this.#acknowledgedCalls.clear()
+    this.#pendingSpeakableWarnOnly = false
+    this.#toolCalls.clear()
     this.#completedResponses.clear()
-    this.#finishedResponses.clear()
     this.#resetSpeechAttribution()
     this.#clientResponseIds.clear()
     this.#assistantTurns.clear()
@@ -252,7 +256,7 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
   #resetSpeechAttribution(): void {
     this.#asrPreview = ''
     this.#speechSeq += 1
-    this.#speechItemId = undefined
+    this.#speechItemId = undefined; this.#latestVerifiedTranscript = undefined
     this.#speechAsrCompleted = false
     this.#speechResponseEnded = false
     this.#pendingSpeechItems.clear()
@@ -289,13 +293,7 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
   }
 
   #effectiveVoice(): string {
-    const configured = this.config.voiceId?.trim()
-    if (configured) return configured
-    const requested = this.input.voice.trim()
-    if ((ALIYUN_TTS_SYSTEM_VOICES as readonly string[]).includes(requested) || requested.startsWith('cosyvoice-')) {
-      return QWEN_OMNI_DEFAULT_VOICE
-    }
-    return requested
+    return resolveEffectiveAliyunVoice(this.config.voiceId, this.input.voice)
   }
 
   #confirmSession(): void {
@@ -316,19 +314,28 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
     incrementBusy: boolean,
     frames: readonly Record<string, unknown>[],
     continuation?: { readonly itemId: string; readonly taskId: string },
+    onError?: (error: unknown) => void,
   ): void {
     const slot = this.#responses.beginCreateSlot(incrementBusy, continuation)
     try {
       for (const frame of frames) this.#enqueueOutbound(frame, true)
     } catch (error) {
       this.#responses.rollbackCreateSlot(slot)
+      if (onError !== undefined) { onError(error); return }
       if (!this.#closed) this.events.onEvent({ type: 'error', message: briefErrorMessage(error) })
     }
   }
 
   #flushPendingSpeakable(): void {
     if (this.#closed || !this.#responses.consumePendingSpeakable()) return
-    this.#dispatchCreateSlot(true, [buildAliyunResponseCreate()])
+    const warnOnly = this.#pendingSpeakableWarnOnly
+    this.#pendingSpeakableWarnOnly = false
+    this.#dispatchCreateSlot(
+      true,
+      [buildAliyunResponseCreate()],
+      undefined,
+      warnOnly ? (error) => { console.warn(`[avenlo-voice] webrtc response.create failed: ${asError(error).message}`) } : undefined,
+    )
   }
 
   #beginAssistantTurn(payload: UnknownRecord): boolean {
@@ -344,70 +351,34 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
     this.events.onEvent({ type: 'turn.done', turn: { role: 'assistant', transcript }, ...origin })
   }
 
-  #resolveSpeechItemIdForResponse(responseId: string | undefined): string | undefined {
-    if (responseId !== undefined && (this.#clientResponseIds.has(responseId) || this.#finishedResponses.has(responseId))) {
-      return undefined
-    }
-    const boundSpeech = responseId !== undefined ? this.#responseSpeechItems.get(responseId) : undefined
-    const attributed = boundSpeech?.itemId ?? this.#speechItemId
-    const speechItemId = attributed?.trim()
-    if (!speechItemId) return undefined
-    if (responseId !== undefined && !this.#responseSpeechItems.has(responseId)) {
-      const entry = { itemId: speechItemId, speechSeq: this.#speechSeq }
-      setBoundedMapEntry(this.#responseSpeechItems, responseId, entry, MAX_TRACKED_MAP_SIZE)
-    }
-    return speechItemId
-  }
-
-  #handleFunctionCall(payload: UnknownRecord): void {
-    const callId = stringField(payload, 'call_id')
-    if (callId === undefined || callId.length === 0) return
-    const outputItemId = stringField(payload, 'item_id')
-    const meta = this.#callToolMeta.get(callId)
-      ?? (outputItemId !== undefined ? this.#callToolMeta.get(outputItemId) : undefined)
-    this.#callToolMeta.delete(callId)
-    if (outputItemId !== undefined) this.#callToolMeta.delete(outputItemId)
-    const explicitResponseId = stringField(payload, 'response_id') ?? meta?.responseId
-    if (explicitResponseId !== undefined && this.#finishedResponses.has(explicitResponseId)) return
-    if (explicitResponseId === undefined && meta !== undefined && meta.speechSeq !== this.#speechSeq) return
-    const effectivePayload = explicitResponseId !== undefined && stringField(payload, 'response_id') === undefined
-      ? { ...payload, response_id: explicitResponseId }
-      : payload
-    if (this.#responses.isCancelledPayload(effectivePayload)) return
-    const toolName = stringField(payload, 'name') ?? meta?.name
-    const responseId = explicitResponseId ?? this.#responses.currentVisibleResponseId()
-    if (responseId !== undefined && this.#finishedResponses.has(responseId)) return
-    if (toolName === ALIYUN_VOICE_END_CALL_TOOL) {
-      if (this.#acknowledgedCalls.has(callId)) return
-      addBoundedSetEntry(this.#acknowledgedCalls, callId, MAX_DEDUP_SET_SIZE)
-      this.events.onEndCallRequested?.(callId, functionCallText(payload.arguments) || 'user_requested')
-      this.#enqueueOutbound(buildAliyunFunctionCallOutput(callId, '{"status":"hanging_up"}'))
-      return
-    }
-    if (!this.input.skydive) {
-      this.events.onEvent({
-        type: 'delegation.created',
-        item: { type: 'delegation', target: 'client', id: callId, content: [{ type: 'input_text', text: functionCallText(payload.arguments) }] },
-      })
-    }
-    if (responseId === undefined) return
-    const pending = this.#pendingFunctionCalls.get(responseId) ?? []
-    if (pending.includes(callId) || this.#acknowledgedCalls.has(callId)) return
-    pending.push(callId)
-    setBoundedMapEntry(this.#pendingFunctionCalls, responseId, pending, MAX_TRACKED_MAP_SIZE)
-  }
-
-  #flushFunctionCalls(responseId: string | undefined, response: UnknownRecord | undefined, wasCancelled: boolean): void {
-    const status = response === undefined ? undefined : stringField(response, 'status')
-    const cancelled = wasCancelled || status === 'cancelled' || status === 'failed' || status === 'incomplete'
-    const ids = responseId === undefined ? [] : this.#pendingFunctionCalls.get(responseId) ?? []
-    if (responseId !== undefined) this.#pendingFunctionCalls.delete(responseId)
-    if (cancelled) return
-    for (const callId of ids) {
-      if (this.#acknowledgedCalls.has(callId)) continue
-      addBoundedSetEntry(this.#acknowledgedCalls, callId, MAX_DEDUP_SET_SIZE)
-      const output = this.input.skydive ? '{"status":"proposal_only","action_dispatched":false}' : undefined
-      this.#enqueueOutbound(buildAliyunFunctionCallOutput(callId, output))
+  #toolCallHost(): AliyunToolCallHost {
+    return {
+      skydive: this.input.skydive === true,
+      warnLabel: 'webrtc',
+      events: this.events,
+      speechSeq: this.#speechSeq,
+      currentVisibleResponseId: () => this.#responses.currentVisibleResponseId(),
+      isCancelledPayload: payload => this.#responses.isCancelledPayload(payload),
+      resolveSpeechItemId: responseId => resolveAliyunResponseSpeechItemId({
+        responseId,
+        clientResponseIds: this.#clientResponseIds,
+        toolCalls: this.#toolCalls,
+        responseSpeechItems: this.#responseSpeechItems,
+        currentSpeechItemId: this.#speechItemId,
+        speechSeq: this.#speechSeq,
+      }),
+      latestVerifiedUserTranscript: () => this.#latestVerifiedTranscript,
+      send: (msg) => { this.#enqueueOutbound(msg) },
+      requestResponseCreate: () => {
+        requestAliyunToolContinuationCreate({
+          isClosed: () => this.#closed,
+          responses: this.#responses,
+          markWarnOnlyPending: () => { this.#pendingSpeakableWarnOnly = true },
+          scheduleRetry: () => { this.#scheduleSpeakableRetry() },
+          dispatchCreate: (onError) => { this.#dispatchCreateSlot(false, [buildAliyunResponseCreate()], undefined, onError) },
+          warnLabel: 'webrtc',
+        })
+      },
     }
   }
 
@@ -415,16 +386,21 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
     const response = asPlainRecord(payload.response)
     const responseId = response === undefined ? undefined : stringField(response, 'id')
     const status = response === undefined ? undefined : stringField(response, 'status')
-    const { wasCancelled, shouldFlushPending } = this.#responses.handleResponseDone(responseId, status)
-    this.#flushFunctionCalls(responseId, response, wasCancelled)
+    const { wasCancelled, shouldFlushPending, audioBargeInOnly } = this.#responses.handleResponseDone(responseId, status)
+    this.#toolCalls.flushFunctionCalls(
+      responseId,
+      response,
+      wasCancelled,
+      this.input.skydive === true,
+      (msg) => { this.#enqueueOutbound(msg) },
+      'webrtc',
+      !audioBargeInOnly,
+    )
     const isClientResponse = responseId !== undefined && this.#clientResponseIds.delete(responseId)
     const boundSpeech = responseId !== undefined ? this.#responseSpeechItems.get(responseId) : undefined
     if (responseId !== undefined) {
       this.#responseSpeechItems.delete(responseId)
-      addBoundedSetEntry(this.#finishedResponses, responseId, MAX_DEDUP_SET_SIZE)
-      for (const [key, entry] of this.#callToolMeta) {
-        if (entry.responseId === responseId) this.#callToolMeta.delete(key)
-      }
+      this.#toolCalls.markResponseFinished(responseId)
     }
     const attributedItemId = isClientResponse
       ? undefined
@@ -472,9 +448,8 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
         return
       case 'session.updated': {
         const vad = summarizeSessionUpdatedConfig(payload)
-        const msg = `[avenlo-voice] webrtc session.updated vad=${vad.vadType} silenceMs=${vad.silenceDurationMs ?? 'unknown'}`
-        if (this.input.skydive && vad.downgradedFromEc) console.warn(msg)
-        else console.info(msg)
+        const downgraded = this.input.skydive && vad.downgradedFromEc ? ' downgradedFromEc=true' : ''
+        console.warn(`[avenlo-voice] webrtc session.updated vad=${vad.vadType} silenceMs=${vad.silenceDurationMs ?? 'unknown'}${downgraded}`)
         this.#confirmSession()
         return
       }
@@ -532,16 +507,26 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
           return
         }
         if (transcript !== undefined && transcript.length > 0) {
+          if (itemId === undefined || this.#speechItemId === undefined || itemId === this.#speechItemId) {
+            this.#latestVerifiedTranscript = transcript
+            if (itemId !== undefined && itemId === this.#speechItemId) {
+              this.#speechAsrCompleted = true
+              if (this.#speechResponseEnded) {
+                addBoundedSetEntry(this.#completedSpeechItems, itemId, MAX_DEDUP_SET_SIZE)
+                this.#speechItemId = undefined
+              }
+            }
+          }
           this.events.onEvent({ type: 'input_transcript.added', item: { text: transcript } })
-          this.events.onFinalTranscript?.(itemId ?? randomUUID(), transcript)
+          this.events.onFinalTranscript?.(itemId ?? this.#speechItemId ?? randomUUID(), transcript)
         }
         return
       }
       case 'input_audio_buffer.speech_started': {
-        console.log(`[avenlo-voice] +${Date.now() - this.#t0}ms webrtc speech_started`)
+        console.warn(`[avenlo-voice] +${Date.now() - this.#t0}ms webrtc speech_started`)
         const startedId = stringField(payload, 'item_id')
         this.#speechSeq += 1
-        this.#speechItemId = startedId
+        this.#speechItemId = startedId; this.#latestVerifiedTranscript = undefined
         this.#speechAsrCompleted = false
         this.#speechResponseEnded = false
         if (startedId) {
@@ -550,7 +535,9 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
         }
         this.#asrPreview = ''
         const hadActive = this.#responses.hasActiveResponseToCancel()
-        const cancelledId = this.#responses.cancelInFlightResponses(true)
+        const { primaryId: cancelledId } = this.#responses.cancelInFlightResponsesDetailed(true, {
+          audioBargeInOnly: this.input.skydive === true,
+        })
         if (hadActive) this.#enqueueOutbound(buildAliyunResponseCancel(cancelledId))
         this.events.onEvent({ type: 'user.speech.started', ...(startedId === undefined ? {} : { itemId: startedId }) })
         return
@@ -560,11 +547,9 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
         if (itemId !== undefined && this.#completedSpeechItems.has(itemId)) return
         if (itemId !== undefined && this.#speechItemId !== undefined
           && itemId !== this.#speechItemId && !this.#pendingSpeechItems.has(itemId)) return
-        if (this.input.skydive) {
-          this.#speechItemId ??= itemId
-          if (itemId) addBoundedSetEntry(this.#pendingSpeechItems, itemId, 4)
-        }
-        console.log(`[avenlo-voice] +${Date.now() - this.#t0}ms webrtc speech_stopped`)
+        this.#speechItemId ??= itemId
+        if (this.input.skydive && itemId) addBoundedSetEntry(this.#pendingSpeechItems, itemId, 4)
+        console.warn(`[avenlo-voice] +${Date.now() - this.#t0}ms webrtc speech_stopped`)
         this.#responses.allowUnsolicitedCreates()
         this.events.onSpeechStopped?.(itemId)
         return
@@ -617,50 +602,19 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
         this.#emitCompletedTranscript(this.#beginAssistantTurn(payload), transcript, responseId)
         return
       }
-      case 'response.output_item.added': {
-        const explicitResponseId = stringField(payload, 'response_id')
-        if ((explicitResponseId !== undefined && this.#finishedResponses.has(explicitResponseId))
-          || this.#responses.isCancelledPayload(payload)) return
-        const item = asPlainRecord(payload.item)
-        if (item === undefined || stringField(item, 'type') !== 'function_call') return
-        const fnRecord = asPlainRecord(item.function)
-        const toolName = stringField(item, 'name')
-          ?? (fnRecord !== undefined ? stringField(fnRecord, 'name') : undefined)
-          ?? stringField(payload, 'name')
-        if (!toolName) return
-        const callId = stringField(item, 'call_id')
-        const outputItemId = stringField(item, 'id')
-        const responseId = explicitResponseId ?? this.#responses.currentVisibleResponseId()
-        const meta = { name: toolName, speechSeq: this.#speechSeq, ...(responseId !== undefined ? { responseId } : {}) }
-        if (callId) setBoundedMapEntry(this.#callToolMeta, callId, meta, MAX_TRACKED_MAP_SIZE)
-        if (outputItemId) setBoundedMapEntry(this.#callToolMeta, outputItemId, meta, MAX_TRACKED_MAP_SIZE)
+      case 'response.output_item.added':
+        this.#toolCalls.recordOutputItemAdded(
+          payload,
+          () => this.#responses.currentVisibleResponseId(),
+          p => this.#responses.isCancelledPayload(p),
+          this.#speechSeq,
+        )
         return
-      }
-      case 'response.output_item.done': {
-        const item = asPlainRecord(payload.item)
-        if (item === undefined || stringField(item, 'type') !== 'function_call' || item.arguments === undefined) return
-        const callId = stringField(item, 'call_id')
-        if (!callId || this.#acknowledgedCalls.has(callId)) return
-        for (const pending of this.#pendingFunctionCalls.values()) {
-          if (pending.includes(callId)) return
-        }
-        const outputItemId = stringField(item, 'id')
-        const fnRecord = asPlainRecord(item.function)
-        const toolName = stringField(item, 'name')
-          ?? (fnRecord !== undefined ? stringField(fnRecord, 'name') : undefined)
-          ?? stringField(payload, 'name')
-        const responseId = stringField(payload, 'response_id')
-        this.#handleFunctionCall({
-          call_id: callId,
-          arguments: item.arguments,
-          ...(outputItemId === undefined ? {} : { item_id: outputItemId }),
-          ...(toolName === undefined ? {} : { name: toolName }),
-          ...(responseId === undefined ? {} : { response_id: responseId }),
-        })
+      case 'response.output_item.done':
+        this.#toolCalls.handleOutputItemDone(payload, this.#toolCallHost())
         return
-      }
       case 'response.function_call_arguments.done':
-        this.#handleFunctionCall(payload)
+        this.#toolCalls.handleFunctionCall(payload, this.#toolCallHost())
         return
       case 'response.done':
         this.#handleResponseDone(payload)
@@ -682,7 +636,7 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
           return
         }
         if (/unknown function call id|function call.*not found/i.test(message)) {
-          this.#pendingFunctionCalls.clear()
+          this.#toolCalls.clearPendingFunctionCalls()
           return
         }
         const failure = aliyunProviderFailure(providerCode, undefined, 'Aliyun WebRTC realtime service returned an error.')

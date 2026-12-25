@@ -6,16 +6,16 @@ import { AliyunVoiceProvider } from '../src/aliyun/client.js'
 import {
   aliyunWebRtcRealtimeUrl,
   buildAliyunSessionUpdate,
-  supportsAliyunWebRtc,
 } from '../src/aliyun/protocol.js'
 import {
+  AliyunWebRtcSession,
   exchangeAliyunWebRtcSdp,
   sdpContainsVideoH264,
   validateOfferSdp,
 } from '../src/aliyun/webrtc.js'
 import { LiveCallRegistry } from '../src/controller.js'
 import type { LiveUiEvent } from '../src/events.js'
-import { classifySkydiveVoiceReflex } from '../src/skydive-reflex.js'
+import { classifySkydiveInstantKeyOrScroll } from '../src/skydive-reflex.js'
 import { VoiceTraceTracker } from '../src/voice-trace-tracker.js'
 import { LlmAttemptId } from '@deepseek-ai/dsh-llm'
 import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
@@ -123,9 +123,8 @@ describe('Aliyun WebRTC continuous H.264 protocol & SDP signaling', () => {
       .toBe('https://ws-live01.cn-beijing.maas.aliyuncs.com/api/v1/webrtc/realtime?model=qwen3.8-omni-flash-realtime')
     expect(aliyunWebRtcRealtimeUrl('wss://ws-sg02.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/realtime', 'qwen3.8-omni-flash-realtime'))
       .toBe('https://ws-sg02.ap-southeast-1.maas.aliyuncs.com/api/v1/webrtc/realtime?model=qwen3.8-omni-flash-realtime')
-    expect(supportsAliyunWebRtc('https://ws-live01.cn-beijing.maas.aliyuncs.com', 'qwen3.8-omni-flash-realtime')).toBe(true)
 
-    expect(supportsAliyunWebRtc('https://dashscope.aliyuncs.com', 'qwen3.8-omni-flash-realtime')).toBe(false)
+    expect(() => aliyunWebRtcRealtimeUrl('https://dashscope.aliyuncs.com', 'qwen3.8-omni-flash-realtime')).toThrow()
     expect(() => aliyunWebRtcRealtimeUrl('https://evil.example.com', 'qwen3.8-omni-flash-realtime')).toThrow()
     expect(() => aliyunWebRtcRealtimeUrl('https://user:pass@ws-live01.cn-beijing.maas.aliyuncs.com', 'qwen3.8-omni-flash-realtime')).toThrow()
     expect(() => aliyunWebRtcRealtimeUrl('https://ws-live01.cn-beijing.maas.aliyuncs.com:8443', 'qwen3.8-omni-flash-realtime')).toThrow()
@@ -150,7 +149,7 @@ describe('Aliyun WebRTC continuous H.264 protocol & SDP signaling', () => {
     expect(session.voice).toBe('Cherry')
     expect(session.turn_detection).toMatchObject({ type: 'semantic_vad_ec', threshold: 0.45, silence_duration_ms: 500 })
     const toolNames = (session.tools as Array<{ function?: { name?: string } }>).map(t => t.function?.name)
-    expect(toolNames).toEqual(['voice_delegate_task', 'voice_end_call'])
+    expect(toolNames).toEqual(['voice_delegate_task', 'desktop_quick_action', 'voice_end_call'])
   })
 
   it('validates Offer SDP boundaries and detects video H.264 capability', () => {
@@ -240,12 +239,16 @@ describe('Aliyun WebRTC continuous H.264 protocol & SDP signaling', () => {
     bridgeSocket.emitClientJson({ type: 'webrtc-event', payload: { type: 'session.updated' } })
     expect(uiEvents.some(event => event.type === 'ready')).toBe(true)
 
-    // Spoken Skydive command over DataChannel binds verified currentSkydiveInstruction & dispatches to agent.
+    // Spoken Skydive command over DataChannel admits Omni tool call and binds verified currentSkydiveInstruction.
     bridgeSocket.emitClientJson({ type: 'webrtc-event', payload: { type: 'input_audio_buffer.speech_started', item_id: 'item-w1' } })
     bridgeSocket.emitClientJson({ type: 'webrtc-event', payload: { type: 'input_audio_buffer.speech_stopped', item_id: 'item-w1' } })
     bridgeSocket.emitClientJson({
       type: 'webrtc-event',
       payload: { type: 'conversation.item.input_audio_transcription.completed', item_id: 'item-w1', transcript: '点击右上角设置按钮' },
+    })
+    bridgeSocket.emitClientJson({
+      type: 'webrtc-event',
+      payload: { type: 'response.function_call_arguments.done', call_id: 'fc-w1', name: 'voice_delegate_task', arguments: '{"text":"omni paraphrase"}' },
     })
     await vi.waitFor(() => { expect(followups).toHaveLength(1) })
     const dispatched = followups[0] as { id: string }
@@ -274,17 +277,18 @@ describe('Aliyun WebRTC continuous H.264 protocol & SDP signaling', () => {
   })
 
   it('classifies only minimal Route A reflexes and sends named clicks to Route B agent', () => {
-    expect(classifySkydiveVoiceReflex('下一页')).toEqual({ kind: 'key', key: 'PageDown', label: '下一页' })
-    expect(classifySkydiveVoiceReflex('上一页')).toEqual({ kind: 'key', key: 'PageUp', label: '上一页' })
-    expect(classifySkydiveVoiceReflex('按esc')).toEqual({ kind: 'key', key: 'Escape', label: 'Esc' })
-    expect(classifySkydiveVoiceReflex('往下滚')).toEqual({ kind: 'scroll', deltaY: -4, label: '向下滚动' })
-    expect(classifySkydiveVoiceReflex('scroll up')).toEqual({ kind: 'scroll', deltaY: 4, label: '向上滚动' })
-    expect(classifySkydiveVoiceReflex('撤销')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('undo')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('点击确定')).toEqual({ kind: 'click', name: '确定', label: '确定' })
-    expect(classifySkydiveVoiceReflex('双击报表')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('右键刷新')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('点击设置然后输入测试')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('下一页')).toEqual({ kind: 'key', key: 'PageDown', label: '下一页' })
+    expect(classifySkydiveInstantKeyOrScroll('上一页')).toEqual({ kind: 'key', key: 'PageUp', label: '上一页' })
+    expect(classifySkydiveInstantKeyOrScroll('按esc')).toEqual({ kind: 'key', key: 'Escape', label: 'Esc' })
+    expect(classifySkydiveInstantKeyOrScroll('往下滚')).toEqual({ kind: 'scroll', deltaY: -4, label: '向下滚动' })
+    expect(classifySkydiveInstantKeyOrScroll('scroll up')).toEqual({ kind: 'scroll', deltaY: 4, label: '向上滚动' })
+    expect(classifySkydiveInstantKeyOrScroll('撤销')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('undo')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('点击设置')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('点击确定')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('双击报表')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('右键刷新')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('点击设置然后输入测试')).toBeUndefined()
   })
 
   it('tracks local_reflex and avenlo_observe_act events in VoiceTraceTracker', () => {
@@ -314,5 +318,81 @@ describe('Aliyun WebRTC continuous H.264 protocol & SDP signaling', () => {
       data: { turn: 7, step: 1, callId: 'c-obs', name: 'avenlo_observe_act', arguments: '{}' },
     } as SessionEvent)
     expect(u2.trace.firstActionRequestAt).toBe(3_030)
+  })
+
+  it('keeps in-flight Skydive WebRTC tools alive on raw VAD speech_started and protects completed responses on cancelSpeech', async () => {
+    const signals = new Map<string, AbortSignal | undefined>()
+    const gates = new Map<string, PromiseWithResolvers<{ output: string; continue: boolean }>>()
+    const outbound: Array<Record<string, unknown>> = []
+    const session = new AliyunWebRtcSession(
+      { baseUrl: 'https://dashscope.aliyuncs.com', apiKey: 'sk-test', model: 'qwen3.8-omni-flash-realtime' },
+      'https://dashscope.aliyuncs.com/api/v1/webrtc/realtime?model=qwen3.8-omni-flash-realtime',
+      SAMPLE_MULTI_CODEC_OFFER,
+      {
+        sessionId: 'sess-webrtc-barge',
+        realtimeSessionId: 'rt-webrtc-barge',
+        voice: 'Cherry',
+        instructions: 'Skydive',
+        skydive: true,
+        signal: new AbortController().signal,
+      },
+      {
+        onEvent: () => {},
+        onClose: () => {},
+        onSkydiveToolCall: (call) => {
+          signals.set(call.callId, call.signal)
+          const gate = Promise.withResolvers<{ output: string; continue: boolean }>()
+          gates.set(call.callId, gate)
+          return gate.promise
+        },
+      },
+    )
+    session.attachWebRtcSender((payload) => { outbound.push(payload) })
+    session.handleWebRtcOpen()
+    session.handleWebRtcEvent({ type: 'session.updated' })
+
+    // 1. Raw VAD speech_started cancels audio playback only, never aborting an in-flight Skydive tool call.
+    session.handleWebRtcEvent({ type: 'input_audio_buffer.speech_started', item_id: 'w-u1' })
+    session.handleWebRtcEvent({ type: 'input_audio_buffer.speech_stopped', item_id: 'w-u1' })
+    session.handleWebRtcEvent({ type: 'response.created', response: { id: 'w-resp-barge' } })
+    session.handleWebRtcEvent({
+      type: 'response.function_call_arguments.done',
+      response_id: 'w-resp-barge',
+      call_id: 'w-fc-barge',
+      name: 'desktop_quick_action',
+      arguments: '{"action":"open","name":"微信"}',
+    })
+    await vi.waitFor(() => { expect(signals.has('w-fc-barge')).toBe(true) })
+    session.handleWebRtcEvent({ type: 'input_audio_buffer.speech_started', item_id: 'w-cough' })
+    session.handleWebRtcEvent({ type: 'response.done', response: { id: 'w-resp-barge', status: 'cancelled' } })
+    expect(signals.get('w-fc-barge')?.aborted).toBe(false)
+    gates.get('w-fc-barge')?.resolve({ output: '{"status":"verified"}', continue: false })
+
+    // 2. Explicit cancelSpeech() aborts active extra response without aborting an already-completed response's tool.
+    session.handleWebRtcEvent({ type: 'input_audio_buffer.speech_stopped', item_id: 'w-cough' })
+    session.handleWebRtcEvent({ type: 'response.created', response: { id: 'w-resp-done' } })
+    session.handleWebRtcEvent({
+      type: 'response.function_call_arguments.done',
+      response_id: 'w-resp-done',
+      call_id: 'w-fc-done',
+      name: 'desktop_quick_action',
+      arguments: '{"action":"open","name":"记事本"}',
+    })
+    await vi.waitFor(() => { expect(signals.has('w-fc-done')).toBe(true) })
+    session.handleWebRtcEvent({ type: 'response.done', response: { id: 'w-resp-done', status: 'completed' } })
+    session.handleWebRtcEvent({ type: 'response.created', response: { id: 'w-resp-extra' } })
+    session.handleWebRtcEvent({
+      type: 'response.function_call_arguments.done',
+      response_id: 'w-resp-extra',
+      call_id: 'w-fc-extra',
+      name: 'desktop_quick_action',
+      arguments: '{"action":"key","key":"ArrowDown"}',
+    })
+    await vi.waitFor(() => { expect(signals.has('w-fc-extra')).toBe(true) })
+    await session.cancelSpeech()
+    expect(signals.get('w-fc-extra')?.aborted).toBe(true)
+    expect(signals.get('w-fc-done')?.aborted).toBe(false)
+    gates.get('w-fc-done')?.resolve({ output: '{"status":"verified"}', continue: false })
+    await session.close()
   })
 })

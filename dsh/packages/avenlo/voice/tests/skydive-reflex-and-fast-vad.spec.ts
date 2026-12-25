@@ -7,9 +7,9 @@ import { renderLiveInstructions, SKYDIVE_LIVE_INSTRUCTIONS } from '../src/prompt
 import { MessageId } from '@deepseek-ai/dsh-llm'
 import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import {
-  classifySkydiveVoiceReflex,
+  classifySkydiveInstantKeyOrScroll,
+  classifySkydivePlayControl,
   executeSkydiveVoiceReflex,
-  isMilestoneOrQuestionSpeech,
   shouldSpeakSkydiveToolReply,
 } from '../src/skydive-reflex.js'
 import type { VoiceProvider, VoiceProviderEvents } from '../src/provider/types.js'
@@ -35,36 +35,34 @@ describe('Skydive voice reflex short-circuit, 500ms semantic VAD, and terse mile
   })
 
   it('classifies atomic directional/meta reflexes strictly without false-matching multi-clause utterances', () => {
-    expect(classifySkydiveVoiceReflex('上')).toEqual({ kind: 'key', key: 'ArrowUp', label: '上' })
-    expect(classifySkydiveVoiceReflex('按上')).toEqual({ kind: 'key', key: 'ArrowUp', label: '上' })
-    expect(classifySkydiveVoiceReflex('往左按')).toEqual({ kind: 'key', key: 'ArrowLeft', label: '左' })
-    expect(classifySkydiveVoiceReflex('向右按。')).toEqual({ kind: 'key', key: 'ArrowRight', label: '右' })
-    expect(classifySkydiveVoiceReflex('别按上')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('上')).toEqual({ kind: 'key', key: 'ArrowUp', label: '上' })
+    expect(classifySkydiveInstantKeyOrScroll('按上')).toEqual({ kind: 'key', key: 'ArrowUp', label: '上' })
+    expect(classifySkydiveInstantKeyOrScroll('往左按')).toEqual({ kind: 'key', key: 'ArrowLeft', label: '左' })
+    expect(classifySkydiveInstantKeyOrScroll('向右按。')).toEqual({ kind: 'key', key: 'ArrowRight', label: '右' })
+    expect(classifySkydiveInstantKeyOrScroll('别按上')).toBeUndefined()
     for (const question of ['上？', '打开记事本？', '停？', '按上？', 'Escape?']) {
-      expect(classifySkydiveVoiceReflex(question), question).toBeUndefined()
+      expect(classifySkydiveInstantKeyOrScroll(question), question).toBeUndefined()
+      expect(classifySkydivePlayControl(question), question).toBeUndefined()
     }
-    expect(classifySkydiveVoiceReflex('往左！')).toEqual({ kind: 'key', key: 'ArrowLeft', label: '左' })
-    expect(classifySkydiveVoiceReflex('down')).toEqual({ kind: 'key', key: 'ArrowDown', label: '下' })
-    expect(classifySkydiveVoiceReflex('回车')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('enter')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('空格')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('space')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('撤回')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('撤销')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('undo')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('快点！')).toEqual({ kind: 'play_control', action: 'faster' })
-    expect(classifySkydiveVoiceReflex('停')).toEqual({ kind: 'play_control', action: 'pause' })
-    expect(classifySkydiveVoiceReflex('停止自动操作。')).toEqual({ kind: 'play_control', action: 'stop' })
-    expect(classifySkydiveVoiceReflex('stop')).toEqual({ kind: 'play_control', action: 'stop' })
-    expect(classifySkydiveVoiceReflex('继续')).toEqual({ kind: 'play_control', action: 'resume' })
-    expect(classifySkydiveVoiceReflex('暂停，先看左侧那一列')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('打开我的浏览器搜索 2048')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('别按esc')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('点击确定')).toEqual({ kind: 'click', name: '确定', label: '确定' })
-
-    expect(isMilestoneOrQuestionSpeech('已合成 512 方块')).toBe(true)
-    expect(isMilestoneOrQuestionSpeech('游戏结束了')).toBe(true)
-    expect(isMilestoneOrQuestionSpeech('已向左移动一步')).toBe(false)
+    expect(classifySkydiveInstantKeyOrScroll('往左！')).toEqual({ kind: 'key', key: 'ArrowLeft', label: '左' })
+    expect(classifySkydiveInstantKeyOrScroll('down')).toEqual({ kind: 'key', key: 'ArrowDown', label: '下' })
+    expect(classifySkydiveInstantKeyOrScroll('回车')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('enter')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('空格')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('space')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('撤回')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('撤销')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('undo')).toBeUndefined()
+    expect(classifySkydivePlayControl('快点！')).toEqual({ kind: 'play_control', action: 'faster' })
+    expect(classifySkydivePlayControl('停')).toEqual({ kind: 'play_control', action: 'pause' })
+    expect(classifySkydivePlayControl('停止自动操作。')).toEqual({ kind: 'play_control', action: 'stop' })
+    expect(classifySkydivePlayControl('stop')).toEqual({ kind: 'play_control', action: 'stop' })
+    expect(classifySkydivePlayControl('继续')).toEqual({ kind: 'play_control', action: 'resume' })
+    expect(classifySkydivePlayControl('暂停，先看左侧那一列')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('打开我的浏览器搜索 2048')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('别按esc')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('点击设置')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('点击确定')).toBeUndefined()
 
     // Bare mechanical acks stay silent, while substantive answers/outcomes/milestones speak naturally.
     for (const quiet of ['好了', '好的。', '行。', 'ok', '嗯。']) {
@@ -132,7 +130,7 @@ describe('Skydive voice reflex short-circuit, 500ms semantic VAD, and terse mile
     const registry = new LiveCallRegistry(() => built.agent, { aliyun: provider, ctx: hostCtx, turnSettleMs: 300 })
     const call = await registry.start({ sessionId: 'skydive-reflex-session', skydive: true })
     try {
-      // 1. Authorized directional reflex bypasses turnSettleMs AND skips cloud LLM completely.
+      // 1. Directional command executes instantly on ASR final via local_reflex and rejects duplicate Omni tool call.
       const propose = (id: string) => {
         events.onEvent({
           type: 'delegation.created',
@@ -146,31 +144,43 @@ describe('Skydive voice reflex short-circuit, 500ms semantic VAD, and terse mile
       await flushMicrotasks()
       propose('late')
       events.onFinalTranscript?.('u1', '上')
-      await new Promise(resolve => setTimeout(resolve, 90))
+      expect(dispatchSkydiveReflexKey).toHaveBeenCalledTimes(1)
+      expect(built.followup).not.toHaveBeenCalled()
+      const dupOmni = await events.onSkydiveToolCall?.({
+        callId: 'tc-u1', name: 'desktop_quick_action', args: '{"action":"key","key":"ArrowUp"}', speechItemId: 'u1',
+      })
+      await flushMicrotasks()
+      expect(dupOmni).toEqual({ output: '{"status":"rejected","reason":"already_claimed"}', continue: false })
       expect(dispatchSkydiveReflexKey).toHaveBeenCalledTimes(1)
       expect(dispatchSkydiveReflexKey).toHaveBeenCalledWith('skydive-reflex-session', expect.objectContaining({ kind: 'key', key: 'ArrowUp', label: '上' }))
       expect(dispatchSkydiveReflexKey.mock.calls[0]?.[1]).toMatchObject({ kind: 'key', key: 'ArrowUp', label: '上' })
       expect(typeof (dispatchSkydiveReflexKey.mock.calls[0]?.[1] as { traceId?: unknown } | undefined)?.traceId).toBe('string')
       expect(built.followup).not.toHaveBeenCalled()
 
-      // 2. Meta play control ("快点") invokes handleSkydivePlayControl and speaks brief ack.
+      // 2. Meta play control ("快点") stays on local safety brake and speaks brief ack.
       events.onFinalTranscript?.('u2', '快点')
       await flushMicrotasks()
       expect(handleSkydivePlayControl).toHaveBeenCalledWith('skydive-reflex-session', 'faster')
       expect(built.followup).not.toHaveBeenCalled()
       expect(sent.some(m => JSON.stringify(m).includes('好，切到极速档！'))).toBe(true)
 
-      // 3. Unknown results and blocked windows must never retry through another path.
+      // 3. Unknown results and blocked windows on Omni-led click/open must never retry through another path.
       dispatchSkydiveReflexKey.mockRejectedValueOnce(new Error('driver disconnected'))
-      events.onFinalTranscript?.('uncertain', '左')
-      await flushMicrotasks()
+      events.onFinalTranscript?.('uncertain', '点击设置')
+      const uncertainRes = await events.onSkydiveToolCall?.({
+        callId: 'tc-unc', name: 'desktop_quick_action', args: '{"action":"click","name":"设置"}', speechItemId: 'uncertain',
+      })
       dispatchSkydiveReflexKey.mockResolvedValueOnce({ handled: false, reason: 'blocked_command_surface' })
-      events.onFinalTranscript?.('blocked', '下')
+      events.onFinalTranscript?.('blocked', '打开记事本')
+      const blockedRes = await events.onSkydiveToolCall?.({
+        callId: 'tc-blk', name: 'desktop_quick_action', args: '{"action":"open","name":"记事本"}', speechItemId: 'blocked',
+      })
       await flushMicrotasks()
       expect(built.followup).not.toHaveBeenCalled()
-      expect(sent.some(m => JSON.stringify(m).includes('无法确认操作结果'))).toBe(true)
+      expect(uncertainRes?.output).toContain('无法确认操作结果')
+      expect(blockedRes?.output).toContain('当前窗口不允许快捷操作')
 
-      // A review request or initial permission gate is an explicit non-dispatch.
+      // A review request or initial permission gate escalates cleanly from local_reflex to the background agent.
       dispatchSkydiveReflexKey.mockResolvedValueOnce({ handled: false, reason: 'no_control_consent' })
       events.onFinalTranscript?.('u3', '左')
       await flushMicrotasks()
@@ -180,9 +190,9 @@ describe('Skydive voice reflex short-circuit, 500ms semantic VAD, and terse mile
       await flushMicrotasks()
       expect(built.followup).toHaveBeenCalledTimes(2)
 
-      // 4. Semantic play request delegates cleanly to Route B agent (no continuous-driver arming).
+      // 4. Semantic play request delegates cleanly when Omni calls voice_delegate_task.
       events.onFinalTranscript?.('u4', '帮我玩 2048 合成 512')
-      await new Promise(resolve => setTimeout(resolve, 120))
+      await events.onSkydiveToolCall?.({ callId: 'tc-u4', name: 'voice_delegate_task', args: '{"text":"玩2048"}', speechItemId: 'u4' })
       await flushMicrotasks()
       expect(built.followup).toHaveBeenCalledTimes(3)
       expect(startSkydiveContinuousPlay).not.toHaveBeenCalled()
@@ -377,8 +387,10 @@ describe('Skydive voice reflex short-circuit, 500ms semantic VAD, and terse mile
         expect(skydiveFix.built.followup).not.toHaveBeenCalled()
         expect(normalFix.built.followup).not.toHaveBeenCalled()
 
-        // At 60ms, Skydive command dispatches while non-Skydive still waits its normal 300ms settle window.
+        // At 60ms, Skydive utterance is admitted for Omni tool calls while non-Skydive still waits its normal 300ms settle window.
         await vi.advanceTimersByTimeAsync(15)
+        expect(skydiveFix.built.followup).not.toHaveBeenCalled()
+        await skydiveFix.ev.onSkydiveToolCall?.({ callId: 'tc-s1', name: 'voice_delegate_task', args: '{"text":"玩2048"}', speechItemId: 's-1' })
         expect(skydiveFix.built.followup).toHaveBeenCalledTimes(1)
         expect(normalFix.built.followup).not.toHaveBeenCalled()
 
@@ -433,17 +445,20 @@ describe('Skydive voice reflex short-circuit, 500ms semantic VAD, and terse mile
     const call = await registry.start({ sessionId: 'skydive-arm-order', skydive: true })
     try {
       events.onFinalTranscript?.('u-next', '下一页')
+      await events.onSkydiveToolCall?.({ callId: 'tc-next', name: 'desktop_quick_action', args: '{"action":"key","key":"PageDown"}', speechItemId: 'u-next' })
       await flushMicrotasks()
       expect(dispatchSkydiveReflexKey).toHaveBeenCalledWith('skydive-arm-order', expect.objectContaining({ kind: 'key', key: 'PageDown', label: '下一页' }))
       expect(typeof (dispatchSkydiveReflexKey.mock.calls[0]?.[1] as { traceId?: unknown } | undefined)?.traceId).toBe('string')
       expect(built.followup).not.toHaveBeenCalled()
 
       events.onFinalTranscript?.('u-enter', '回车')
+      await events.onSkydiveToolCall?.({ callId: 'tc-enter', name: 'voice_delegate_task', args: '{"text":"回车"}', speechItemId: 'u-enter' })
       await flushMicrotasks()
       expect(dispatchSkydiveReflexKey).toHaveBeenCalledTimes(1)
       expect(built.followup).toHaveBeenCalledTimes(1)
 
       events.onFinalTranscript?.('u-undo', '撤回')
+      await events.onSkydiveToolCall?.({ callId: 'tc-undo', name: 'voice_delegate_task', args: '{"text":"撤回"}', speechItemId: 'u-undo' })
       await flushMicrotasks()
       expect(dispatchSkydiveReflexKey).toHaveBeenCalledTimes(1)
       expect(built.followup).toHaveBeenCalledTimes(2)
@@ -503,75 +518,77 @@ describe('Skydive voice reflex short-circuit, 500ms semantic VAD, and terse mile
     const registry = new LiveCallRegistry(() => built.agent, { aliyun: provider, ctx: hostCtx, turnSettleMs: 300 })
     const call = await registry.start({ sessionId: 'skydive-reflex-race', skydive: true })
     try {
-      // 1. Deferred reflex completion for the active utterance (even with duplicate speech-start/stop for the same item) delegates cleanly.
+      // 1. Deferred Omni quick-action escalation delivers delegate cleanly even after duplicate speech-start/stop for the same item.
       events.onEvent({ type: 'user.speech.started', itemId: 'r0' })
-      events.onFinalTranscript?.('r0', '左')
-      events.onEvent({ type: 'user.speech.started', itemId: 'r0' })
+      events.onFinalTranscript?.('r0', '点击设置')
+      const r0Promise = events.onSkydiveToolCall?.({
+        callId: 'tc-r0', name: 'desktop_quick_action', args: '{"action":"click","name":"设置"}', speechItemId: 'r0',
+      })
       events.onSpeechStopped?.('r0')
+      await vi.waitFor(() => { expect(pendingKeys).toHaveLength(1) })
       pendingKeys.shift()?.resolve({ handled: false, reason: 'requires_control_review' })
+      await r0Promise
       await flushMicrotasks()
       expect(built.followup).toHaveBeenCalledTimes(1)
-      expect(JSON.stringify(built.followup.mock.calls[0])).toContain('左')
+      expect(JSON.stringify(built.followup.mock.calls[0])).toContain('点击设置')
 
-      // 2. A late untagged speech_stopped shifts activeUtterance while awaiting IPC, yet activeReflexSeq still delivers spokenAck.
+      // 2. Denied quick action returns denial message directly to Omni with continue=true.
       events.onEvent({ type: 'user.speech.started', itemId: 'r1' })
       events.onSpeechStopped?.('r1')
-      events.onFinalTranscript?.('r1', '下')
+      events.onFinalTranscript?.('r1', '打开记事本')
+      const r1Promise = events.onSkydiveToolCall?.({
+        callId: 'tc-r1', name: 'desktop_quick_action', args: '{"action":"open","name":"记事本"}', speechItemId: 'r1',
+      })
       events.onSpeechStopped?.()
+      await vi.waitFor(() => { expect(pendingKeys).toHaveLength(1) })
       pendingKeys.shift()?.resolve({ handled: false, reason: 'blocked_command_surface' })
-      await flushMicrotasks()
-      expect(sent.some(m => JSON.stringify(m).includes('当前窗口不允许快捷操作。'))).toBe(true)
+      const r1Res = await r1Promise
+      expect(r1Res?.continue).toBe(true)
+      expect(r1Res?.output).toContain('当前窗口不允许快捷操作。')
 
-      // 3. Raw VAD onset alone never interrupts an in-flight reflex; verified barge-in speech supersedes it.
+      // 3. Verified barge-in speech supersedes an in-flight Omni quick action and cancels its late result.
       sent.length = 0
       events.onEvent({ type: 'user.speech.started', itemId: 'r2a' })
-      events.onFinalTranscript?.('r2a', '下')
+      events.onFinalTranscript?.('r2a', '点击帮助')
+      const r2aPromise = events.onSkydiveToolCall?.({
+        callId: 'tc-r2a', name: 'desktop_quick_action', args: '{"action":"click","name":"帮助"}', speechItemId: 'r2a',
+      })
+      await vi.waitFor(() => { expect(pendingKeys).toHaveLength(1) })
       events.onEvent({ type: 'user.speech.started', itemId: 'barge-1' })
       events.onFinalTranscript?.('barge-1', '换成打开浏览器')
-      await flushMicrotasks()
+      // Wait for barge-1's 60ms Skydive settle window so onVerifiedFinal fires and supersedes r2a.
+      await new Promise(resolve => setTimeout(resolve, 90))
       pendingKeys.shift()?.resolve({ handled: false, reason: 'blocked_command_surface' })
-      await flushMicrotasks()
-      expect(sent.some(m => JSON.stringify(m).includes('当前窗口不允许快捷操作。'))).toBe(false)
+      const r2aRes = await r2aPromise
+      expect(r2aRes?.output).toContain('cancelled')
 
-      const followupsBeforeBarge2 = built.followup.mock.calls.length
-      sent.length = 0
-      events.onEvent({ type: 'user.speech.started', itemId: 'r2b' })
-      events.onFinalTranscript?.('r2b', '上')
-      events.onEvent({ type: 'user.speech.started', itemId: 'barge-2' })
-      events.onFinalTranscript?.('barge-2', '打开设置')
-      await flushMicrotasks()
-      const followupsAfterBarge2 = built.followup.mock.calls.length
-      // First entry is r2b ("上", superseded by standalone named-target command "打开设置") — must be dropped.
-      pendingKeys.shift()?.resolve({ handled: false, reason: 'requires_control_review' })
-      await flushMicrotasks()
-      expect(built.followup.mock.calls.length).toBe(followupsAfterBarge2)
-      expect(followupsAfterBarge2).toBeGreaterThanOrEqual(followupsBeforeBarge2)
-      // Second entry is barge-2 ("打开设置") — must still settle normally on its own epoch.
-      expect(pendingKeys).toHaveLength(1)
-      pendingKeys.shift()?.resolve({ handled: true })
-      await flushMicrotasks()
-      expect(sent.some(m => JSON.stringify(m).includes('已打开设置'))).toBe(true)
-
-      // 3. Explicit newer reflex override ("停") supersedes the earlier in-flight reflex and drops its late ack/delegate.
+      // 4. Explicit newer play_control brake ("停") supersedes the earlier in-flight quick action.
       sent.length = 0
       events.onEvent({ type: 'user.speech.started', itemId: 'r3' })
-      events.onFinalTranscript?.('r3', '右')
+      events.onFinalTranscript?.('r3', '打开设置')
+      const r3Promise = events.onSkydiveToolCall?.({
+        callId: 'tc-r3', name: 'desktop_quick_action', args: '{"action":"open","name":"设置"}', speechItemId: 'r3',
+      })
+      await vi.waitFor(() => { expect(pendingKeys).toHaveLength(1) })
       events.onEvent({ type: 'user.speech.started', itemId: 'r4' })
       events.onFinalTranscript?.('r4', '停')
-      await flushMicrotasks()
       pendingKeys.shift()?.resolve({ handled: false, reason: 'blocked_command_surface' })
-      await flushMicrotasks()
+      const r3Res = await r3Promise
       expect(handleSkydivePlayControl).toHaveBeenCalledWith('skydive-reflex-race', 'pause')
-      expect(sent.some(m => JSON.stringify(m).includes('当前窗口不允许快捷操作。'))).toBe(false)
+      expect(r3Res?.output).toContain('cancelled')
 
-      // 4. Explicit input invalidation (mute / transport reset) drops late reflex ack/delegate.
+      // 5. Explicit input invalidation (mute / transport reset) cancels late quick action result.
       sent.length = 0
       events.onEvent({ type: 'user.speech.started', itemId: 'r5' })
-      events.onFinalTranscript?.('r5', '上')
+      events.onFinalTranscript?.('r5', '点击搜索')
+      const r5Promise = events.onSkydiveToolCall?.({
+        callId: 'tc-r5', name: 'desktop_quick_action', args: '{"action":"click","name":"搜索"}', speechItemId: 'r5',
+      })
+      await vi.waitFor(() => { expect(pendingKeys).toHaveLength(1) })
       events.onInputInvalidated?.('r5')
       pendingKeys.shift()?.resolve({ handled: false, reason: 'blocked_command_surface' })
-      await flushMicrotasks()
-      expect(sent.some(m => JSON.stringify(m).includes('当前窗口不允许快捷操作。'))).toBe(false)
+      const r5Res = await r5Promise
+      expect(r5Res?.output).toContain('cancelled')
       expect(built.followup).toHaveBeenCalledTimes(1)
       expect(pendingKeys).toHaveLength(0)
     } finally {
@@ -632,17 +649,15 @@ describe('Skydive voice reflex short-circuit, 500ms semantic VAD, and terse mile
         await vi.advanceTimersByTimeAsync(20)
         expect(built.followup).not.toHaveBeenCalled()
 
-        // A non-pause/stop key reflex arriving mid-settle must dispatch ONLY via reflex, never joinVoiceSegments into LLM.
+        // A directional phrase arriving mid-settle waits for Omni tool admission (no eager local reflex).
         events.onFinalTranscript?.('buf-2', '左')
         await flushMicrotasks()
         await vi.advanceTimersByTimeAsync(120)
         await flushMicrotasks()
-        expect(dispatchSkydiveReflexKey).toHaveBeenCalledTimes(1)
-        expect(dispatchSkydiveReflexKey).toHaveBeenCalledWith('skydive-reflex-no-merge', expect.objectContaining({ kind: 'key', key: 'ArrowLeft', label: '左' }))
-        expect(typeof (dispatchSkydiveReflexKey.mock.calls[0]?.[1] as { traceId?: unknown } | undefined)?.traceId).toBe('string')
+        expect(dispatchSkydiveReflexKey).not.toHaveBeenCalled()
         expect(built.followup).not.toHaveBeenCalled()
 
-        // Same check for a non-pause/stop play_control reflex ("快点").
+        // A play_control safety brake ("快点") arriving mid-settle executes immediately without merging into LLM.
         events.onFinalTranscript?.('buf-3', '继续看页面')
         await vi.advanceTimersByTimeAsync(20)
         events.onFinalTranscript?.('buf-4', '快点')
@@ -705,46 +720,21 @@ describe('Skydive voice reflex short-circuit, 500ms semantic VAD, and terse mile
     }
   })
 
-  it('classifies named open/click reflexes strictly and delegates ambiguous/not-found results', async () => {
-    expect(classifySkydiveVoiceReflex('打开谷歌浏览器')).toEqual({ kind: 'open', name: '谷歌浏览器', label: '谷歌浏览器' })
-    expect(classifySkydiveVoiceReflex('点击确认')).toEqual({ kind: 'click', name: '确认', label: '确认' })
-    expect(classifySkydiveVoiceReflex('帮我点一下搜索')).toEqual({ kind: 'click', name: '搜索', label: '搜索' })
-    expect(classifySkydiveVoiceReflex('打开设置')).toEqual({ kind: 'open', name: '设置', label: '设置' })
-    expect(classifySkydiveVoiceReflex('点第一个')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('打开这个')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('不要打开chrome')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('请帮我打开桌面左上角非常长的一段应用程序名称')).toBeUndefined()
-
-    for (const destructive of [
-      '点击发送', '点击删除', '点清空', '点击付款', '点击支付', '点击提交',
-      '点击卸载', '点击注销', '点击关机', '点击重启', '点击格式化', '点一下删除',
-    ]) {
-      expect(classifySkydiveVoiceReflex(destructive)).toBeUndefined()
-    }
-    for (const compound of [
-      '点头', '点歌', '点外卖', '帮我点餐', '点菜', '点赞', '点名', '点评', '点燃', '点亮',
-    ]) {
-      expect(classifySkydiveVoiceReflex(compound)).toBeUndefined()
-    }
-    for (const multiClause of [
-      '打开微信发消息', '打开记事本写字', '点击发给张三', '打开设置告诉我', '点击查一下',
-    ]) {
-      expect(classifySkydiveVoiceReflex(multiClause)).toBeUndefined()
-    }
-
+  it('delegates ambiguous/not-found open/click quick actions and reports verified opens', async () => {
     const ctx = new Context()
     const dispatchSkydiveReflexKey = vi.fn()
     ctx.provide('avenloDesktopPulse', { dispatchSkydiveReflexKey })
 
     dispatchSkydiveReflexKey.mockResolvedValueOnce({ handled: false, reason: 'target_not_found' })
-    expect(await executeSkydiveVoiceReflex(ctx, 's1', { kind: 'click', name: '某按钮', label: '某按钮' })).toEqual({ delegate: true })
+    expect(await executeSkydiveVoiceReflex(ctx, 's1', { kind: 'click', name: '某按钮', label: '某按钮' })).toEqual({ kind: 'escalated' })
 
     dispatchSkydiveReflexKey.mockResolvedValueOnce({ handled: false, reason: 'target_ambiguous' })
-    expect(await executeSkydiveVoiceReflex(ctx, 's1', { kind: 'click', name: '确认', label: '确认' })).toEqual({ delegate: true })
+    expect(await executeSkydiveVoiceReflex(ctx, 's1', { kind: 'click', name: '搜索', label: '搜索' })).toEqual({ kind: 'escalated' })
 
     dispatchSkydiveReflexKey.mockResolvedValueOnce({ handled: true })
     expect(await executeSkydiveVoiceReflex(ctx, 's1', { kind: 'open', name: '谷歌浏览器', label: '谷歌浏览器' })).toEqual({
-      delegate: false,
+      kind: 'done',
+      verified: true,
       spokenAck: '已打开谷歌浏览器',
     })
   })

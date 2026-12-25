@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { authenticateWebHost, forwardWebRequest, serveWebDocument } from '../src/web-document.ts'
@@ -182,4 +182,33 @@ it('serves .mp3 assets with audio/mpeg, Accept-Ranges, Content-Length, and singl
   )
   expect(reversedRange.status).toBe(416)
   expect(reversedRange.headers.get('content-range')).toBe('bytes */10')
+})
+
+it('blocks symlink escapes, maps filesystem errors to HTTP responses, and sandboxes .svg documents', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'desktop-web-sec-'))
+  const outside = await mkdtemp(join(tmpdir(), 'desktop-web-outside-'))
+  roots.push(root, outside)
+  await mkdir(join(root, 'subdir'))
+  await writeFile(join(root, 'icon.svg'), '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
+  await writeFile(join(outside, 'secret.txt'), 'secret')
+
+  const svg = await serveWebDocument(new Request('dsh-app://app/icon.svg'), root)
+  expect(svg.status).toBe(200)
+  expect(svg.headers.get('content-type')).toBe('image/svg+xml')
+  expect(svg.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox")
+
+  expect((await serveWebDocument(new Request('dsh-app://app/subdir'), root)).status).toBe(404)
+  expect((await serveWebDocument(new Request('dsh-app://app/%00'), root)).status).toBe(400)
+  expect([400, 404]).toContain((await serveWebDocument(new Request(`dsh-app://app/${'a'.repeat(5000)}`), root)).status)
+
+  let linked = false
+  try {
+    await symlink(outside, join(root, 'escape'), process.platform === 'win32' ? 'junction' : 'dir')
+    linked = true
+  } catch {
+    // Non-elevated environments without symlink/junction permission skip symlink check.
+  }
+  if (linked) {
+    expect((await serveWebDocument(new Request('dsh-app://app/escape/secret.txt'), root)).status).toBe(403)
+  }
 })

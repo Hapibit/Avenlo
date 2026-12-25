@@ -898,6 +898,37 @@ it('initializes the account model without reasoning metadata and rejects an empt
   })
 })
 
+it('persists and validates explicit default model selections via setDefaultModel', async () => {
+  const { configurationFixture } = await import('../../../settings/settings/tests/configuration-fixture.ts')
+  const configured = await configurationFixture({ hmr: false })
+  const { ctx } = await harness(undefined, configured.ctx)
+  const controller = createSessionTestController(ctx, {
+    defaultModelSelection: () => ctx.agentDefaultModel.currentSelection(), cwd: '/tmp',
+  })
+  await expect(controller.setDefaultModel({ provider: '  ', model: 'deepseek-chat' })).rejects.toMatchObject({
+    code: 'gateway/bad-request',
+  })
+  await expect(controller.setDefaultModel({ provider: 'deepseek-official', model: '' })).rejects.toMatchObject({
+    code: 'gateway/bad-request',
+  })
+  await expect(controller.setDefaultModel({ provider: 'deepseek-official', model: 'nonexistent' })).rejects.toMatchObject({
+    code: 'session/model-unavailable',
+  })
+  await controller.setDefaultModel({ provider: ' deepseek-official ', model: ' deepseek-reasoner ' })
+  expect(ctx.agentDefaultModel.currentSelection()).toEqual({
+    provider: 'deepseek-official',
+    model: 'deepseek-reasoner',
+    reasoningEffort: 'high',
+  })
+  await controller.setDefaultModel({ provider: 'deepseek-official', model: 'deepseek-chat' })
+  expect(ctx.agentDefaultModel.currentSelection()).toEqual({
+    provider: 'deepseek-official',
+    model: 'deepseek-chat',
+    reasoningEffort: 'high',
+  })
+  await ctx.fiber.dispose()
+})
+
 it.each([new Error('catalog disconnected'), 'catalog disconnected'])('reports catalog rejection as an unavailable selection: %s', async (failure) => {
   const { ctx } = await harness()
   const { modelAvailable } = await import('../src/catalog.ts')

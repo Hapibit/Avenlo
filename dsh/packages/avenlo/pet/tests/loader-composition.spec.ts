@@ -1,9 +1,10 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
 import { runLoaderSmoke } from '@deepseek-ai/dsh-loader-smoke'
+import { openPetCoreDb } from '../src/core-db-client.ts'
 
 const root = fileURLToPath(new URL('../../../../', import.meta.url))
 const moduleUrl = (path: string) => new URL(path, import.meta.url).href
@@ -41,7 +42,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { bootProductionProfile } from __PROFILE__
-import { withFileLock } from __ATOMIC__
+import { openPetCoreDb, runSerializedForPetDb } from __CORE_DB__
 assert.equal(process.env.DSH_HOME,join(process.cwd(),'.dsh'))
 assert.equal(process.env.DSH_AGENTS_HOME,join(process.cwd(),'.agents'))
 const ctx = await bootProductionProfile({ binName:'pet-loader',profile:'headless',overlayPaths:[process.argv[2]] })
@@ -88,12 +89,14 @@ try {
   assert(!domain.read().pets.some(pet=>pet.petId===added.petId))
   const child=await ctx.agents.create({sessionId:'pet-child',parentAgent:agent,agentOptions:{provider:'pet-fixture-model',model:'pet-fixture-model'}})
   try { assert.equal(child.agent.ctx.tools.get('avenlo_pet_action',child.agent),undefined); await assert.rejects(owner.sendInput(child.agent.session.id,'x','child',signal),/root|session|主会话/) } finally {await child.dispose()}
-  const disk=JSON.parse(await readFile(join(process.env.DSH_HOME,'avenlo','pet','pet.json'),'utf8'))
+  const dbPath=join(process.env.DSH_HOME,'avenlo','avenlo-core.sqlite')
+  const readPetPayload=()=>{const db=openPetCoreDb(dbPath);try{return db.withRead((_db,p)=>{const row=p('SELECT payload_json FROM pet_state WHERE singleton = 1').get();return typeof row?.payload_json==='string'?row.payload_json:undefined},undefined)}finally{db.close()}}
+  const previousBytes=readPetPayload(); assert.equal(typeof previousBytes,'string')
+  const disk=JSON.parse(previousBytes)
   assert.equal(disk.format,2); assert.equal(disk.pets['avenlo-pet'].format,1); assert.equal(disk.pets['avenlo-pet'].boundSessionId,null); assert.equal(disk.pets['avenlo-pet'].appearance.id,'fish')
-  const path=join(process.env.DSH_HOME,'avenlo','pet','pet.json'), previousBytes=await readFile(path,'utf8')
   let acquired,release
   const acquiredGate=new Promise(resolve=>{acquired=resolve}),releaseGate=new Promise(resolve=>{release=resolve})
-  const lock=withFileLock(path,async()=>{acquired();await releaseGate})
+  const lock=runSerializedForPetDb(dbPath,undefined,async()=>{acquired();await releaseGate})
   await acquiredGate
   const pending=owner.configure({placement:{x:12,y:34,width:200,height:200}},view.revision,signal)
   const outcome=pending.then(()=>({applied:true}),error=>({error:String(error)}))
@@ -101,7 +104,7 @@ try {
     await fiber.dispose()
     const result=await outcome
     assert(result.error?.includes('disposed'),'owned pending mutation must settle as cancelled before unload completes')
-    assert.equal(await readFile(path,'utf8'),previousBytes)
+    assert.equal(readPetPayload(),previousBytes)
     // Acquiring the exact old domain from another fiber proves the real owner registration was removed.
     const replacement=ctx.pluginState.register('avenlo-pet',{scope:{kind:'global'},maxBytes:16384})
     replacement.write({fixture:'replacement-owner'})
@@ -115,7 +118,7 @@ try {
   process.stdout.write('AVENLO_PET_LOADER_OK\n')
 } finally {await stream?.return?.().catch(()=>{});control.abort();await ctx.fiber.dispose()}
 `.replace('__PROFILE__', JSON.stringify(moduleUrl('../../../test-support/loader-smoke/tests/fixtures/production-profile.ts')))
-  .replace('__ATOMIC__', JSON.stringify(moduleUrl('../../../util/atomic-write/src/index.ts')))
+  .replace('__CORE_DB__', JSON.stringify(moduleUrl('../src/core-db-client.ts')))
 const overlay = `
 - id: headless-startup
   disabled: true
@@ -161,10 +164,12 @@ import { join } from 'node:path'
 import { bootProductionProfile } from __PROFILE__
 import { initialState } from __STATE__
 import { ToolCallId } from __LLM__
-const path=join(process.env.DSH_HOME,'avenlo','pet','pet.json')
-await mkdir(join(process.env.DSH_HOME,'avenlo','pet'),{recursive:true})
+import { openPetCoreDb } from __CORE_DB__
+const dbPath=join(process.env.DSH_HOME,'avenlo','avenlo-core.sqlite')
+await mkdir(join(process.env.DSH_HOME,'avenlo'),{recursive:true})
 const pet=initialState(); pet.profile.name='存续宠'
-await writeFile(path,JSON.stringify({format:2,revision:1,pets:{'pet-existing':pet}}))
+const seedDb=openPetCoreDb(dbPath)
+try { seedDb.withImmediateTx((_db,p)=>{p('INSERT OR REPLACE INTO pet_state (singleton, revision, payload_json, updated_at) VALUES (1, 1, ?, ?)').run(JSON.stringify({format:2,revision:1,pets:{'pet-existing':pet}}),Date.now())}) } finally { seedDb.close() }
 const ctx=await bootProductionProfile({binName:'pet-no-legacy',profile:'headless',overlayPaths:[process.argv[2]]})
 const control=new AbortController(), signal=control.signal
 try {
@@ -181,6 +186,7 @@ try {
 } finally {control.abort();await ctx.fiber.dispose()}
 `.replace('__PROFILE__', JSON.stringify(moduleUrl('../../../test-support/loader-smoke/tests/fixtures/production-profile.ts')))
   .replace('__STATE__', JSON.stringify(moduleUrl('../src/state.ts')))
+  .replace('__CORE_DB__', JSON.stringify(moduleUrl('../src/core-db-client.ts')))
   .replace('__LLM__', JSON.stringify(moduleUrl('../../../llm/llm/src/index.ts')))
 
 const budgetDriver = String.raw`
@@ -188,6 +194,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { bootProductionProfile } from __PROFILE__
+import { openPetCoreDb } from __CORE_DB__
 const ctx=await bootProductionProfile({binName:'pet-budget',profile:'headless',overlayPaths:[process.argv[2]]})
 const control=new AbortController(), signal=control.signal
 try {
@@ -195,14 +202,15 @@ try {
   const owner=ctx.extend({invocation:invoke}).avenloPetUi
   const fiber=[...ctx.loader.entries()].find(e=>e.options.id==='avenlo-pet-fixture')?.fiber; assert(fiber)
   const domain=fiber.ctx.pluginState.register('avenlo-pet',{scope:{kind:'global'},maxBytes:1000,rootsOnly:true})
-  const path=join(process.env.DSH_HOME,'avenlo','pet','pet.json')
+  const dbPath=join(process.env.DSH_HOME,'avenlo','avenlo-core.sqlite')
+  const readPetPayload=()=>{const db=openPetCoreDb(dbPath);try{return db.withRead((_db,p)=>{const row=p('SELECT payload_json FROM pet_state WHERE singleton = 1').get();return typeof row?.payload_json==='string'?row.payload_json:undefined},undefined)}finally{db.close()}}
   let rejected=false, revision=0
   for(let i=0;i<16;i++){
-    const before=await readFile(path), prior=JSON.stringify(domain.read())
+    const before=readPetPayload(), prior=JSON.stringify(domain.read())
     try {revision=(await owner.addPet('avenlo-pet','萌'.repeat(20),revision,signal)).collection.revision}
     catch(error){
       assert.match(String(error),/collection.*(byte|budget)/i)
-      assert.deepEqual(await readFile(path),before)
+      assert.equal(readPetPayload(),before)
       assert.equal(JSON.stringify(domain.read()),prior)
       rejected=true;break
     }
@@ -211,6 +219,7 @@ try {
   process.stdout.write('AVENLO_PET_BUDGET_OK\n')
 } finally {control.abort();await ctx.fiber.dispose()}
 `.replace('__PROFILE__', JSON.stringify(moduleUrl('../../../test-support/loader-smoke/tests/fixtures/production-profile.ts')))
+  .replace('__CORE_DB__', JSON.stringify(moduleUrl('../src/core-db-client.ts')))
 
 const removeLegacyDriver = String.raw`
 import assert from 'node:assert/strict'
@@ -257,7 +266,7 @@ try {
   const explicit=await ctx.tools.execute({name:'avenlo_pet_get',callId:ToolCallId('survivor'),arguments:{pet_id:survivor},agent,signal})
   assert.equal(explicit.isError,false); assert.equal(JSON.parse(explicit.value.result).petId,survivor)
 } finally {control.abort();await ctx.fiber.dispose()}
-const reopened=await PetStore.open(join(process.env.DSH_HOME,'avenlo','pet','pet.json'))
+const reopened=await PetStore.open(join(process.env.DSH_HOME,'avenlo','avenlo-core.sqlite'),{},join(process.env.DSH_HOME,'avenlo','pet','assets'))
 try {
   assert.deepEqual(reopened.collectionView().pets.map(p=>p.petId),[survivor])
   assert.throws(()=>reopened.view(),/unknown|removed/i)
@@ -294,8 +303,18 @@ it('loads the production owner, root tools, own domain and renderer receipts thr
       label: 'avenlo-pet', tempDirPrefix: 'avenlo-pet-loader-', binScript: bin, libBinScript: bin, configPath: path,
       tsconfigPath: join(root, 'tsconfig.json'), mode: 'src', sourceImport: 'tsx/esm', processTimeoutMs: 60_000,
       env: { DSH_TELEMETRY_DISABLED: '1' },
-      inspect: async (cwd) => {
-        disk = JSON.parse(await readFile(join(cwd, '.dsh', 'avenlo', 'pet', 'pet.json'), 'utf8'))
+      inspect: (cwd) => {
+        const db = openPetCoreDb(join(cwd, '.dsh', 'avenlo', 'avenlo-core.sqlite'))
+        try {
+          const payload = db.withRead((_db, prepare) => {
+            const row = prepare('SELECT payload_json FROM pet_state WHERE singleton = 1').get() as { payload_json?: string } | undefined
+            return typeof row?.payload_json === 'string' ? row.payload_json : undefined
+          }, undefined)
+          expect(payload).toBeDefined()
+          disk = JSON.parse(payload!)
+        } finally {
+          db.close()
+        }
       },
     })
     expect(result.stdout).toContain('AVENLO_PET_LOADER_OK')

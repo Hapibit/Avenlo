@@ -134,6 +134,11 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
   let ephemeralRecorder: ActiveEphemeralRecorder | undefined
   let ephemeralRecorderStarting = false
   let micErrorHoldingBubble = false
+  let streamingUnsupportedUntil = 0
+  const isStreamingUnsupportedError = (error: AsrStreamUnavailableError): boolean =>
+    ('code' in error && error.code === 'STREAMING_UNSUPPORTED_FOR_PROVIDER')
+    || error.message.includes('STREAMING_UNSUPPORTED_FOR_PROVIDER')
+    || /only available for aliyun bailian/iu.test(error.message)
 
   /** 桌宠通话的稳定归属：明确 Session + 语音模块唯一客户端会话（external=true 表示镜像普通聊天通话）。 */
   type ActiveCallEntry = {
@@ -811,35 +816,27 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
           onAutoStop: () => { void finishEphemeralVoiceReply(generation) },
         }
         const startTask = (async (): Promise<ActiveEphemeralRecorder> => {
-          if (recordSpeechStream !== undefined) {
+          const canTryStream = recordSpeechStream !== undefined
+            && (recordSpeech === undefined || remote.transcribeSpeech === undefined || Date.now() >= streamingUnsupportedUntil)
+          if (canTryStream) {
             try {
               const streamRec = await recordSpeechStream({
                 ...recordOptions,
                 onPartial: (partialText) => {
                   const cleanPartial = sanitizeNoticeText(partialText)
-                  if (
-                    cleanPartial.length === 0
-                    || startSeq !== ephemeralStartSeq
-                    || cancelled()
-                    || ephemeralRecorder?.kind !== 'stream'
-                    || ephemeralRecorder.finishing
-                  ) return
+                  if (!cleanPartial || startSeq !== ephemeralStartSeq || cancelled() || ephemeralRecorder?.kind !== 'stream' || ephemeralRecorder.finishing) return
                   micErrorHoldingBubble = false
-                  void desktop.notice({
-                    generation,
-                    text: cleanPartial,
-                    priority: 'interactive',
-                    actionHint: 'listen',
-                    actions: listeningActions,
-                  }).catch(onError)
+                  void desktop.notice({ generation, text: cleanPartial, priority: 'interactive', actionHint: 'listen', actions: listeningActions }).catch(onError)
                 },
               })
+              streamingUnsupportedUntil = 0
               return { kind: 'stream', generation, recorder: streamRec, finishing: false }
             } catch (error) {
               if (!(error instanceof AsrStreamUnavailableError) || startAbort.signal.aborted
                 || recordSpeech === undefined || remote.transcribeSpeech === undefined) {
                 throw error
               }
+              if (isStreamingUnsupportedError(error)) streamingUnsupportedUntil = Date.now() + 60_000
             }
           }
           if (recordSpeech === undefined) {

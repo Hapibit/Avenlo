@@ -1,5 +1,5 @@
-import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { constants, existsSync } from 'node:fs'
+import { copyFile, mkdir, mkdtemp, open, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -315,6 +315,61 @@ describe('file-organizer security hardening, atomic non-overwriting moves, and @
     expect(existsSync(srcPath)).toBe(false)
     expect(await readFile(moved, 'utf8')).toBe('atomic-cross-volume-payload')
     expect(await readdir(destDir)).toEqual(['archive.txt'])
+  })
+
+  it('throws on zero-progress writes and uses COPYFILE_EXCL to prevent TOCTOU clobber on non-hardlink fallback', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'avenlo-org-c6-'))
+    cleanups.push(() => rm(root, { recursive: true, force: true }))
+
+    const srcDir = join(root, 'src')
+    const destDir = join(root, 'dest')
+    await mkdir(srcDir, { recursive: true })
+    await mkdir(destDir, { recursive: true })
+    const srcPath = join(srcDir, 'report.txt')
+    await writeFile(srcPath, 'moved-report-payload', 'utf8')
+
+    const enotsup = (): never => {
+      throw Object.assign(new Error('ENOTSUP: hardlink not supported'), { code: 'ENOTSUP' })
+    }
+
+    // 1. Zero-progress write inside copyIntoExclusiveHandle throws immediately, preserves srcPath, and cleans up .tmp.
+    await expect(
+      atomicSafeMoveFile(srcPath, destDir, 'report.txt', {
+        link: async () => enotsup(),
+        open: async (path, flags, mode) => {
+          const handle = await open(path, flags, mode)
+          handle.write = (async (buf: Uint8Array) => ({ bytesWritten: 0, buffer: buf })) as typeof handle.write
+          return handle
+        },
+      }),
+    ).rejects.toThrow(/File write made zero progress/u)
+    expect(existsSync(srcPath)).toBe(true)
+    expect(await readdir(destDir)).toEqual([])
+
+    // 2. Cross-process race creating destPath just before non-hardlink copyFile(..., COPYFILE_EXCL):
+    //    must NOT clobber the racing file, must bump to `report (2).txt`, and must clean up .tmp.
+    let racedOnce = false
+    const seenModes: Array<number | undefined> = []
+    const moved = await atomicSafeMoveFile(srcPath, destDir, 'report.txt', {
+      link: async () => enotsup(),
+      copyFile: async (src, dest, mode) => {
+        seenModes.push(mode)
+        if (!racedOnce) {
+          racedOnce = true
+          // Simulate another process creating report.txt concurrently right before placement.
+          await writeFile(String(dest), 'other-process-payload', 'utf8')
+        }
+        return copyFile(src, dest, mode)
+      },
+    })
+
+    expect(seenModes.length).toBeGreaterThanOrEqual(2)
+    expect(seenModes.every(m => ((m ?? 0) & constants.COPYFILE_EXCL) !== 0)).toBe(true)
+    expect(existsSync(srcPath)).toBe(false)
+    expect(moved).toBe(join(destDir, 'report (2).txt'))
+    expect(await readFile(join(destDir, 'report.txt'), 'utf8')).toBe('other-process-payload')
+    expect(await readFile(moved, 'utf8')).toBe('moved-report-payload')
+    expect((await readdir(destDir)).sort()).toEqual(['report (2).txt', 'report.txt'])
   })
 
   it.skipIf(process.platform !== 'win32')('rejects bare Windows drive roots and classifies NTFS ADS paths as restricted', () => {

@@ -1163,11 +1163,19 @@ export class MemoryRecallEngine {
     const expandedQuery = expandBilingualRecallQuery(cleaned)
     let combinedScoredHits: readonly { readonly id: MemoryId; readonly score: number; readonly lexicalScore: number }[] = primaryHits
     if (expandedQuery !== undefined) {
-      const seenHitIds = new Set(primaryHits.map(h => h.id))
-      const extraHits = scoredSearchFn(expandedQuery)
-        .filter(h => !seenHitIds.has(h.id))
-        .map(h => ({ id: h.id, score: h.score * 0.75, lexicalScore: h.lexicalScore * 0.75 }))
-      if (extraHits.length > 0) combinedScoredHits = [...primaryHits, ...extraHits]
+      const mergedById = new Map<MemoryId, { readonly id: MemoryId; readonly score: number; readonly lexicalScore: number }>(
+        primaryHits.map(h => [h.id, h]),
+      )
+      for (const h of scoredSearchFn(expandedQuery)) {
+        const scaledScore = h.score * 0.75, scaledLexical = h.lexicalScore * 0.75
+        const prev = mergedById.get(h.id)
+        if (prev === undefined || scaledScore > prev.score || scaledLexical > prev.lexicalScore) {
+          mergedById.set(h.id, prev === undefined
+            ? { id: h.id, score: scaledScore, lexicalScore: scaledLexical }
+            : { id: h.id, score: Math.max(prev.score, scaledScore), lexicalScore: Math.max(prev.lexicalScore, scaledLexical) })
+        }
+      }
+      combinedScoredHits = [...mergedById.values()].sort((a, b) => b.score - a.score || b.lexicalScore - a.lexicalScore)
     }
     combinedScoredHits = mergeAssociativeScoredHits({
       associativeIndex: this.associativeIndex, records: memories.records, contentGeneration,
@@ -1178,32 +1186,25 @@ export class MemoryRecallEngine {
     const { lexicalNoiseRatio, pprMinScore } = usageTracker.getHarnessKnobs(queryDomain)
     const queryEntities = turnCompartment !== undefined ? new Set(extractEntityKeys({ text: cleaned })) : undefined
     return renderRelevantContextDetailedFromHits({
-      sessionId,
-      visible,
-      effective,
-      preferences,
-      scoredHits: combinedScoredHits,
+      sessionId, visible, effective, preferences, scoredHits: combinedScoredHits,
       expandWithPpr: (seedWeights, visibleSet) => runtimeDb.expandWithBipartitePPR(
-        seedWeights,
-        visibleSet,
-        (cardId) => {
+        seedWeights, visibleSet, (cardId) => {
           const rec = effectiveById.get(memoryId(cardId))
           return rec !== undefined && isRecordValidAtTime(rec, nowMs)
         },
       ),
-      effectiveEbbinghausScore: (record, pinned, nowMsArg) =>
-        usageTracker.effectiveEbbinghausScore(record, pinned, nowMsArg)
-        * (1 + computeFadeMemTieBreakBonus({ ...record, pinned }, nowMsArg)),
+      effectiveEbbinghausScore: (record, pinned, ts) =>
+        usageTracker.effectiveEbbinghausScore(record, pinned, ts) * (1 + computeFadeMemTieBreakBonus({ ...record, pinned }, ts)),
       utilityMultiplierOf: id => computeMemRlUtilityMultiplier(usageTracker, id, effectiveById.get(id)),
       utilityScoreOf: id => usageTracker.utilityScoreOf(id),
-      lexicalNoiseRatio,
-      pprMinScore,
-      excludeIds,
-      budget,
-      limit,
-      now: nowMs,
-      effectiveById,
+      lexicalNoiseRatio, pprMinScore, excludeIds, budget, limit, now: nowMs, effectiveById,
       tokenSetOf: record => this.diverseTokenSetFor(record),
+      rerankCandidates: (candidates) => {
+        const scoreById = new Map(candidates.map(c => [c.record.id, c.score] as const))
+        const stage1 = rerankStage1WithExactAndTopicSignals(candidates.map(c => c.record), cleaned)
+        const stage2 = rerankProceduralCandidatesWithQValue(stage1.map(record => ({ record })), id => usageTracker.utilityMultiplierOf(id))
+        return stage2.map(record => ({ record, score: scoreById.get(record.id) ?? 0 }))
+      },
       ...pickDefined({
         excludeTexts, isCodeDrifted, activeSlotProfile, visibleIdSet, turnCompartment,
         query: turnCompartment === undefined ? undefined : cleaned, queryEntities,
@@ -1363,6 +1364,8 @@ export class MemoryRecallEngine {
       const queryEntities = turnCompartment !== undefined ? new Set(extractEntityKeys({ text: cleaned })) : undefined
       return rankAndFormatAsyncRecalledContextDetailed({
         records: outcome.records, preferences, sessionId, visible, coreIds,
+        effectiveEbbinghausScore: (record, pinned, ts) =>
+          usageTracker.effectiveEbbinghausScore(record, pinned, ts) * (1 + computeFadeMemTieBreakBonus({ ...record, pinned }, ts)),
         utilityMultiplierOf: id => computeMemRlUtilityMultiplier(usageTracker, id, recordById.get(id)),
         utilityScoreOf: id => usageTracker.utilityScoreOf(id),
         relativeNoiseRatio, maxHits, budget,

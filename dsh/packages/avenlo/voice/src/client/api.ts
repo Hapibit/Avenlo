@@ -1,13 +1,12 @@
 import { isPlainRecord, pickDefined } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { LiveUiEvent } from '../events.js'
-import { linkAbortSignal } from './audio-utils.js'
+import { fetchWithTimeout as sharedFetchWithTimeout } from './audio-utils.js'
 import {
   LIVE_CALLS_ROUTE,
   LIVE_EVENTS_ROUTE,
   LIVE_STATUS_ROUTE,
   LIVE_STOP_ROUTE,
   LIVE_CANCEL_ROUTE,
-  LIVE_VOICES_PREVIEW_ROUTE,
 } from '../ids.js'
 import {
   isLiveClientErrorCode,
@@ -105,19 +104,6 @@ export class LiveCallError extends Error {
   }
 }
 
-/** 音色试听请求失败，保留结构化错误码和能力标志以便前端给出精准提示。 */
-export class VoicePreviewApiError extends Error {
-  constructor(
-    readonly status: number,
-    readonly code: string,
-    message: string,
-    readonly supported = true,
-  ) {
-    super(message)
-    this.name = 'VoicePreviewApiError'
-  }
-}
-
 function liveErrorFromBody(parsed: unknown, status: number, fallback: string): LiveCallError {
   if (!isPlainRecord(parsed)) {
     return new LiveCallError(fallback, status === 401 ? 'auth' : status >= 500 ? 'network' : 'unknown', status, undefined, status)
@@ -156,78 +142,14 @@ export async function fetchLiveStatus(signal?: AbortSignal, skydive = false, dia
   return readJson<LiveStatus>(await fetchWithTimeout(route, pickDefined({ signal }), CONTROL_HTTP_TIMEOUT_MS))
 }
 
-/**
- * 请求服务端返回指定音色的 WAV 试听音频（命中磁盘缓存或现场合成）。
- * @param input - 试听类型（`tts` 或 `omni`）、音色 ID 与可选取消信号。
- * @returns 可转为 ObjectURL 的 WAV Blob。
- */
-export async function fetchVoicePreview(input: {
-  kind: 'tts' | 'omni'
-  voiceId: string
-  signal?: AbortSignal
-}): Promise<Blob> {
-  const response = await fetch(LIVE_VOICES_PREVIEW_ROUTE, {
-    method: 'POST',
-    cache: 'no-store',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ kind: input.kind, voiceId: input.voiceId }),
-    credentials: 'same-origin',
-    ...pickDefined({ signal: input.signal }),
+function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  const { credentials: _ignored, ...rest } = init
+  return sharedFetchWithTimeout(url, rest, {
+    timeoutMs,
+    failFastOnCallerAbort: true,
+    createTimeoutError: ms => new LiveCallError(`Live voice request timed out after ${Math.round(ms / 1000)}s`, 'network'),
+    createCallerAbortError: () => new LiveCallError('Live voice request was cancelled.', 'network', undefined, undefined, undefined, true),
   })
-  if (!response.ok) {
-    let code = 'PREVIEW_FAILED'
-    let message = ''
-    let supported = true
-    try {
-      const parsed: unknown = await response.json()
-      if (isPlainRecord(parsed)) {
-        if (typeof parsed.error === 'string' && parsed.error.length > 0) code = parsed.error
-        if (typeof parsed.message === 'string' && parsed.message.length > 0) message = parsed.message
-        if (typeof parsed.supported === 'boolean') supported = parsed.supported
-      }
-    } catch (error) {
-      // Fall back to status-based error when non-JSON body is returned.
-      if (!(error instanceof SyntaxError)) {
-        console.debug('[avenlo-voice] voice preview error body parse skipped:', error)
-      }
-    }
-    throw new VoicePreviewApiError(response.status, code, message, supported)
-  }
-  return response.blob()
-}
-
-async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
-  const abort = new AbortController()
-  const state = { timedOut: false, abortedByCaller: false }
-  const callerSignal = init.signal
-  if (callerSignal?.aborted === true) {
-    throw new LiveCallError('Live voice request was cancelled.', 'network', undefined, undefined, undefined, true)
-  }
-  const detachCallerAbort = linkAbortSignal(callerSignal ?? undefined, () => {
-    state.abortedByCaller = true
-    abort.abort()
-  })
-  const timer = globalThis.setTimeout(() => {
-    state.timedOut = true
-    abort.abort()
-  }, timeoutMs)
-  try {
-    return await fetch(url, { ...init, signal: abort.signal, credentials: 'same-origin' })
-  } catch (error) {
-    if (state.timedOut) {
-      throw new LiveCallError(
-        `Live voice request timed out after ${Math.round(timeoutMs / 1000)}s`,
-        'network',
-      )
-    }
-    if (state.abortedByCaller) {
-      throw new LiveCallError('Live voice request was cancelled.', 'network', undefined, undefined, undefined, true)
-    }
-    throw error
-  } finally {
-    globalThis.clearTimeout(timer)
-    detachCallerAbort()
-  }
 }
 
 async function postJson<T = unknown>(
@@ -261,10 +183,6 @@ export async function startLiveCall(input: VoiceCallIntent & {
     CALL_START_TIMEOUT_MS,
     input.signal,
   )
-}
-
-export async function stopLiveCall(callToken: string): Promise<void> {
-  await postJson(LIVE_STOP_ROUTE, { callToken }, CONTROL_HTTP_TIMEOUT_MS)
 }
 
 async function requestConfirmedStop(payload: { callToken: string } | { sessionId: string }): Promise<void> {

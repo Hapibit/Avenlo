@@ -363,6 +363,10 @@ function isContradictionList(
   return Array.isArray(value)
 }
 
+function escapeXmlAngles(text: string): string {
+  return text.replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+}
+
 /**
  * Memory 4.0 四态元认知认知门控：
  * 1) GROUNDED_HIGH  2) CONFLICTING_EVIDENCE  3) FORGOTTEN_TOMBSTONE  4) LOW_EVIDENCE_ABSTAIN
@@ -396,7 +400,7 @@ export function evaluateEpistemicRecallState(
       status: 'CONFLICTING_EVIDENCE',
       shouldAskPersonalFact,
       conflictingHits: conflictPair,
-      guidance: `检索到两条可能冲突的记忆：1)「${a.text}」(时间:${aTime})；2)「${b.text}」(时间:${bTime})。请自然列出两条时间与内容差异并向用户确认哪条为现状，禁止静默猜测。`,
+      guidance: `检索到两条可能冲突的记忆：1)「${escapeXmlAngles(a.text)}」(时间:${escapeXmlAngles(aTime)})；2)「${escapeXmlAngles(b.text)}」(时间:${escapeXmlAngles(bTime)})。请自然列出两条时间与内容差异并向用户确认哪条为现状，禁止静默猜测。`,
     }
   }
 
@@ -498,20 +502,16 @@ export class MemoryTombstoneStore {
   }
 
   list(): readonly MemoryTombstoneEntry[] {
-    const rev = this.coreDb.withRead((_db, prepare) => {
+    const outcome = this.coreDb.withRead<
+      | { readonly kind: 'no-table' }
+      | { readonly kind: 'unchanged' }
+      | { readonly kind: 'loaded'; readonly rev: number; readonly entries: readonly MemoryTombstoneEntry[] }
+      | undefined
+    >((_db, prepare) => {
       const hasMeta = prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_meta'").get()
-      return hasMeta === undefined ? -1 : readTombstonesRevFromStmt(prepare)
-    }, -1)
-    if (rev === -1) {
-      if (this.cache !== undefined && this.cachedRev === -1) return this.cache
-      const empty = Object.freeze([] as MemoryTombstoneEntry[])
-      this.cache = empty
-      this.cachedRev = -1
-      getTombstoneIndex(empty)
-      return this.cache
-    }
-    if (this.cache !== undefined && this.cachedRev === rev) return this.cache
-    const entries = this.coreDb.withRead((_db, prepare) => {
+      if (hasMeta === undefined) return { kind: 'no-table' }
+      const rev = readTombstonesRevFromStmt(prepare)
+      if (this.cache !== undefined && this.cachedRev === rev) return { kind: 'unchanged' }
       const rows = prepare('SELECT payload_json FROM memory_tombstones ORDER BY rowid ASC').all() as { payload_json: string }[]
       const parsed: MemoryTombstoneEntry[] = []
       for (const row of rows) {
@@ -522,12 +522,22 @@ export class MemoryTombstoneStore {
           console.warn('[avenlo-memory] tombstone row parse fallback:', error instanceof Error ? error.message : error)
         }
       }
-      return parsed
-    }, [] as MemoryTombstoneEntry[])
-    this.cache = entries
-    this.cachedRev = rev
-    getTombstoneIndex(entries)
-    return entries
+      return { kind: 'loaded', rev, entries: parsed }
+    }, undefined)
+    if (outcome === undefined) return this.cache ?? []
+    if (outcome.kind === 'unchanged') return this.cache ?? []
+    if (outcome.kind === 'no-table') {
+      if (this.cache !== undefined && this.cachedRev === -1) return this.cache
+      const empty = Object.freeze([] as MemoryTombstoneEntry[])
+      this.cache = empty
+      this.cachedRev = -1
+      getTombstoneIndex(empty)
+      return this.cache
+    }
+    this.cache = outcome.entries
+    this.cachedRev = outcome.rev
+    getTombstoneIndex(outcome.entries)
+    return outcome.entries
   }
 
   /** 在外部已开启的 `BEGIN IMMEDIATE` 事务中同步写入零明文哈希与双元组摘要墓碑（实现忘却单事务原子提交）。 */
@@ -591,9 +601,7 @@ export class MemoryTombstoneStore {
     }
     const nextRev = readTombstonesRevFromStmt(prepare) + 1
     prepare("INSERT OR REPLACE INTO memory_meta (key, value) VALUES ('tombstones_rev', ?)").run(String(nextRev))
-    this.cache = existing
-    this.cachedRev = nextRev
-    getTombstoneIndex(existing)
+    this.invalidateCache()
     return created
   }
 

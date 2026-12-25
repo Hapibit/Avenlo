@@ -16,6 +16,7 @@ import {
   EXPLAIN_RESTORE_STATE_WIRE_KIND,
   EXPLAIN_STATE_THROTTLE_MS,
   EXPLAIN_STATE_WIRE_KIND,
+  EXPLAIN_STREAM_UPDATE_WIRE_KIND,
   EXPLAIN_THEME_WIRE_KIND,
   MAX_EXPLAIN_ERROR_MESSAGE_CHARS,
   MAX_EXPLAIN_ERROR_REPORTS,
@@ -27,6 +28,7 @@ import {
   MAX_EXPLAIN_SNAPSHOT_CONTROL_VAL_CHARS,
   MAX_EXPLAIN_SNAPSHOT_PARAM_KEYS,
   MAX_EXPLAIN_STATE_SUMMARY_CHARS,
+  escapeHtml,
   serializeSafeInlineJson,
 } from './frame-constants.ts'
 import {
@@ -47,6 +49,7 @@ export {
   EXPLAIN_RESTORE_STATE_WIRE_KIND,
   EXPLAIN_STATE_THROTTLE_MS,
   EXPLAIN_STATE_WIRE_KIND,
+  EXPLAIN_STREAM_UPDATE_WIRE_KIND,
   EXPLAIN_THEME_WIRE_KIND,
   MAX_EXPLAIN_ERROR_MESSAGE_CHARS,
   MAX_EXPLAIN_ERROR_REPORTS,
@@ -236,12 +239,14 @@ export function parseExplainWidgetMeta(raw: unknown): ExplainWidgetMeta | null {
   if (typeof raw.title !== 'string' || raw.title.trim().length === 0) return null
   if (typeof raw.html !== 'string' || raw.html.trim().length === 0) return null
   if (typeof raw.sizeBytes !== 'number' || !Number.isFinite(raw.sizeBytes) || raw.sizeBytes < 0) return null
+  const widgetId = typeof raw.widgetId === 'string' && raw.widgetId.trim().length > 0 ? raw.widgetId.trim() : undefined
   const summary = typeof raw.summary === 'string' && raw.summary.trim().length > 0 ? raw.summary : undefined
   const preferredHeight = typeof raw.preferredHeight === 'number' && Number.isFinite(raw.preferredHeight)
     ? clampFrameHeight(raw.preferredHeight)
     : undefined
   return {
     kind: 'avenlo-explain',
+    ...(widgetId === undefined ? {} : { widgetId }),
     title: raw.title,
     ...(summary === undefined ? {} : { summary }),
     html: raw.html,
@@ -306,20 +311,6 @@ export function resolveHostExplainTheme(): ExplainResolvedTheme {
     colorScheme = 'dark'
   }
   return { vars, colorScheme }
-}
-
-const HTML_ATTR_ESCAPE_RE = /[&"<>]/gu
-const HTML_ATTR_ESCAPES: Readonly<Record<string, string>> = {
-  '&': '&amp;',
-  '"': '&quot;',
-  '<': '&lt;',
-  '>': '&gt;',
-}
-
-function escapeHtmlAttr(value: string): string {
-  if (!HTML_ATTR_ESCAPE_RE.test(value)) return value
-  HTML_ATTR_ESCAPE_RE.lastIndex = 0
-  return value.replace(HTML_ATTR_ESCAPE_RE, ch => HTML_ATTR_ESCAPES[ch] ?? ch)
 }
 
 /** Options for {@link buildExplainFrameDoc}. */
@@ -403,9 +394,9 @@ const DEFAULT_FRAME_KIND_LITERALS = {
   restoreKindLiteral: JSON.stringify(EXPLAIN_RESTORE_STATE_WIRE_KIND),
 }
 
-const ESCAPED_OFFLINE_CSP_ATTR = escapeHtmlAttr(EXPLAIN_OFFLINE_CSP)
-const ESCAPED_SHELL_CSP_ATTR = escapeHtmlAttr(EXPLAIN_SHELL_CSP)
-const ESCAPED_FRAME_SANDBOX_ATTR = escapeHtmlAttr(EXPLAIN_FRAME_SANDBOX)
+const ESCAPED_OFFLINE_CSP_ATTR = escapeHtml(EXPLAIN_OFFLINE_CSP, 'double-quoted-attr')
+const ESCAPED_SHELL_CSP_ATTR = escapeHtml(EXPLAIN_SHELL_CSP, 'double-quoted-attr')
+const ESCAPED_FRAME_SANDBOX_ATTR = escapeHtml(EXPLAIN_FRAME_SANDBOX, 'double-quoted-attr')
 
 const FRAME_RESIZE_STATIC_BODY = [
   `  var HEIGHT_KIND = ${JSON.stringify(EXPLAIN_HEIGHT_WIRE_KIND)};`,
@@ -488,12 +479,13 @@ const SHELL_RELAY_STATIC_BODY = [
   `  var EXPAND_KIND = ${JSON.stringify(EXPLAIN_EXPAND_WIRE_KIND)};`,
   `  var ESCAPE_KIND = ${JSON.stringify(EXPLAIN_ESCAPE_WIRE_KIND)};`,
   `  var THEME_KIND = ${JSON.stringify(EXPLAIN_THEME_WIRE_KIND)};`,
+  `  var STREAM_UPDATE_KIND = ${JSON.stringify(EXPLAIN_STREAM_UPDATE_WIRE_KIND)};`,
   '  var inner = document.getElementById("avenlo-explain-inner");',
   '  var rawParentPostMessage = (window.parent && typeof window.parent.postMessage === "function") ? window.parent.postMessage.bind(window.parent) : null;',
   '  var shellUserActivation = typeof navigator !== "undefined" && navigator.userActivation',
   '    && typeof navigator.userActivation.isActive === "boolean" ? navigator.userActivation : null;',
   '  var postToHost = function (msg) { if (rawParentPostMessage !== null) rawParentPostMessage(msg, "*"); };',
-  '  var latestTheme = null; var latestExpanded = false; var latestRestore = null; var lastEscapeAt = 0;',
+  '  var latestTheme = null; var latestExpanded = false; var latestRestore = null; var latestStream = null; var lastEscapeAt = 0;',
   '  var buildStampedPayload = function (data) {',
   '    if (!data || typeof data !== "object" || Array.isArray(data)) return null;',
   '    var t = data.type;',
@@ -533,6 +525,7 @@ const SHELL_RELAY_STATIC_BODY = [
   '      else if (data.type === EXPAND_KIND) { latestExpanded = data.expanded === true; if (win) win.postMessage(data, "*"); }',
   '      else if (data.type === MEASURE_KIND) { if (win) win.postMessage(data, "*"); }',
   '      else if (data.type === RESTORE_KIND) { latestRestore = data; if (win) win.postMessage(data, "*"); }',
+  '      else if (data.type === STREAM_UPDATE_KIND) { latestStream = data; if (win) win.postMessage(data, "*"); }',
   '    }',
   '  });',
   '  if (inner) {',
@@ -540,6 +533,7 @@ const SHELL_RELAY_STATIC_BODY = [
   '      if (latestTheme && inner.contentWindow) inner.contentWindow.postMessage(latestTheme, "*");',
   '      if (latestExpanded && inner.contentWindow) inner.contentWindow.postMessage({ type: EXPAND_KIND, expanded: true }, "*");',
   '      if (latestRestore && inner.contentWindow) inner.contentWindow.postMessage(latestRestore, "*");',
+  '      if (latestStream && inner.contentWindow) inner.contentWindow.postMessage(latestStream, "*");',
   '    });',
   '  }',
   '  if (document.currentScript && document.currentScript.parentNode) document.currentScript.parentNode.removeChild(document.currentScript);',
@@ -637,7 +631,7 @@ export function buildExplainShellDoc(options: BuildExplainShellDocOptions): stri
     `<style>${shellCss}</style>`,
     '</head>',
     '<body>',
-    `<iframe id="avenlo-explain-inner" sandbox="${ESCAPED_FRAME_SANDBOX_ATTR}" srcdoc="${escapeHtmlAttr(options.innerDoc)}"></iframe>`,
+    `<iframe id="avenlo-explain-inner" sandbox="${ESCAPED_FRAME_SANDBOX_ATTR}" srcdoc="${escapeHtml(options.innerDoc, 'double-quoted-attr')}"></iframe>`,
     `<script>${relayScript}</script>`,
     '</body>',
     '</html>',

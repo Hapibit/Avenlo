@@ -152,8 +152,10 @@ export function StudyReviewModal({
         setErrorDetail(formatFriendlyMemoryError(error, t('studyReviewFailed')))
       })
       .finally(() => {
-        if (opControllerRef.current === controller) opControllerRef.current = null
-        setSubmitting(false)
+        if (opControllerRef.current === controller) {
+          opControllerRef.current = null
+          if (!controller.signal.aborted) setSubmitting(false)
+        }
       })
   }
 

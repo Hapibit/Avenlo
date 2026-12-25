@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto'
+import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { isAliyunSocketCloseTimeoutError } from './aliyun/asr.js'
-import { renderAgentFinalMessage } from './prompts.js'
+import { renderAgentFinalMessage, renderSkydiveAgentFinalMessage } from './prompts.js'
 import { shouldSpeakSkydiveToolReply } from './skydive-reflex.js'
 import type { LiveContextChannel, LivePhase } from './protocol.js'
 import type { VoiceProviderSession } from './provider/types.js'
@@ -18,7 +19,6 @@ import {
   type SpokenStreamSlice,
 } from './text.js'
 import {
-  addToBoundedSet,
   buildPlaybackTracePayload,
   hasValidPcmAudio,
   isCommentaryReceiptStatus,
@@ -32,7 +32,7 @@ import {
   type AudioSocket,
   type VoiceTurnTrace,
 } from './controller-helpers.js'
-import { briefErrorMessage } from './host-utils.js'
+import { addBoundedSetEntry, briefErrorMessage } from './host-utils.js'
 
 /** `asr-tts` 模式下单步流式 `<spoken>` 切片与语音合成协调状态。 */
 export interface OwnedStreamSpeechState {
@@ -60,6 +60,7 @@ export interface OmniPlaybackGrant {
   readonly turn: number
   responseId?: string
   readonly trace?: VoiceTurnTrace
+  speculative?: boolean
 }
 
 /** 播报协调器访问所属 `LiveCallSession` 状态与操作所需的最小宿主接口。 */
@@ -176,7 +177,7 @@ export class SpokenPlaybackCoordinator {
   }
 
   private rememberBlockedResponseId(responseId: string | undefined): void {
-    if (responseId) addToBoundedSet(this.blockedResponseIds, responseId, MAX_BLOCKED_RESPONSE_IDS)
+    if (responseId) addBoundedSetEntry(this.blockedResponseIds, responseId, MAX_BLOCKED_RESPONSE_IDS)
   }
 
   private clearUnheardTraceSummary(trace: VoiceTurnTrace | undefined): void {
@@ -246,15 +247,48 @@ export class SpokenPlaybackCoordinator {
    * 授予一笔与当前代数绑定的 Omni 播报票据。
    * @param trace - 可选的轮次时延追踪记录。
    * @param turn - 关联的回合编号。
+   * @param speculative - 是否为停声阶段提前授予、尚未经 ASR 验证的投机票据。
    */
-  grantOmniPlayback(trace?: VoiceTurnTrace, turn = trace?.turn ?? 0): void {
+  grantOmniPlayback(trace?: VoiceTurnTrace, turn = trace?.turn ?? 0, speculative = false): void {
     this.blockedUnsolicitedFlag = false
     for (let i = this.omniPlaybackGrants.length - 1; i >= 0; i -= 1) {
       if (this.omniPlaybackGrants[i]?.generation !== this.speechGenerationValue) this.omniPlaybackGrants.splice(i, 1)
     }
     if (this.omniPlaybackGrants.length === 0) this.activeOmniSpeakTrace = trace
-    this.omniPlaybackGrants.push({ generation: this.speechGenerationValue, turn, ...(trace === undefined ? {} : { trace }) })
+    this.omniPlaybackGrants.push({
+      generation: this.speechGenerationValue,
+      turn,
+      ...(trace === undefined ? {} : { trace }),
+      ...(speculative ? { speculative: true } : {}),
+    })
     trimQueueToCap(this.omniPlaybackGrants, MAX_OMNI_PLAYBACK_GRANTS, (evicted) => { this.rememberBlockedResponseId(evicted.responseId) })
+  }
+
+  /** 仅当当前代数内尚无未绑定 `responseId` 的活跃票据时才补授一笔非投机票据，避免多发闲置票据。 */
+  ensureUnboundOmniGrant(trace?: VoiceTurnTrace): void {
+    const existing = this.omniPlaybackGrants.find(
+      grant => grant.generation === this.speechGenerationValue && grant.responseId === undefined,
+    )
+    if (existing !== undefined) {
+      existing.speculative = false
+      return
+    }
+    this.grantOmniPlayback(trace)
+  }
+
+  /** 将当前代数内尚未验证的投机播报票据转正，防止迟到噪声误撤。 */
+  confirmSpeculativeOmniGrant(): void {
+    for (const grant of this.omniPlaybackGrants) {
+      if (grant.generation === this.speechGenerationValue) grant.speculative = false
+    }
+  }
+
+  /** 仅当当前代数内所有活跃票据均为未验证投机票据时才撤销，绝不影响委托结论、确认播报或已验证话语。 */
+  revokeSpeculativeOmniGrant(): boolean {
+    const active = this.omniPlaybackGrants.filter(grant => grant.generation === this.speechGenerationValue)
+    if (active.length === 0 || active.some(grant => grant.speculative !== true)) return false
+    this.revokeOmniGrant()
+    return true
   }
 
   /** 撤销所有既有 Omni 播报授权并递增代数。 */
@@ -341,7 +375,11 @@ export class SpokenPlaybackCoordinator {
           (candidate, index) => index > 0 && candidate.generation === this.speechGenerationValue && candidate.responseId === undefined,
         )
         const nextGrant = nextIndex > 0 ? this.omniPlaybackGrants.at(nextIndex) : undefined
-        if (nextGrant === undefined) { this.rememberBlockedResponseId(normalizedId); this.cancelSpeechInBackground(); return undefined }
+        if (nextGrant === undefined) {
+          this.rememberBlockedResponseId(normalizedId)
+          this.cancelSpeechInBackground(false)
+          return undefined
+        }
         for (const prior of this.omniPlaybackGrants.splice(0, nextIndex)) this.rememberBlockedResponseId(prior.responseId)
         grant = nextGrant; grant.responseId = normalizedId; this.activeOmniSpeakTrace = grant.trace
       }
@@ -381,13 +419,13 @@ export class SpokenPlaybackCoordinator {
         this.traceCall(trace, 'first_pcm', undefined, now)
         if (!trace.playbackTraceSent && typeof socket.send === 'function') {
           trace.playbackTraceSent = true
-          if (effectiveResponseId !== undefined) addToBoundedSet(this.announcedResponseIds, effectiveResponseId, 16)
+          if (effectiveResponseId !== undefined) addBoundedSetEntry(this.announcedResponseIds, effectiveResponseId, 16)
           const payload = buildPlaybackTracePayload({ callId: this.host.callId, mode, trace, effectiveResponseId, firstPcmTs: now })
           socket.send(JSON.stringify(payload))
         }
       }
       if (effectiveResponseId !== undefined && !this.announcedResponseIds.has(effectiveResponseId) && typeof socket.send === 'function') {
-        addToBoundedSet(this.announcedResponseIds, effectiveResponseId, 16)
+        addBoundedSetEntry(this.announcedResponseIds, effectiveResponseId, 16)
         socket.send(JSON.stringify({ type: 'playback-response', responseId: effectiveResponseId }))
       }
       if (typeof socket.send === 'function') socket.send(pcm16)
@@ -426,7 +464,7 @@ export class SpokenPlaybackCoordinator {
    */
   handlePlaybackDrained(responseId: string): void {
     if (this.host.provider.sessionOwned) {
-      if (responseId !== this.activeResponseIdValue) { addToBoundedSet(this.drainedResponseIds, responseId, 16); return }
+      if (responseId !== this.activeResponseIdValue) { addBoundedSetEntry(this.drainedResponseIds, responseId, 16); return }
       if (this.ownedStreamSpeech?.responseId === responseId && !this.ownedStreamSpeech.finishedSpeaking) return
       this.drainedResponseIds.delete(responseId); this.clearSpeechDrainTimer(); this.resetSpeechPlayback(); this.emitIdleOrWorkingPhase()
       return
@@ -564,6 +602,7 @@ export class SpokenPlaybackCoordinator {
     readonly turn: number
     readonly reasonKind: Extract<SessionEvent, { type: 'turn/end' }>['data']['reason']['kind']
     readonly usedTools: boolean
+    readonly skydive?: boolean
     readonly suppressRoutineSpeech?: boolean
     readonly trace: VoiceTurnTrace | undefined
     readonly results: readonly { readonly liveId: string; readonly text: string }[]
@@ -583,16 +622,17 @@ export class SpokenPlaybackCoordinator {
       input.emitReceipt(receipt, speakReceipt ? 'speakable' : 'commentary')
     }
     if (!canSpeak) return
+    const useSkydiveFinalPrompt = input.skydive === true || input.suppressRoutineSpeech === true
     for (const result of input.results) {
       const distilled = result.text ? spokenResultText(result.text, input.usedTools && input.suppressRoutineSpeech !== true) : ''
       if (!distilled) continue
       const text = input.reasonKind === 'completed'
-        ? renderAgentFinalMessage(distilled)
+        ? (useSkydiveFinalPrompt ? renderSkydiveAgentFinalMessage(distilled) : renderAgentFinalMessage(distilled))
         : `Partial worker response; turn ended ${input.reasonKind}, not successfully completed.\n\n${distilled}`
       const logicalKey = `${input.turn}:${normalizeForCompare(result.text)}`
       const shouldSpeakNow = input.suppressRoutineSpeech !== true || shouldSpeakSkydiveToolReply(distilled)
       if (shouldSpeakNow && hasPlayback(result.liveId) && !input.spokenLogicalResults.has(logicalKey)) {
-        addToBoundedSet(input.spokenLogicalResults, logicalKey, 256)
+        addBoundedSetEntry(input.spokenLogicalResults, logicalKey, 256)
         this.markSummaryReady(input.trace); this.grantOmniPlayback(input.trace, input.turn)
         input.fanout([result.liveId], text, 'speakable')
       } else {
@@ -612,11 +652,18 @@ export class SpokenPlaybackCoordinator {
 
   /**
    * 串行排队向提供方发送 `cancelSpeech()`，释放尚未就绪或进行中的 TTS 合成。
+   * @param guard - 可选背景取消守卫：若执行时已切代或重新获得合法播报票据，则跳过过期的取消请求。
    * @returns 提供方取消操作完成后兑现的 Promise。
    */
-  queueSpeechCancellation(): Promise<void> {
+  queueSpeechCancellation(guard?: { readonly generation: number; readonly skipIfGranted?: boolean }): Promise<void> {
     // Provider cancellation releases synthesis that is still waiting for readiness.
-    const attempt = this.providerCancellation.then(() => this.host.provider.cancelSpeech()).catch((error: unknown) => {
+    const attempt = this.providerCancellation.then(() => {
+      if (guard !== undefined && (this.speechGenerationValue !== guard.generation
+        || (guard.skipIfGranted === true && this.hasValidOmniGrant()))) {
+        return
+      }
+      return this.host.provider.cancelSpeech()
+    }).catch((error: unknown) => {
       if (isAliyunSocketCloseTimeoutError(error)) {
         console.warn('[avenlo-voice] old TTS stream close timed out during cancellation', briefErrorMessage(error))
         return
@@ -630,10 +677,17 @@ export class SpokenPlaybackCoordinator {
     return attempt
   }
 
+  private logDebug(message: string, detail: string): void {
+    const logger = ((this.host.agent as Partial<Agent>).ctx as Partial<Context> | undefined)?.logger
+    if (logger !== undefined) logger.debug(`${message} %s`, detail)
+    else console.warn(message, detail)
+  }
+
   /** 在后台排队取消提供方播报，吸收超时或旧流关闭异常以免触发未处理拒绝。 */
-  cancelSpeechInBackground(): void {
-    void this.queueSpeechCancellation().catch((error: unknown) => {
-      console.debug('[avenlo-voice] background speech cancellation settled:', briefErrorMessage(error))
+  cancelSpeechInBackground(skipIfGranted = true): void {
+    const generation = this.speechGenerationValue
+    void this.queueSpeechCancellation({ generation, skipIfGranted }).catch((error: unknown) => {
+      this.logDebug('[avenlo-voice] background speech cancellation settled:', briefErrorMessage(error))
     })
   }
 
@@ -769,7 +823,7 @@ export class SpokenPlaybackCoordinator {
           if (!valid() || this.host.syncSilentState()) return
           return this.host.provider.prepareSpeech?.(prewarmResponseId)
         }).catch((error: unknown) => {
-          console.debug('[avenlo-voice] speech pre-warm skipped:', briefErrorMessage(error))
+          this.logDebug('[avenlo-voice] speech pre-warm skipped:', briefErrorMessage(error))
         })
       }
       const selection = await this.host.agent.tryGenerateEphemeral({

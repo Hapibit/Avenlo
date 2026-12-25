@@ -7,7 +7,6 @@
  * and persist zoom preview frames via {@link commitZoomPreviewFrame}.
  * @module @deepseek-ai/dsh-avenlo-observation/src/frame-snapshot
  */
-import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { sameCaptureGeometry } from './capture-geometry-utils.ts'
 import {
@@ -15,20 +14,8 @@ import {
   type CachedScreenshotEntry,
   type ObservationCaptureStore,
 } from './capture-store.ts'
-import { normalizeObservationTarget } from './consent.ts'
 import { pickDefined } from './internal-utils.ts'
-import { parseScreenScope } from './screen-target.ts'
 import type { CaptureGeometry } from './types.ts'
-
-/** Default freshness window in milliseconds for reusing a verified standard-resolution frame. */
-export const DEFAULT_FRESH_FRAME_AGE_MS = 1_500
-
-/** Verified standard-resolution frame paired with its exact {@link CaptureGeometry} and monotonic timestamp. */
-export interface FreshStandardFrame {
-  readonly image: ImageAttachmentRef
-  readonly geometry: CaptureGeometry
-  readonly at: number
-}
 
 /** Input payload for committing target geometry and its matching screenshot entry together. */
 export interface AtomicFrameCommitInput {
@@ -218,30 +205,4 @@ export function hasConsistentFrame(
   if (ref.width !== geometry.outputWidth || ref.height !== geometry.outputHeight) return false
   if (lastShot.geometry !== undefined && !sameCaptureGeometry(lastShot.geometry, geometry)) return false
   return true
-}
-
-/**
- * Reuse an already verified standard-resolution cached screenshot when fresher than `maxAgeMs`
- * for the exact authorized target, avoiding a redundant Round-1 capture round-trip (`0 ms`).
- */
-export function getFreshStandardFrame(
-  captureStore: ObservationCaptureStore,
-  sessionId: SessionId,
-  rawTarget: string,
-  maxAgeMs = DEFAULT_FRESH_FRAME_AGE_MS,
-): FreshStandardFrame | undefined {
-  const targetKey = normalizeObservationTarget(rawTarget).key
-  const isScreen = parseScreenScope(rawTarget) !== undefined
-  const geometry = captureStore.getGeometry(sessionId, targetKey)
-  const lastShot = captureStore.getLastScreenshot(sessionId)
-  if (!geometry || (!isScreen && (!geometry.pid || !geometry.hwnd)) || !lastShot || lastShot.targetKey !== targetKey) {
-    return undefined
-  }
-  if (lastShot.fused?.mode !== 'standard' && lastShot.fused?.mode !== 'budget') return undefined
-  const image = lastShot.fused.ref
-  if (image.width !== geometry.outputWidth || image.height !== geometry.outputHeight) return undefined
-  if (lastShot.geometry !== undefined && !sameCaptureGeometry(lastShot.geometry, geometry)) return undefined
-  const age = Date.now() - Date.parse(geometry.capturedAt)
-  if (!Number.isFinite(age) || age < 0 || age > maxAgeMs) return undefined
-  return { image, geometry, at: performance.now() - age }
 }

@@ -4,9 +4,11 @@ Desktop AI companion monorepo (`https://github.com/Hapibit/Avenlo`). Overview: [
 
 ## Entry Maps
 
-- Runtime, commands, and conventions: [dsh/AGENTS.md](dsh/AGENTS.md); visual tokens: [dsh/DESIGN.md](dsh/DESIGN.md); architecture & 9 Avenlo services: [dsh/docs/architecture.md](dsh/docs/architecture.md), [dsh/docs/subsystems/avenlo-services.md](dsh/docs/subsystems/avenlo-services.md).
+- Runtime, commands, and conventions: [dsh/AGENTS.md](dsh/AGENTS.md); visual tokens: [dsh/DESIGN.md](dsh/DESIGN.md); architecture & 10 Avenlo services: [dsh/docs/architecture.md](dsh/docs/architecture.md), [dsh/docs/subsystems/avenlo-services.md](dsh/docs/subsystems/avenlo-services.md).
 - Subtree rules: [dsh/packages/AGENTS.md](dsh/packages/AGENTS.md), [dsh/packages/client/AGENTS.md](dsh/packages/client/AGENTS.md), [dsh/docs/AGENTS.md](dsh/docs/AGENTS.md).
 - **Skydive, live voice & desktop takeover** (`observation`, `voice`, `ui-avenlo-observation`, `apps/desktop`): read [dsh/packages/avenlo/observation/AGENTS.md](dsh/packages/avenlo/observation/AGENTS.md) before editing.
+- The [Companion workspace](dsh/packages/client/ui-avenlo-memory/src/client/MemoryEntry.tsx) has separate owner and conversation navigation. Check the [overview](dsh/packages/client/ui-avenlo-memory/src/client/CompanionLifeHero.tsx) with the optional [pet preview](dsh/packages/client/ui-avenlo-memory/src/client/CompanionPortrait.tsx) and the text fallback. Diary and schedule open on request. Use local fixtures for [QQ settings](dsh/packages/client/ui-avenlo-memory/src/client/qq/QqCompanionPane.tsx) layout checks.
+- [Memory book](dsh/packages/client/ui-avenlo-memory/src/client/MemoryEntry.tsx) shares [record rows](dsh/packages/client/ui-avenlo-memory/src/client/MemoryRecordRow.tsx) across the sidebar popover and full page. Check both widths. The [diary](dsh/packages/client/ui-avenlo-memory/src/client/LifePane.tsx) opens in the owner’s Life view and sorts a copy for reading.
 
 ## Hard Boundaries & Repo Hazards
 

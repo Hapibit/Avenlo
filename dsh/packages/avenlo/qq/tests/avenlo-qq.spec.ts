@@ -5,7 +5,6 @@ import {
   asQqGroupId,
   asQqUserId,
   askVisionModel,
-  buildSafeLocalFfmpegArgs,
   clearVisionRouteCache,
   CompanionSurfLedger,
   Config,
@@ -53,8 +52,8 @@ function wrapAsCoreDbPort(raw: DatabaseSync): AvenloCoreDbPort {
       const stmt = raw.prepare(sql)
       return {
         run: (...p: unknown[]) => stmt.run(...(p as Array<string | number | null>)),
-        get: (...p: unknown[]) => stmt.get(...(p as Array<string | number | null>)) as Record<string, unknown> | undefined,
-        all: (...p: unknown[]) => stmt.all(...(p as Array<string | number | null>)) as Array<Record<string, unknown>>,
+        get: (...p: unknown[]) => stmt.get(...(p as Array<string | number | null>)),
+        all: (...p: unknown[]) => stmt.all(...(p as Array<string | number | null>)),
       }
     },
   }
@@ -63,7 +62,8 @@ function wrapAsCoreDbPort(raw: DatabaseSync): AvenloCoreDbPort {
       try {
         return fn(guardedDb, sql => guardedDb.prepare(sql))
       } catch (err) {
-        return err instanceof Error ? fallback : fallback
+        void err
+        return fallback
       }
     },
     withImmediateTx(fn) {
@@ -84,7 +84,7 @@ function wrapAsCoreDbPort(raw: DatabaseSync): AvenloCoreDbPort {
 }
 
 describe('@deepseek-ai/dsh-avenlo-qq end-to-end suite', () => {
-  it.each(['port', 'raw'] as const)('enforces 3-tier MemoryLens isolation, XML breakout escaping, and PersonaTree triggers (%s)', mode => {
+  const runMemoryLensCase = (mode: 'port' | 'raw') => {
     const raw = new DatabaseSync(':memory:')
     const source = mode === 'port' ? wrapAsCoreDbPort(raw) : (raw as SqlDatabaseLike)
     const mem = new QqMemoryAdapter(source)
@@ -123,10 +123,16 @@ describe('@deepseek-ai/dsh-avenlo-qq end-to-end suite', () => {
     const groupMid = mem.recordScopedMemory({ principal: groupTurn, content: '群聊闲谈', nowMs: 600 })
 
     mem.linkMemoryToPersonaInsight(ownerMid, 'commute_study', 700)
-    expect(() => mem.linkMemoryToPersonaInsight(groupMid, 'poison', 701)).toThrow(/UNTRUSTED_SCOPE_CANNOT_MUTATE_PERSONA_TREE/)
-    expect(() => mem.linkMemoryToPersonaInsight(999999, 'dangling', 702)).toThrow(/UNTRUSTED_SCOPE_CANNOT_MUTATE_PERSONA_TREE/)
+    expect(() => {
+      mem.linkMemoryToPersonaInsight(groupMid, 'poison', 701)
+    }).toThrow(/UNTRUSTED_SCOPE_CANNOT_MUTATE_PERSONA_TREE/)
+    expect(() => {
+      mem.linkMemoryToPersonaInsight(999999, 'dangling', 702)
+    }).toThrow(/UNTRUSTED_SCOPE_CANNOT_MUTATE_PERSONA_TREE/)
     expect(mem.routeProactiveDelivery({ eventKey: 'e_call', focusState: 'L2_IDLE_TRANSITION', afkMinutes: 5, hasActiveVoiceCall: true }).action).toBe('suppress')
-  })
+  }
+
+  it.each(['port', 'raw'] as const)('enforces 3-tier MemoryLens isolation, XML breakout, PersonaTree (%s)', runMemoryLensCase)
 
   it('isolates voiceSignature LRU keys, encodes WAV audition, aligns WAV chunks, and routes short PTTs', async () => {
     expect(Config({ speechRate: 1.15 }).speechRate).toBe(1.15)
@@ -201,13 +207,13 @@ describe('@deepseek-ai/dsh-avenlo-qq end-to-end suite', () => {
         fetchImpl: async () => new Response(null, { status: 302, headers: { location: redirBili } }),
       }),
     ).rejects.toThrow(/Blocked/)
-    expect(buildSafeLocalFfmpegArgs('/tmp/v.mp4', 3)).toContain('file,pipe')
 
     expect(
       signBiliWbiParams({ foo: "114!'()*", bar: '514', zab: 1919810 }, '7cd084941338484aae1ad9425b84077c', '4932caff0ff746eab6f01bf08b70ac45', 1702204169).w_rid,
     ).toBe('8f6f2b5b3d485fe1886cec6a0be8c5d4')
     const protoRel = ['', '', 'i0.hdslb.com', 'a.jpg'].join('/')
-    expect(locateBiliVideoshotTile({ img_x_len: 10, img_y_len: 10, img_x_size: 0, img_y_size: 90, image: [protoRel], index: [0] }, 0)).toBeNull()
+    const badShot = { img_x_len: 10, img_y_len: 10, img_x_size: 0, img_y_size: 90, image: [protoRel], index: [0] }
+    expect(locateBiliVideoshotTile(badShot, 0)).toBeNull()
     expect(extractDouyinRouterData('window._ROUTER_DATA = {"a":"{b}"};')?.a).toBe('{b}')
 
     const dyShare = ['https:', '', 'www.douyin.com', 'video', '1'].join('/')
@@ -310,6 +316,24 @@ describe('@deepseek-ai/dsh-avenlo-qq end-to-end suite', () => {
       await expect(svc.getOverview()).rejects.toThrow(/owner principal/)
       principalKind = 'owner'
       expect((await svc.getOverview()).ok).toBe(true)
+
+      // Exercise the real Cordis Service Proxy dispatch path used by Typert Gateway
+      // (`receiverContext.extend({ invocation }).get('avenloQqUi')`).
+      const ownerView = cordisCtx.extend({
+        invocation: { peer: { principal: { kind: 'owner' } } },
+      }).get('avenloQqUi')
+      expect(ownerView).toBeDefined()
+      const proxiedOverview = await ownerView!.getOverview()
+      expect(proxiedOverview.ok).toBe(true)
+      const proxiedStickers = await ownerView!.listStickers()
+      expect(proxiedStickers.ok).toBe(true)
+      const proxiedLedger = await ownerView!.listSurfAndSocialLedger()
+      expect(proxiedLedger.ok).toBe(true)
+
+      const guestView = cordisCtx.extend({
+        invocation: { peer: { principal: { kind: 'guest' } } },
+      }).get('avenloQqUi')
+      await expect(guestView!.getOverview()).rejects.toThrow(/owner principal/)
     } finally {
       await cordisCtx.fiber.dispose()
     }

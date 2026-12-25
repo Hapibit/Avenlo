@@ -4,6 +4,7 @@ import { resolve } from 'node:path'
 import { BrowserWindow, screen } from 'electron'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { installDesktopPet, PET_IPC } from '../src/pet-desktop.ts'
+import { setForegroundWindowProbeForTest } from '../src/pet-window.ts'
 import type { PetDesktopEvent, PetDesktopMessage } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 
 type InvokeHandler = (event: unknown, payload?: unknown) => unknown
@@ -60,7 +61,9 @@ class Window extends EventEmitter {
   getBounds = () => this.bounds
   getContentBounds = () => this.bounds
   setIgnoreMouseEvents = vi.fn()
+  setFocusable = vi.fn()
   setAlwaysOnTop = vi.fn()
+  setContentProtection = vi.fn()
   isMinimized?: () => boolean
   restore?: () => void
   show?: () => void
@@ -215,7 +218,6 @@ it('validates and forwards home settings through the restricted behavior command
 function install(
   onSetVoiceHotkey?: (hotkey: string) => void,
   onVisibilityChange?: () => void,
-  onR2Decision?: (event: unknown) => void,
 ) {
   // 测试只提供被 broker 使用的 BrowserWindow 方法，不启动 Electron。
   ipc.create.mockReturnValueOnce(primary)
@@ -226,8 +228,7 @@ function install(
     maxAssetBytes: 1024,
     maxTotalAssetBytes: 2048,
     ...(onSetVoiceHotkey === undefined ? {} : { onSetVoiceHotkey }),
-    ...(onVisibilityChange === undefined ? {} : { onVisibilityChange }),
-    ...(onR2Decision === undefined ? {} : { onR2Decision }) })
+    ...(onVisibilityChange === undefined ? {} : { onVisibilityChange }) })
   dispose = () => { installed.dispose() }
   return installed
 }
@@ -2082,58 +2083,9 @@ it('reports and toggles live pet window visibility while notifying onVisibilityC
   expect(onVisibilityChange).toHaveBeenCalledTimes(4)
 })
 
-it('publishes CoDrive gaze/notices, sanitizes & replays pending R2 confirmations on ready, and routes r2-confirm bubble-actions', async () => {
-  const decisions: unknown[] = []
-  const broker = install(undefined, undefined, (ev) => { decisions.push(ev) })
-
-  const validPng = `data:image/png;base64,${Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64')}`
-  // Queued before renderer is ready: presentR2Confirm returns false now, then replays once ready() completes.
-  expect(broker.presentR2Confirm({
-    token: 'tok-queued',
-    eventId: 'ev-queued',
-    sessionId: 'sess-queued',
-    actionSummary: '  点击\u0007「提交」 ',
-    targetLabel: 'WeChat',
-    detail: '风险操作',
-    previewDataUrl: validPng,
-  })).toBe(false)
-
+it('publishes CoDrive gaze/notices without legacy R2 confirmation replay', async () => {
+  const broker = install()
   const win = await opened(1)
-  expect(win.webContents.send).toHaveBeenCalledWith(PET_IPC.message, {
-    type: 'r2-confirm',
-    generation: 1,
-    payload: {
-      token: 'tok-queued',
-      eventId: 'ev-queued',
-      sessionId: 'sess-queued',
-      actionSummary: '点击 「提交」',
-      targetLabel: 'WeChat',
-      detail: '风险操作',
-      previewDataUrl: validPng,
-    },
-  })
-
-  // Unsafe previewDataUrl (javascript: / data:text/html) is stripped on host before reaching renderer.
-  win.webContents.send.mockClear()
-  expect(broker.presentR2Confirm({
-    token: 'tok-unsafe',
-    eventId: 'ev-unsafe',
-    sessionId: 'sess-2',
-    actionSummary: '运行危险命令',
-    targetLabel: 'Terminal',
-    previewDataUrl: 'javascript:alert(1)',
-  })).toBe(true)
-  expect(win.webContents.send).toHaveBeenCalledWith(PET_IPC.message, {
-    type: 'r2-confirm',
-    generation: 1,
-    payload: {
-      token: 'tok-unsafe',
-      eventId: 'ev-unsafe',
-      sessionId: 'sess-2',
-      actionSummary: '运行危险命令',
-      targetLabel: 'Terminal',
-    },
-  })
 
   // publishCoDrive computes normalized gaze (nx, ny) toward targetRect and emits dark HUD notice when hudText is present.
   win.webContents.send.mockClear()
@@ -2188,55 +2140,6 @@ it('publishes CoDrive gaze/notices, sanitizes & replays pending R2 confirmations
   expect(rightDownMsg?.nx).toBeLessThanOrEqual(1)
   expect(rightDownMsg?.ny).toBeGreaterThan(0)
   expect(rightDownMsg?.ny).toBeLessThanOrEqual(1)
-
-  // Renderer bubble-action for r2-confirm: requires a live matching token and uses matched.sessionId (never renderer override).
-  for (const [actionId, expectedDecision] of [
-    ['r2-approve-once', 'allow-once'],
-    ['r2-approve-session', 'allow-session'],
-    ['r2-deny', 'deny'],
-  ] as const) {
-    expect(broker.presentR2Confirm({
-      token: 'tok-unsafe',
-      eventId: 'ev-unsafe',
-      sessionId: 'sess-2',
-      actionSummary: '运行危险命令',
-      targetLabel: 'Terminal',
-    })).toBe(true)
-    await invoke(PET_IPC.rendererReport, win, {
-      type: 'bubble-action',
-      generation: 1,
-      actionId,
-      noticeId: 'r2-confirm:tok-unsafe',
-      sessionId: 'evil-override',
-    })
-    expect(decisions.at(-1)).toEqual({
-      token: 'tok-unsafe',
-      eventId: 'ev-unsafe',
-      sessionId: 'sess-2',
-      decision: expectedDecision,
-    })
-  }
-  const decisionCount = decisions.length
-  // Replaying an already-consumed token or sending an unknown/empty token must not forward onR2Decision.
-  for (const staleNoticeId of ['r2-confirm:tok-unsafe', 'r2-confirm:unknown', 'r2-confirm:']) {
-    await invoke(PET_IPC.rendererReport, win, {
-      type: 'bubble-action',
-      generation: 1,
-      actionId: 'r2-approve-once',
-      noticeId: staleNoticeId,
-      sessionId: 'sess-2',
-    })
-  }
-  expect(decisions).toHaveLength(decisionCount)
-
-  // presentR2Confirm(null) explicitly clears the active R2 HUD prompt on live renderers.
-  win.webContents.send.mockClear()
-  expect(broker.presentR2Confirm(null)).toBe(true)
-  expect(win.webContents.send).toHaveBeenCalledWith(PET_IPC.message, {
-    type: 'r2-confirm',
-    generation: 1,
-    payload: null,
-  })
 })
 
 it('returns updated viewport from transient rendererMove only when viewport slides, without emitting layout IPC', async () => {
@@ -2329,12 +2232,24 @@ it('suppresses PET_IPC.focusMainWindow and locks live pet windows passive while 
 
     broker.setSkydivePassive(true)
     expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+    await invoke(PET_IPC.rendererReady, win)
+    expect(win.webContents.send).toHaveBeenCalledWith(PET_IPC.message, {
+      type: 'skydive-passive',
+      generation: 1,
+      passive: true,
+    })
 
     await invoke(PET_IPC.focusMainWindow, primary)
     expect(show).not.toHaveBeenCalled()
     expect(focus).not.toHaveBeenCalled()
 
+    win.webContents.send.mockClear()
     broker.setSkydivePassive(false)
+    expect(win.webContents.send).toHaveBeenCalledWith(PET_IPC.message, {
+      type: 'skydive-passive',
+      generation: 1,
+      passive: false,
+    })
     await invoke(PET_IPC.focusMainWindow, primary)
     expect(show).toHaveBeenCalledTimes(1)
     expect(focus).toHaveBeenCalledTimes(1)
@@ -2342,4 +2257,207 @@ it('suppresses PET_IPC.focusMainWindow and locks live pet windows passive while 
     delete primary.show
     delete primary.focus
   }
+})
+
+it('forwards setCaptureExcluded to existing and newly opened pet leases and resets on dispose', async () => {
+  const broker = install()
+  const alpha = await openedNamed('alpha', 1)
+  expect(alpha.setContentProtection).not.toHaveBeenCalled()
+
+  broker.setCaptureExcluded(true)
+  expect(alpha.setContentProtection).toHaveBeenCalledTimes(1)
+  expect(alpha.setContentProtection).toHaveBeenLastCalledWith(true)
+
+  // Redundant call is idempotent
+  broker.setCaptureExcluded(true)
+  expect(alpha.setContentProtection).toHaveBeenCalledTimes(1)
+
+  // Newly opened pet inherits active capture exclusion immediately
+  const beta = await openedNamed('beta', 1)
+  expect(beta.setContentProtection).toHaveBeenCalledTimes(1)
+  expect(beta.setContentProtection).toHaveBeenLastCalledWith(true)
+
+  broker.setCaptureExcluded(false)
+  expect(alpha.setContentProtection).toHaveBeenLastCalledWith(false)
+  expect(beta.setContentProtection).toHaveBeenLastCalledWith(false)
+
+  broker.dispose()
+  broker.setCaptureExcluded(true)
+  expect(alpha.setContentProtection).toHaveBeenCalledTimes(2)
+  expect(beta.setContentProtection).toHaveBeenCalledTimes(2)
+})
+
+it('P1-1: resets windowSupervisor on generation replacement and excludes primary window HWND from supervisor overlap', async () => {
+  install()
+  const primaryHandle = Buffer.alloc(8)
+  primaryHandle.writeBigUInt64LE(0x4242n, 0)
+  ;(primary as Window & { getNativeWindowHandle?: () => Buffer }).getNativeWindowHandle = () => primaryHandle
+  try {
+    const win = await opened(1)
+    // Primary window overlapping pet must NOT yield alwaysOnTop.
+    setForegroundWindowProbeForTest(() => ({
+      hwnd: 0x4242n,
+      rect: { x: 0, y: 0, width: 1920, height: 1080 },
+      isZoomed: true,
+      title: 'Avenlo',
+    }))
+    win.setAlwaysOnTop.mockClear()
+    await invoke(PET_IPC.command, primary, { kind: 'window-supervisor', generation: 1, enabled: true })
+    expect(win.setAlwaysOnTop).not.toHaveBeenCalledWith(false)
+
+    // External window overlapping pet yields alwaysOnTop.
+    setForegroundWindowProbeForTest(() => ({
+      hwnd: 0x9999n,
+      rect: { x: 0, y: 0, width: 1920, height: 1080 },
+      isZoomed: true,
+      title: 'Other App',
+    }))
+    vi.advanceTimersByTime(300)
+    expect(win.setAlwaysOnTop).toHaveBeenLastCalledWith(false)
+
+    // Generation replacement resets windowSupervisor(false) and restores topmost.
+    win.setAlwaysOnTop.mockClear()
+    await invoke(PET_IPC.open, primary, { generation: 2 })
+    expect(win.setAlwaysOnTop).toHaveBeenCalledWith(true, process.platform === 'darwin' ? 'floating' : 'screen-saver')
+    // Advancing timers with overlapping external window stays topmost because supervisor was reset on new generation.
+    win.setAlwaysOnTop.mockClear()
+    vi.advanceTimersByTime(600)
+    expect(win.setAlwaysOnTop).not.toHaveBeenCalledWith(false)
+  } finally {
+    setForegroundWindowProbeForTest(undefined)
+    delete (primary as Window & { getNativeWindowHandle?: () => Buffer }).getNativeWindowHandle
+  }
+})
+
+it('P1-5: pushes viewport message on OS move/resize and preserves configuredBounds across display shrink and sizePercent increase', async () => {
+  const large = { bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1080 } }
+  const small = { bounds: { x: 0, y: 0, width: 600, height: 900 }, workArea: { x: 0, y: 0, width: 600, height: 900 } }
+  let activeDisplay = large
+  const displaysSpy = vi.spyOn(screen, 'getAllDisplays').mockImplementation(() => [activeDisplay] as ReturnType<typeof screen.getAllDisplays>)
+  const matchSpy = vi.spyOn(screen, 'getDisplayMatching').mockImplementation(() => activeDisplay as ReturnType<typeof screen.getDisplayMatching>)
+  try {
+    install()
+    await invoke(PET_IPC.open, primary, {
+      generation: 1,
+      bounds: { x: 100, y: 100, width: 1000, height: 1000 },
+      sizePercent: 20,
+    })
+    const win = windows[0]!
+    win.resolveLoad()
+    await invoke(PET_IPC.rendererReady, win)
+    await flush()
+
+    // 1. OS move/resize pushes { type: 'viewport', generation, viewport } to the renderer.
+    win.webContents.send.mockClear()
+    win.bounds = { ...win.bounds, x: win.bounds.x + 15, y: win.bounds.y + 30 }
+    win.emit('move')
+    expect(win.webContents.send).toHaveBeenCalledWith(PET_IPC.message, {
+      type: 'viewport',
+      generation: 1,
+      viewport: win.bounds,
+    })
+
+    // 2. Display shrinks -> pet clamps to 320x320, then display widens back -> pet restores configured 1000x1000.
+    const onDisplayChange = ipc.displayOn.mock.calls.find(([name]) => name === 'display-metrics-changed')?.[1]
+    if (onDisplayChange === undefined) throw new Error('missing display-metrics-changed handler')
+    activeDisplay = small
+    onDisplayChange()
+    const shrunk = await invoke(PET_IPC.rendererReady, win) as { layout: { bounds: { width: number; height: number } } }
+    expect(shrunk.layout.bounds).toMatchObject({ width: 320, height: 320 })
+
+    activeDisplay = large
+    onDisplayChange()
+    const restored = await invoke(PET_IPC.rendererReady, win) as { layout: { bounds: { width: number; height: number } } }
+    expect(restored.layout.bounds).toMatchObject({ width: 1000, height: 1000 })
+
+    // 3. Clamped by small sizePercent then increased even when caller echoes clamped placement bounds -> restores configured 1000x1000.
+    await invoke(PET_IPC.open, primary, { generation: 1, sizePercent: 5 })
+    expect((await invoke(PET_IPC.rendererReady, win) as { layout: { bounds: { width: number } } }).layout.bounds.width).toBe(256)
+    await invoke(PET_IPC.open, primary, {
+      generation: 1,
+      bounds: { x: 100, y: 100, width: 256, height: 256 },
+      sizePercent: 100,
+    })
+    const expanded = await invoke(PET_IPC.rendererReady, win) as { layout: { bounds: { width: number; height: number } } }
+    expect(expanded.layout.bounds).toMatchObject({ width: 1000, height: 1000 })
+  } finally {
+    displaysSpy.mockRestore()
+    matchSpy.mockRestore()
+  }
+})
+
+it('forwards panic-hide command to main-process pet window to immediately release click-through and focus hotzones', async () => {
+  install()
+  await invoke(PET_IPC.open, primary, { generation: 1, bounds: { x: 100, y: 100, width: 320, height: 320 } })
+  const win = windows[0]!
+  win.resolveLoad()
+  await invoke(PET_IPC.rendererReady, win)
+  await flush()
+
+  // Open menu/panel so window becomes focusable and interactive.
+  await invoke(PET_IPC.rendererInput, win, {
+    generation: 1,
+    state: {
+      interactive: true, dragging: false, menuOpen: true, panelOpen: true,
+      body: { x: 100, y: 100, width: 120, height: 160 }, rects: [],
+    },
+  })
+  expect(win.setFocusable).toHaveBeenLastCalledWith(true)
+
+  // panic-hide(true) immediately releases focusable and forces click-through on the native window.
+  await invoke(PET_IPC.command, primary, { kind: 'panic-hide', generation: 1, hidden: true })
+  expect(win.setFocusable).toHaveBeenLastCalledWith(false)
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+  expect(win.webContents.send).toHaveBeenCalledWith(PET_IPC.message, {
+    type: 'command',
+    command: { kind: 'panic-hide', generation: 1, hidden: true },
+  })
+
+  // panic-hide(false) re-enables live hit detection when renderer reports restored body hit box.
+  const cursorSpy = vi.spyOn(screen, 'getCursorScreenPoint').mockReturnValue({ x: win.bounds.x + 150, y: win.bounds.y + 150 })
+  try {
+    await invoke(PET_IPC.command, primary, { kind: 'panic-hide', generation: 1, hidden: false })
+    await invoke(PET_IPC.rendererInput, win, {
+      generation: 1,
+      state: {
+        interactive: false, dragging: false, menuOpen: false,
+        body: { x: 100, y: 100, width: 120, height: 160 }, rects: [],
+      },
+    })
+    expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+    expect(win.webContents.send).toHaveBeenCalledWith(PET_IPC.message, {
+      type: 'command',
+      command: { kind: 'panic-hide', generation: 1, hidden: false },
+    })
+  } finally {
+    cursorSpy.mockRestore()
+  }
+})
+
+it('guards pet send when webContents is destroyed and ignores null owner mainFrame on same-document navigation', async () => {
+  install()
+  await invoke(PET_IPC.open, primary, { generation: 1, bounds: { x: 100, y: 100, width: 320, height: 320 } })
+  const win = windows[0]!
+  win.resolveLoad()
+  await invoke(PET_IPC.rendererReady, win)
+  await flush()
+
+  const savedMainFrame = primary.webContents.mainFrame
+  Object.defineProperty(primary.webContents, 'mainFrame', { value: null, configurable: true })
+  try {
+    primary.webContents.emit('did-start-navigation', { isMainFrame: true, isSameDocument: true, url: 'dsh-app://app/#section' })
+  } finally {
+    Object.defineProperty(primary.webContents, 'mainFrame', { value: savedMainFrame, configurable: true })
+  }
+  expect(win.isDestroyed()).toBe(true)
+
+  primary.webContents.emit('did-finish-load')
+  await invoke(PET_IPC.open, primary, { generation: 2, bounds: { x: 100, y: 100, width: 320, height: 320 } })
+  const win2 = windows[1]!
+  win2.resolveLoad()
+  await invoke(PET_IPC.rendererReady, win2)
+  await flush()
+  win2.webContents.isDestroyed = () => true
+  await expect(invoke(PET_IPC.command, primary, { kind: 'panic-hide', generation: 2, hidden: true }))
+    .rejects.toThrow('pet window closed')
 })

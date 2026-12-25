@@ -2345,6 +2345,9 @@ it('queries document-relative voice settings for PTT, blocks missing key when no
     addEventListener: vi.fn(),
     removeEventListener: vi.fn(),
   })
+  vi.stubGlobal('document', {
+    baseURI: 'http://127.0.0.1:4173/subpath/',
+  })
   vi.stubGlobal('fetch', fetchMock)
 
   try {
@@ -2356,7 +2359,7 @@ it('queries document-relative voice settings for PTT, blocks missing key when no
     f.emit({ type: 'bubble-action', petId: 'avenlo-pet', generation: 2, actionId: 'voice-reply' })
     await vi.waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
-        'plugins/avenlo-voice/settings',
+        'http://127.0.0.1:4173/subpath/plugins/avenlo-voice/settings',
         expect.objectContaining({ credentials: 'same-origin' }),
       )
       expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({
@@ -2379,6 +2382,34 @@ it('queries document-relative voice settings for PTT, blocks missing key when no
     })
   } finally {
     vi.unstubAllGlobals()
+    await f.ctx.fiber.dispose()
+  }
+})
+
+it('P1-6: retryCollection clears pre-activation desktopError and restarts a bridge that failed desktop.open', async () => {
+  const f = await multiFixture()
+  f.failOpen.add('pet-cat')
+  try {
+    const fiber = f.ctx.plugin({ inject: [...inject], apply: ctx => mountPetUi(ctx, [], f.desktop) })
+    await fiber; await flush()
+    expect(f.desktopError()).toBe(true)
+
+    // Activate alpha; cat still failed pre-activation so desktopError remains true.
+    f.emit({ type: 'ready', petId: 'avenlo-pet', generation: 2 }); await flush()
+    f.emit({ type: 'prepared', petId: 'avenlo-pet', generation: 2, requestId: 'resume:1', appearanceRevision: 1, ok: true }); await flush()
+    f.emit({ type: 'activated', petId: 'avenlo-pet', generation: 2, requestId: 'resume:1', appearanceRevision: 1 }); await flush()
+    expect(f.desktopError()).toBe(true)
+
+    // Fix native open failure and click retryCollection -> clears desktopError and retries cat cleanly.
+    f.failOpen.delete('pet-cat')
+    const catOpensBefore = vi.mocked(f.desktop.open).mock.calls.filter(([req]) => req.petId === 'pet-cat').length
+    f.retryCollection()
+    await flush()
+    expect(f.desktopError()).toBe(false)
+    const catOpensAfter = vi.mocked(f.desktop.open).mock.calls.filter(([req]) => req.petId === 'pet-cat').length
+    expect(catOpensAfter).toBeGreaterThan(catOpensBefore)
+    await fiber.dispose()
+  } finally {
     await f.ctx.fiber.dispose()
   }
 })

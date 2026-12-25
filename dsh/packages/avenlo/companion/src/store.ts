@@ -1,69 +1,55 @@
 /** 持久全局人设、心情与独立模拟生理；根会话表达姿态由本实例拥有。 */
+import type { StatementSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { HomeLifeStore, LifeOverviewSliceOptions, LifeSchedulerSnapshot } from './life-store.ts'
 import { computeAmbientNow, type AmbientBodyInput, type AmbientLifeInput } from './ambient.ts'
 import {
-  buildBodyActionTransition, bodyMetricValue, canPersistSootheIntimacy, collectBodyMetricDeltas,
+  buildBodyActionTransition, bodyMetricValue, canPersistSootheIntimacy, clearVibeStateInTx, collectBodyMetricDeltas,
   computeDiscretePetExpressiveState, createRerollOutcome, evaluateBodyActionCooldown, PET_INTERACTION_SPECS,
-  restoreNormalPosturesFromFocusSilent, VIBE_PRESET_SPECS, type AffectBodyAction,
+  restoreNormalPosturesFromFocusSilent, restoreNormalPosturesFromPreset, VIBE_PRESET_SPECS, writeVibeStateDb,
+  type AffectBodyAction, type PersistedVibeState,
 } from './body-action-transition.ts'
 import type { BodyAction, BodyCueSummary, BodyOverview, BodyUpdate, CanonicalVitals } from './body-state.ts'
 import type { HomeBodyStore } from './body-store.ts'
 import type { CompanionCoreDb } from './core-db-client.ts'
-import type { ExpressionSnapshotInput } from './context.ts'
+import { buildCompanionExpressionSnapshotInputs, initializationDay, type CompanionExpressionSnapshotInputs } from './store-expression.ts'
 import type { GenerationExpected } from './generation.ts'
+import {
+  applyGrowthEdit,
+  clampGrowthAutoEvolveEvery,
+  mutateGrowthAutoEvolutionDb,
+  projectAutoEvolutionToPersona,
+  type GrowthAutoEvolutionState,
+} from './growth-evolution-config.ts'
 import { checkNoCredentialRetention } from './growth-retention.ts'
-import { classifyMoodLevel } from './kv-cache-shield.ts'
-import type { HomeLifeStore, LifeOverviewSliceOptions, LifeSchedulerSnapshot } from './life-store.ts'
-import { builtinLifeSource, initializationDay, normalizeAutoScheduleSettings } from './life.ts'
+import { normalizeAutoScheduleSettings } from './life.ts'
 import type { DayPlan, LifeCommand, LifeOverview, LifeSettings } from './life.ts'
 import { createMood, decayMood, settleCanonicalVitals, settledMoodSummary, settleVitals } from './model.ts'
 import {
-  buildPersonaTree,
-  detachDanglingParents,
-  queryPersonaTree,
-  sanitizeEvidenceMemoryIds,
+  buildPersonaTree, detachDanglingParents, queryPersonaTree, resolveGrowthReviewInList,
   selectActiveSubjectiveInsights,
-  type MemoryChangeImpact,
-  type PersonaTreeQueryResult,
-  type PersonaTreeView,
+  type MemoryChangeImpact, type PersonaTreeQueryResult, type PersonaTreeView,
 } from './persona-tree.ts'
 import { computeRelationshipSummary } from './relationship.ts'
+import { createCachedCrossSurfaceMetricsReader } from './relationship-metrics.ts'
 import type { AvenloCoreDbPort } from './service-contracts.ts'
 import {
-  appendGrowthTrait,
-  applyBase,
-  assertLifeCommandAllowed,
-  assertPostureValid,
-  assertSnapshotBudget,
-  boolean,
-  buildCompanionSnapshot,
-  commitMoodRecord,
-  commitVitalsRecord,
-  currentDay,
-  MAX_LEARNING_HIGHLIGHTS,
-  mutatePersonaDb,
-  openCompanionEnvironment,
-  readBaselineFromDb,
-  readMoodFromDb,
-  readPersonaDocumentFromDb,
-  reconcilePersonaMemoryChangeDb,
-  restoreBaselineRecord,
-  restoreCompanionKvSnapshot,
-  sanitizeLearningSourceDoc,
-  sanitizeSafeLearningText,
-  saveBaselineRecord,
-  validatePersonaRecord,
-  writeLearningHighlightsDb,
-  type SettledSnapshot,
+  appendGrowthTrait, applyBase, assertLifeCommandAllowed, assertPostureValid, assertSnapshotBudget,
+  boolean, buildCompanionSnapshot, commitMoodRecord, commitVitalsRecord, currentDay,
+  MAX_LEARNING_HIGHLIGHTS, mutatePersonaDb, openCompanionEnvironment, readBaselineFromDb,
+  readMoodFromDb, readPersonaDocumentFromDb, reconcilePersonaMemoryChangeDb, restoreBaselineRecord,
+  restoreCompanionKvSnapshot, sanitizeLearningSourceDoc, sanitizeSafeLearningText, saveBaselineRecord,
+  validatePersonaRecord, writeLearningHighlightsDb, type SettledSnapshot,
 } from './store-persistence.ts'
-import { pickDefined } from './shared.ts'
+import { pickDefined, sliceUtf16Safe } from './shared.ts'
 import type {
   BodyActionOutcome, CompanionAmbientNow, CompanionExtendedPetAction, CompanionGenerationKind,
   CompanionLearningHighlight, CompanionLearningReactionKind, CompanionLearningSignal, CompanionLifeHeroSnapshot,
-  CompanionLimits, CompanionRecentPetMoment, CompanionRelationshipSummary, CompanionTeachingStyle,
-  CompanionVibePreset, CompanionVoiceCommitmentInput, GrowthId, GrowthInput, GrowthUpdate, MoodChange,
-  MoodState, PersonaBaseline, PersonaRecord, PersonaUpdate, SessionPosture, VitalsChange, VitalsSnapshot, VitalsState,
+  CompanionLifeSchedulerStatus, CompanionLimits, CompanionRecentPetMoment, CompanionRelationshipSummary,
+  CompanionTeachingStyle, CompanionVibePreset, CompanionVoiceCommitmentInput, GrowthId, GrowthInput, GrowthUpdate,
+  MoodChange, MoodState, PersonaBaseline, PersonaRecord, PersonaUpdate, SessionPosture, VitalsChange, VitalsSnapshot,
+  VitalsState,
 } from './types.ts'
 
 export type { CompanionExtendedPetAction, CompanionVibePreset } from './types.ts'
@@ -83,6 +69,9 @@ function cloneLearningHighlight(item: CompanionLearningHighlight): CompanionLear
   return { ...item, ...pickDefined({ sourceDoc: item.sourceDoc === undefined ? undefined : { ...item.sourceDoc } }) }
 }
 
+/** 承诺首次兑现时一次性广播的载荷。 */
+type PromiseFulfilledEvent = { readonly id: string; readonly source: string; readonly text: string; readonly settledAt: number }
+
 /** 一个持久人设和全局心情；姿态随根会话释放，不包含记忆后端。 */
 export class CompanionStore {
   private pending: Promise<void> = Promise.resolve()
@@ -100,6 +89,9 @@ export class CompanionStore {
   private vibePreset: CompanionVibePreset | undefined
   private vibeProactivityOverride: number | undefined
   private defaultPosture: SessionPosture = { label: '自然' }
+  private lifeSchedulerStatusReader: ((now?: number) => CompanionLifeSchedulerStatus) | undefined
+  private promiseFulfilledListener: ((info: PromiseFulfilledEvent) => void) | undefined
+  private readonly crossSurfaceMetrics: ReturnType<typeof createCachedCrossSurfaceMetricsReader>
   /** 包含domain、scope及value的完整UTF-8字节上限。 */
   readonly maxSnapshotBytes: number
   private readonly maxGrowth: number
@@ -125,8 +117,16 @@ export class CompanionStore {
     private readonly life: HomeLifeStore,
     private readonly body: HomeBodyStore,
     initialLearningHighlights: readonly CompanionLearningHighlight[] = [],
+    initialVibeState?: PersistedVibeState,
   ) {
     this.learningHighlights = initialLearningHighlights.slice(0, MAX_LEARNING_HIGHLIGHTS).map(cloneLearningHighlight)
+    if (initialVibeState !== undefined) {
+      this.vibePreset = initialVibeState.vibePreset
+      this.vibeProactivityOverride = initialVibeState.vibePreset === undefined
+        ? undefined
+        : VIBE_PRESET_SPECS[initialVibeState.vibePreset].proactivity
+      this.defaultPosture = structuredClone(initialVibeState.defaultPosture)
+    }
     this.eventNo = Math.max(mood.lastSource?.eventNo ?? 0, vitals.lastSource?.eventNo ?? 0)
     this.maxSnapshotBytes = limits.maxSnapshotBytes ?? 16_384
     this.maxGrowth = limits.maxGrowthEntries ?? 12
@@ -137,8 +137,10 @@ export class CompanionStore {
     this.validate(record)
     this.assertSnapshot(record, mood)
     this.lastDbStamp = this.db.getChangeStamp()
+    this.crossSurfaceMetrics = createCachedCrossSurfaceMetricsReader(this.db)
     this.unsubscribeDomainChanged = this.db.subscribeDomainChanged((event) => {
-      if (!this.disposed && (event.domain === 'memory' || event.domain === 'commitments' || event.domain === 'companion')) {
+      if (!this.disposed && (event.domain === 'memory' || event.domain === 'commitments' || event.domain === 'companion' || event.domain === 'qq')) {
+        this.crossSurfaceMetrics.invalidate()
         this.refreshFromCoreDb(event.domain)
       }
     })
@@ -151,11 +153,11 @@ export class CompanionStore {
     options?: { readonly coreDb?: AvenloCoreDbPort },
   ): Promise<CompanionStore> {
     const source = options?.coreDb ?? targetPathOrDb
-    const { db, ownsDb, life, body, record, learningHighlights, mood, vitals } = await openCompanionEnvironment(
+    const { db, ownsDb, life, body, record, learningHighlights, mood, vitals, vibeState } = await openCompanionEnvironment(
       source,
       limits.maxGrowthEntries ?? 12,
     )
-    return new CompanionStore(db, ownsDb, record, mood, vitals, limits, life, body, learningHighlights)
+    return new CompanionStore(db, ownsDb, record, mood, vitals, limits, life, body, learningHighlights, vibeState)
   }
 
   /** 返回当前 Store 绑定的核心 SQLite 数据库客户端。 */
@@ -171,6 +173,9 @@ export class CompanionStore {
    */
   refreshFromCoreDb(domain?: string): boolean {
     let changed = false
+    if (domain === undefined || domain === 'memory' || domain === 'qq' || domain === 'companion' || domain === 'commitments') {
+      this.crossSurfaceMetrics.invalidate()
+    }
     if (domain === undefined || domain === 'memory' || domain === 'companion') {
       const latestDoc = readPersonaDocumentFromDb(this.db)
       if (latestDoc !== undefined) {
@@ -210,7 +215,11 @@ export class CompanionStore {
   private mutate<T>(
     change: (next: PersonaRecord) => T,
     signal?: AbortSignal,
-    hooks?: { readonly proactivityOverride?: () => number | undefined; readonly afterCommit?: () => void },
+    hooks?: {
+      readonly proactivityOverride?: () => number | undefined
+      readonly inTxAfterWrite?: (prepare: (sql: string) => StatementSync) => void
+      readonly afterCommit?: () => void
+    },
   ): Promise<T> {
     return this.serialize(() => mutatePersonaDb({
       db: this.db,
@@ -222,6 +231,7 @@ export class CompanionStore {
           hooks?.proactivityOverride ? hooks.proactivityOverride() : this.vibeProactivityOverride,
         )
       },
+      inTxAfterWrite: hooks?.inTxAfterWrite,
       onCommitted: (next) => {
         this.record = next
         this.hasPendingCascadePersist = false
@@ -278,16 +288,25 @@ export class CompanionStore {
    * @param expected - 确认时展示的精确内容，持锁后重验。
    */
   updatePersona(update: PersonaUpdate, signal?: AbortSignal, expected?: Pick<PersonaRecord, 'name' | 'description' | 'style'>): Promise<void> {
-    const clearsOverride = update.style?.proactivity !== undefined
+    let proactivityChanged = false
     return this.mutate((next) => {
       if (expected !== undefined && !isDeepStrictEqual({ name: next.name, description: next.description, style: next.style }, expected)) {
         throw new Error('companion: 基础人设已变化，请重新确认。')
       }
+      const beforeProactivity = next.style.proactivity
       applyBase(next, update)
-    }, signal, clearsOverride ? {
-      proactivityOverride: () => undefined,
-      afterCommit: () => { this.vibeProactivityOverride = undefined },
-    } : undefined)
+      proactivityChanged = update.style?.proactivity !== undefined && next.style.proactivity !== beforeProactivity
+    }, signal, {
+      proactivityOverride: () => (proactivityChanged ? undefined : this.vibeProactivityOverride),
+      inTxAfterWrite: (prepare) => { if (proactivityChanged) clearVibeStateInTx(prepare) },
+      afterCommit: () => {
+        if (!proactivityChanged) return
+        const previousPreset = this.vibePreset
+        this.vibePreset = undefined
+        this.vibeProactivityOverride = undefined
+        this.defaultPosture = restoreNormalPosturesFromPreset(this.postures, previousPreset)
+      },
+    })
   }
   savePersonaBaseline(signal?: AbortSignal): Promise<void> {
     return this.serialize(() => saveBaselineRecord(this.db, signal), signal)
@@ -305,8 +324,11 @@ export class CompanionStore {
         this.validate(candidate)
         this.assertSnapshot(candidate, decayMood(this.mood, Date.now()))
       }, signal)
+      const previousPreset = this.vibePreset
       this.record = next
+      this.vibePreset = undefined
       this.vibeProactivityOverride = undefined
+      this.defaultPosture = restoreNormalPosturesFromPreset(this.postures, previousPreset)
       this.personaRevision += 1
       return baseline
     }, signal)
@@ -396,7 +418,7 @@ export class CompanionStore {
   expressionStatus(now = Date.now()): { readonly silent: boolean; readonly moodLabel: string } {
     const safeNow = Number.isFinite(now) ? now : Date.now()
     return {
-      silent: this.record.silent || this.proactivity() === 0,
+      silent: this.record.silent,
       moodLabel: !this.moodEnabled() ? '' : this.settledMoodLabel(safeNow),
     }
   }
@@ -412,78 +434,21 @@ export class CompanionStore {
     sessionId: SessionId,
     now = Date.now(),
     sharedMemoryCount?: number,
-  ): {
-    readonly snapshot: ExpressionSnapshotInput
-    readonly customSchedule: boolean
-    readonly body: BodyCueSummary
-    readonly ambient: CompanionAmbientNow
-    readonly relationship?: {
-      readonly stageId: CompanionRelationshipSummary['stageId']
-      readonly stageLabel: string
-      readonly toneHint: string
-    }
-    readonly recentPetMoment?: CompanionRecentPetMoment
-    readonly subjectiveInsights: readonly string[]
-    readonly moodLevel: string
-    readonly moodLabel: string
-  } {
+  ): CompanionExpressionSnapshotInputs {
     const safeNow = Number.isFinite(now) ? now : Date.now()
     this.syncIfStale()
     const day = initializationDay(safeNow)
     const schedule = this.life.currentSchedule()
-    const customSchedule = schedule.source !== builtinLifeSource
-    const moodEnabled = this.moodEnabled()
-    const proactivity = this.proactivity()
-    const canonical = this.settledCanonicalVitals(safeNow)
-    const moodSettled = this.settledMoodValues(safeNow)
-    const moodLabel = !moodEnabled ? '' : moodSettled.label.trim()
-    const moodLevel = classifyMoodLevel(
-      { label: moodSettled.label, current: { ...this.mood.current } },
-      moodEnabled,
-    )
-    const body = this.body.cueSummary(day, canonical, schedule, safeNow)
-    const ambient = computeAmbientNow(
-      this.life.ambientInput(day, safeNow, sessionId),
-      body,
-      safeNow,
-      sessionId,
-    )
-    const recentPetMoment = this.getRecentPetMoment(safeNow)
-    const relSummary = computeRelationshipSummary({
-      body, life: this.life.relationshipDigest(), now: safeNow, ...pickDefined({ sharedMemoryCount }),
+    return buildCompanionExpressionSnapshotInputs({
+      sessionId, safeNow, record: this.record, mood: this.mood, moodEnabled: this.moodEnabled(),
+      moodSettled: this.settledMoodValues(safeNow), proactivity: this.proactivity(),
+      scheduleSource: schedule.source, body: this.body.cueSummary(day, this.settledCanonicalVitals(safeNow), schedule, safeNow),
+      ambientInput: this.life.ambientInput(day, safeNow, sessionId),
+      relationshipDigest: this.life.relationshipDigest(), crossSurfaceMetrics: this.crossSurfaceMetrics.read(safeNow),
+      recentPetMoment: this.getRecentPetMoment(safeNow),
+      subjectiveInsights: !this.record.silent ? this.activeSubjectiveInsights(3) : [],
+      sharedMemoryCount,
     })
-    const hasProgressedMilestone = relSummary.milestones.some(
-      item => item.achieved && item.id !== 'first-meeting',
-    )
-    const relationship = relSummary.stageId !== 'acquaintance' || hasProgressedMilestone
-      ? { stageId: relSummary.stageId, stageLabel: relSummary.stageLabel, toneHint: relSummary.toneHint }
-      : undefined
-    const subjectiveInsights = !this.record.silent ? this.activeSubjectiveInsights(3) : []
-    const style = this.record.style
-    const snapshot: ExpressionSnapshotInput = {
-      silent: this.record.silent,
-      proactivity,
-      moodEnabled,
-      mood: { label: moodSettled.label, current: moodSettled.current },
-      persona: {
-        style: {
-          playfulness: style.playfulness,
-          proactivity: style.proactivity,
-          length: style.length,
-          cute: style.cute,
-          action: style.action,
-          custom: style.custom,
-          ...pickDefined({
-            userAddresses: style.userAddresses?.length ? style.userAddresses.map(entry => ({ ...entry })) : undefined,
-          }),
-        },
-      },
-    }
-    return {
-      snapshot, customSchedule, body, ambient,
-      ...pickDefined({ relationship, recentPetMoment }),
-      subjectiveInsights, moodLevel, moodLabel,
-    }
   }
 
   /** 全局投影不含姿态；指定会话时另附该会话的只读姿态。
@@ -888,40 +853,22 @@ export class CompanionStore {
 
   /**
    * 按 4 档相处氛围预设调制运行期默认主动度与所有已附加根会话的瞬态姿态（posture），
-   * 仅在显式切换至/离开 `focus-silent` 时同步静默开关；启动恢复传 `preserveSilent: true` 以保留既有 `silent: true`。
+   * 不修改持久化全局静默开关 `record.silent`（`focus-silent` 仅通过 `proactivity = 0` 抑制主动打扰与语音播报）。
    * @param preset - 用户选择的氛围档位。
    * @param signal - 可选取消信号。
-   * @param options - 可选控制项（如启动同步时保留已有 `persona.json` 静默状态）。
+   * @param _options - 兼容保留的可选控制项。
    */
   setVibePreset(
     preset: CompanionVibePreset,
     signal?: AbortSignal,
-    options?: { readonly preserveSilent?: boolean },
+    _options?: { readonly preserveSilent?: boolean },
   ): Promise<void> {
-    return this.serialize(async () => {
+    return this.serialize(() => {
       if (!Object.hasOwn(VIBE_PRESET_SPECS, preset)) {
         throw new Error('companion: invalid vibe preset')
       }
-      const preserveSilent = options?.preserveSilent === true
-      const shouldUpdateSilent = !preserveSilent && (
-        preset === 'focus-silent'
-          ? !this.record.silent
-          : this.vibePreset === 'focus-silent' && this.record.silent
-      )
-      if (shouldUpdateSilent) {
-        const desiredSilent = preset === 'focus-silent'
-        await mutatePersonaDb({
-          db: this.db,
-          change: (next) => { next.silent = boolean(desiredSilent) },
-          validateNext: (next) => {
-            this.validate(next)
-            this.assertSnapshot(next, decayMood(this.mood, Date.now()))
-          },
-          onCommitted: (next) => { this.record = next },
-          signal,
-        })
-      }
       const spec = VIBE_PRESET_SPECS[preset]
+      writeVibeStateDb(this.db, { vibePreset: preset, defaultPosture: spec.posture }, signal)
       this.vibePreset = preset
       this.vibeProactivityOverride = spec.proactivity
       this.defaultPosture = structuredClone(spec.posture)
@@ -929,6 +876,7 @@ export class CompanionStore {
         this.postures.set(sessionId, structuredClone(spec.posture))
       }
       this.personaRevision += 1
+      this.lastDbStamp = this.db.getChangeStamp()
     }, signal)
   }
   /** 用户一键控制全局静默免打扰开关，即时写入并约束所有表达入口；取消静默时同步解除 `focus-silent` 预设覆盖。
@@ -941,6 +889,7 @@ export class CompanionStore {
       !nextSilent && (this.vibePreset === 'focus-silent' || this.vibeProactivityOverride === 0)
     return this.mutate((next) => { next.silent = nextSilent }, signal, {
       proactivityOverride: () => (shouldClearFocusSilent() ? undefined : this.vibeProactivityOverride),
+      inTxAfterWrite: (prepare) => { if (shouldClearFocusSilent()) clearVibeStateInTx(prepare) },
       afterCommit: () => {
         if (!shouldClearFocusSilent()) return
         this.vibePreset = undefined
@@ -976,39 +925,35 @@ export class CompanionStore {
    * @param signal - 等待和原子提交开始前的取消信号；提交后不回滚。
    */
   editGrowth(id: GrowthId, update: GrowthUpdate, signal?: AbortSignal): Promise<void> {
-    return this.mutate((next) => {
-      if (!next.growthEnabled) throw new Error('companion: growth is disabled by the user')
-      const item = next.growth.find(entry => entry.id === id)
-      if (item === undefined) throw new Error('companion: unknown growth entry')
-      const { parentId, evidenceMemoryIds, ...rest } = update
-      const trimmedText = rest.text === undefined ? {} : { text: rest.text.trim() }
-      Object.assign(item, rest, trimmedText, { updatedAt: Date.now() })
-      if (parentId === null) {
-        delete item.parentId
-      } else if (parentId !== undefined) {
-        if (parentId === id) {
-          throw new Error('companion: growth parentId cycle detected')
-        }
-        if (!next.growth.some(entry => entry.id === parentId)) {
-          throw new Error('companion: unknown growth parentId')
-        }
-        item.parentId = parentId
+    return this.mutate((next) => { applyGrowthEdit(next, id, update) }, signal)
+  }
+  /** 原子更新跨端自动成长演化配置、轮数计数或最近一次演化结果（不扰动表达 KV-Cache 版本号）。 */
+  updateGrowthAutoEvolution(
+    updater: (current: GrowthAutoEvolutionState, prepare: (sql: string) => StatementSync) => GrowthAutoEvolutionState | undefined,
+    signal?: AbortSignal,
+  ): Promise<{ readonly state: GrowthAutoEvolutionState; readonly changed: boolean }> {
+    return this.serialize(() => {
+      const outcome = mutateGrowthAutoEvolutionDb(this.db, updater, signal)
+      if (outcome.changed) {
+        this.record = { ...this.record, ...projectAutoEvolutionToPersona(outcome.state) }
+        this.lastDbStamp = this.db.getChangeStamp()
       }
-      if (evidenceMemoryIds !== undefined) {
-        const sanitized = sanitizeEvidenceMemoryIds(evidenceMemoryIds)
-        if (sanitized === undefined) {
-          delete item.evidenceMemoryIds
-          delete item.evidenceStatus
-          delete item.invalidatedEvidenceIds
-        } else {
-          item.evidenceMemoryIds = sanitized
-          item.evidenceStatus = update.evidenceStatus ?? 'grounded'
-          delete item.invalidatedEvidenceIds
-        }
-      } else if (update.evidenceStatus === 'grounded') {
-        delete item.invalidatedEvidenceIds
-      }
+      return outcome
     }, signal)
+  }
+  /** 设置并持久化跨端自动成长演化总开关与触发轮数（夹紧 `10..500`）。 */
+  async setGrowthAutoEvolution(
+    enabled: boolean,
+    everyTurns: number,
+    signal?: AbortSignal,
+  ): Promise<{ readonly growthAutoEvolveEnabled: boolean; readonly growthAutoEvolveEvery: number }> {
+    const nextEnabled = boolean(enabled)
+    const clampedEvery = clampGrowthAutoEvolveEvery(everyTurns)
+    const { state } = await this.updateGrowthAutoEvolution(
+      current => ({ ...current, growthAutoEvolveEnabled: nextEnabled, growthAutoEvolveEvery: clampedEvery }),
+      signal,
+    )
+    return { growthAutoEvolveEnabled: state.growthAutoEvolveEnabled, growthAutoEvolveEvery: state.growthAutoEvolveEvery }
   }
   /** 撤销一个当前模拟特征，并同步解绑指向它的子节点 `parentId`。
    * @param id - 待操作的稳定条目或演化身份，不接受列表序号。
@@ -1020,6 +965,10 @@ export class CompanionStore {
       if (!next.growth.some(entry => entry.id === id)) throw new Error('companion: unknown growth entry')
       next.growth = detachDanglingParents(next.growth.filter(entry => entry.id !== id))
     }, signal)
+  }
+  /** 拥有者对待复核或已降权成长条目执行确认（恢复 grounded 并清除失效证据）或删除。 */
+  resolveGrowthReview(id: GrowthId, action: 'confirm' | 'remove', signal?: AbortSignal): Promise<void> {
+    return this.mutate((next) => { next.growth = resolveGrowthReviewInList(next.growth, id, action) }, signal)
   }
   /**
    * 响应 `avenlo/memory-changed` 事件：当绑定客观事实被遗忘/更正/撤销/撤回时，
@@ -1149,6 +1098,20 @@ export class CompanionStore {
     return this.life.hasDiaryEntry(id, date)
   }
 
+  /** 只读获取最新一篇已持久化日记的日期（零克隆，供调度遥测使用）。 */
+  latestDiaryDate(): string | null {
+    return this.life.latestDiarySummary().latestDiary?.date ?? null
+  }
+
+  /** 注册后台生活调度器只读状态读取器，供首屏英雄快照透出真实运行状态。 */
+  setLifeSchedulerStatusReader(reader: ((now?: number) => CompanionLifeSchedulerStatus) | undefined): void {
+    this.lifeSchedulerStatusReader = reader
+  }
+  /** 注册承诺兑现一次性广播回调（由 Host 桥接至 `avenlo/promise-fulfilled`）。 */
+  setPromiseFulfilledListener(listener: ((info: PromiseFulfilledEvent) => void) | undefined): void {
+    this.promiseFulfilledListener = listener
+  }
+
   /**
    * 读取自主调度器所需的轻量只读存在性与设置快照。
    * @param day - 今日公历日期键 `YYYY-MM-DD`。
@@ -1252,6 +1215,7 @@ export class CompanionStore {
       body: { config: this.body.configSnapshot(), day },
       life: this.life.relationshipDigest(),
       now: safeNow,
+      ...this.crossSurfaceMetrics.read(safeNow),
       ...pickDefined({ sharedMemoryCount }),
     })
   }
@@ -1267,6 +1231,7 @@ export class CompanionStore {
     sessionId?: string,
     now = Date.now(),
     sharedMemoryCount?: number,
+    schedulerStatusOverride?: CompanionLifeSchedulerStatus,
   ): CompanionLifeHeroSnapshot {
     const safeNow = Number.isFinite(now) ? now : Date.now()
     const day = currentDay(safeNow)
@@ -1275,30 +1240,27 @@ export class CompanionStore {
     const vitals = settleVitals(this.vitals, safeNow, schedule)
     const moodLabel = settings.moodEnabled ? this.settledMoodLabel(safeNow) : ''
     const body = this.body.cueSummary(day, vitals.current, schedule, safeNow)
-    const ambientNow = computeAmbientNow(
-      this.life.ambientInput(day, safeNow, sessionId),
-      body,
-      safeNow,
-      sessionId,
-    )
+    const ambientNow = computeAmbientNow(this.life.ambientInput(day, safeNow, sessionId), body, safeNow, sessionId)
     const recentPetMoment = this.getRecentPetMoment(safeNow)
     const relationship = computeRelationshipSummary({
-      body, life: this.life.relationshipDigest(), now: safeNow, ...pickDefined({ sharedMemoryCount }),
+      body, life: this.life.relationshipDigest(), now: safeNow,
+      ...this.crossSurfaceMetrics.read(safeNow), ...pickDefined({ sharedMemoryCount }),
     })
     const { autoScheduleEnabled } = normalizeAutoScheduleSettings(settings)
     const teachingStyle = settings.teachingStyle ?? 'balanced'
     const highlights = this.learningHighlights.map(cloneLearningHighlight)
+    const { latestDiary, diaryCount } = this.life.latestDiarySummary()
+    const lifeSchedulerStatus = schedulerStatusOverride ?? this.lifeSchedulerStatusReader?.(safeNow)
     return {
       name: this.record.name, silent: this.record.silent, moodLabel,
-      vitals: {
-        hunger: vitals.current.hunger, thirst: vitals.current.thirst,
-        sleepiness: vitals.current.sleepiness, label: vitals.label,
-      },
+      vitals: { hunger: vitals.current.hunger, thirst: vitals.current.thirst, sleepiness: vitals.current.sleepiness, label: vitals.label },
       ambientNow, relationship, autoScheduleEnabled, diaryHour: settings.diaryHour,
-      vibePreset: this.vibePreset ?? 'normal-buddy', teachingStyle,
+      vibePreset: this.vibePreset ?? 'normal-buddy', teachingStyle, diaryCount,
       ...pickDefined({
         recentPetMoment,
         recentLearningHighlights: highlights.length > 0 ? highlights : undefined,
+        latestDiary,
+        lifeSchedulerStatus,
       }),
     }
   }
@@ -1334,30 +1296,37 @@ export class CompanionStore {
   applyLife(command: LifeCommand, source: Parameters<HomeLifeStore['apply']>[1], signal: AbortSignal): Promise<void> {
     return this.serialize(async () => {
       assertLifeCommandAllowed(command, source, () => this.life.currentSettings())
-      await this.life.apply(command, source, signal)
-      this.lifeRevision += 1
-      this.lastDbStamp = this.db.getChangeStamp()
+      const outcome = await this.life.apply(command, source, signal)
+      try {
+        if (command.kind === 'promise-status' && command.status === 'done' && outcome.previousPromiseStatus !== 'done' && this.moodEnabled()) {
+          await this.commitMood(undefined, { deltas: { warmth: 0.08, calm: 0.05 }, reason: '一起兑现了约定' }, signal)
+        }
+      } finally {
+        this.lifeRevision += 1
+        this.crossSurfaceMetrics.invalidate()
+        this.lastDbStamp = this.db.getChangeStamp()
+      }
+      if (outcome.fulfilledPromise !== undefined) {
+        try { this.promiseFulfilledListener?.(outcome.fulfilledPromise) } catch (err: unknown) { console.warn('companion: promise-fulfilled listener failed', err) }
+      }
     }, signal)
   }
 
   /** 持久化语音挂断沉淀的口头承诺（幂等校验 `callId` 与因果结算水位线，命中抑制时零写盘返回 `false`）。 */
   recordVoiceCommitment(input: CompanionVoiceCommitmentInput, signal: AbortSignal): Promise<boolean> {
     return this.serialize(async () => {
-      if (this.record.silent || !this.life.currentSettings().promiseEnabled) return false
-      const text = typeof input.text === 'string' ? input.text.trim().slice(0, 300) : ''
+      if (this.record.silent || this.proactivity() === 0 || !this.life.currentSettings().promiseEnabled) return false
+      const text = typeof input.text === 'string' ? sliceUtf16Safe(input.text.trim(), 300).trimEnd() : ''
       if (text.length === 0) return false
       const sessionId = typeof input.sessionId === 'string' && input.sessionId.trim().length > 0 ? input.sessionId.trim() : 'voice'
       const recorded = await this.life.recordVoicePromise({
-        text,
-        sessionId,
+        text, sessionId,
         ...pickDefined({
-          callId: input.callId,
-          at: input.at,
-          utteranceStartedAt: input.utteranceStartedAt,
-          callStartedAt: input.callStartedAt,
+          source: input.source, callId: input.callId, at: input.at,
+          utteranceStartedAt: input.utteranceStartedAt, callStartedAt: input.callStartedAt,
         }),
       }, signal)
-      if (recorded) this.lifeRevision += 1
+      if (recorded) { this.lifeRevision += 1; this.lastDbStamp = this.db.getChangeStamp() }
       return recorded
     }, signal)
   }

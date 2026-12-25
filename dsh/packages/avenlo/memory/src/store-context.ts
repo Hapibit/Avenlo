@@ -1,5 +1,6 @@
 /** 记忆存储的纯上下文投影、有界裁剪、近期要点校验、桌宠摘要与学习到期渲染逻辑。 */
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import { isQqBridgedMemoryRecord, selectBalancedPetDigestItems, type PetDigestScoredCandidate } from './owner-global-recall.ts'
 import { MIN_BM25_SCORE, prepareBM25Tokens } from './bm25.ts'
 import {
   evaluateCompartmentForPassiveRecall,
@@ -22,11 +23,9 @@ import { MIN_INDEX_BUDGET_BYTES, renderMemoryIndexBlock } from './memory-index-d
 import { AUTO_RECALL_CIRCUIT_BREAK_SCORE, CORE_MEMORY_CIRCUIT_BREAK_SCORE } from './retrieval-harness.ts'
 import { evaluateSlotFirewall, type ActiveSlotProfile } from './slot-firewall.ts'
 import {
-  computeEbbinghausScore,
-  effectiveRecordDomain,
-  isSessionSource,
-  requireFound,
+  computeEbbinghausScore, effectiveRecordDomain, isSessionSource, requireFound,
 } from './store-evolution.ts'
+import { computeFadeMemTieBreakBonus } from './surprise-fade.ts'
 import type {
   MemoryCategory,
   MemoryCue,
@@ -49,6 +48,7 @@ import { historySources, isRecordValidAtTime, memoryValidity } from './validity.
 const MIN_TRUNCATED_BODY_BYTES = 48
 
 const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+const safeXmlJson = (value: unknown): string => JSON.stringify(value).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e')
 
 /** 注入给模型的精简近期要点投影结构。 */
 interface ProjectedRecentNote {
@@ -177,7 +177,7 @@ function projectRecentNote(note: RecentNote): ProjectedRecentNote {
  * @returns 非空时返回 XML 包装文本，否则返回空字符串。
  */
 export function formatRecentContextText(notes: readonly RecentNote[]): string {
-  return notes.length === 0 ? '' : `<recent_memory>\n${JSON.stringify(notes.map(projectRecentNote))}\n</recent_memory>`
+  return notes.length === 0 ? '' : `<recent_memory>\n${safeXmlJson(notes.map(projectRecentNote))}\n</recent_memory>`
 }
 
 function compactProceduralHintsOf(
@@ -338,7 +338,7 @@ export function boundRecentNotes(
 }
 
 /**
- * 从当前可见有效记录生成实时语音会话所需的有界多行摘要，按置顶、重要度、纠偏与近期使用排序。
+ * 从当前可见有效记录生成实时语音会话所需的有界多行摘要，按置顶、重要度、纠偏、创建时间与标识排序。
  * @param approvedRecords - 当前视图下可见的有效记录列表。
  * @param preferences - 当前排序偏好列表。
  * @param maxItems - 最多注入的条目数。
@@ -373,8 +373,8 @@ export function renderVoiceSummaryFromRecords(
     if (importanceDiff !== 0) return importanceDiff
     const feedbackDiff = Number(second.kind === 'feedback') - Number(first.kind === 'feedback')
     if (feedbackDiff !== 0) return feedbackDiff
-    const usedDiff = second.lastUsedAt.localeCompare(first.lastUsedAt)
-    return usedDiff !== 0 ? usedDiff : second.createdAt.localeCompare(first.createdAt)
+    const createdDiff = second.createdAt.localeCompare(first.createdAt)
+    return createdDiff !== 0 ? createdDiff : first.id.localeCompare(second.id)
   })
   const lines: string[] = []
   let total = 0
@@ -528,8 +528,7 @@ export function renderCoreContextFromRecords(params: {
   if (ordered.length === 0) return empty
   const entries: ContextEntryItem[] = []
   const includedIds = new Set<MemoryId>()
-  const wrapCore = (items: readonly ContextEntryItem[]) =>
-    `<core_memory>\n${JSON.stringify(items)}\n</core_memory>`
+  const wrapCore = (items: readonly ContextEntryItem[]) => `<core_memory>\n${safeXmlJson(items)}\n</core_memory>`
   // 仅当存在 >= 2 条潜在溢出记录可供 <memory_index> 展示且预算充足时，保底预留目录配额。
   const hasRealIndexOverflow = outOfWindow.length >= ordered.length + 2 || (nonPinnedPickedCount > 0 && outOfWindow.length > 10)
   const reservedIndexBytes = budget >= 1024 && hasRealIndexOverflow
@@ -848,7 +847,7 @@ export function pickDiverseRecords(
 }
 
 function wrapRecalledContext(items: readonly ContextEntryItem[]): string {
-  return `<recalled_memory>\n${JSON.stringify(items)}\n</recalled_memory>`
+  return `<recalled_memory>\n${safeXmlJson(items)}\n</recalled_memory>`
 }
 
 function recallScopeMultiplier(record: MemoryRecord): number {
@@ -951,6 +950,7 @@ export function renderRelevantContextDetailedFromHits(params: {
   readonly effectiveById?: ReadonlyMap<MemoryId, MemoryRecord> | undefined
   readonly visibleIdSet?: ReadonlySet<string> | undefined
   readonly tokenSetOf?: ((record: MemoryRecord) => ReadonlySet<string>) | undefined
+  readonly rerankCandidates?: ((candidates: readonly ScoredMemoryRecord[]) => readonly ScoredMemoryRecord[]) | undefined
 }): RecalledContextResult {
   const {
     sessionId, visible, effective, preferences, scoredHits, expandWithPpr, effectiveEbbinghausScore, utilityMultiplierOf,
@@ -1002,7 +1002,9 @@ export function renderRelevantContextDetailedFromHits(params: {
     }
   }
   sortScoredCandidates(scoredCandidates)
-  return packDiverseRecalledEntries(scoredCandidates, maxHits, budget, tokenSetOf)
+  const finalCandidates = params.rerankCandidates !== undefined && scoredCandidates.length > 1
+    ? params.rerankCandidates(scoredCandidates) : scoredCandidates
+  return packDiverseRecalledEntries(finalCandidates, maxHits, budget, tokenSetOf)
 }
 
 /** 对异步混合召回结果执行窗口去重、保持率与效用重排、多样性筛选及字节预算打包。 */
@@ -1013,6 +1015,7 @@ export function rankAndFormatAsyncRecalledContextDetailed(params: {
   readonly visible: ReadonlySet<number>
   readonly coreIds: ReadonlySet<MemoryId>
   readonly excludeTexts?: ReadonlySet<string> | undefined
+  readonly effectiveEbbinghausScore?: ((record: MemoryRecord, pinned: boolean, nowMs: number) => number) | undefined
   readonly utilityMultiplierOf: (id: MemoryId) => number
   readonly utilityScoreOf?: ((id: MemoryId) => number) | undefined
   readonly relativeNoiseRatio?: number | undefined
@@ -1026,14 +1029,14 @@ export function rankAndFormatAsyncRecalledContextDetailed(params: {
   readonly queryEntities?: ReadonlySet<string> | undefined
 }): RecalledContextResult {
   const {
-    records, preferences, sessionId, visible, coreIds, excludeTexts, utilityMultiplierOf, utilityScoreOf,
-    relativeNoiseRatio = 0.2, maxHits, budget, now = Date.now(), isCodeDrifted, activeSlotProfile,
-    turnCompartment, query = '', queryEntities,
+    records, preferences, sessionId, visible, coreIds, excludeTexts, effectiveEbbinghausScore, utilityMultiplierOf, utilityScoreOf,
+    relativeNoiseRatio = 0.2, maxHits, budget, now = Date.now(), isCodeDrifted, activeSlotProfile, turnCompartment, query = '', queryEntities,
   } = params
+  const retentionScoreOf = effectiveEbbinghausScore ?? ((record: MemoryRecord, pinned: boolean, nowMs: number) =>
+    computeEbbinghausScore(record, pinned, nowMs) * (1 + computeFadeMemTieBreakBonus({ ...record, pinned }, nowMs)))
   const evaluateCandidate = createPassiveRecallEvaluator({
     sessionId, visible, preferences: new Map(preferences.map(item => [item.factId, item])),
-    excludeIds: coreIds, excludeTexts, utilityScoreOf, now, isCodeDrifted, activeSlotProfile,
-    turnCompartment, query, queryEntities,
+    excludeIds: coreIds, excludeTexts, utilityScoreOf, now, isCodeDrifted, activeSlotProfile, turnCompartment, query, queryEntities,
   })
   const scoredCandidates: ScoredMemoryRecord[] = []
   let rank = 0
@@ -1042,7 +1045,7 @@ export function rankAndFormatAsyncRecalledContextDetailed(params: {
     if (meta === undefined) continue
     scoredCandidates.push({
       record,
-      score: (1 / (rank + 2)) * recallScopeMultiplier(record) * computeEbbinghausScore(record, meta.pinned, now)
+      score: (1 / (rank + 2)) * recallScopeMultiplier(record) * retentionScoreOf(record, meta.pinned, now)
         * utilityMultiplierOf(record.id) * meta.compartmentMultiplier,
     })
     rank += 1
@@ -1114,7 +1117,7 @@ export function buildPetDigestSnapshot(params: {
   }
   const cleanDigestText = (raw: string) => raw.replaceAll(/<\/?[\w:-]+>/gu, ' ').replaceAll(/\s+/gu, ' ').trim().slice(0, 60)
 
-  const candidates: { item: MemoryPetDigestItem; score: number }[] = []
+  const candidates: PetDigestScoredCandidate[] = []
   for (const row of approvedRecords) {
     if (row.scope.kind !== 'global' || row.category === 'ai_background' || row.source.nature === 'fictional') continue
     if (row.domain === 'project' || row.domain === 'study' || row.kind === 'feedback') continue
@@ -1138,6 +1141,7 @@ export function buildPetDigestSnapshot(params: {
     candidates.push({
       item: { id: row.id, kind, category: row.category, text: clean, summary: clean, updatedAt: anchorStr },
       score: computeEbbinghausScore(row, pinned, safeNow) * (kind === 'promise' ? 1.25 : kind === 'topic' ? 1.15 : 1),
+      isQqBridged: isQqBridgedMemoryRecord(row),
     })
   }
 
@@ -1167,10 +1171,7 @@ export function buildPetDigestSnapshot(params: {
     }
   }
 
-  const items = candidates
-    .sort((a, b) => b.score - a.score || b.item.updatedAt.localeCompare(a.item.updatedAt))
-    .slice(0, maxItems)
-    .map(entry => entry.item)
+  const items = selectBalancedPetDigestItems(candidates, maxItems)
   return { items, nextStaleAt }
 }
 
@@ -1214,5 +1215,5 @@ export function formatDueStudyContext(items: readonly DueStudyReviewItem[]): str
     urgency: Math.round(urgency * 100) / 100,
     text: record.text.slice(0, 180),
   }))
-  return `<study_review_due>\n${JSON.stringify(payload)}\n</study_review_due>`
+  return `<study_review_due>\n${safeXmlJson(payload)}\n</study_review_due>`
 }

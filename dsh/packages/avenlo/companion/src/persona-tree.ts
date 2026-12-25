@@ -554,3 +554,40 @@ export function reconcileGrowthWithMemoryChange(
     flaggedIds: [...flaggedIds],
   }
 }
+
+/**
+ * 处理拥有者对待复核/已降权成长节点的明确裁决：
+ * - `'confirm'`：清除 `needs_review` / `demoted` 与 `invalidatedEvidenceIds`，必要时恢复可见权重下限 `>= 1`；
+ * - `'remove'`：删除目标节点并清理指向它的悬空 `parentId`。
+ */
+export function resolveGrowthReviewInList(
+  growth: readonly GrowthTrait[],
+  id: GrowthId,
+  action: 'confirm' | 'remove',
+  now = Date.now(),
+): GrowthTrait[] {
+  const rawAction: unknown = action
+  if (rawAction !== 'confirm' && rawAction !== 'remove') {
+    throw new Error('companion: invalid growth review action')
+  }
+  const index = growth.findIndex(entry => entry.id === id)
+  if (index < 0) throw new Error('companion: unknown growth entry')
+  if (rawAction === 'remove') {
+    return detachDanglingParents(growth.filter(entry => entry.id !== id))
+  }
+  return growth.map((entry, idx) => {
+    if (idx !== index) return entry
+    const next = structuredClone(entry)
+    const invalidated = new Set(next.invalidatedEvidenceIds ?? [])
+    if (invalidated.size > 0 && next.evidenceMemoryIds !== undefined) {
+      const surviving = next.evidenceMemoryIds.filter(memId => !invalidated.has(memId))
+      if (surviving.length > 0) next.evidenceMemoryIds = surviving
+      else delete next.evidenceMemoryIds
+    }
+    next.evidenceStatus = 'grounded'
+    delete next.invalidatedEvidenceIds
+    if (next.weight < 1) next.weight = 1
+    next.updatedAt = now
+    return next
+  })
+}

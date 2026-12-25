@@ -156,6 +156,36 @@ const EXPLICIT_OFFICE_SUITE_RE = new RegExp([
 
 const AMBIGUOUS_TABLE_PDF_RE = /表格|单元格|导出\s*PDF|\bspreadsheet\b/iu
 
+const PROMISE_CODING_CONTEXT_RE = new RegExp([
+  '\\bnew\\s+Promise\\b',
+  '\\bPromise\\.(?:all|allSettled|race|any|resolve|reject|try|withResolvers)\\b',
+  '\\bPromise\\s*<',
+  '\\b(?:async|await|resolve[ds]?|reject(?:ed|s|ion)?|thenable|callback|typescript|javascript|node\\.?js|ecmascript)\\b',
+  '\\bpromise\\s+(?:chain|reject(?:ed|ion)?|resolv(?:e|ed|ing)|return(?:s|ed)?|callback|handler|settlement|race|all|any)\\b',
+  '\\.then\\s*\\(|\\.catch\\s*\\(|\\.finally\\s*\\(',
+].join('|'), 'iu')
+
+const COMPANION_PROMISE_CN_RE = new RegExp([
+  '答应你|我承诺|我保证|拉钩|说好了|约定好|下次一定|以后一定',
+  '(?:记下|看看|查看|兑现|没做到)[^\\n，。！？]{0,12}(?:承诺|约定)',
+  '(?:承诺|约定)[^\\n，。！？]{0,8}(?:兑现|没做到)',
+].join('|'), 'u')
+
+const COMPANION_LIFE_DIARY_CN_RE = new RegExp([
+  '写[^\\n，。！？]{0,10}日记',
+  '(?:看看|查看)[^\\n，。！？]{0,10}(?:日记|日程|作息|复盘)',
+  '今日日程|明日计划',
+  '搭子[^\\n，。！？]{0,10}(?:日记|日程|作息|复盘|承诺|约定)',
+].join('|'), 'u')
+
+const COMPANION_LIFE_EN_RE = new RegExp([
+  '\\bi\\s+promise\\b',
+  '\\bpromise\\s+you\\b',
+  '\\bkeep\\s+my\\s+promises?\\b',
+  '\\bmy\\s+promises?\\b',
+  '\\bcompanion\\s+(?:diary|schedule|day\\s*plan|promises?)\\b',
+].join('|'), 'iu')
+
 function hasPublicHttpUrl(userText: string): boolean {
   const candidates = userText.match(/https?:\/\/[^\s"'<>]+/giu)
   if (candidates === null) return false
@@ -189,9 +219,21 @@ const PLAIN_LANGUAGE_PREWARM_RULES: readonly PlainLanguagePrewarmRule[] = [
     pattern: new RegExp([
       String.raw`知识库|上传的?文档|这份合同|这份手册|合同里|手册里|文档里`,
       String.raw`(?:查|看|翻|搜|找)(?:一下|看)?[^\n，。！？]{0,12}(?:手册|合同|制度|规章)`,
+      String.raw`(?:上传|导入|资料库)[^\n，。！？]{0,12}(?:文件|资料|文档|PDF|PPTX?|DOCX?|XLSX?|表格|课件|论文|报告)`,
+      String.raw`(?:这份|那份)(?:PDF|报告|论文|讲义|课件|资料|规范|白皮书)`,
       String.raw`原文页码|核验原文|条款|规章制度|报销(?:标准|上限|额度|规定|政策)|workspace\s+doc|knowledge\s+base`,
+      String.raw`\buploaded\s+(?:pdf|doc|document|file|paper|report|manual|slides)\b`,
     ].join('|'), 'iu'),
     tools: ['avenlo_kb_outline', 'avenlo_kb_search', 'avenlo_kb_read'],
+  },
+  {
+    pattern: new RegExp([
+      '(?:同步|刷新|重建|更新).{0,8}(?:知识库|资料库|索引)',
+      '(?:知识库|资料库|索引).{0,8}(?:状态|同步|刷新|重建|更新)',
+      '\\b(?:sync|refresh|reindex)\\s+(?:the\\s+)?(?:kb|knowledge\\s+base|index)\\b',
+      '\\b(?:kb|knowledge\\s+base)\\s+status\\b',
+    ].join('|'), 'iu'),
+    tools: ['avenlo_kb_sync', 'avenlo_kb_status'],
   },
   {
     match: text => EXPLICIT_WEB_INTENT_RE.test(text) || hasPublicHttpUrl(text),
@@ -215,8 +257,24 @@ const PLAIN_LANGUAGE_PREWARM_RULES: readonly PlainLanguagePrewarmRule[] = [
     tools: ['avenlo_companion_todo'],
   },
   {
+    match: text => COMPANION_PROMISE_CN_RE.test(text)
+      || (!CODING_UI_CONTEXT_RE.test(text) && (
+        COMPANION_LIFE_DIARY_CN_RE.test(text)
+        || (!PROMISE_CODING_CONTEXT_RE.test(text) && COMPANION_LIFE_EN_RE.test(text))
+      )),
+    tools: ['avenlo_companion_life'],
+  },
+  {
     pattern: /(?:提醒我|设个?闹钟|定时任务|每天.{0,8}提醒|每周.{0,8}提醒|remind\s+me|schedule\s+(?:a\s+)?reminder)/iu,
     tools: ['schedule_create', 'schedule_list'],
+  },
+  {
+    pattern: new RegExp([
+      '(?:修改|更新|调整|改期|删除|取消|停掉|移除).{0,8}(?:提醒|闹钟|定时任务|日程)',
+      '(?:提醒|闹钟|定时任务).{0,8}(?:改到|改成|取消|删除|停掉)',
+      '\\b(?:update|modify|reschedule|delete|cancel|remove)\\s+(?:a\\s+|the\\s+|my\\s+)?(?:reminder|schedule|alarm)\\b',
+    ].join('|'), 'iu'),
+    tools: ['schedule_list', 'schedule_update', 'schedule_delete'],
   },
   {
     match: text => EXPLICIT_DESKTOP_GUI_RE.test(text)
@@ -241,16 +299,40 @@ const PLAIN_LANGUAGE_PREWARM_RULES: readonly PlainLanguagePrewarmRule[] = [
     tools: ['avenlo_browser_act', 'avenlo_observe_ptc'],
   },
   {
-    pattern: /(?:桌面技能|自动化技能|技能配方|技能列表|回放.{0,6}技能|桌面宏|录制的?宏|跑个?宏|再跑一遍|老办法|按上次|replay\s+skill|saved\s+skills?|list\s+skills?)/iu,
-    tools: ['avenlo_observe_replay_skill', 'avenlo_observe_list_skills'],
+    pattern: new RegExp([
+      '桌面技能|自动化技能|技能配方|技能列表|回放.{0,6}技能|保存.{0,6}技能',
+      '桌面宏|录制的?宏|跑个?宏|再跑一遍|老办法|按上次',
+      'replay\\s+skill|save\\s+skill|saved\\s+skills?|list\\s+skills?',
+    ].join('|'), 'iu'),
+    tools: ['avenlo_observe_replay_skill', 'avenlo_observe_list_skills', 'avenlo_observe_save_skill'],
   },
   {
     pattern: /(?:实践分工|保护核心(?:代码|文件)|核心(?:代码|算法)我自己写|别替我写核心|锁定保护路径|practice\s+boundary)/iu,
     tools: ['avenlo_practice_boundary'],
   },
   {
-    pattern: /(?:让桌宠|桌宠.{0,8}(?:动作|跳舞|跳个舞|停下|成长|状态|看看)|(?:查看|看看).{0,6}桌宠|\bpet\s+(?:action|status|animation|grow)\b)/iu,
-    tools: ['avenlo_pet_get', 'avenlo_pet_catalog', 'avenlo_pet_action'],
+    pattern: /(?:让桌宠|桌宠.{0,8}(?:动作|跳舞|跳个舞|停下|成长|状态|看看)|(?:查看|看看).{0,6}桌宠|\bpet\s+(?:action|status|animation|stop|grow)\b)/iu,
+    tools: ['avenlo_pet_get', 'avenlo_pet_catalog', 'avenlo_pet_action', 'avenlo_pet_stop', 'avenlo_pet_grow'],
+  },
+  {
+    pattern: new RegExp([
+      '(?:以后|往后|平时|改口|你可以|你就|请|喊|称呼)[^，。！？\\n]{0,4}叫我',
+      '^(?:叫我|喊我).{1,8}(?:吧|哈|哦|就行|即可|$)',
+      '改个?(?:称呼|名字|搭子名)|换个?称呼|搭子.{0,6}(?:人设|设定|名字|风格|语气|称呼)',
+      '说话.{0,8}(?:别太啰嗦|别这么啰嗦|太啰嗦|简短|温柔|幽默|活泼|直接|冷静|轻松|克制)',
+      '语气.{0,8}(?:轻一点|温柔|活泼|冷静|直接|简短|别太|轻松)|(?:别太|别这么)啰嗦',
+    ].join('|'), 'iu'),
+    tools: ['avenlo_companion_profile_set', 'avenlo_companion_get', 'avenlo_companion_posture'],
+  },
+  {
+    pattern: new RegExp([
+      '(?:发(?:个|一?条)?|回(?:复)?|写)\\s*QQ(?!\\s*(?:邮箱|邮件|音乐|空间|号|群公告|截图|会员))(?:消息)?',
+      '(?:在|用|通过|去|往|给)[^\\n，。！？]{0,12}QQ(?!\\s*(?:邮箱|邮件|音乐|空间|会员))[^\\n，。！？]{0,16}(?:发|回|私聊|留言|说|通知)',
+      'QQ(?!\\s*群公告)\\s*(?:消息|好友|群聊?|联系人)',
+      '(?:查(?:一下|看)?|列出|看看|找(?:一下)?)[^\\n，。！？]{0,6}QQ(?!\\s*群公告)\\s*(?:好友|群聊?|联系人)',
+      '\\b(?:send|message)\\s+(?:a\\s+)?qq\\b|\\bqq\\s+(?:contacts?|friends?|groups?|messages?)\\b',
+    ].join('|'), 'iu'),
+    tools: ['avenlo_qq_send', 'avenlo_qq_list_contacts'],
   },
 ]
 
@@ -304,6 +386,8 @@ const BUILTIN_DEFERRED_TOOL_ENTRIES: Readonly<Record<string, readonly [DeferredT
   avenlo_companion_life: ['companion', 'companion life diary review promise schedule dayplan 搭子生活 日记 复盘 承诺 作息 日程'],
   avenlo_companion_body: ['companion', 'companion body comfort annoy calm reroll 模拟身体'],
   avenlo_companion_todo: ['companion', 'companion todo task checklist personal add_todo 个人待办 待办清单 任务清单'],
+  avenlo_qq_send: ['companion', 'qq send message chat friend group qq_send 发QQ 发个QQ 发消息 QQ消息 QQ好友 QQ群'],
+  avenlo_qq_list_contacts: ['companion', 'qq contacts friends groups list lookup qq_contacts QQ联系人 查QQ联系人 QQ好友 QQ群 好友列表'],
   avenlo_pet_get: ['pet', 'pet avatar status revision growth stage 桌宠状态 桌宠形象'],
   avenlo_pet_catalog: ['pet', 'pet catalog actions animation list 桌宠动作目录'],
   avenlo_pet_action: ['pet', 'pet action play animation dance 桌宠动作 播放动作'],
@@ -421,12 +505,13 @@ export const SEARCH_SYNONYM_GROUPS: readonly (readonly string[])[] = [
   ['子代理', '委托', '分身', '代理', 'subagent', 'delegate'],
   ['工作流', '编排', '流水线', 'workflow', 'pipeline', 'orchestrate'],
   ['搭子', '心情', '陪伴', 'companion', 'mood'],
+  ['qq', '发qq', 'qq消息', 'qq好友', 'qq群', 'qq联系人', '发消息', 'contacts'],
   ['桌宠', '宠物', 'pet'],
 ]
 
 /** Model-facing summary description for the `avenlo_tools_search` tool. */
 export const SEARCH_TOOL_DESCRIPTION =
-  '检索并激活延迟工具（shell/提问/待办/记忆/知识库/画图/图解/PTC/实践/看屏/搭子/桌宠/日程/目标/工作流/子代理/联网/任务/技能/交付）。'
+  '检索并激活延迟工具（shell/提问/待办/记忆/知识库/画图/图解/PTC/实践/看屏/搭子[含QQ/发消息]/桌宠/日程/目标/工作流/子代理/联网/任务/技能/交付）。'
 
 /** JSON Schema parameter specification for `avenlo_tools_search`. */
 export const SEARCH_TOOL_PARAMETERS = {
@@ -438,7 +523,7 @@ export const SEARCH_TOOL_PARAMETERS = {
   category: {
     type: 'string',
     enum: [...DEFERRED_TOOL_CATEGORIES],
-    description: '分类。',
+    description: '按领域过滤（如 memory/graph/observation/companion[含QQ/发消息]/web）。',
   },
   limit: {
     type: 'integer',

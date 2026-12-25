@@ -82,7 +82,7 @@ async function fixture(platform: 'macos' | 'windows' | 'linux' = 'macos') {
   onTestFinished(async () => { await rm(root, { recursive: true, force: true }) })
   const frame: FrameFixture = { url: 'dsh-app://app/', name: '', parent: null }
   const contents = Object.assign(new EventEmitter(), { mainFrame: frame, focusedFrame: frame,
-    isDestroyed: () => false, isFocused: () => true, send: vi.fn(),
+    isDestroyed: (): boolean => false, isFocused: () => true, send: vi.fn(),
     setIgnoreMenuShortcuts: vi.fn(), focus: vi.fn(), sendInputEvent: vi.fn() })
   const window = Object.assign(new EventEmitter(), { webContents: contents, isDestroyed: vi.fn(() => false),
     isFocused: vi.fn(() => true), isEnabled: vi.fn(() => true), close: vi.fn() })
@@ -823,4 +823,29 @@ it('delivers Windows Edit actions to the focused browser guest without invoking 
   dispose()
   f.keyboard.sendEditingKey('C', ['control'])
   expect(f.contents.sendInputEvent).toHaveBeenCalledTimes(2)
+})
+
+it('skips publishing, menu close, and editing key delivery when webContents is destroyed or mainFrame is null', async () => {
+  const f = await fixture('windows')
+  const initial = await f.call<ShortcutConfigSnapshot>(DESKTOP_IPC.shortcutsGet, [
+    { id: 'page.close', defaults: desktopDefaults({ code: 'KeyW', modifiers: ['primary'] }) },
+  ])
+  const menu = f.keyboard.fileMenu({ fileMenu: 'File', closePage: 'Close' }).submenu as Electron.MenuItemConstructorOptions[]
+  const closeMenu = menu[0]!.click as () => void
+
+  f.contents.send.mockClear()
+  const editPromise = f.call<ShortcutSaveResult>(DESKTOP_IPC.shortcutsEdit,
+    { type: 'set', id: 'page.close', binding: { code: 'KeyJ', modifiers: ['primary'] } }, initial.revision)
+  Object.assign(f.contents, { mainFrame: null })
+  expect(await editPromise).toMatchObject({ status: 'saved' })
+  expect(f.contents.send).not.toHaveBeenCalled()
+
+  f.contents.isDestroyed = () => true
+  f.contents.focus.mockClear()
+  f.contents.sendInputEvent.mockClear()
+  closeMenu()
+  f.keyboard.sendEditingKey('C', ['control'])
+  expect(f.contents.send).not.toHaveBeenCalled()
+  expect(f.contents.focus).not.toHaveBeenCalled()
+  expect(f.contents.sendInputEvent).not.toHaveBeenCalled()
 })

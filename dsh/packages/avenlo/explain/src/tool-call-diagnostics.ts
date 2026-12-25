@@ -723,6 +723,30 @@ export function enrichInvalidToolArgsContent(
   return existingText.length > 0 ? `${existingText}\n\n${block}` : block
 }
 
+function normalizeCamelSnakeAliasesForPreflight(schema: Record<string, unknown>, rawArgs: unknown): unknown {
+  if (!isPlainRecord(rawArgs) || !isPlainRecord(schema['properties'])) return rawArgs
+  const props = schema['properties']
+  const byCompact = new Map<string, string[]>()
+  for (const key of Object.keys(props)) {
+    const ck = compactKey(key)
+    if (ck.length === 0) continue
+    const list = byCompact.get(ck)
+    if (list === undefined) byCompact.set(ck, [key])
+    else list.push(key)
+  }
+  let cloned: Record<string, unknown> | undefined
+  for (const [key, value] of Object.entries(rawArgs)) {
+    if (value === undefined || Object.hasOwn(props, key)) continue
+    const matches = byCompact.get(compactKey(key))
+    const target = matches?.length === 1 ? matches[0] : undefined
+    if (target === undefined || (Object.hasOwn(rawArgs, target) && rawArgs[target] !== undefined)) continue
+    cloned ??= { ...rawArgs }
+    cloned[target] = value
+    Reflect.deleteProperty(cloned, key)
+  }
+  return cloned ?? rawArgs
+}
+
 /**
  * Build the model-facing 1-hop activation + preflight schema check message for a deferred tool.
  * @param input - Deferred tool descriptor, raw attempted arguments, and active PTC mode flag.
@@ -739,8 +763,9 @@ export function formatExactDeferredActivationMessage(input: {
   const shortDesc = input.description.trim().slice(0, 180)
   const preflightNotes: string[] = []
   if (isPlainRecord(input.parameters)) {
-    const violations = validateJsonSchemaValue(input.parameters, input.rawArgs, '')
-    const diagnosis = diagnoseToolArgumentsAgainstSchema(input.parameters, input.rawArgs)
+    const preflightArgs = normalizeCamelSnakeAliasesForPreflight(input.parameters, input.rawArgs)
+    const violations = validateJsonSchemaValue(input.parameters, preflightArgs, '')
+    const diagnosis = diagnoseToolArgumentsAgainstSchema(input.parameters, preflightArgs)
     if (violations.length > 0) {
       preflightNotes.push(`Preflight argument check (fix before retrying): ${violations.slice(0, 4).join('; ')}`)
       if (diagnosis !== undefined && diagnosis.hints.length > 0) {

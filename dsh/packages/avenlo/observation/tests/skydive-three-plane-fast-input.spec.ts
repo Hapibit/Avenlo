@@ -936,15 +936,13 @@ describe('Skydive 3-plane < 100 ms fast input architecture', () => {
         const pulse = ctx.get('avenloDesktopPulse')
         expect(typeof pulse?.dispatchSkydiveReflexKey).toBe('function')
 
-        const ui = ctx.get('avenloObservationUi') as unknown as {
-          publishCoDriveState: (ev: CoDriveEvent) => void
-        }
-        const kernelStates: string[] = []
-        const origPublish = ui.publishCoDriveState.bind(ui)
-        vi.spyOn(ui, 'publishCoDriveState').mockImplementation((ev: CoDriveEvent) => {
-          if (ev.sessionId === sid && ev.controlState !== undefined) kernelStates.push(ev.controlState)
-          origPublish(ev)
-        })
+        const ui = ctx.get('avenloObservationUi')
+        if (ui === undefined) throw new Error('expected avenloObservationUi')
+        const publishSpy = vi.spyOn(ui, 'publishCoDriveState')
+        const latestKernelState = () => publishSpy.mock.calls
+          .map(([ev]) => ev)
+          .filter(ev => ev.sessionId === sid && ev.controlState !== undefined)
+          .at(-1)?.controlState
 
         // Nav key without prior control consent keeps existing no_control_consent contract.
         const navRes = await pulse!.dispatchSkydiveReflexKey!(sid, { kind: 'key', key: 'ArrowDown' })
@@ -969,11 +967,11 @@ describe('Skydive 3-plane < 100 ms fast input architecture', () => {
           listEntered.promise,
           openPromise.then((early) => { throw new Error(`open reflex returned early: ${JSON.stringify(early)}`) }),
         ])
-        expect(kernelStates.at(-1)).toBe('executing')
+        expect(latestKernelState()).toBe('executing')
 
         turnGate.resolve(undefined)
         await agent.whenIdle()
-        expect(kernelStates.at(-1)).toBe('executing')
+        expect(latestKernelState()).toBe('executing')
         // Real plugin ordering: voice's turn/end listener runs AFTER skydive-policy deletes avenloSkydiveTurns.
         expect(terseAtLateTurnEnd).toBe(true)
 
@@ -981,7 +979,7 @@ describe('Skydive 3-plane < 100 ms fast input architecture', () => {
         listGate.resolve(undefined)
         const openRes = await openPromise
         expect(openRes).toEqual({ handled: true })
-        expect(kernelStates.at(-1)).toBe('idle')
+        expect(latestKernelState()).toBe('idle')
         expect(pulse?.isSkydiveTerseSpeechActive?.(sid)).toBe(true)
 
         // Global panic-silent transitions tracked session to 'revoked' (not cleared back to 'idle').
@@ -1159,4 +1157,89 @@ describe('Skydive 3-plane < 100 ms fast input architecture', () => {
       await h.dispose()
     }
   })
+
+  it.skipIf(process.platform !== 'win32')(
+    'aborts executeSkydiveReflexDispatch key cold-start wait when callerSignal aborts without dispatching OS input',
+    async () => {
+      const h = createThreePlaneHarness({ targetLabel: 'screen', ttlMs: 30_000, useRealClock: true })
+      try {
+        await h.armCapability('screen')
+        const { executeSkydiveReflexDispatch } = await import('../src/skydive-reflex-dispatch.ts')
+        const { SkydiveControlKernel } = await import('../src/skydive-control-kernel.ts')
+        const kernel = new SkydiveControlKernel()
+        kernel.send(h.sessionId, { type: 'CALL_START' })
+        const callerCtrl = new AbortController()
+        const readyEntered = Promise.withResolvers<undefined>()
+        const resPromise = executeSkydiveReflexDispatch({
+          findAgent: () => h.ctx.get('agents')?.get(h.sessionId),
+          isLifetimeAborted: () => false,
+          isSkydiveUnavailable: () => false,
+          isDryRunDefault: () => false,
+          hasActiveVoiceCall: () => true,
+          resolveReflexTarget: () => 'screen',
+          resolveBackend: () => ({} as ObservationBackend),
+          getCaptureStore: () => h.captureStore,
+          getUiRemote: () => ({
+            getActiveTakeoverLease: () => ({ leaseId: 'lease-wait', armed: false, required: true, listenersConnected: true }),
+            beginCoDriveSession: () => {},
+            endCoDriveSession: () => {},
+            waitCoDriveReady: (_sid: SessionId, sig: AbortSignal) => {
+              readyEntered.resolve(undefined)
+              return new Promise<void>((_resolve, reject) => {
+                sig.addEventListener('abort', () => { reject(new Error('aborted')) }, { once: true })
+              })
+            },
+          }) as never,
+          consent: h.consent,
+          kernel,
+          redirector: h.redirector,
+          threePlane: { capabilities: h.capabilities, fastInput: h.fastInput, verification: h.verification } as never,
+          trace: { getActiveTraceId: () => undefined, write: () => {} } as never,
+          beginExec: () => {
+            kernel.send(h.sessionId, { type: 'EXEC_BEGIN' })
+            return () => { kernel.send(h.sessionId, { type: 'EXEC_END' }) }
+          },
+        }, h.sessionId, { kind: 'key', key: 'PageDown' }, callerCtrl.signal)
+        await readyEntered.promise
+        callerCtrl.abort()
+        expect(await resPromise).toEqual({ handled: false, reason: 'control_stopped' })
+        expect(h.executeSpy).not.toHaveBeenCalled()
+
+        // Aborting callerSignal inside FastInputDispatcher.dispatchFast aborts the native execute signal too.
+        const cap = await h.armCapability('screen')
+        const execEntered = Promise.withResolvers<undefined>()
+        let seenDispatchSignal: AbortSignal | undefined
+        h.setExecuteImpl((_action, _opts, sig) => {
+          seenDispatchSignal = sig
+          execEntered.resolve(undefined)
+          return new Promise((_resolve, reject) => {
+            sig?.addEventListener('abort', () => { reject(new Error('native aborted')) }, { once: true })
+          })
+        })
+        const fastCtrl = new AbortController()
+        const fastPromise = h.fastInput.dispatchFast({
+          requestId: 'req-caller-abort',
+          sessionId: h.sessionId,
+          leaseId: cap.leaseId,
+          targetLabel: 'screen',
+          targetIdentity: cap.target,
+          perceptionGeneration: cap.perceptionGeneration,
+          securityGeneration: cap.securityGeneration,
+          action: { kind: 'press_key', key: 'PageDown', target: 'screen' },
+          riskTier: 'R0',
+          deadlineAt: performance.now() + 2_000,
+          source: 'voice-reflex',
+          requiresVerification: false,
+        }, cap, { callerSignal: fastCtrl.signal })
+        await execEntered.promise
+        expect(seenDispatchSignal?.aborted).toBe(false)
+        fastCtrl.abort()
+        const fastRes = await fastPromise
+        expect(seenDispatchSignal?.aborted).toBe(true)
+        expect(fastRes).toMatchObject({ status: 'failed', reason: 'control_stopped' })
+      } finally {
+        await h.dispose()
+      }
+    },
+  )
 })

@@ -936,7 +936,7 @@ describe('Direction 6: Computer-Use Hybrid (UIA + Geometry + SendInput)', () => 
           ).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
         }
         for (const [toolName, toolArgs] of [
-          ['avenlo_observe_save_skill', { id: 'hyb-sk', name: 'sk', description: 'd', steps: [{ stepIndex: 0, action: 'wait', riskTier: 'R0' }] }],
+          ['avenlo_observe_save_skill', { id: 'hyb-sk', name: 'sk', description: 'd', steps: [{ action: 'wait', riskTier: 'R0' }] }],
           ['avenlo_observe_replay_skill', { skill_id: 'hyb-sk' }],
         ] as const) {
           const mutDef = h.agent.ctx.tools.get(toolName, h.agent)

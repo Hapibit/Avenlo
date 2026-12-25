@@ -16,10 +16,14 @@ import {
 } from '../settings.js'
 import {
   addBoundedSetEntry,
+  encodePcm16ToWav,
   handleStreamCleanupError,
   pickDefined,
   readBoundedStreamBytes,
+  redactSecrets,
 } from '../host-utils.js'
+
+export { encodePcm16ToWav }
 import type {
   VoiceProvider,
   VoiceProviderEvents,
@@ -127,14 +131,9 @@ export interface OpenAiCompatibleSessionVoiceProviderOptions {
   readonly ttsChunkBytes?: number
 }
 
-function redactText(text: string, secret: string | undefined): string {
-  const sanitized = secret && secret.length > 0 ? text.replaceAll(secret, '[REDACTED]') : text
-  return sanitized.replace(/Bearer\s+\S+/giu, 'Bearer [REDACTED]').replace(/\bsk-[A-Za-z0-9_-]{8,}\b/gu, '[REDACTED]')
-}
-
 function makeAbortError(signal: AbortSignal, secret: string | undefined, fallback: string): Error {
   const reason: unknown = signal.reason
-  const err = new Error(reason instanceof Error ? redactText(reason.message || fallback, secret) : fallback)
+  const err = new Error(reason instanceof Error ? redactSecrets(reason.message || fallback, secret) : fallback)
   err.name = reason instanceof Error && reason.name ? reason.name : 'AbortError'
   return err
 }
@@ -180,25 +179,6 @@ function positiveIntOr(value: number | undefined, fallback: number): number {
 
 function isAborted(signal: AbortSignal): boolean {
   return signal.aborted
-}
-
-/**
- * 将单声道 16-bit 小端 PCM 字节流封装为标准 RIFF/WAVE 音频缓冲。
- * @param pcm16 - 单声道小端 16-bit PCM 数据（字节长度须为偶数）。
- * @param sampleRate - 采样率（Hz，默认 `16000`）。
- * @returns 含 44 字节规范 WAV 文件头与 PCM 载荷的完整缓冲。
- */
-export function encodePcm16ToWav(pcm16: Buffer, sampleRate = ASR_INPUT_SAMPLE_RATE): Buffer {
-  if (!Buffer.isBuffer(pcm16) || pcm16.length % 2 !== 0) throw new Error('PCM16 audio must be an even-length Buffer')
-  if (!Number.isInteger(sampleRate) || sampleRate <= 0 || sampleRate > 192_000) throw new Error('Invalid WAV sample rate')
-  const dataLength = pcm16.length
-  const wav = Buffer.allocUnsafe(44 + dataLength)
-  wav.write('RIFF', 0, 'ascii'); wav.writeUInt32LE(36 + dataLength, 4); wav.write('WAVE', 8, 'ascii')
-  wav.write('fmt ', 12, 'ascii'); wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22)
-  wav.writeUInt32LE(sampleRate, 24); wav.writeUInt32LE(sampleRate * 2, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34)
-  wav.write('data', 36, 'ascii'); wav.writeUInt32LE(dataLength, 40)
-  pcm16.copy(wav, 44)
-  return wav
 }
 
 function isRiffWav(buffer: Buffer): boolean {

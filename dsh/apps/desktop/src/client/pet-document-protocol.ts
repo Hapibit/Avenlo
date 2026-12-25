@@ -91,7 +91,7 @@ export interface PetProtocolHost {
   readonly clearLocalWhisper: () => void
   readonly failReminder: () => void
   readonly closeScorePopup: () => void
-  readonly setWhisperStatus: (text: string, ttl: number, image?: string, interactiveMeta?: PetBubbleInteractiveMeta) => void
+  readonly setWhisperStatus: (text: string, ttl: number, image?: string, meta?: PetBubbleInteractiveMeta, ephemeral?: boolean) => void
   readonly renderStagedFiles: () => void
   readonly renderFailedInputs: () => void
   readonly syncLivingRigState: () => void
@@ -114,10 +114,13 @@ export interface PetProtocolHost {
   readonly setCallSpeaking: (shape: Shape | undefined, speaking: boolean, level?: number, source?: 'command' | 'call') => void
 }
 
+/** 主进程经 `PET_IPC.message` 推送给桌宠窗口的界面语言同步消息。 */
+export type DesktopPetLocaleMessage = { readonly type: 'locale'; readonly locale: 'zh' | 'en' }
+
 /** 桌宠协议命令执行与消息接收句柄。 */
 export interface PetProtocolHandler {
   readonly execute: (command: PetDesktopCommand) => void
-  readonly receive: (message: PetDesktopMessage | DesktopPetHudMessage) => void
+  readonly receive: (message: PetDesktopMessage | DesktopPetHudMessage | DesktopPetLocaleMessage) => void
 }
 
 const CHAT_NOTICE_PREFIXES = ['chat-reply-', 'proactive-', 'drop-reply-', 'inner-', 'flow-break-'] as const
@@ -181,15 +184,17 @@ const COMMAND_HANDLERS: { [K in PetDesktopCommand['kind']]: CommandHandler<K> } 
   },
 
   'panic-hide': (host, cmd) => {
-    const { container, state, audioCtrl, stageFx } = host
+    const { container, state, hooks, audioCtrl, stageFx, bubbleView } = host
     if (cmd.hidden) {
-      audioCtrl.stopVoice(); audioCtrl.stopBubbleSpeechSfx()
+      audioCtrl.stopVoice(); audioCtrl.stopBubbleSpeechSfx(); bubbleView.finishActivePtt(true)
       host.clearTailRush(state.current); container.dataset.panicHidden = 'true'
+      hooks.releaseInput()
     } else {
       delete container.dataset.panicHidden
     }
     stageFx.setSuppressed({ panicHidden: cmd.hidden })
     host.syncEdgePeekSuppression(); host.syncLivingRigState()
+    if (!cmd.hidden) { host.layoutCtrl.updateBodyHit(); hooks.requestInputSync() }
   },
 
   'walk-to': (host, cmd) => {
@@ -495,7 +500,7 @@ async function prepareAppearance(
     if (previewOnly) state.idlePreview = shape
     else state.candidate = shape
     dom.stage.append(element)
-    if (state.idlePreview === undefined) setStatus(PET_LABELS.preparing)
+    if (state.idlePreview === undefined) setStatus(PET_LABELS.preparing, undefined, undefined, undefined, undefined, { ephemeral: true })
     await player.setAppearance({
       id: appearance.appearanceId, version: appearance.appearanceVersion, appearanceRevision: appearance.appearanceRevision,
       actions: appearance.assets.map((asset, index) => ({
@@ -505,7 +510,7 @@ async function prepareAppearance(
     if (!isDocumentActive() || state.generation !== appearance.generation || pendingShape() !== shape) { host.destroy(shape); return }
     shape.prepared = true
     if (previewOnly) { element.dataset.petShape = 'preview'; setStatus(''); return }
-    setStatus('形象已准备，等待保存确认。')
+    setStatus('形象已准备，等待保存确认。', undefined, undefined, undefined, undefined, { ephemeral: true })
     host.report({
       type: 'prepared', generation: state.generation, requestId: appearance.requestId,
       appearanceRevision: appearance.appearanceRevision, ok: true,
@@ -533,7 +538,7 @@ function decideAppearance(host: PetProtocolHost, message: Extract<PetDesktopMess
     || selected.appearance.appearanceRevision !== message.appearanceRevision) return
   if (message.type === 'discard') {
     state.candidate = undefined; host.destroy(selected)
-    bubbleView.setStatus(state.current ? '已保留原形象。' : PET_LABELS.waiting)
+    bubbleView.setStatus(state.current ? '已保留原形象。' : PET_LABELS.waiting, undefined, undefined, undefined, undefined, state.current ? undefined : { ephemeral: true })
     return
   }
   if (!selected.prepared) return
@@ -570,7 +575,7 @@ function handleNoticeMessage(host: PetProtocolHost, message: Extract<PetDesktopM
       return
     }
     const pending = { id: request.requestId, generation: state.generation }
-    state.pendingReminder = pending; setStatus(message.text, 10_000); state.visibleReminder = request.requestId
+    state.pendingReminder = pending; setStatus(message.text, 10_000, undefined, undefined, undefined, 'reminder'); state.visibleReminder = request.requestId
     view.requestAnimationFrame(() => view.requestAnimationFrame(() => {
       if (state.pendingReminder !== pending || state.disposed) return
       const visible = state.generation === pending.generation && state.current === shape && shape.sleep === 'awake'
@@ -658,7 +663,7 @@ function handleNoticeMessage(host: PetProtocolHost, message: Extract<PetDesktopM
     }
     host.renderFailedInputs()
     if (isCurrent || message.chat === 'failed' || message.chat === 'unconfirmed') {
-      setStatus(message.text, message.chat === 'sending' ? 8000 : 6000)
+      setStatus(message.text, message.chat === 'sending' ? 8000 : 6000, undefined, undefined, undefined, message.chat === 'sending' ? { ephemeral: true } : undefined)
     }
     if ((message.chat === 'failed' || message.chat === 'unconfirmed') && isCurrent && dom.input.value === '') {
       dom.composer.hidden = false; host.renderStagedFiles(); chatOverlay.renderChatLog(); host.syncLivingRigState()
@@ -713,15 +718,17 @@ function handleNoticeMessage(host: PetProtocolHost, message: Extract<PetDesktopM
   else if (!hasVoiceCaptureAction && (state.dockPttActive || state.chipPttCapturing)) state.pttFailureNoticeActive = true
 
   const isInteractiveBubble = (message.actions !== undefined && message.actions.length > 0) || message.priority === 'interactive'
+  const isEphemeralNotice = hasVoiceCaptureAction || message.actionHint === 'think' || message.actionHint === 'listen'
   if (isInteractiveBubble || message.text === '' || affect.snapshot().phase !== 'tail-slap') {
+    const bubbleOptions = isEphemeralNotice ? { ephemeral: true } : undefined
     if (hasBubbleExtras) {
       const ttl = computeBubbleTtlMs(message.text, isInteractiveBubble, hasVoiceCaptureAction ? 55_000 : undefined)
       setStatus(message.text.slice(0, 4096), ttl, undefined, undefined, pickDefined({
         noticeId: message.noticeId, sessionId: message.sessionId, actions: message.actions,
         priority: message.priority, imageName: message.imageName, capsule: message.capsule,
-      }))
+      }), bubbleOptions)
     } else {
-      setStatus(message.text.slice(0, 4096), computeBubbleTtlMs(message.text, false))
+      setStatus(message.text.slice(0, 4096), computeBubbleTtlMs(message.text, false), undefined, undefined, undefined, bubbleOptions)
     }
   }
 
@@ -779,20 +786,27 @@ export function createPetProtocolHandler(host: PetProtocolHost): PetProtocolHand
     handler(host, command)
   }
 
-  type Msg = PetDesktopMessage | DesktopPetHudMessage
+  type Msg = PetDesktopMessage | DesktopPetHudMessage | DesktopPetLocaleMessage
   type MessageHandler<T extends Msg['type'] = Msg['type']> = (message: Extract<Msg, { type: T }>) => void
 
   const MESSAGE_HANDLERS: { [K in Msg['type']]: MessageHandler<K> } = {
     init: (m) => { host.initialize(m.generation, m.layout, m.identity) },
     layout: (m) => { if (m.generation === state.generation) layoutCtrl.applyLayout(m.layout) },
     viewport: (m) => { if (m.generation === state.generation) layoutCtrl.syncViewport(m.viewport) },
+    'skydive-passive': (m) => {
+      if (m.generation !== state.generation) return
+      state.skydivePassive = m.passive
+      if (state.skydivePassive) hooks.cancelTransientOverlay(true)
+      host.syncLivingRigState()
+      if (state.controlsMounted) layoutCtrl.layoutStatus()
+    },
     displays: (m) => {
       state.displays = m.displays
       if (edgePeekCtrl.isActive()) edgePeekCtrl.exit(false)
       if (state.current?.motion !== undefined) layoutCtrl.reclampMotionForDisplays(state.current)
       menuCtrl.layoutMenu(); host.evaluateEdgePeekAtRest(); hooks.requestInputSync()
     },
-    'overlay-cancel': () => { hooks.cancelTransientOverlay() },
+    'overlay-cancel': (m) => { hooks.cancelTransientOverlay(m.includePanel === true) },
     'cursor-gaze': (m) => {
       if (m.generation !== state.generation || !state.current || state.current.disposed || state.current.sleep !== 'awake'
         || state.current.motion !== undefined || container.hidden || doc.hidden || container.dataset.panicHidden === 'true'
@@ -860,6 +874,13 @@ export function createPetProtocolHandler(host: PetProtocolHost): PetProtocolHand
           { id: 'r2-deny', label: payload.denyLabel ?? '拒绝', sessionId: payload.sessionId, draft: payload.token },
         ],
       })
+    },
+    locale: (m) => {
+      const nextLang = m.locale === 'zh' ? 'zh-CN' : 'en'
+      if (doc.documentElement.lang === nextLang) return
+      doc.documentElement.lang = nextLang
+      if (state.todoPanel !== undefined) { state.todoPanel.syncLocale(); layoutCtrl.layoutTodoPanel(state.todoPanel.el) }
+      state.historyPanel?.refresh(); hooks.requestInputSync()
     },
   }
 

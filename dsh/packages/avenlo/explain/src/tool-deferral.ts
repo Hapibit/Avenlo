@@ -23,6 +23,7 @@ import {
   summarizeDirectSelectFeedback,
 } from './tool-call-diagnostics.ts'
 import type { ToolCallReliabilitySnapshot } from './tool-call-diagnostics.ts'
+import { isInvalidToolArgsFailure } from './tool-call-telemetry.ts'
 import {
   AVENLO_TOOLS_SEARCH_NAME,
   DEFAULT_EAGER_AVENLO_TOOLS,
@@ -288,13 +289,14 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
     }, { global: true })
 
     ctx.on('agent/created', ({ agent }) => {
+      if (!this.enabled) return
       this.deferInheritedToolsForAgent(agent)
       this.syncModeRequiredTools(agent)
       return this.prefetchModelToolUpdate(agent).then(() => undefined)
     })
     ctx.on('agent/disposed', ({ agent }) => { this.cleanupAgent(agent) })
     ctx.on('tools/change', () => {
-      if (this.selfTriggeredToolsChangeDepth > 0) return
+      if (!this.enabled || this.selfTriggeredToolsChangeDepth > 0) return
       this.externalToolsChanged = true
       if (this.reconciling) {
         this.reconcilePending = true
@@ -303,11 +305,12 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
       this.reconcileAllRootAgents()
     })
     ctx.on('llm/adapters-updated', () => {
+      if (!this.enabled) return
       this.modelCapabilities.onAdaptersUpdated()
       for (const agent of this.ctx.agents.roots()) void this.prefetchModelToolUpdate(agent)
     })
     ctx.on('system-prompt/pre-assemble', async (context) => {
-      if (context.readonly === true || context.agent === undefined) return
+      if (!this.enabled || context.readonly === true || context.agent === undefined) return
       await this.prefetchModelToolUpdate(context.agent)
       this.flushPendingPrewarmMessages(context.agent)
       const state = this.agentStates.get(context.agent)
@@ -355,10 +358,13 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
       }
     }, { global: true })
 
-    for (const agent of ctx.agents.roots()) {
-      this.deferInheritedToolsForAgent(agent)
-      this.syncModeRequiredTools(agent)
-      void this.prefetchModelToolUpdate(agent)
+    if (this.enabled) {
+      ctx.inject(['systemPrompt'], (scope) => { scope.systemPrompt.section({ name: 'avenlo-tool-deferral:discovery', order: 190, text: 'Deferred tools: call `avenlo_tools_search` (`query`, optional `category`, or `select:name1,name2`) to discover and activate domain tools not yet listed in your tool schemas.' }) })
+      for (const agent of ctx.agents.roots()) {
+        this.deferInheritedToolsForAgent(agent)
+        this.syncModeRequiredTools(agent)
+        void this.prefetchModelToolUpdate(agent)
+      }
     }
     ctx.effect(() => () => {
       this.disposed = true
@@ -702,13 +708,10 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
   ): PostToolDecision {
     if (downstream.kind === 'block' || downstream.value !== undefined) return downstream
     if (this.disposed || exec.agent === undefined || !result.isError) return downstream
-    const code = result.error.info?.code
-    if (code !== 'INVALID_ARGS' && code !== 'TOOL_ARGS_INVALID' && code !== 'JSON_SCHEMA_INVALID') {
-      return downstream
-    }
+    const existingText = extractTextFromBlocks(downstream.content ?? result.content)
+    if (!isInvalidToolArgsFailure(result, existingText)) return downstream
     const visibleDef = exec.agent.ctx.tools.get(exec.name, exec.agent)
     if (visibleDef === undefined) return downstream
-    const existingText = extractTextFromBlocks(downstream.content ?? result.content)
     const enriched = enrichInvalidToolArgsContent(exec.name, visibleDef.parameters, exec.arguments, existingText)
     if (enriched === undefined) return downstream
     return {

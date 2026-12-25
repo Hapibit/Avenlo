@@ -54,7 +54,9 @@ export async function executeSkydiveReflexDispatch(
   deps: SkydiveReflexDispatchDeps,
   sid: SessionId,
   req: SkydiveReflexKeyRequest,
+  callerSignal?: AbortSignal,
 ): Promise<SkydiveReflexKeyResult> {
+  if (callerSignal?.aborted) return { handled: false, reason: 'control_stopped' }
   const agent = deps.findAgent(sid)
   if (!agent || deps.isLifetimeAborted() || deps.isSkydiveUnavailable(sid) || !deps.kernel.canExecute(sid)) {
     return { handled: false, reason: 'control_stopped' }
@@ -98,42 +100,60 @@ export async function executeSkydiveReflexDispatch(
           if (uiRemote === undefined) return true
           try { await uiRemote.waitCoDriveReady(id, sig); return true } catch { return false }
         },
-      }, sid, req)
+      }, sid, req, callerSignal)
     }
     if (!target) return { handled: false, reason: 'no_control_consent' }
-    if (uiRemote !== undefined && !uiRemote.getActiveTakeoverLease(sid).armed) {
-      try {
-        await uiRemote.waitCoDriveReady(sid, deps.consent.getControlSignal(sid))
-      } catch {
-        return { handled: false, reason: 'lease_not_armed' }
-      }
-    }
     const action = isScroll
       ? { kind: 'scroll' as const, deltaY: req.deltaY ?? 0, target }
       : { kind: 'press_key' as const, key: req.key ?? '', target }
-    const curGen = deps.getCaptureStore()?.perceptionGeneration(sid)
-    let cap = deps.threePlane.capabilities.get(sid)
-    if (
-      !cap
-      || cap.targetLabel !== target
-      || !deps.threePlane.capabilities.validateSync({
-        sessionId: sid,
-        capability: cap,
-        leaseId: cap.leaseId,
-        actionKind: action.kind,
-        targetIdentity: cap.target,
-        perceptionGeneration: curGen ?? cap.perceptionGeneration,
-        securityGeneration: cap.securityGeneration,
-      }).ok
-    ) {
-      cap = deps.threePlane.capabilities.prepare(sid, { targetLabel: target })
-      if (!cap || !cap.allowedFastActions.includes(action.kind)) {
-        const point = await deps.threePlane.capabilities.preparePointVerified(
-          sid, { targetLabel: target, actionKind: action.kind }, deps.consent.getControlSignal(sid),
-        )
-        if (!point.ok) return { handled: false, reason: point.reason }
-        cap = point.capability
+    const prepPlan = deps.redirector.begin(sid, 'plan')
+    const prepSignal = AbortSignal.any([
+      deps.consent.getControlSignal(sid),
+      prepPlan.signal,
+      ...(callerSignal ? [callerSignal] : []),
+    ])
+    const isPrepAborted = (): boolean => prepSignal.aborted
+    let cap: ReturnType<typeof deps.threePlane.capabilities.get>
+    try {
+      if (uiRemote !== undefined && !uiRemote.getActiveTakeoverLease(sid).armed) {
+        try {
+          await uiRemote.waitCoDriveReady(sid, prepSignal)
+        } catch {
+          return { handled: false, reason: isPrepAborted() ? 'control_stopped' : 'lease_not_armed' }
+        }
       }
+      if (isPrepAborted() || !deps.kernel.canExecute(sid)) {
+        return { handled: false, reason: 'control_stopped' }
+      }
+      const curGen = deps.getCaptureStore()?.perceptionGeneration(sid)
+      cap = deps.threePlane.capabilities.get(sid)
+      if (
+        !cap
+        || cap.targetLabel !== target
+        || !deps.threePlane.capabilities.validateSync({
+          sessionId: sid,
+          capability: cap,
+          leaseId: cap.leaseId,
+          actionKind: action.kind,
+          targetIdentity: cap.target,
+          perceptionGeneration: curGen ?? cap.perceptionGeneration,
+          securityGeneration: cap.securityGeneration,
+        }).ok
+      ) {
+        cap = deps.threePlane.capabilities.prepare(sid, { targetLabel: target })
+        if (!cap || !cap.allowedFastActions.includes(action.kind)) {
+          const point = await deps.threePlane.capabilities.preparePointVerified(
+            sid, { targetLabel: target, actionKind: action.kind }, prepSignal,
+          )
+          if (!point.ok) return { handled: false, reason: isPrepAborted() ? 'control_stopped' : point.reason }
+          cap = point.capability
+        }
+      }
+      if (isPrepAborted() || !deps.kernel.canExecute(sid)) {
+        return { handled: false, reason: 'control_stopped' }
+      }
+    } finally {
+      prepPlan.done()
     }
     const budgetMs = resolveFastActionHardBudgetMs(action.kind)
     const res = await deps.threePlane.fastInput.dispatchFast({
@@ -141,7 +161,7 @@ export async function executeSkydiveReflexDispatch(
       targetIdentity: cap.target, perceptionGeneration: cap.perceptionGeneration,
       securityGeneration: cap.securityGeneration, action, riskTier: 'R0',
       deadlineAt: performance.now() + budgetMs, source: 'voice-reflex', requiresVerification: false,
-    }, cap)
+    }, cap, callerSignal ? { callerSignal } : undefined)
     if (res.status === 'input_ack') {
       const traceId = req.traceId ?? deps.trace.getActiveTraceId(sid)
       if (traceId) {
@@ -156,6 +176,7 @@ export async function executeSkydiveReflexDispatch(
       return { handled: true, fastKeyboard: res.fastKeyboard === true }
     }
     if (res.status === 'fast_path_unavailable') return { handled: false, reason: res.reason }
+    if (res.reason === 'control_stopped') return { handled: false, reason: 'control_stopped' }
     return { handled: false, reason: 'unconfirmed_input' }
   } finally {
     if (typeof releaseExec === 'function') releaseExec()

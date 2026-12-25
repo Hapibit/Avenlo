@@ -3,11 +3,11 @@ import {
   buildPcm16WorkletSource,
   closeAudioContext,
   createMonoWorkletNode,
+  createScriptProcessorCapture,
   detachWorkletPort,
   disconnectAudioNode,
   linkAbortSignal,
   logAudioFallback,
-  Pcm16CaptureResampler,
   stopMediaStream,
 } from './audio-utils.js'
 import { arrayBufferToBase64 } from './builtin-whale-voice.js'
@@ -66,7 +66,7 @@ export async function startSingleUtteranceRecorder(
     autoTriggered: false,
   }
   const isCancelled = (): boolean => captureState.cancelled
-  let resampler: Pcm16CaptureResampler | undefined
+  let flushFallbackCapture: (() => void) | undefined
   let autoTimer: ReturnType<typeof setTimeout> | undefined
   let resumeTimer: ReturnType<typeof setTimeout> | undefined
   let audioCtx: AudioContext | undefined
@@ -235,17 +235,10 @@ export async function startSingleUtteranceRecorder(
       }
     }
     if (captureNode === undefined) {
-      /* oxlint-disable typescript/no-deprecated -- Legacy Web Audio fallback when AudioWorklet is unavailable. */
-      const scriptNode = ctx.createScriptProcessor(4096, 1, 1)
-      resampler = new Pcm16CaptureResampler(ctx.sampleRate, pushFrame)
-      scriptNode.onaudioprocess = (event) => {
-        resampler?.push(event.inputBuffer.getChannelData(0))
-      }
-      detachCaptureHandlers = () => {
-        scriptNode.onaudioprocess = null
-      }
-      captureNode = scriptNode
-      /* oxlint-enable typescript/no-deprecated */
+      const fallback = createScriptProcessorCapture(ctx, pushFrame)
+      flushFallbackCapture = fallback.flushPartial
+      detachCaptureHandlers = fallback.detach
+      captureNode = fallback.node
     }
     sourceNode.connect(captureNode)
     captureNode.connect(sinkNode)
@@ -274,7 +267,7 @@ export async function startSingleUtteranceRecorder(
         clearTimeout(autoTimer)
         autoTimer = undefined
       }
-      resampler?.flushPartial()
+      flushFallbackCapture?.()
       if (workletPort !== undefined) {
         const port = workletPort
         workletPort = undefined

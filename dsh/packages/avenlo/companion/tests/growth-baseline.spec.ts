@@ -267,6 +267,7 @@ it('reports a failed peer without rolling back the selected root receipt', async
 
 it('rejects disabled growth before using the model and preserves the existing entries', async () => {
   const h = await remoteFixture()
+  await h.owner.addGrowth('先复述问题要点再展开', signal())
   const saved = h.owner.persona(signal()).growth
   const entry = saved[0]!
   const generate = vi.spyOn(h.first, 'tryGenerateEphemeral').mockResolvedValue({ kind: 'text', text: '- 不应写入' })
@@ -280,6 +281,7 @@ it('rejects disabled growth before using the model and preserves the existing en
 
 it('reports a generated trait as unretained when the only slot is pinned', async () => {
   const h = await remoteFixture(1)
+  await h.owner.addGrowth('唯一置顶的成长特征', signal())
   const entry = h.owner.persona(signal()).growth[0]!
   await h.owner.editGrowth(entry.id, { pinned: true }, signal())
   h.adapter.grow('对复杂问题先澄清范围')

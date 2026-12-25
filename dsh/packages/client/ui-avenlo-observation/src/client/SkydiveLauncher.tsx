@@ -277,9 +277,15 @@ export function SkydiveLauncher({
       if (!ok) setFailure(op)
       else if (kind === 'stop') setNotice({ id, text: t('skydiveStopped') })
     }
+    let released = false
+    const releaseOnce = (): void => {
+      if (released) return
+      released = true
+      releaseControl?.(id)
+    }
     const timedOut = (): void => {
       finish(false)
-      if (kind === 'open') releaseControl?.(id)
+      if (kind === 'open' && ownerId.current !== id) releaseOnce()
     }
     signal.addEventListener('abort', timedOut, { once: true })
     try {
@@ -333,7 +339,7 @@ export function SkydiveLauncher({
       if (signal.aborted || operation.current !== op) return
       if (kind === 'exit' && confirmed) {
         ownerId.current = null
-        releaseControl?.(id)
+        releaseOnce()
         setTarget(selected.current)
         setEnabled(false)
       }
@@ -341,7 +347,7 @@ export function SkydiveLauncher({
     } catch {
       finish(false)
     } finally {
-      if (kind === 'open' && ownerId.current !== id) releaseControl?.(id)
+      if (kind === 'open' && ownerId.current !== id) releaseOnce()
       if (opening.current === attempt) opening.current = null
       signal.removeEventListener('abort', timedOut)
     }

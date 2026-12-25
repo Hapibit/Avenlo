@@ -43,7 +43,7 @@
 
 .root[data-open="true"] > .trigger .chevron { transform: rotate(0deg); }
 .label { min-width: 0; }
-.extra { margin-left: 4px; color: var(--dsw-alias-label-tertiary); font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.extra { margin-left: 4px; color: var(--dsw-alias-label-secondary); font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
 
 .body {
   display: grid;

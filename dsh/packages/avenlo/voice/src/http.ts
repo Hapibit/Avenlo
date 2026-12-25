@@ -1,4 +1,7 @@
-import type { IncomingMessage, ServerResponse } from 'node:http'
+import { STATUS_CODES, type IncomingMessage, type ServerResponse } from 'node:http'
+import type { Duplex } from 'node:stream'
+import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-client-connection'
 
 const MAX_BODY_BYTES = 256 * 1024
 
@@ -54,4 +57,32 @@ export async function readJson(req: IncomingMessage, maxBytes = MAX_BODY_BYTES):
 
 export function writeSse(res: ServerResponse, event: string, data: unknown): void {
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+}
+
+/** Admit owner-only localhost requests for voice HTTP and WebSocket routes. */
+export function voiceRequestRejection(ctx: Context, req: IncomingMessage): 401 | 403 | undefined {
+  if (!trustedRequest(req)) return 403
+  const admission = ctx.get('connection')?.admit(req)
+  if (admission === undefined) return 401
+  if ('rejection' in admission) return admission.rejection
+  const kind: string = admission.peer.principal.kind
+  return kind === 'owner' ? undefined : 403
+}
+
+/** Map a voice route rejection status to its canonical error message. */
+export function admissionError(rejection: 401 | 403): string {
+  return rejection === 401 ? 'authentication required' : 'forbidden'
+}
+
+/** Reject a WebSocket upgrade handshake with a JSON HTTP error response. */
+export function rejectUpgrade(socket: Duplex, status: number, message: string): void {
+  if (socket.destroyed) return
+  const body = JSON.stringify({ error: message })
+  socket.end(
+    `HTTP/1.1 ${status} ${STATUS_CODES[status] ?? 'Error'}\r\n`
+    + 'content-type: application/json; charset=utf-8\r\n'
+    + `content-length: ${Buffer.byteLength(body)}\r\n`
+    + 'cache-control: no-store\r\nconnection: close\r\n\r\n'
+    + body,
+  )
 }

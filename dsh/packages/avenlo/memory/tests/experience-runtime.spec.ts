@@ -438,3 +438,10 @@ it('enforces refuseDeniedWrite on verified avenlo-pet and avenlo-voice messages 
   expect(voiceDenied.isError).toBe(true)
   expect((await h.reopen()).listApproved({ sessionId: h.agent.session.id })).toEqual([])
 })
+
+it('does not attach a fixed timeoutMs to avenlo_memory_experience so interactive user confirmation cards never abort prematurely', async () => {
+  const h = await fixture()
+  const definition = h.agent.ctx.tools.get('avenlo_memory_experience', h.agent)
+  expect(definition).toBeDefined()
+  expect(definition?.timeoutMs).toBeUndefined()
+})

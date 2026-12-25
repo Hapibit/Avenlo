@@ -638,6 +638,85 @@ describe('Blob-backed double video pet player', () => {
     expect(receipts.filter(receipt => receipt.commandId === 'new').map(receipt => receipt.status)).toEqual(['playing'])
     player.dispose()
   })
+
+  it('caps deterministic mid-stream decode-error on started idle to 1 retry, emits onDiagnostic, and resets budget on non-idle or appearance commit', async () => {
+    const front = new Video()
+    const back = new Video()
+    const diagnostics: unknown[] = []
+    const receipts: PetPlayerReceipt[] = []
+    const player = createPetPlayer({
+      front, back, rendererGeneration: 1, loadTimeoutMs: 100,
+      onReceipt: receipt => receipts.push(receipt),
+      onDiagnostic: diagnostic => diagnostics.push(diagnostic),
+    })
+    const pending = player.setAppearance(appearance())
+    await ready(back)
+    await pending
+
+    // Play an action and settle to committed internal idle (`back`)
+    expect(player.play(command('c1'))).toEqual({ accepted: true })
+    await ready(front)
+    front.emit('ended')
+    await ready(back)
+
+    const urlsBeforeFirstError = createObjectURL.mock.calls.length
+    // 1st mid-stream decode-error on started idle -> allows 1 recovery on `front`
+    back.emit('error')
+    expect(createObjectURL).toHaveBeenCalledTimes(urlsBeforeFirstError + 1)
+    expect(front.src).not.toBe('')
+    expect(diagnostics).toEqual([])
+    await ready(front)
+    expect(front.classes.has('is-front')).toBe(true)
+
+    // 2nd deterministic mid-stream decode-error on started idle -> budget exhausted, stops immediately and emits diagnostic
+    front.emit('error')
+    expect(createObjectURL).toHaveBeenCalledTimes(urlsBeforeFirstError + 1)
+    expect(back.src).toBe('')
+    expect(front.src).toBe('')
+    expect(diagnostics).toEqual([{ stage: 'idle-recovery', reason: 'decode-error' }])
+    expect(vi.getTimerCount()).toBe(0)
+
+    // Committing a non-idle command resets the recovery budget
+    expect(player.play(command('c2'))).toEqual({ accepted: true })
+    await ready(back)
+    back.emit('ended')
+    await ready(front)
+
+    const urlsAfterActionReset = createObjectURL.mock.calls.length
+    front.emit('error')
+    expect(createObjectURL).toHaveBeenCalledTimes(urlsAfterActionReset + 1)
+    expect(back.src).not.toBe('')
+    await ready(back)
+    expect(diagnostics).toHaveLength(1)
+
+    back.emit('error')
+    expect(createObjectURL).toHaveBeenCalledTimes(urlsAfterActionReset + 1)
+    expect(front.src).toBe('')
+    expect(diagnostics).toEqual([
+      { stage: 'idle-recovery', reason: 'decode-error' },
+      { stage: 'idle-recovery', reason: 'decode-error' },
+    ])
+
+    // Committing a new appearance also resets the recovery budget
+    const secondAppearance = player.setAppearance(appearance('v2', 2))
+    await ready(back)
+    await secondAppearance
+    const urlsAfterAppearanceReset = createObjectURL.mock.calls.length
+    back.emit('error')
+    expect(createObjectURL).toHaveBeenCalledTimes(urlsAfterAppearanceReset + 1)
+    expect(front.src).not.toBe('')
+    await ready(front)
+    expect(diagnostics).toHaveLength(2)
+
+    front.emit('error')
+    expect(createObjectURL).toHaveBeenCalledTimes(urlsAfterAppearanceReset + 1)
+    expect(back.src).toBe('')
+    expect(front.src).toBe('')
+    expect(diagnostics).toHaveLength(3)
+    expect(receipts.filter(r => r.status === 'failed')).toEqual([])
+    expect(vi.getTimerCount()).toBe(0)
+    player.dispose()
+  })
 })
 
 it('replaces a running local action with another local action and reports the old one cancelled', async () => {
@@ -650,4 +729,41 @@ it('replaces a running local action with another local action and reports the ol
   await ready(secondTarget)
   expect(f.receipts.some(receipt => receipt.commandId === 'local-1' && receipt.status === 'cancelled')).toBe(true)
   expect(f.receipts.some(receipt => receipt.commandId === 'local-2' && receipt.status === 'playing')).toBe(true)
+})
+
+it('recovers a committed post-action internal idle once on decode-error instead of leaving both videos invisible', async () => {
+  const front = new Video()
+  const back = new Video()
+  const diagnostics: unknown[] = []
+  const receipts: PetPlayerReceipt[] = []
+  const player = createPetPlayer({
+    front, back, rendererGeneration: 1, loadTimeoutMs: 100,
+    onReceipt: receipt => receipts.push(receipt),
+    onDiagnostic: diagnostic => diagnostics.push(diagnostic),
+  })
+  const pending = player.setAppearance(appearance())
+  await ready(back)
+  await pending
+
+  // Play a Host action, let it end, and commit the recovered internal idle (kind: 'idle', started: true) on `back`
+  expect(player.play(command('c1'))).toEqual({ accepted: true })
+  await ready(front)
+  front.emit('ended')
+  await ready(back)
+  expect(back.classes.has('is-front')).toBe(true)
+  expect(front.classes.has('is-front')).toBe(false)
+
+  // Mid-playback decode error on the committed internal idle must attempt 1 bounded recovery on `front`
+  back.emit('error')
+  expect(front.src).not.toBe('')
+  expect(diagnostics).toEqual([])
+  await ready(front)
+  expect(front.classes.has('is-front')).toBe(true)
+
+  // A second mid-playback decode error on the already-recovered started idle must NOT loop again; it stops and emits diagnostic.
+  front.emit('error')
+  expect(back.src).toBe('')
+  expect(front.src).toBe('')
+  expect(diagnostics).toEqual([{ stage: 'idle-recovery', reason: 'decode-error' }])
+  player.dispose()
 })

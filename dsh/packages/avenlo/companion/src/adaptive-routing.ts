@@ -31,8 +31,11 @@ export const inject = ['agents', 'llm']
 /** Host-only session-projection key folded over `0 .. session.seq - 1` (including resumed seeds). */
 const ADAPTIVE_ROUTING_PROJECTION_KEY = 'avenloAdaptiveRouting'
 
-/** Default reasoning-effort preference order for `'light'` steps (5-level -> `'low'`, 2-level -> `'off'`). */
-const DEFAULT_LIGHT_EFFORT_ORDER: readonly string[] = ['low', 'minimal', 'off']
+/** Default reasoning-effort preference order for `'light'` steps (scales within active non-off thinking levels). */
+const DEFAULT_LIGHT_EFFORT_ORDER: readonly string[] = ['low', 'minimal']
+
+/** Reasoning-effort IDs representing thinking-disabled mode (`enable_thinking = false`). */
+const OFF_EFFORT_IDS: ReadonlySet<string> = new Set(['off', 'none'])
 
 /** Default reasoning-effort preference order for `'medium'` steps when no baseline effort exists. */
 const DEFAULT_MEDIUM_EFFORT_ORDER: readonly string[] = ['medium', 'high', 'low']
@@ -425,7 +428,8 @@ export function classifyStepComplexity(input: StepComplexityInput): StepComplexi
 
 /**
  * Pick the concrete adapter-supported {@link ReasoningEffortId} for a classified tier.
- * Returns `undefined` when the model exposes zero or one reasoning level (no-op).
+ * Returns `undefined` for single-level models, binary-thinking models (`off`/`none` + 1 active level),
+ * or sessions pinned to thinking-off so `enable_thinking` polarity never flips mid-session.
  *
  * @param tier - Classified complexity tier.
  * @param escalateToMax - Whether severe heavy signals permit `'max'` escalation.
@@ -446,38 +450,32 @@ export function resolveEffortForTier(
 ): ReasoningEffortId | undefined {
   const efforts = modelInfo.reasoning?.efforts
   if (efforts === undefined || efforts.length <= 1) return undefined
+  const hasOffEffort = efforts.some(effort => OFF_EFFORT_IDS.has(effort.id))
+  const pool = hasOffEffort ? efforts.filter(effort => !OFF_EFFORT_IDS.has(effort.id)) : efforts
+  if (hasOffEffort && pool.length <= 1) return undefined
+  const effectiveBaseline = baselineEffort ?? modelInfo.reasoning?.defaultEffort
+  if (hasOffEffort && effectiveBaseline !== undefined && OFF_EFFORT_IDS.has(effectiveBaseline)) return undefined
 
   const findSupported = (candidates: readonly string[]): ReasoningEffortId | undefined => {
     for (const candidate of candidates) {
-      const match = efforts.find(effort => effort.id === candidate)
+      const match = pool.find(effort => effort.id === candidate)
       if (match !== undefined) return match.id
     }
     return undefined
   }
-
-  if (tier === 'light') {
-    return findSupported(config.lightEffortOrder) ?? efforts[0]?.id
-  }
-
+  if (tier === 'light') return findSupported(config.lightEffortOrder) ?? pool[0]?.id
   if (tier === 'medium') {
-    if (baselineEffort !== undefined && efforts.some(effort => effort.id === baselineEffort)) {
-      return baselineEffort
-    }
-    return findSupported(config.mediumEffortOrder) ?? modelInfo.reasoning?.defaultEffort
+    if (baselineEffort !== undefined && pool.some(effort => effort.id === baselineEffort)) return baselineEffort
+    const defaultEffort = modelInfo.reasoning?.defaultEffort
+    const safeDefault = defaultEffort !== undefined && pool.some(effort => effort.id === defaultEffort) ? defaultEffort : undefined
+    return findSupported(config.mediumEffortOrder) ?? safeDefault
   }
-
   if (!config.enableCapabilityElevation) {
-    if (baselineEffort !== undefined && efforts.some(effort => effort.id === baselineEffort)) {
-      return baselineEffort
-    }
-    return findSupported(['high', 'medium']) ?? efforts.at(-1)?.id
+    if (baselineEffort !== undefined && pool.some(effort => effort.id === baselineEffort)) return baselineEffort
+    return findSupported(['high', 'medium']) ?? pool.at(-1)?.id
   }
-
-  if (escalateToMax) {
-    return findSupported([...DEFAULT_MAX_EFFORT_ORDER, ...config.heavyEffortOrder]) ?? efforts.at(-1)?.id
-  }
-
-  return findSupported([...config.heavyEffortOrder, ...DEFAULT_MAX_EFFORT_ORDER]) ?? efforts.at(-1)?.id
+  if (escalateToMax) return findSupported([...DEFAULT_MAX_EFFORT_ORDER, ...config.heavyEffortOrder]) ?? pool.at(-1)?.id
+  return findSupported([...config.heavyEffortOrder, ...DEFAULT_MAX_EFFORT_ORDER]) ?? pool.at(-1)?.id
 }
 
 interface RouteKey {
@@ -1053,11 +1051,16 @@ export function apply(ctx: Context, rawConfig: Config = {}): void {
       const sessionHeaderRoute = sessionHeaderCfg !== undefined
         ? { provider: sessionHeaderCfg.provider, model: sessionHeaderCfg.model }
         : undefined
+      const priorHeaderEffort = sameRoute(projected.lastHeaderRoute, activeRoute)
+        ? projected.lastHeaderEffort
+        : (sameRoute(sessionHeaderRoute, activeRoute) ? sessionHeaderCfg?.reasoningEffort : undefined)
       const hadPriorHeaderOnRoute = sameRoute(projected.lastHeaderRoute, activeRoute)
         || sameRoute(sessionHeaderRoute, activeRoute)
-      runtime.baselineEffort = hadPriorHeaderOnRoute
-        ? modelInfo.reasoning.defaultEffort
-        : (baseConfig.reasoningEffort ?? modelInfo.reasoning.defaultEffort)
+      runtime.baselineEffort = priorHeaderEffort != null && OFF_EFFORT_IDS.has(priorHeaderEffort)
+        ? ReasoningEffortId(priorHeaderEffort)
+        : hadPriorHeaderOnRoute
+          ? modelInfo.reasoning.defaultEffort
+          : (baseConfig.reasoningEffort ?? modelInfo.reasoning.defaultEffort)
     }
 
     const inActiveProjectedTurn = projected.activeTurn === turn

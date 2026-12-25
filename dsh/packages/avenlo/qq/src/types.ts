@@ -35,7 +35,8 @@ export function asSqlString(val: unknown, fallback = ''): string {
   return fallback
 }
 
-const QQ_ID_RE = /^(?:[1-9]\d{4,18}|[A-Za-z0-9_-]{6,64})$/u
+/** Validation pattern matching numeric QQ IDs (5–19 digits) or 6–64 character OpenIDs. */
+export const QQ_ID_RE = /^(?:[1-9]\d{4,18}|[A-Za-z0-9_-]{6,64})$/u
 /** Parse and brand a QQ user identifier.
  * @param raw - Raw user id from config or OneBot event.
  * @returns Validated branded user id.
@@ -93,6 +94,7 @@ export type OneBotSegment =
   | { readonly type: 'json'; readonly data: { readonly data: string } }
   | { readonly type: 'reply'; readonly data: { readonly id: string; readonly qq?: string | number | undefined } }
   | { readonly type: 'at'; readonly data: { readonly qq: string } }
+  | { readonly type: 'face'; readonly data: { readonly id: string } }
 /** Normalized inbound QQ message frame emitted by the OneBot v11 client. */
 export interface InboundQqMessage {
   readonly messageId: string
@@ -106,6 +108,14 @@ export interface InboundQqMessage {
   readonly receivedAtMs: number
   readonly segments: readonly OneBotSegment[]
 }
+/** Normalized inbound OneBot v11 poke (`notice.notify.poke`) event. */
+export interface InboundQqPokeEvent {
+  readonly surface: 'qq_dm' | 'qq_group'
+  readonly senderId: QqUserId
+  readonly targetId: QqUserId
+  readonly groupId?: QqGroupId | undefined
+  readonly receivedAtMs: number
+}
 /** Resolved security principal and memory scope for an inbound QQ batch. */
 export interface QqTurnPrincipal {
   readonly surface: 'qq_dm' | 'qq_group'
@@ -117,6 +127,7 @@ export interface QqTurnPrincipal {
   readonly groupId?: QqGroupId | undefined
   readonly containsNonOwner: boolean
   readonly distinctSpeakers: number
+  readonly isVerifiedOwner?: boolean | undefined
 }
 /** Minimal synchronous prepared statement contract matching `node:sqlite`. */
 export interface SqlStatementLike {
@@ -125,7 +136,11 @@ export interface SqlStatementLike {
   all(...params: unknown[]): Array<Record<string, unknown>>
 }
 /** Minimal synchronous SQLite database handle matching `node:sqlite` `DatabaseSync`. */
-export interface SqlDatabaseLike { exec(sql: string): void; prepare(sql: string): SqlStatementLike }
+export interface SqlDatabaseLike {
+  readonly isTransaction?: boolean | undefined
+  exec(sql: string): void
+  prepare(sql: string): SqlStatementLike
+}
 /** Statement factory passed into `AvenloCoreDbPort` transaction callbacks. */
 export type SqlPrepareFn = (sql: string) => SqlStatementLike
 /** Shared `$DSH_HOME/avenlo/avenlo-core.sqlite` WAL port provided by `ctx.avenloCoreDb`. */
@@ -140,8 +155,38 @@ export type AvenloSqlSource = AvenloCoreDbPort | SqlDatabaseLike
 /** Unified transaction-safe SQL execution facade avoiding nested `BEGIN IMMEDIATE`. */
 export interface SqlRunner {
   execDdl(ddl: string): void
-  read<T>(fn: (prepare: SqlPrepareFn) => T, fallback: T): T
+  read<T>(fn: (prepare: SqlPrepareFn, db: SqlDatabaseLike) => T, fallback: T): T
   writeTx<T>(fn: (prepare: SqlPrepareFn, db: SqlDatabaseLike) => T, notifyDomain?: string): T
+  notifyDomain(domain: string, detail?: Record<string, unknown>): void
+}
+
+const activePortTxBySource = new WeakMap<
+  AvenloCoreDbPort,
+  { readonly db: SqlDatabaseLike; readonly prepare: SqlPrepareFn; depth: number; spSeq: number; readonly pendingDomains: Set<string> }
+>()
+const activePortTxDepthByDb = new WeakMap<SqlDatabaseLike, number>()
+const activeRawTxByDb = new WeakMap<SqlDatabaseLike, { depth: number; spSeq: number }>()
+
+/** Report whether `db` is currently executing inside an active SQLite write transaction. */
+export function isInActiveWriteTx(db: SqlDatabaseLike): boolean {
+  return db.isTransaction === true || activeRawTxByDb.has(db) || (activePortTxDepthByDb.get(db) ?? 0) > 0
+}
+
+function runWithSavepoint<T>(db: SqlDatabaseLike, spName: string, fn: () => T): T {
+  db.exec(`SAVEPOINT ${spName}`)
+  try {
+    const out = fn()
+    db.exec(`RELEASE SAVEPOINT ${spName}`)
+    return out
+  } catch (err) {
+    try {
+      db.exec(`ROLLBACK TO SAVEPOINT ${spName}`)
+      db.exec(`RELEASE SAVEPOINT ${spName}`)
+    } catch (rbErr) {
+      console.warn(`[avenlo-qq] nested savepoint rollback failed (${spName}): ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`)
+    }
+    throw err
+  }
 }
 
 function isCoreDbPort(source: AvenloSqlSource): source is AvenloCoreDbPort {
@@ -155,22 +200,66 @@ export function resolveSqlRunner(source: AvenloSqlSource): SqlRunner {
   if (isCoreDbPort(source)) {
     return {
       execDdl(ddl) { source.withImmediateTx((db) => { db.exec(ddl) }) },
-      read(fn, fallback) { return source.withRead((_db, prepare) => fn(prepare), fallback) },
+      read(fn, fallback) {
+        const active = activePortTxBySource.get(source)
+        if (active) return fn(active.prepare, active.db)
+        return source.withRead((db, prepare) => fn(prepare, db), fallback)
+      },
       writeTx(fn, notifyDomain) {
-        const result = source.withImmediateTx((db, prepare) => fn(prepare, db))
-        if (notifyDomain) source.notifyDomainChanged?.(notifyDomain)
+        const existing = activePortTxBySource.get(source)
+        if (existing) {
+          const spName = `sp_qq_${existing.depth}_${++existing.spSeq}`
+          existing.depth += 1
+          try {
+            const out = runWithSavepoint(existing.db, spName, () => fn(existing.prepare, existing.db))
+            if (notifyDomain) existing.pendingDomains.add(notifyDomain)
+            return out
+          } finally {
+            existing.depth -= 1
+          }
+        }
+        const pendingDomains = new Set<string>()
+        const result = source.withImmediateTx((db, prepare) => {
+          activePortTxBySource.set(source, { db, prepare, depth: 1, spSeq: 0, pendingDomains })
+          activePortTxDepthByDb.set(db, (activePortTxDepthByDb.get(db) ?? 0) + 1)
+          try {
+            const out = fn(prepare, db)
+            if (notifyDomain) pendingDomains.add(notifyDomain)
+            return out
+          } finally {
+            const nextDepth = (activePortTxDepthByDb.get(db) ?? 1) - 1
+            if (nextDepth <= 0) activePortTxDepthByDb.delete(db)
+            else activePortTxDepthByDb.set(db, nextDepth)
+            activePortTxBySource.delete(source)
+          }
+        })
+        for (const domain of pendingDomains) source.notifyDomainChanged?.(domain)
         return result
+      },
+      notifyDomain(domain, detail) {
+        source.notifyDomainChanged?.(domain, detail)
       },
     }
   }
   const prepare: SqlPrepareFn = sql => source.prepare(sql)
-  let txDepth = 0
   return {
     execDdl(ddl) { source.exec(ddl) },
-    read(fn) { return fn(prepare) },
+    read(fn) { return fn(prepare, source) },
+    notifyDomain() {
+      // Standalone raw DatabaseSync has no cross-domain event bus.
+    },
     writeTx(fn) {
-      if (txDepth > 0) return fn(prepare, source)
-      txDepth += 1
+      const existing = activeRawTxByDb.get(source)
+      if (existing) {
+        const spName = `sp_qq_${existing.depth}_${++existing.spSeq}`
+        existing.depth += 1
+        try {
+          return runWithSavepoint(source, spName, () => fn(prepare, source))
+        } finally {
+          existing.depth -= 1
+        }
+      }
+      activeRawTxByDb.set(source, { depth: 1, spSeq: 0 })
       source.exec('BEGIN IMMEDIATE')
       try {
         const out = fn(prepare, source)
@@ -180,7 +269,7 @@ export function resolveSqlRunner(source: AvenloSqlSource): SqlRunner {
         source.exec('ROLLBACK')
         throw err
       } finally {
-        txDepth -= 1
+        activeRawTxByDb.delete(source)
       }
     },
   }
@@ -192,26 +281,57 @@ export interface DshLlmStreamParams {
   readonly provider: string
   readonly model: string
   readonly system: string
-  readonly messages: ReadonlyArray<{ readonly role: 'user'; readonly content: readonly unknown[] }>
-  readonly maxOutputTokens: number
+  readonly messages: ReadonlyArray<{ readonly role: 'user' | 'assistant'; readonly content: readonly unknown[] }>
+  readonly maxTokens: number
   readonly signal: AbortSignal
   readonly reasoningEffort?: string | undefined
+  readonly sessionId?: string | undefined
 }
-/** Host LLM capability inspection and generation seam used by the vision router. */
+/** Stream chunk contract emitted by `ctx.llm.stream` / `prepareCall(...).stream*`. */
+export interface DshLlmStreamChunk {
+  readonly type: string
+  readonly text?: string | undefined
+  readonly block?: { readonly type: string; readonly text?: string | undefined } | undefined
+  readonly usage?: {
+    readonly inputTokens?: number | undefined
+    readonly cacheReadTokens?: number | undefined
+    readonly cacheWriteTokens?: number | undefined
+    readonly reasoningTokens?: number | undefined
+    readonly outputTokens?: number | undefined
+    readonly totalTokens?: number | undefined
+  } | undefined
+  readonly reason?: {
+    readonly kind?: string | undefined
+    readonly failure?: { readonly code?: string | undefined; readonly message?: string | undefined } | undefined
+  } | undefined
+}
+/** Prepared ephemeral/standard call handle returned by `DshLlmServiceLike.prepareCall`. */
+export interface DshPreparedLlmCallLike {
+  readonly config: Record<string, unknown>
+  stream(input: Record<string, unknown>): AsyncIterable<DshLlmStreamChunk>
+  streamEphemeral?(input: Record<string, unknown>): AsyncIterable<DshLlmStreamChunk>
+}
+/** Host LLM capability inspection and generation seam used by the vision router and turn pipeline. */
 export interface DshLlmServiceLike {
+  readonly available?: boolean | undefined
+  listProviders?(): ReadonlyArray<{ readonly id: string }>
+  listModels?(provider: string): Promise<ReadonlyArray<{
+    readonly id: string
+    readonly inputModalities?: readonly string[] | undefined
+    readonly supportedReasoningEfforts?: readonly string[] | undefined
+    readonly reasoning?: { readonly efforts?: ReadonlyArray<string | { readonly id: string }> | undefined } | undefined
+  }>>
   resolveModelInfo?(provider: string, model: string): Promise<{
     readonly inputModalities?: readonly string[] | undefined
     readonly supportedReasoningEfforts?: readonly string[] | undefined
     readonly reasoning?: { readonly efforts?: ReadonlyArray<string | { readonly id: string }> | undefined } | undefined
   } | null | undefined>
-  stream?(params: DshLlmStreamParams): AsyncIterable<{
-    readonly type: string
-    readonly text?: string | undefined
-    readonly reason?: {
-      readonly kind?: string | undefined
-      readonly failure?: { readonly code?: string | undefined; readonly message?: string | undefined } | undefined
-    } | undefined
-  }>
+  stream?(params: DshLlmStreamParams): AsyncIterable<DshLlmStreamChunk>
+  prepareCall?(
+    options: { readonly provider: string; readonly model: string; readonly maxTokens?: number },
+    signal: AbortSignal,
+    configure?: unknown,
+  ): Promise<DshPreparedLlmCallLike>
   generate?(req: {
     readonly provider: string
     readonly model: string
@@ -229,12 +349,46 @@ export interface VoiceAsrServiceLike { transcribe(pcm16: Buffer, signal: AbortSi
 export interface DshHostContextLike {
   readonly avenloCoreDb?: AvenloSqlSource | undefined
   readonly invocation?: { readonly peer: { readonly principal: { readonly kind: string } } } | undefined
-  readonly avenloAttentionArbiter?: { getFocusLevel(nowMs?: number): AttentionFocusState; afkDurationMs?(): number } | undefined
+  readonly avenloAttentionArbiter?: {
+    getFocusLevel(nowMs?: number): AttentionFocusState
+    afkDurationMs?(nowMs?: number): number
+    registerProactiveDeliveryChannel?(channel: {
+      readonly id: string
+      routeAndDeliver(input: {
+        readonly eventKey: string
+        readonly category: string
+        readonly text: string
+        readonly focusState: AttentionFocusState
+        readonly afkMinutes: number
+        readonly hasActiveVoiceCall: boolean
+        readonly nowMs: number
+      }): Promise<{
+        readonly delivered: boolean
+        readonly surface: 'desktop_pet' | 'qq_owner_dm' | 'suppressed'
+        readonly eventKey: string
+        readonly reason?: string | undefined
+      }>
+      confirmDesktopDelivery?(eventKey: string, delivered: boolean, nowMs?: number): void
+    }): () => void
+  } | undefined
   readonly avenloReminderSpeech?: { synthesize(text: string, signal: AbortSignal): Promise<Buffer> } | undefined
   readonly avenloVoicePresence?: { hasActiveCall(sessionId?: string): boolean } | undefined
   readonly avenloVoiceAsr?: VoiceAsrServiceLike | undefined
+  readonly avenloMemoryDigest?: {
+    readonly recallOwnerGlobal?: ((
+      query: string,
+      limit?: number,
+      options?: { readonly excludeQqBridged?: boolean | undefined },
+    ) => ReadonlyArray<{
+      readonly id: string
+      readonly category: string
+      readonly text: string
+    }>) | undefined
+  } | undefined
   readonly llm?: DshLlmServiceLike | undefined
+  readonly agentDefaultModel?: { currentSelection(): { readonly provider?: string; readonly model?: string } | undefined } | undefined
   readonly attachments?: DshAttachmentsServiceLike | undefined
+  get?(name: string): unknown
   effect?(fn: () => () => void): void
   on?(event: string, listener: (...args: unknown[]) => void): () => void
   emit?(event: string, ...args: unknown[]): void
@@ -244,8 +398,141 @@ export interface DshHostContextLike {
 export type QqGatewayStatus = 'connected' | 'reconnecting' | 'disconnected' | 'disabled'
 /** Active proactive delivery target selected by the owner. */
 export type QqDeliveryTarget = 'desktop_pet' | 'qq_owner_dm' | 'silent'
+/** Group auto-reply trigger strategy selected by the owner. */
+export type QqGroupReplyMode = 'mention' | 'smart' | 'all'
+/** Outbound QQ text-vs-voice reply frequency preference selected by the owner. */
+export type QqVoiceReplyMode = 'text_only' | 'rare' | 'balanced' | 'frequent' | 'voice_first'
+/** Owner QQ-to-Desktop Agent remote task trigger mode (`'off'` by default). */
+export type QqOwnerAgentMode = 'off' | 'explicit' | 'auto'
+/** Lifecycle status of the latest owner QQ-triggered desktop Agent task. */
+export type QqOwnerAgentTaskState = 'idle' | 'running' | 'completed' | 'failed' | 'cancelled' | 'timeout'
+/** Live task snapshot exposed to the QQ settings UI for remote desktop Agent execution. */
+export interface QqOwnerAgentTaskStatus {
+  readonly status: QqOwnerAgentTaskState
+  readonly taskId?: string | undefined
+  readonly sessionId?: string | undefined
+  readonly summary?: string | undefined
+  readonly startedAtMs?: number | undefined
+  readonly updatedAtMs?: number | undefined
+}
+/** Selectable live desktop root session option exposed to the QQ settings UI. */
+export interface QqAgentSessionOption {
+  readonly id: string
+  readonly label: string
+}
+/** Receipt returned by `cancelOwnerAgentTask`. */
+export interface QqOwnerAgentCancelReceipt {
+  readonly cancelled: boolean
+  readonly reason: string
+  readonly task: QqOwnerAgentTaskStatus
+}
+/** Contact or group trust classification enforced for QQ replies, pokes, and sends. */
+export type QqContactTrustStatus = 'known' | 'allowlisted' | 'blocked'
 /** Cloud TTS backend identifier exposed in Companion settings. */
 export type QqTtsBackend = 'edge-whale' | 'breeze' | 'bailian' | 'doubao-seed-2'
+/** Video surf observation depth classification recorded in `companion_surf_log`. */
+export type QqSurfWatchMode = 'frames_vision' | 'videoshot_only' | 'metadata_only' | 'chat_link'
+/** Optional platform selector passed to `triggerSurfNow`. */
+export interface QqSurfTriggerInput {
+  readonly platform?: 'auto' | 'bilibili' | 'douyin' | undefined
+}
+/** Conversation summary row returned by `listConversations` and `syncContacts`. */
+export interface QqConversationSummary {
+  readonly scopeKey: string
+  readonly targetType: 'private' | 'group'
+  readonly targetId: string
+  readonly displayName: string
+  readonly trustStatus: QqContactTrustStatus
+  readonly lastMessage: string
+  readonly lastAt: number
+  readonly messageCount: number
+  readonly isOwner?: boolean | undefined
+}
+/** Stored QQ chat message item returned by `listMessages`. */
+export interface QqChatMessageItem {
+  readonly id: string
+  readonly scopeKey: string
+  readonly direction: 'in' | 'out'
+  readonly senderId: string
+  readonly senderName: string
+  readonly text: string
+  readonly quoteText?: string | undefined
+  readonly createdAt: number
+}
+/** Contact and group sync receipt returned by `syncContacts`. */
+export interface QqContactSyncResult {
+  readonly friendsCount: number
+  readonly groupsCount: number
+  readonly syncedAt: number
+  readonly conversations: readonly QqConversationSummary[]
+}
+/** Receipt returned by `sendManualMessage` upon OneBot delivery. */
+export interface QqManualSendReceipt {
+  readonly sent: true
+  readonly scopeKey: string
+  readonly messageId: string
+  readonly sentAt: number
+}
+/** Outcome returned by `pushTestNudge`. */
+export interface QqTestPushReceipt {
+  readonly delivered: boolean
+  readonly reason: string
+  readonly targetQq: string
+  readonly sentAt: number
+}
+/** Live status and tension telemetry for scheduled QQ proactive owner reachouts. */
+export interface QqProactiveReachoutStatus {
+  readonly enabled: boolean
+  readonly tension: number
+  readonly threshold: number
+  readonly ratePerMin: number
+  readonly minIntervalMinutes: number
+  readonly quietStartHour: number
+  readonly quietEndHour: number
+  readonly inQuietHours: boolean
+  readonly lastSentAtMs: number | null
+  readonly lastReason: string | null
+}
+/** Outcome returned by `triggerProactiveReachoutNow` and scheduled proactive ticks. */
+export interface QqProactiveReachoutReceipt {
+  readonly sent: boolean
+  readonly reason: string
+  readonly text?: string | undefined
+  readonly sentAtMs?: number | undefined
+  readonly status: QqProactiveReachoutStatus
+}
+/** Transparent view of a learned QQ memory or social impression row. */
+export interface QqLearnedMemoryItem {
+  readonly id: number
+  readonly scopeKey: string
+  readonly scopeType: 'owner_main' | 'social_dm' | 'social_group'
+  readonly displayName: string
+  readonly content: string
+  readonly originTrust: string
+  readonly tags: readonly string[]
+  readonly bridgedToCore: boolean
+  readonly createdAtMs: number
+}
+/** Filter input passed to `listQqMemories`. */
+export interface QqListMemoriesInput {
+  readonly scopeKey?: string | undefined
+  readonly query?: string | undefined
+  readonly limit?: number | undefined
+}
+/** Input payload passed to `deleteQqMemory`. */
+export interface QqDeleteMemoryInput {
+  readonly id: number
+}
+/** Input payload passed to `extractQqMemoriesNow`. */
+export interface QqExtractMemoriesInput {
+  readonly scopeKey: string
+}
+/** Result returned by `extractQqMemoriesNow`. */
+export interface QqExtractMemoriesResult {
+  readonly extracted: number
+  readonly items: readonly QqLearnedMemoryItem[]
+  readonly reason: string
+}
 /** Structured RPC result envelope returned across `avenloQq` `@Remote` methods. */
 export type RpcResult<T, C extends string = string> =
   | { readonly ok: true; readonly value: T }
@@ -268,15 +555,62 @@ export interface QqCompanionUiOverview {
   readonly hasOneBotToken: boolean
   readonly activeDeliveryTarget: QqDeliveryTarget
   readonly silentLatchActive: boolean
-  readonly ttsConfig: { readonly backend: QqTtsBackend; readonly voiceId: string; readonly speechRate: number; readonly hasApiKey: boolean }
+  readonly ttsConfig: {
+    readonly backend: QqTtsBackend
+    readonly voiceId: string
+    readonly speechRate: number
+    readonly hasApiKey: boolean
+    readonly nativeSilkAvailable?: boolean | undefined
+  }
   readonly surfConfig: {
     readonly enabled: boolean
     readonly publicCommentLockedOff: true
     readonly biliPausedUntilMs: number | null
+    readonly douyinPausedUntilMs?: number | null | undefined
     readonly dailyTokensUsed: number
     readonly dailyTokensCap: typeof DAILY_SURF_TOKENS_CAP
+    readonly frameCount?: number | undefined
   }
+  readonly surfStatus: QqSurfRuntimeStatus
   readonly counts: { readonly stickersTotal: number; readonly peersTotal: number; readonly surfLogsToday: number }
+  readonly autoReplyEnabled?: boolean | undefined
+  readonly groupReplyMode?: QqGroupReplyMode | undefined
+  readonly voiceReplyMode?: QqVoiceReplyMode | undefined
+  readonly allowStrangerPrivate?: boolean | undefined
+  readonly pokeBackEnabled?: boolean | undefined
+  readonly biliShareToOwnerEnabled?: boolean | undefined
+  readonly bubbleHumanizeEnabled?: boolean | undefined
+  readonly proactiveReachoutEnabled?: boolean | undefined
+  readonly proactiveMinIntervalMinutes?: number | undefined
+  readonly proactiveQuietStartHour?: number | undefined
+  readonly proactiveQuietEndHour?: number | undefined
+  readonly proactiveThreshold?: number | undefined
+  readonly proactiveRate?: number | undefined
+  readonly proactiveStatus?: QqProactiveReachoutStatus | undefined
+  readonly ownerAgentMode?: QqOwnerAgentMode | undefined
+  readonly ownerAgentSessionId?: string | null | undefined
+  readonly ownerAgentTask?: QqOwnerAgentTaskStatus | undefined
+  readonly availableAgentSessions?: readonly QqAgentSessionOption[] | undefined
+}
+/** Runtime status snapshot for idle Bilibili surfing exposed in `QqCompanionUiOverview`. */
+export interface QqSurfRuntimeStatus {
+  readonly enabled: boolean
+  readonly pausedUntilMs: number | null
+  readonly douyinPausedUntilMs?: number | null | undefined
+  readonly lastSurfAt: number | null
+  readonly lastReason: string | null
+  readonly running: boolean
+}
+/** Result payload returned by `triggerSurfNow`. */
+export interface QqSurfTriggerResult {
+  readonly surfed: boolean
+  readonly reason: string
+  readonly entry?: QqSurfItem | undefined
+  readonly surfStatus: QqSurfRuntimeStatus
+}
+/** Input payload passed to `importLocalNapCat`. */
+export interface QqLocalNapCatImportInput {
+  readonly sourcePath: string
 }
 /** CAS-guarded settings mutation payload submitted from `QqCompanionPane`. */
 export interface QqSettingsSaveRequest {
@@ -293,6 +627,22 @@ export interface QqSettingsSaveRequest {
   readonly ttsApiKey?: string | undefined
   readonly clearTtsApiKey?: boolean | undefined
   readonly surfEnabled?: boolean | undefined
+  readonly surfFrameCount?: number | undefined
+  readonly autoReplyEnabled?: boolean | undefined
+  readonly groupReplyMode?: QqGroupReplyMode | undefined
+  readonly voiceReplyMode?: QqVoiceReplyMode | undefined
+  readonly allowStrangerPrivate?: boolean | undefined
+  readonly pokeBackEnabled?: boolean | undefined
+  readonly biliShareToOwnerEnabled?: boolean | undefined
+  readonly bubbleHumanizeEnabled?: boolean | undefined
+  readonly proactiveReachoutEnabled?: boolean | undefined
+  readonly proactiveMinIntervalMinutes?: number | undefined
+  readonly proactiveQuietStartHour?: number | undefined
+  readonly proactiveQuietEndHour?: number | undefined
+  readonly proactiveThreshold?: number | undefined
+  readonly proactiveRate?: number | undefined
+  readonly ownerAgentMode?: QqOwnerAgentMode | undefined
+  readonly ownerAgentSessionId?: string | null | undefined
 }
 /** Query filter passed to `listStickers`. */
 export interface QqStickerFilter {
@@ -311,6 +661,7 @@ export interface QqStickerRecord {
   readonly sizeBytes: number
   readonly usageCount: number
   readonly updatedAtMs: number
+  readonly previewDataUrl?: string | undefined
 }
 /** Browser-safe idle video surfing log item. */
 export interface QqSurfItem {
@@ -323,6 +674,14 @@ export interface QqSurfItem {
   readonly tokensUsed: number
   readonly simulatedSurf: true
   readonly publicCommentSent: false
+  readonly videoId?: string | undefined
+  readonly url?: string | undefined
+  readonly author?: string | undefined
+  readonly durationSec?: number | undefined
+  readonly watchMode?: QqSurfWatchMode | undefined
+  readonly framesSampled?: number | undefined
+  readonly frameTimestampsSec?: readonly number[] | undefined
+  readonly sharedToOwner?: boolean | undefined
 }
 /** Browser-safe isolated social DM/group profile summary. */
 export interface QqPeerProfile {
@@ -349,6 +708,14 @@ export interface QqStickerPatchInput {
   readonly noRandom?: boolean | undefined
   readonly pinManual?: boolean | undefined
 }
+/** Input payload for `uploadSticker`. */
+export interface QqStickerUploadInput {
+  readonly fileName: string
+  readonly dataBase64: string
+  readonly caption?: string | undefined
+  readonly tags?: readonly string[] | undefined
+  readonly noRandom?: boolean | undefined
+}
 /** Panic-silent receipt payload returned by `triggerPanicSilent`. */
 export interface QqPanicSilentReceipt {
   readonly silent: true
@@ -356,6 +723,115 @@ export interface QqPanicSilentReceipt {
   readonly triggeredAtMs: number
   readonly elapsedMs: number
   readonly eventName: typeof SILENT_CHANGED_EVENT
+}
+/** Lifecycle phase of QQ NapCat provisioning and QR authentication. */
+export type QqLoginPhase =
+  | 'idle'
+  | 'need_provision'
+  | 'generating_qrcode'
+  | 'waiting_qrcode'
+  | 'qrcode_scanned'
+  | 'initializing'
+  | 'reconnecting'
+  | 'offline'
+  | 'ready'
+/** Background NapCat install job state. */
+export type QqInstallJobState = 'idle' | 'running' | 'done' | 'failed' | 'cancelled'
+/** Bilibili Passport QR login phase. */
+export type QqBiliLoginPhase = 'idle' | 'waiting' | 'scanned' | 'expired' | 'ok'
+/** Cached QQ quick-login entry exposed to the companion login UI. */
+export interface QqQuickLoginItem {
+  readonly uin: string
+  readonly maskedUin: string
+  readonly nickname: string
+}
+/** Masked snapshot of QQ NapCat provisioning, QR login, and Bilibili QR login state. */
+export interface QqLoginStateSnapshot {
+  readonly safetyAcknowledged: boolean
+  readonly mode: 'managed' | 'external'
+  readonly platformSupported: boolean
+  readonly qq: {
+    readonly installed: boolean
+    readonly running: boolean | null
+  }
+  readonly napcat: {
+    readonly installed: boolean
+    readonly running: boolean
+    readonly version: string
+    readonly assetKind?: 'shell' | 'node' | undefined
+    readonly webuiPort: number
+    readonly onebotPort: number
+    readonly webuiUrl: string
+    readonly mirrorBase: string
+    readonly hasWebuiToken: boolean
+    readonly lastError: string
+    readonly lastErrorCode: string
+  }
+  readonly installJob: {
+    readonly state: QqInstallJobState
+    readonly stage: string
+    readonly percent: number
+    readonly log: string
+  }
+  readonly login: {
+    readonly phase: QqLoginPhase
+    readonly isLogin: boolean
+    readonly qrDataUrl: string
+    readonly error: string
+    readonly maskedUin: string
+    readonly nickname: string
+    readonly quickList: readonly QqQuickLoginItem[]
+  }
+  readonly bili: {
+    readonly loggedIn: boolean
+    readonly maskedUid: string
+    readonly uname: string
+    readonly phase: QqBiliLoginPhase
+    readonly qrDataUrl: string
+    readonly qrKey: string
+    readonly error: string
+  }
+}
+/** Supported owner-initiated login workflow action identifiers. */
+export type QqLoginActionKind =
+  | 'ack_safety'
+  | 'qq_connect'
+  | 'qq_install_cancel'
+  | 'qq_start'
+  | 'qq_stop'
+  | 'qq_kill_and_start'
+  | 'qq_switch_account'
+  | 'qq_qr_refresh'
+  | 'qq_poll'
+  | 'qq_quick_login'
+  | 'qq_set_mode'
+  | 'bili_qr_start'
+  | 'bili_qr_poll'
+  | 'bili_logout'
+/** Input payload passed to `performLoginAction`. */
+export interface QqLoginActionInput {
+  readonly action: QqLoginActionKind
+  readonly acknowledged?: boolean | undefined
+  readonly asset?: 'shell' | 'node' | undefined
+  readonly forceReinstall?: boolean | undefined
+  readonly uin?: string | undefined
+  readonly mode?: 'managed' | 'external' | undefined
+  readonly webuiUrl?: string | undefined
+  readonly webuiToken?: string | undefined
+  readonly clearWebuiToken?: boolean | undefined
+  readonly mirrorBase?: string | undefined
+  readonly clearMirrorBase?: boolean | undefined
+  readonly qrKey?: string | undefined
+}
+/** Internal login coordinator contract consumed by `createQqCompanionUiRemote`. */
+export interface QqLoginController {
+  getLoginState(): Promise<QqLoginStateSnapshot>
+  performLoginAction(
+    input: QqLoginActionInput,
+  ): Promise<RpcResult<QqLoginStateSnapshot, 'SAFETY_REQUIRED' | 'VALIDATION_ERROR' | 'UNAVAILABLE'>>
+  importLocalNapCat(
+    input: QqLocalNapCatImportInput,
+  ): Promise<RpcResult<QqLoginStateSnapshot, 'VALIDATION_ERROR' | 'UNAVAILABLE'>>
 }
 /** Owner-authenticated Remote service contract mounted under `remote.avenloQq`. */
 export interface QqCompanionUiRemote {
@@ -367,9 +843,45 @@ export interface QqCompanionUiRemote {
     input: QqVoiceAuditionInput,
   ): Promise<RpcResult<{ durationMs: number; mimeType: 'audio/wav'; audioBase64: string }, 'VALIDATION_ERROR' | 'MISSING_API_KEY' | 'UNAVAILABLE' | 'UNAUTHORIZED'>>
   listStickers(filter?: QqStickerFilter): Promise<RpcResult<QqStickerRecord[], 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+  uploadSticker(
+    input: QqStickerUploadInput,
+  ): Promise<RpcResult<QqStickerRecord, 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>>
   updateSticker(id: string, patch: QqStickerPatchInput): Promise<RpcResult<QqStickerRecord, 'NOT_FOUND' | 'VALIDATION_ERROR' | 'UNAUTHORIZED'>>
   deleteSticker(id: string): Promise<RpcResult<{ deletedId: string }, 'NOT_FOUND' | 'UNAUTHORIZED'>>
   listSurfAndSocialLedger(): Promise<RpcResult<{ surfItems: QqSurfItem[]; peerProfiles: QqPeerProfile[] }, 'UNAVAILABLE' | 'UNAUTHORIZED'>>
   clearSocialScope(scopeKey: string): Promise<RpcResult<{ clearedScopeKey: string; remainingPeers: number }, 'FORBIDDEN_SCOPE' | 'NOT_FOUND' | 'UNAUTHORIZED'>>
   triggerPanicSilent(): Promise<RpcResult<QqPanicSilentReceipt, 'UNAUTHORIZED'>>
+  getLoginState(): Promise<RpcResult<QqLoginStateSnapshot, 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+  performLoginAction(
+    input: QqLoginActionInput,
+  ): Promise<RpcResult<QqLoginStateSnapshot, 'SAFETY_REQUIRED' | 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+  importLocalNapCat(
+    input: QqLocalNapCatImportInput,
+  ): Promise<RpcResult<QqLoginStateSnapshot, 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+  triggerSurfNow(
+    input?: QqSurfTriggerInput,
+  ): Promise<RpcResult<QqSurfTriggerResult, 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+  listConversations(): Promise<RpcResult<QqConversationSummary[], 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+  listMessages(
+    input: { scopeKey: string; limit?: number },
+  ): Promise<RpcResult<QqChatMessageItem[], 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+  syncContacts(): Promise<RpcResult<QqContactSyncResult, 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+  sendManualMessage(
+    input: { targetType: 'private' | 'group'; targetId: string; text: string },
+  ): Promise<RpcResult<QqManualSendReceipt, 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+  setContactTrust(
+    input: { scopeKey: string; trustStatus: QqContactTrustStatus },
+  ): Promise<RpcResult<{ scopeKey: string; trustStatus: QqContactTrustStatus }, 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+  pushTestNudge(input?: { text?: string }): Promise<RpcResult<QqTestPushReceipt, 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+  triggerProactiveReachoutNow(): Promise<RpcResult<QqProactiveReachoutReceipt, 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+  listQqMemories(
+    input?: QqListMemoriesInput,
+  ): Promise<RpcResult<readonly QqLearnedMemoryItem[], 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+  deleteQqMemory(
+    input: QqDeleteMemoryInput,
+  ): Promise<RpcResult<{ readonly deleted: boolean }, 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+  extractQqMemoriesNow(
+    input: QqExtractMemoriesInput,
+  ): Promise<RpcResult<QqExtractMemoriesResult, 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+  cancelOwnerAgentTask(): Promise<RpcResult<QqOwnerAgentCancelReceipt, 'UNAVAILABLE' | 'UNAUTHORIZED'>>
 }

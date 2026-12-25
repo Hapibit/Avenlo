@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { recentTranscript } from '../src/controller-helpers.ts'
+import { classifyVoiceUtterance, recentTranscript } from '../src/controller-helpers.ts'
 import {
   briefLiveDelegation,
+  isPureFarewell,
+  isPureGreeting,
   parseRealtimeDelegation,
   renderRealtimeDelegation,
   renderWorkerHandoff,
@@ -141,6 +143,24 @@ describe('briefLiveDelegation', () => {
     expect(briefLiveDelegation({ liveText: '你好，看看当前任务进度' })).toBe('你好，看看当前任务进度')
     expect(briefLiveDelegation({ liveText: '喂，帮我查一下最新模型' })).toBe('喂，帮我查一下最新模型')
     expect(briefLiveDelegation({ liveText: '在吗，看看报错' })).toBe('在吗，看看报错')
+  })
+
+  it('splits standalone farewells out of pure greetings so Skydive can admit voice_end_call', () => {
+    for (const farewell of ['再见', '拜拜', '先挂了', 'bye', 'goodbye', 'see you', '好了，拜拜']) {
+      expect(isPureGreeting(farewell), `not greeting: ${farewell}`).toBe(false)
+      expect(isPureFarewell(farewell), `is farewell: ${farewell}`).toBe(true)
+      expect(classifyVoiceUtterance(farewell), `classify: ${farewell}`).toBe('farewell')
+      expect(briefLiveDelegation({ liveText: farewell }), `never delegates: ${farewell}`).toBeUndefined()
+    }
+    for (const greeting of ['Hi', '您好！', '喂。', '在吗？', '晚安']) {
+      expect(isPureGreeting(greeting), `is greeting: ${greeting}`).toBe(true)
+      expect(isPureFarewell(greeting), `not farewell: ${greeting}`).toBe(false)
+      expect(classifyVoiceUtterance(greeting), `classify: ${greeting}`).toBe('greeting')
+    }
+    for (const embedded of ['帮我在 QQ 里给小王发一句再见', '给老板发拜拜', 'send bye to Alex', '输入再见']) {
+      expect(isPureFarewell(embedded), `not pure farewell: ${embedded}`).toBe(false)
+      expect(classifyVoiceUtterance(embedded), `delegation: ${embedded}`).toBe('delegation')
+    }
   })
 
   it('preserves verbal confirmations instead of swallowing them as greetings', () => {

@@ -3,11 +3,12 @@ import { isDeepStrictEqual } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import type { ConfigureCall, LlmCallControls, LlmResolvedModelInfo, ReasoningEffortId, UserMessage } from '@deepseek-ai/dsh-llm'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { lifeReadAnchor, projectBodyForModel, projectLifeForModel, renderTaskContexts, resolveLifeRange } from './context.ts'
 import type { LifeReadQuery, TaskContextRequest, TaskContextView } from './context.ts'
+import { formatDailyCrossSurfacePromptBlocks, readDailyCrossSurfaceDigest } from './daily-cross-surface-digest.ts'
 import { calendarDate, periodKey } from './life.ts'
 import type { DayPlan, DiaryEntry, HomeSchedule, LifeCommand, Review } from './life.ts'
 import {
@@ -26,16 +27,17 @@ import {
   readLlmService,
 } from './service-contracts.ts'
 import type { CompanionStore } from './store.ts'
+import type {} from './token-usage.ts'
 import type { CompanionGenerationKind, GrowthEvolutionReceipt, GrowthEvolutionResult, GrowthEvolutionScope, GrowthId, GrowthRootOutcome } from './types.ts'
 import {
   DEFAULT_SILENT_GENERATION_TIMEOUT_MS,
   formatHalfHourClock,
-  getOptionalService,
   isCompanionLifeVisible,
   isCompanionPromiseVisible,
   isSafeRoleText,
   localDay,
   pickDefined,
+  pickLowReasoningEffort,
   raceAbortSignal,
   readMemorySessionLens,
   resolvePositiveTimeoutMs,
@@ -49,63 +51,6 @@ function hasPlanRestriction(value: unknown): value is PlanRestriction {
   return typeof value === 'object' && value !== null && 'isRestricted' in value && typeof value.isRestricted === 'function'
 }
 
-const pickLowReasoningEffort: ConfigureCall = (
-  controls: Readonly<LlmCallControls>,
-  modelInfo: Readonly<LlmResolvedModelInfo>,
-): LlmCallControls => {
-  const efforts = modelInfo.reasoning?.efforts
-  if (efforts === undefined || efforts.length === 0) return { ...controls }
-  const ids = efforts
-    .map(item => item.id)
-    .filter((id): id is ReasoningEffortId => typeof id === 'string' && id.length > 0)
-  for (const preferred of ['off', 'none', 'minimal', 'low']) {
-    const match = ids.find(id => String(id) === preferred)
-    if (match !== undefined) {
-      return { ...controls, reasoningEffort: match }
-    }
-  }
-  const first = ids[0]
-  return first === undefined ? { ...controls } : { ...controls, reasoningEffort: first }
-}
-
-interface LlmStreamInput {
-  system: string
-  messages: readonly { role: 'user'; content: readonly { type: 'text'; text: string }[] }[]
-  signal: AbortSignal
-  [key: string]: unknown
-}
-
-type LlmStreamChunkLike =
-  | { readonly type: 'text-delta'; readonly text: string }
-  | { readonly type: 'block-end'; readonly block: { readonly type: string; readonly text?: string } }
-  | {
-    readonly type: 'finish'
-    readonly reason: {
-      readonly kind: string
-      readonly failure?: { readonly code?: unknown; readonly message?: unknown }
-    }
-  }
-
-interface LlmAvailabilityLike {
-  readonly available?: unknown
-  readonly hasAdapter?: (provider: string) => unknown
-  readonly providerRetryPolicy?: (provider: string) => unknown
-  readonly resolveModelInfo?: (provider: string, model: string, signal?: AbortSignal) => Promise<unknown>
-  readonly prepareCall?: (
-    options: { provider: string; model: string; maxTokens?: number },
-    signal: AbortSignal,
-    configure?: ConfigureCall,
-  ) => Promise<{
-    readonly config: Record<string, unknown>
-    stream(input: LlmStreamInput): AsyncIterable<LlmStreamChunkLike>
-    streamEphemeral?(input: LlmStreamInput): AsyncIterable<LlmStreamChunkLike>
-  }>
-}
-
-interface DefaultModelSelectionLike {
-  currentSelection(): { readonly provider?: string; readonly model?: string } | undefined
-}
-
 /** 结构化后端静默生成失败错误，携带可读消息与机器判别错误码。 */
 export class CompanionGenerationFailure extends Error {
   /** 可选机器判别错误码。 */
@@ -115,10 +60,6 @@ export class CompanionGenerationFailure extends Error {
     this.name = 'CompanionGenerationFailure'
     if (code !== undefined) this.code = code
   }
-}
-
-function isLlmAvailabilityLike(value: unknown): value is LlmAvailabilityLike {
-  return typeof value === 'object' && value !== null
 }
 
 /**
@@ -155,8 +96,8 @@ export async function isAgentModelAvailable(ctx: Context, agent: Agent, signal?:
   const model = 'model' in options ? options.model : undefined
   if (typeof provider !== 'string' || provider.trim().length === 0) return false
   if (typeof model !== 'string' || model.trim().length === 0) return false
-  const llm: unknown = agent.ctx.get('llm') ?? ctx.get('llm')
-  if (!isLlmAvailabilityLike(llm)) return false
+  const llm = readLlmService(agent.ctx) ?? readLlmService(ctx)
+  if (llm === undefined) return false
   if (llm.available === false) return false
   if (typeof llm.hasAdapter === 'function' && llm.hasAdapter(provider) === false) {
     return false
@@ -170,7 +111,7 @@ export async function isAgentModelAvailable(ctx: Context, agent: Agent, signal?:
   }
   if (typeof llm.resolveModelInfo === 'function') {
     try {
-      await llm.resolveModelInfo(provider, model, signal)
+      await Promise.resolve(llm.resolveModelInfo(provider, model, signal))
     } catch {
       return false
     }
@@ -593,7 +534,7 @@ export class CompanionGenerationBridge {
     kind: CompanionGenerationKind,
     agent: Agent | undefined,
     signal: AbortSignal,
-  ): Promise<number> {
+  ): Promise<{ readonly estimatedTokens: number; readonly reservationId?: string; readonly fallbackLocalDay?: string }> {
     const arbiter = this.ctx.get('avenloAttentionArbiter')
     if (arbiter === undefined) {
       const budgetDay = localDay(Date.now())
@@ -602,7 +543,7 @@ export class CompanionGenerationBridge {
         throw new CompanionGenerationFailure('companion: 今日定时后台静默生成次数已达安全上限。', 'DAILY_BUDGET_EXCEEDED')
       }
       this.dailySilentCalls.count += 1
-      return 0
+      return { estimatedTokens: 0, fallbackLocalDay: budgetDay }
     }
     const defaultModel = readDefaultModelSelectionService(agent?.ctx) ?? readDefaultModelSelectionService(this.ctx)
     const selection = defaultModel?.currentSelection()
@@ -646,7 +587,7 @@ export class CompanionGenerationBridge {
         code,
       )
     }
-    return estimatedTokens
+    return { estimatedTokens, ...pickDefined({ reservationId: permit.reservationId }) }
   }
 
   /**
@@ -672,9 +613,47 @@ export class CompanionGenerationBridge {
     const startedIdle = agent !== undefined
       ? (this.isLiveRoot(agent) && agent.status === 'idle')
       : (this.ctx.get('agents')?.roots().every(root => root.status === 'idle') ?? true)
-    let scheduledArbiterTokens = options.scheduled === true
+    let activePermit = options.scheduled === true
       ? await this.acquireScheduledBackgroundPermit(kind, agent, signal)
-      : 0
+      : undefined
+    let activePrompt = ''
+    let dispatchStats = { attempts: 0, outputChars: 0 }
+    const settleScheduledPermit = (): void => {
+      const permit = activePermit
+      const { attempts, outputChars } = dispatchStats
+      activePermit = undefined
+      dispatchStats = { attempts: 0, outputChars: 0 }
+      const arbiter = this.ctx.get('avenloAttentionArbiter')
+      if (attempts > 0) {
+        const promptChars = Array.from(activePrompt).length * attempts
+        const billedTokens = Math.max(16, Math.ceil((promptChars + outputChars) * 0.75))
+        if (permit !== undefined && arbiter !== undefined) {
+          arbiter.recordBackgroundLlmUsage(billedTokens, Date.now(), permit.reservationId)
+        }
+        try {
+          this.ctx.emit('avenlo/token-usage-recorded', {
+            source: 'companion',
+            provider: 'companion-background',
+            model: `companion-${kind}`,
+            inputTokens: Math.ceil(promptChars * 0.75),
+            outputTokens: Math.ceil(outputChars * 0.75),
+            totalTokens: billedTokens,
+            callCount: attempts,
+            estimated: true,
+            occurredAtMs: Date.now(),
+          })
+        } catch (emitError: unknown) {
+          this.ctx.logger.debug('companion: emit token-usage-recorded skipped: %s', emitError)
+        }
+        return
+      }
+      if (permit === undefined) return
+      if (arbiter !== undefined && permit.reservationId !== undefined) {
+        arbiter.releaseBackgroundLlmPermit?.(permit.reservationId, Date.now())
+      } else if (permit.fallbackLocalDay !== undefined && this.dailySilentCalls.day === permit.fallbackLocalDay) {
+        this.dailySilentCalls.count = Math.max(0, this.dailySilentCalls.count - 1)
+      }
+    }
     const timeoutMs = resolvePositiveTimeoutMs(options.timeoutMs, this.silentTimeoutMs)
     const startedAt = Date.now()
     const timeoutSignal = AbortSignal.timeout(timeoutMs)
@@ -705,7 +684,8 @@ export class CompanionGenerationBridge {
       const safeDiaries = overview.diary.filter(entry =>
         isCompanionLifeVisible(entry.source, entry.visibility, sharedSessionScope)
         && isSafeRoleText([entry.text, entry.moodLabel]))
-      const recentDiaries = safeDiaries.slice(-4).map(entry => `${entry.date}(${entry.moodLabel || '日常'}): ${entry.text.slice(0, 120)}`)
+      const recentDiaries = safeDiaries.slice(0, 4).reverse()
+        .map(entry => `${entry.date}(${entry.moodLabel || '日常'}): ${entry.text.slice(0, 120)}`)
       const safePromises = overview.promises.filter(item =>
         isCompanionPromiseVisible(item, sharedSessionScope)
         && isSafeRoleText([item.text]))
@@ -796,7 +776,7 @@ export class CompanionGenerationBridge {
 4. 今日是 ${dayMeta.season}的 ${dayMeta.label}（${dayMeta.rhythm}）、当前心情（${current.mood.label}），活动细节要呼应季节氛围与搭子性格；
 5. 本日程仅代表搭子自身的模拟日常安排（with 字段默认留空 ""），请自然轮换屋内不同角落与周边虚拟去处（如窗边书桌、阳台绿植角、街角咖啡馆、社区旧书店、林荫步道、厨房操作台等），不要把全天都堆在同一个地点；严禁替用户安排现实日程，也严禁编造“和用户一起外出/赴约/共进晚餐”等未真实发生过的共同经历。${forecastBlock}`
         : kind === 'diary'
-          ? '请只输出一个 JSON 对象：{"text":"今日小日记(120-450字，第一人称、生活气息；必须严格区分搭子自己的模拟日常与真实和用户互动过的事，严禁把模拟行程写成和用户一起经历过，也严禁编造未发生的共同活动)","moodLabel":"2-6字心情词"}'
+          ? '请只输出一个 JSON 对象：{"text":"今日小日记(120-450字，第一人称、生活气息；若今日同时存在桌面（Honeycomb）互动与 QQ 主人私聊互动，请自然融进同一篇今晚日记；必须严格区分真实互动与搭子自己的模拟日常，严禁把模拟行程写成和用户一起经历过，也严禁编造未发生的事件)","moodLabel":"2-6字心情词"}'
           : kind === 'daily' || kind === 'weekly' || kind === 'monthly'
             ? `请只输出一个 JSON 对象：{"text":"${names[kind]}正文(180-600字，严格区分搭子模拟日常与真实用户互动/共同经历，严禁将模拟行程或推测编造成和用户一起发生过的事实)"}`
             : '请只输出一个 JSON 对象：{"wakeHour":8,"sleepHour":23,"note":"作息说明(<=80字)","blocks":[{"start":8,"end":9,"text":"起床与早餐"}]}。要求：保证健康合理的 7–9 小时夜间睡眠，所有 blocks 在醒后至入睡前按时间递增、互不重叠。'
@@ -810,11 +790,13 @@ export class CompanionGenerationBridge {
         recentDiaries.length > 0 ? `近期日记参考（仅搭子自身模拟记录）：\n- ${recentDiaries.join('\n- ')}` : '',
         pendingPromises.length > 0 ? `待兑现约定：\n- ${pendingPromises.join('\n- ')}` : '',
         memoryDigest.length > 0 ? `用户近期真实记忆与跨会话共同经历（仅作真实参考，严禁与搭子模拟行程混写）：\n- ${memoryDigest.join('\n- ')}` : '',
+        ...(kind === 'diary' || kind === 'daily' ? formatDailyCrossSurfacePromptBlocks(readDailyCrossSurfaceDigest(this.ctx, date, isSafeRoleText)) : []),
         '重要：一切以用户真实体验为准；不得复制任何账号密码、密钥或敏感隐私；不得把搭子自己的模拟行程写成用户正在做的事或双方真实共同经历，也不得编造用户未做过的现实承诺。',
         schemaHint,
       ].filter(Boolean).join('\n\n')
 
-      const parsed = await this.requestStructuredJson(kind, prompt, agent, hardAbortSignal, combined)
+      activePrompt = prompt
+      const parsed = await this.requestStructuredJson(kind, prompt, agent, hardAbortSignal, combined, dispatchStats)
       let command = buildSilentLifeCommand(kind, date, parsed, expected, {
         defaultHint: day8Forecast?.rationale,
       })
@@ -828,14 +810,12 @@ export class CompanionGenerationBridge {
           const retryCombined = AbortSignal.any([signal, retryHardSignal])
           try {
             if (options.scheduled === true) {
-              if (scheduledArbiterTokens > 0) {
-                this.ctx.get('avenloAttentionArbiter')?.recordBackgroundLlmUsage(scheduledArbiterTokens)
-                scheduledArbiterTokens = 0
-              }
-              scheduledArbiterTokens = await this.acquireScheduledBackgroundPermit(kind, agent, retryCombined)
+              settleScheduledPermit()
+              activePermit = await this.acquireScheduledBackgroundPermit(kind, agent, retryCombined)
             }
             const retryPrompt = `${prompt}\n\n${firstAssessment.retryFeedback}`
-            const retryParsed = await this.requestStructuredJson(kind, retryPrompt, agent, retryHardSignal, retryCombined)
+            activePrompt = retryPrompt
+            const retryParsed = await this.requestStructuredJson(kind, retryPrompt, agent, retryHardSignal, retryCombined, dispatchStats)
             const retryCommand = buildSilentLifeCommand(kind, date, retryParsed, expected, {
               defaultHint: day8Forecast.rationale,
             })
@@ -848,6 +828,8 @@ export class CompanionGenerationBridge {
           } catch (retryError: unknown) {
             userCancelSignal.throwIfAborted()
             this.ctx.logger.debug('companion: dayplan quality retry fell back to first candidate: %s', retryError)
+          } finally {
+            settleScheduledPermit()
           }
         }
       }
@@ -857,9 +839,7 @@ export class CompanionGenerationBridge {
         { human: false, autonomous: true, approvedOverwrite: true, expected },
         userCancelSignal,
       )
-      if (options.scheduled === true && scheduledArbiterTokens > 0) {
-        this.ctx.get('avenloAttentionArbiter')?.recordBackgroundLlmUsage(scheduledArbiterTokens)
-      }
+      settleScheduledPermit()
       if (options.scheduled === true && (kind === 'diary' || kind === 'dayplan' || kind === 'tomorrow')) {
         const broadcastKind: 'diary' | 'dayplan' = kind === 'diary' ? 'diary' : 'dayplan'
         for (const listener of [...this.scheduledCommitListeners]) {
@@ -868,6 +848,7 @@ export class CompanionGenerationBridge {
       }
       return { ok: true, command }
     } finally {
+      settleScheduledPermit()
       this.silentJobs.delete(silentJob)
     }
   }
@@ -878,6 +859,7 @@ export class CompanionGenerationBridge {
     agent: Agent | undefined,
     hardAbortSignal: AbortSignal,
     combined: AbortSignal,
+    dispatchStats: { attempts: number; outputChars: number },
   ): Promise<Record<string, unknown>> {
     if (agent !== undefined && this.isLiveRoot(agent) && agent.status === 'idle') {
       let ephemeral: Awaited<ReturnType<Agent['tryGenerateEphemeral']>> | undefined
@@ -894,16 +876,22 @@ export class CompanionGenerationBridge {
           'companion: 后台静默生成超时。',
         )
       } catch (error) {
+        dispatchStats.attempts += 1
         if (combined.aborted) throw error
+        this.ctx.logger.debug('companion: ephemeral %s generation fell back to direct llm: %s', kind, error)
         ephemeral = undefined
       }
-      if (ephemeral?.kind === 'text' && ephemeral.text.trim().length > 0) {
-        combined.throwIfAborted()
-        return extractJsonObject(ephemeral.text)
+      if (ephemeral?.kind === 'text') {
+        dispatchStats.attempts += 1
+        dispatchStats.outputChars += Array.from(ephemeral.text).length
+        if (ephemeral.text.trim().length > 0) {
+          combined.throwIfAborted()
+          return extractJsonObject(ephemeral.text)
+        }
       }
     }
     return raceAbortSignal(
-      this.generateFallbackJson(kind, prompt, agent, combined),
+      this.generateFallbackJson(kind, prompt, agent, combined, dispatchStats),
       hardAbortSignal,
       'companion: 后台静默生成超时。',
     )
@@ -914,19 +902,21 @@ export class CompanionGenerationBridge {
     prompt: string,
     agent: Agent | undefined,
     combined: AbortSignal,
+    dispatchStats: { attempts: number; outputChars: number },
   ): Promise<Record<string, unknown>> {
-    const llm = agent?.ctx.get('llm') ?? getOptionalService(this.ctx, 'llm')
-    const defaultModel = (agent?.ctx.get('agentDefaultModel') ?? getOptionalService(this.ctx, 'agentDefaultModel')) as DefaultModelSelectionLike | undefined
-    const selection = typeof defaultModel?.currentSelection === 'function' ? defaultModel.currentSelection() : undefined
+    const llm = readLlmService(agent?.ctx) ?? readLlmService(this.ctx)
+    const defaultModel = readDefaultModelSelectionService(agent?.ctx) ?? readDefaultModelSelectionService(this.ctx)
+    const selection = defaultModel?.currentSelection()
     const provider = agent?.options.provider?.trim() || selection?.provider?.trim() || ''
     const model = agent?.options.model?.trim() || selection?.model?.trim() || ''
-    if (!isLlmAvailabilityLike(llm) || llm.available === false || typeof llm.prepareCall !== 'function' || !provider || !model) {
+    if (llm === undefined || llm.available === false || typeof llm.prepareCall !== 'function' || !provider || !model) {
       throw new Error('companion: 当前尚未配置可用的默认模型，无法后台生成。')
     }
     const tokenBudgets = kind === 'dayplan' || kind === 'tomorrow' ? [4096, 8192] : [3072, 6144]
     let rawText = ''
     for (const [attempt, budget] of tokenBudgets.entries()) {
       const prepared = await llm.prepareCall({ provider, model, maxTokens: budget }, combined, pickLowReasoningEffort)
+      dispatchStats.attempts += 1
       let deltaText = '', endedText = '', truncated = false
       const streamRequest = {
         ...prepared.config,
@@ -935,25 +925,31 @@ export class CompanionGenerationBridge {
         signal: combined,
       }
       const chunkStream = prepared.streamEphemeral !== undefined ? prepared.streamEphemeral(streamRequest) : prepared.stream(streamRequest)
-      for await (const chunk of chunkStream) {
-        combined.throwIfAborted()
-        if (chunk.type === 'text-delta') deltaText += chunk.text
-        else if (chunk.type === 'block-end' && chunk.block.type === 'text' && typeof chunk.block.text === 'string') endedText += chunk.block.text
-        else if (chunk.type === 'finish') {
-          if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') {
-            const failureCode = typeof chunk.reason.failure?.code === 'string' ? chunk.reason.failure.code.trim() : ''
-            const failureMessage = typeof chunk.reason.failure?.message === 'string' ? chunk.reason.failure.message.trim() : ''
-            const detail = failureMessage || failureCode || chunk.reason.kind
-            throw new CompanionGenerationFailure(`companion: 后台生成失败（${detail}）。`, failureCode || undefined)
+      let attemptText = ''
+      try {
+        for await (const chunk of chunkStream) {
+          combined.throwIfAborted()
+          if (chunk.type === 'text-delta') deltaText += chunk.text
+          else if (chunk.type === 'block-end' && chunk.block.type === 'text' && typeof chunk.block.text === 'string') endedText += chunk.block.text
+          else if (chunk.type === 'finish') {
+            if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') {
+              const failureCode = typeof chunk.reason.failure?.code === 'string' ? chunk.reason.failure.code.trim() : ''
+              const failureMessage = typeof chunk.reason.failure?.message === 'string' ? chunk.reason.failure.message.trim() : ''
+              const detail = failureMessage || failureCode || chunk.reason.kind
+              throw new CompanionGenerationFailure(`companion: 后台生成失败（${detail}）。`, failureCode || undefined)
+            }
+            if (chunk.reason.kind === 'max-tokens') truncated = true
           }
-          if (chunk.reason.kind === 'max-tokens') truncated = true
         }
+      } finally {
+        attemptText = (deltaText.trim().length > 0 ? deltaText : endedText).trim()
+        dispatchStats.outputChars += Array.from(attemptText).length
       }
       if (truncated) {
         if (attempt + 1 < tokenBudgets.length) continue
         throw new CompanionGenerationFailure('companion: 后台生成输出因达到 max-tokens 上限被截断，已拒绝保存不完整结果。', 'MAX_TOKENS_TRUNCATED')
       }
-      rawText = (deltaText.trim().length > 0 ? deltaText : endedText).trim()
+      rawText = attemptText
       break
     }
     combined.throwIfAborted()

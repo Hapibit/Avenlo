@@ -6,6 +6,7 @@ import { DesktopPlatformView, platformBounds } from '../src/platform-view.ts'
 const state = vi.hoisted(() => ({
   views: [] as unknown[], sessions: [] as unknown[], openExternal: vi.fn(async () => {}),
   loadFailure: undefined as Error | undefined, loadBarrier: undefined as Promise<void> | undefined,
+  constructFailure: undefined as Error | undefined,
 }))
 vi.mock('electron', () => ({
   shell: { openExternal: state.openExternal },
@@ -34,6 +35,7 @@ vi.mock('electron', () => ({
     setVisible = vi.fn()
     setBounds = vi.fn()
     constructor(options: { webPreferences: { session: object } }) {
+      if (state.constructFailure !== undefined) throw state.constructFailure
       this.webContents.session = options.webPreferences.session
       state.views.push(this)
     }
@@ -43,6 +45,7 @@ vi.mock('electron', () => ({
 beforeEach(() => { vi.stubEnv('DSH_CLIENT_VERSION', '1.2.3') })
 afterEach(() => {
   state.views.length = 0; state.sessions.length = 0; state.loadFailure = undefined; state.loadBarrier = undefined
+  state.constructFailure = undefined
   vi.clearAllMocks(); vi.unstubAllEnvs()
 })
 function setup() {
@@ -488,5 +491,35 @@ it('keeps an open temporary document when its credential gains a stable identity
   expect(browserSession().partition).not.toMatch(/^persist:/)
   await manager.open(owner, 'usage', bounds)
   expect(browserSession().partition).toMatch(/^persist:/)
+  await manager.dispose()
+})
+
+it('handles malformed URLs, clears webRequest listeners on WebContentsView construction failure, and evicts settled cleanups', async () => {
+  const { manager, owner } = setup()
+  await manager.open(owner, 'usage', bounds)
+  const activeSession = browserSession()
+  expect(interceptHeaders(9, 'https://platform.deepseek.com/api', { Cookie: 'a=1' })).toMatchObject({ cookie: 'a=1' })
+  expect(interceptHeaders(9, 'not-a-valid-url', { 'x-client-platform': 'desktop-mac', accept: 'application/json' })).toEqual({
+    accept: 'application/json',
+  })
+  const openHandler = view().webContents.setWindowOpenHandler.mock.calls[0]![0] as (details: { url: string }) => { action: string }
+  expect(openHandler({ url: '::malformed::' })).toEqual({ action: 'deny' })
+  expect(state.openExternal).not.toHaveBeenCalled()
+  manager.close()
+  await vi.waitFor(() => {
+    const cleanupMap: unknown = Reflect.get(manager, 'storageCleanup')
+    expect(cleanupMap).toBeInstanceOf(Map)
+    expect((cleanupMap as Map<unknown, unknown>).size).toBe(0)
+  })
+  activeSession.webRequest.onBeforeSendHeaders.mockClear()
+  activeSession.webRequest.onCompleted.mockClear()
+  activeSession.webRequest.onErrorOccurred.mockClear()
+
+  state.constructFailure = new Error('view init failed')
+  await expect(manager.open(owner, 'usage', bounds)).rejects.toThrow('view init failed')
+  expect(activeSession.webRequest.onBeforeSendHeaders).toHaveBeenLastCalledWith(null)
+  expect(activeSession.webRequest.onCompleted).toHaveBeenLastCalledWith(null)
+  expect(activeSession.webRequest.onErrorOccurred).toHaveBeenLastCalledWith(null)
+  expect(owner.listenerCount('closed')).toBe(0)
   await manager.dispose()
 })

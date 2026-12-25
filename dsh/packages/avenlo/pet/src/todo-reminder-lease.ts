@@ -76,27 +76,46 @@ function writeLeaseFileInTx(prepare: (sql: string) => StatementSync, file: Lease
 export class TodoReminderLeases {
   private readonly db: PetCoreDb
   private readonly ownsDb: boolean
+  private readonly todos: ReminderLeaseTodos
+  private readonly now: () => number
 
   constructor(
     targetPathOrDb: string | AvenloCoreDbPort | PetCoreDb,
-    private readonly todos: ReminderLeaseTodos,
-    private readonly now: () => number = Date.now,
+    todos: ReminderLeaseTodos,
+    now: () => number = Date.now,
   ) {
+    this.todos = todos
+    this.now = now
     this.ownsDb = !(targetPathOrDb instanceof PetCoreDb) && typeof targetPathOrDb === 'string'
     this.db = openPetCoreDb(targetPathOrDb)
   }
 
-  private mutateSync<T>(fn: (file: LeaseFile, now: number) => T, signal?: AbortSignal): T {
+  private mutateSync<T>(
+    fn: (file: LeaseFile, now: number) => T,
+    signal?: AbortSignal,
+    options?: { readonly ignoreClock?: boolean },
+  ): T {
     signal?.throwIfAborted()
     return this.db.withImmediateTx((_db, prepare) => {
       signal?.throwIfAborted()
       const file = readLeaseFileInTx(prepare)
-      const now = this.now()
-      if (typeof now !== 'number' || !Number.isFinite(now) || now < file.lastNow) {
-        throw new Error('Reminder lease clock moved backwards')
+      let effectiveNow = file.lastNow
+      if (options?.ignoreClock !== true) {
+        const rawNow = this.now()
+        if (!isFiniteNumber(rawNow)) {
+          throw new Error('Invalid reminder lease clock timestamp')
+        }
+        if (rawNow < file.lastNow) {
+          console.warn(
+            `pet: reminder lease clock moved backwards (${String(rawNow)} < ${String(file.lastNow)}); clamping to ${String(file.lastNow)}`,
+          )
+          effectiveNow = file.lastNow
+        } else {
+          effectiveNow = rawNow
+          file.lastNow = effectiveNow
+        }
       }
-      file.lastNow = now
-      const result = fn(file, now)
+      const result = fn(file, effectiveNow)
       signal?.throwIfAborted()
       writeLeaseFileInTx(prepare, file)
       return result
@@ -154,7 +173,7 @@ export class TodoReminderLeases {
       if (index < 0) return false
       file.leases.splice(index, 1)
       return true
-    }, signal))
+    }, signal, { ignoreClock: true }))
   }
 
   /**
@@ -169,9 +188,9 @@ export class TodoReminderLeases {
       }, signal)
       if (initial === null || !await this.current(lease, signal)) return false
       return this.mutateSync((file, checkedAt) => {
-        if (!isFiniteNumber(checkedAt) || checkedAt < initial) throw new Error('Reminder lease clock moved backwards')
+        const effectiveAt = Math.max(checkedAt, initial)
         const found = file.leases.find(item => sameLease(item, lease))
-        return found !== undefined && checkedAt < found.expiresAt
+        return found !== undefined && effectiveAt < found.expiresAt
       }, signal)
     })
   }
@@ -185,17 +204,27 @@ export class TodoReminderLeases {
       const claimed = this.mutateSync((file, now) => {
         const index = file.leases.findIndex(item => sameLease(item, lease))
         if (index < 0) return null
-        file.leases.splice(index, 1)
-        return now < lease.expiresAt ? now : null
-      }, signal)
-      if (claimed === null) return false
-      if (!await this.current(lease, signal)) return false
-      const checkedAt = this.mutateSync((_file, now) => {
-        if (!isFiniteNumber(now) || now < claimed) throw new Error('Reminder lease clock moved backwards')
+        if (now >= lease.expiresAt) {
+          file.leases.splice(index, 1)
+          return null
+        }
         return now
       }, signal)
-      if (checkedAt >= lease.expiresAt) return false
-      return this.todos.markReminded(lease.id, lease.updatedAt, lease.lastRemindedAt, checkedAt, signal, lease.expiresAt)
+      if (claimed === null) return false
+      try {
+        if (!await this.current(lease, signal)) return false
+        const checkedAt = this.mutateSync((file, now) => {
+          const effectiveAt = Math.max(now, claimed)
+          const found = file.leases.find(item => sameLease(item, lease))
+          return found !== undefined && effectiveAt < lease.expiresAt ? effectiveAt : null
+        }, signal)
+        if (checkedAt === null) return false
+        return await this.todos.markReminded(
+          lease.id, lease.updatedAt, lease.lastRemindedAt, checkedAt, signal, lease.expiresAt,
+        )
+      } finally {
+        this.releaseDirectBestEffort(lease)
+      }
     })
     return work.catch(async (error: unknown) => {
       await this.releaseBestEffort(lease)
@@ -210,7 +239,7 @@ export class TodoReminderLeases {
         if (index < 0) return false
         file.leases.splice(index, 1)
         return true
-      })
+      }, undefined, { ignoreClock: true })
     } catch (releaseError: unknown) {
       reportPetUnexpectedFallback('todo-lease-release', releaseError)
     }
@@ -254,12 +283,11 @@ export class TodoReminderLeases {
         const displayed = await display(combined)
         combined.throwIfAborted()
         const at = this.mutateSync((file, now) => {
-          if (!isFiniteNumber(now) || now < startedAt) throw new Error('Reminder lease clock moved backwards')
-          const idx = file.leases.findIndex(item => sameLease(item, lease))
-          if (idx >= 0) file.leases.splice(idx, 1)
-          return now
+          const effectiveAt = Math.max(now, startedAt)
+          const found = file.leases.find(item => sameLease(item, lease))
+          return found !== undefined && effectiveAt < lease.expiresAt ? effectiveAt : null
         }, combined)
-        if (at >= lease.expiresAt) return { displayed, confirmed: false }
+        if (at === null) return { displayed, confirmed: false }
         const confirmed = displayed && await this.todos.markReminded(
           lease.id, lease.updatedAt, lease.lastRemindedAt, at, combined, lease.expiresAt,
         )

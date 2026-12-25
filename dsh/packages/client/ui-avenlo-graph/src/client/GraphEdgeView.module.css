@@ -100,8 +100,6 @@
   cursor: text;
 }
 
-.labelPill:hover { border-color: var(--tdag-accent); color: var(--tdag-ink); }
-
 .labelInput {
   min-width: 88px;
   max-width: 210px;
@@ -134,6 +132,7 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
+  .labelPill:hover { border-color: var(--tdag-accent); color: var(--tdag-ink); }
   .deleteButton:hover {
     border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, transparent);
     background: var(--dsw-alias-interactive-bg-hover-danger);

@@ -16,7 +16,7 @@ import {
   closeAllCoreDbs,
   closeCoreDb,
   DEFAULT_CORE_DB_IDLE_CLOSE_MS,
-  evictCoreDbIfMissing,
+  evictCoreDbIfMissing, hasSqliteTable,
   getCoreDbPoolStats,
   MAX_OPEN_CORE_DB_HANDLES,
   openCoreDb,
@@ -393,11 +393,17 @@ export class MemoryRuntimeDb {
     return this.withDb('write-existing', fn)
   }
 
+  private withReadTable<T>(
+    table: string, fn: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T, op?: string,
+  ): T | undefined {
+    return this.withDb('readonly', (db, prepare) => (hasSqliteTable(prepare, table) ? fn(db, prepare) : undefined), op)
+  }
+
   /** 检查底层 SQLite 派生库是否缺失、空表或水位线落后于主账本（用于删库/写失败后自动重建）。 */
   needsRebuild(expectedCommitSeq?: number): boolean {
     if (this.closed) return false
     if (!evictPooledHandleIfMissing(this.dbPath)) return true
-    const count = this.withDb('readonly', (_db, prepare) => {
+    const count = this.withReadTable('card_tokens', (_db, prepare) => {
       const row = prepare('SELECT COUNT(*) AS cnt FROM card_tokens').get() as { cnt?: number } | undefined
       return typeof row?.cnt === 'number' ? row.cnt : 0
     })
@@ -409,13 +415,13 @@ export class MemoryRuntimeDb {
   invalidateGraphCache(): void { this.graphCache = undefined }
 
   private withReadMissingFallback<T>(
-    allowRecovery: boolean,
-    missingFallback: T,
-    reader: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T,
+    allowRecovery: boolean, missingFallback: T,
+    reader: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T, requiredTable?: string,
   ): T | undefined {
-    if (this.closed) return undefined
-    if (!evictPooledHandleIfMissing(this.dbPath)) return missingFallback
-    return this.withReadOrRecover(allowRecovery, reader)
+    if (this.closed) return undefined; if (!evictPooledHandleIfMissing(this.dbPath)) return missingFallback
+    return this.withReadOrRecover(allowRecovery, (db, prepare) => (
+      requiredTable !== undefined && !hasSqliteTable(prepare, requiredTable) ? missingFallback : reader(db, prepare)
+    ))
   }
 
   /** 区分“库未建/无值（返回 0）”与“只读打开脏 WAL 失败（返回 undefined）”的跨进程水位线读取。 */
@@ -424,7 +430,7 @@ export class MemoryRuntimeDb {
       const row = prepare("SELECT value FROM meta WHERE key = 'commit_seq'").get() as { value?: string } | undefined
       const parsed = row?.value !== undefined ? Number.parseInt(row.value, 10) : 0
       return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0
-    })
+    }, 'meta')
   }
 
   /** 读取跨进程持久化的单调水位线 `meta.commit_seq`（严格只读，零磁盘写入）。 */
@@ -433,11 +439,9 @@ export class MemoryRuntimeDb {
   /** 区分“库未建/空表（返回空串）”与“只读打开脏 WAL 失败（返回 undefined）”的模型别名版本指纹读取。 */
   tryGetModelIndexRevision(allowRecovery = false): string | undefined {
     return this.withReadMissingFallback(allowRecovery, '', (_db, prepare) => {
-      const row = prepare("SELECT COALESCE(MAX(updated_at), '') || ':' || COUNT(*) AS rev FROM model_index").get() as {
-        rev?: string
-      } | undefined
+      const row = prepare("SELECT COALESCE(MAX(updated_at), '') || ':' || COUNT(*) AS rev FROM model_index").get() as { rev?: string } | undefined
       return typeof row?.rev === 'string' ? row.rev : ''
-    })
+    }, 'model_index')
   }
 
   /** 读取 `model_index` 版本指纹（用于检测他进程异步更新双语别名后的只读同步，零写盘）。 */
@@ -635,7 +639,7 @@ export class MemoryRuntimeDb {
       addMapSet(entityToCardIds, entityKey, cardId)
       addMapSet(cardToEntityKeys, cardId, entityKey)
     }
-    this.withDb('readonly', (_db, prepare) => {
+    this.withReadTable('card_entity_refs', (_db, prepare) => {
       for (const row of prepare('SELECT card_id, entity_key FROM card_entity_refs WHERE scope_key = ?').all(scopeKey)) {
         const cardId = readStringColumn(row, 'card_id'), entityKey = readStringColumn(row, 'entity_key')
         if (cardId !== undefined && entityKey !== undefined) addEntityRef(cardId, entityKey)
@@ -723,7 +727,7 @@ export class MemoryRuntimeDb {
     if (records !== undefined) return this.findTwoHopStaleSuspectCardIds(scopeKey, oldRecord, newRecord, records)
     const { retiredKeys, addedKeys } = diffTechOrPortKeys(oldRecord, newRecord)
     if (retiredKeys.length === 0) return []
-    return this.withDb('readonly', (_db, prepare) => {
+    return this.withReadTable('card_entity_refs', (_db, prepare) => {
       const stmt = prepare('SELECT card_id FROM card_entity_refs WHERE scope_key = ? AND entity_key = ?')
       const exempted = new Set<string>()
       for (const nk of addedKeys) {
@@ -752,7 +756,7 @@ export class MemoryRuntimeDb {
   ): Map<string, number> {
     if (this.closed || seedCardWeights.size === 0 || visibleIds.size === 0) return new Map()
     if (this.graphCache === undefined) {
-      const loaded = this.withDb('readonly', (_db, prepare) => {
+      const loaded = this.withReadTable('card_entity_edges', (_db, prepare) => {
         const cardToEntities = new Map<string, string[]>()
         const entityToCards = new Map<string, string[]>()
         for (const row of prepare('SELECT card_id, eid FROM card_entity_edges').all()) {
@@ -828,8 +832,8 @@ export class MemoryRuntimeDb {
     const out = new Map<string, number[]>()
     if (candidates.length === 0) return out
     const modelKey = hashString(fingerprint)
-    this.withDb('readonly', (_db, prepare) => {
-      const dimRow = prepare('SELECT value FROM meta WHERE key = ?').get(`vector_dim:${modelKey}`) as { value?: string } | undefined
+    this.withReadTable('node_vectors', (_db, prepare) => {
+      const dimRow = hasSqliteTable(prepare, 'meta') ? prepare('SELECT value FROM meta WHERE key = ?').get(`vector_dim:${modelKey}`) as { value?: string } | undefined : undefined
       const expectedMetaDim = dimRow?.value !== undefined ? Number.parseInt(dimRow.value, 10) : undefined
       const revRawById = new Map(candidates.map(c => [c.id, c.revision]))
       const revHashById = new Map(candidates.map(c => [c.id, hashString(c.revision)]))
@@ -900,7 +904,7 @@ export class MemoryRuntimeDb {
         })
       }
       return out
-    })
+    }, 'model_index')
   }
 
   /** 严格只读加载 `model_index` 映射，只读受阻时回退为空映射。 */
@@ -923,7 +927,7 @@ export class MemoryRuntimeDb {
         })
       }
     }
-    this.withDb('readonly', (_db, prepare) => {
+    this.withReadTable('retrieval_stats', (_db, prepare) => {
       if (cardIds === undefined) {
         addRows(prepare('SELECT card_id, retrieval_count, last_retrieved_at, utility_score FROM retrieval_stats').all() as StatsRow[])
       } else if (cardIds.length > 0) {
@@ -1014,8 +1018,7 @@ export class MemoryRuntimeDb {
         }
       }
     }
-    this.withDb('readonly', (_db, prepare) => {
-      if (prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'belief_states'").get() === undefined) return
+    this.withReadTable('belief_states', (_db, prepare) => {
       if (cardIds === undefined) {
         parseAndAdd(prepare('SELECT card_id, belief_json FROM belief_states').all() as BeliefRow[])
       } else {
@@ -1060,7 +1063,7 @@ export class MemoryRuntimeDb {
 
   /** 读取 `meta` 表任意键（纯只读零写盘）。 */
   getMetaValue(key: string): string | undefined {
-    return this.withDb('readonly', (_db, prepare) => {
+    return this.withReadTable('meta', (_db, prepare) => {
       const row = prepare('SELECT value FROM meta WHERE key = ?').get(key) as { value?: string } | undefined
       return typeof row?.value === 'string' ? row.value : undefined
     })
@@ -1095,6 +1098,7 @@ export class MemoryRuntimeDb {
   /** 校验当前租约 `fencing_token` 仍有效且未被他进程抢占。 */
   isConsolidationLeaseValid(receipt: ConsolidationLeaseReceipt, nowMs = Date.now()): boolean {
     return this.withReadOrRecover(true, (_db, prepare) => {
+      if (!hasSqliteTable(prepare, 'consolidation_leases')) return false
       const row = prepare('SELECT fencing_token, owner_id, expires_at_ms FROM consolidation_leases WHERE scope_key = ?')
         .get(receipt.scopeKey) as LeaseRow | undefined
       return row !== undefined && row.fencing_token === receipt.fencingToken
@@ -1129,6 +1133,7 @@ export class MemoryRuntimeDb {
   /** 列出主会话待结算的子代理提案（写路径前置读，允许脏 WAL 自动恢复）。 */
   listPendingSubagentProposals(rootSessionId: string): SubagentProposalRecord[] {
     return this.withReadOrRecover(true, (_db, prepare) => {
+      if (!hasSqliteTable(prepare, 'subagent_proposals')) return []
       const rows = prepare(
         'SELECT proposal_id, root_session_id, subagent_session_id, workspace_id, base_commit_seq, '
         + 'trust_tier, tainted, status, payload_json, created_at '

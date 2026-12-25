@@ -13,6 +13,9 @@ import {
   type BackgroundLlmPermitDecision,
   type BackgroundLlmPermitRequest,
   type FocusSignalInput,
+  type ProactiveDeliveryRequest,
+  type ProactiveDeliveryRouteResult,
+  type ProactiveDeliverySurface,
 } from './service-contracts.ts'
 import { finiteNumber, isRecord, lruSet, pickDefined } from './shared.ts'
 import type { PetNoticeActionHint } from './types.ts'
@@ -130,10 +133,17 @@ export interface AmbientAttentionGate {
     readonly consecutiveNegative: number
   } | undefined
   getFocusLevel?(nowMs?: number): AttentionFocusLevel
+  afkDurationMs?(nowMs?: number): number
+  hasRemoteDeliveryChannel?(): boolean
   updateFocusSignal?(signal: FocusSignalInput): AttentionFocusLevel
+  dispatchProactiveDelivery?(
+    request: ProactiveDeliveryRequest,
+    desktopDeliver?: (request: ProactiveDeliveryRequest) => boolean | Promise<boolean>,
+  ): Promise<ProactiveDeliveryRouteResult>
   evaluateAmbientGate?(category: string, nowMs?: number, options?: AmbientEmitOptions): AmbientGateEvaluation | undefined
   acquireBackgroundLlmPermit?(request: BackgroundLlmPermitRequest): BackgroundLlmPermitDecision | undefined
-  recordBackgroundLlmUsage?(tokens: number, nowMs?: number): void
+  recordBackgroundLlmUsage?(tokens: number, nowMs?: number, reservationId?: string): void
+  releaseBackgroundLlmPermit?(reservationId: string, nowMs?: number): boolean
   getBackgroundLlmBudget?(nowMs?: number): BackgroundLlmBudgetSnapshot | undefined
   registerWakeupTask?(
     id: string,
@@ -269,7 +279,10 @@ function parseBackgroundLlmPermitDecision(raw: unknown): BackgroundLlmPermitDeci
   const remainingTokens = finiteNumber(raw['remainingTokens'])
   if (focusLevel === undefined || remainingCalls === undefined || remainingTokens === undefined) return undefined
   const reason = typeof raw['reason'] === 'string' ? raw['reason'] : undefined
-  return { allowed: raw['allowed'], focusLevel, remainingCalls, remainingTokens, ...pickDefined({ reason }) }
+  const reservationId = typeof raw['reservationId'] === 'string' && raw['reservationId'].trim().length > 0
+    ? raw['reservationId']
+    : undefined
+  return { allowed: raw['allowed'], focusLevel, remainingCalls, remainingTokens, ...pickDefined({ reason, reservationId }) }
 }
 
 function parseBackgroundLlmBudget(raw: unknown): BackgroundLlmBudgetSnapshot | undefined {
@@ -280,6 +293,27 @@ function parseBackgroundLlmBudget(raw: unknown): BackgroundLlmBudgetSnapshot | u
   const maxTokens = finiteNumber(raw['maxTokens'])
   if (usedCalls === undefined || maxCalls === undefined || usedTokens === undefined || maxTokens === undefined) return undefined
   return { day: raw['day'], usedCalls, maxCalls, usedTokens, maxTokens }
+}
+
+function parseProactiveDeliverySurface(value: unknown): ProactiveDeliverySurface | undefined {
+  return value === 'desktop_pet' || value === 'qq_owner_dm' || value === 'suppressed' ? value : undefined
+}
+
+function parseProactiveDeliveryRouteResult(raw: unknown, fallbackEventKey: string): ProactiveDeliveryRouteResult {
+  if (!isRecord(raw)) {
+    return { delivered: false, surface: 'suppressed', eventKey: fallbackEventKey, reason: 'invalid_route_result' }
+  }
+  const surface = parseProactiveDeliverySurface(raw['surface']) ?? 'suppressed'
+  const eventKey = typeof raw['eventKey'] === 'string' && raw['eventKey'].trim().length > 0
+    ? raw['eventKey']
+    : fallbackEventKey
+  const reason = typeof raw['reason'] === 'string' && raw['reason'].trim().length > 0 ? raw['reason'] : undefined
+  return {
+    delivered: raw['delivered'] === true,
+    surface,
+    eventKey,
+    ...pickDefined({ reason }),
+  }
 }
 
 function attachAttentionArbiterOptionalMethods(
@@ -325,9 +359,24 @@ function attachAttentionArbiterOptionalMethods(
   if (typeof service.getFocusLevel === 'function') {
     base.getFocusLevel = (nowMs?: number) => parseFocusLevel(service.getFocusLevel?.(nowMs)) ?? 'L2_IDLE_TRANSITION'
   }
+  if (typeof service.afkDurationMs === 'function') {
+    base.afkDurationMs = (nowMs?: number) => {
+      const raw = finiteNumber(service.afkDurationMs?.(nowMs))
+      return raw !== undefined && raw >= 0 ? raw : 0
+    }
+  }
+  if (typeof service.hasRemoteDeliveryChannel === 'function') {
+    base.hasRemoteDeliveryChannel = () => service.hasRemoteDeliveryChannel?.() === true
+  }
   if (typeof service.updateFocusSignal === 'function') {
     base.updateFocusSignal = (signal: FocusSignalInput) =>
       parseFocusLevel(service.updateFocusSignal?.(signal)) ?? 'L2_IDLE_TRANSITION'
+  }
+  if (typeof service.dispatchProactiveDelivery === 'function') {
+    base.dispatchProactiveDelivery = async (request, desktopDeliver) => {
+      const raw = await Promise.resolve(service.dispatchProactiveDelivery?.(request, desktopDeliver))
+      return parseProactiveDeliveryRouteResult(raw, request.eventKey)
+    }
   }
   if (typeof service.evaluateAmbientGate === 'function') {
     base.evaluateAmbientGate = (category, nowMs, options) =>
@@ -337,7 +386,13 @@ function attachAttentionArbiterOptionalMethods(
     base.acquireBackgroundLlmPermit = request => parseBackgroundLlmPermitDecision(service.acquireBackgroundLlmPermit?.(request))
   }
   if (typeof service.recordBackgroundLlmUsage === 'function') {
-    base.recordBackgroundLlmUsage = (tokens, nowMs) => { service.recordBackgroundLlmUsage?.(tokens, nowMs) }
+    base.recordBackgroundLlmUsage = (tokens, nowMs, reservationId) => {
+      service.recordBackgroundLlmUsage?.(tokens, nowMs, reservationId)
+    }
+  }
+  if (typeof service.releaseBackgroundLlmPermit === 'function') {
+    base.releaseBackgroundLlmPermit = (reservationId, nowMs) =>
+      service.releaseBackgroundLlmPermit?.(reservationId, nowMs) === true
   }
   if (typeof service.getBackgroundLlmBudget === 'function') {
     base.getBackgroundLlmBudget = nowMs => parseBackgroundLlmBudget(service.getBackgroundLlmBudget?.(nowMs))
@@ -478,7 +533,20 @@ export function parseQueuedBubbleMetadata(candidate: AmbientCandidate): QueuedAm
   }
 }
 
-function requeuePreservingMetadata(gate: AmbientAttentionGate, candidate: AmbientCandidate): void {
+const NON_RETRYABLE_DELIVERY_REASONS = new Set([
+  'already_delivered_on_sibling_surface',
+  'disposed',
+  'empty_text',
+  'delivery_in_flight',
+])
+
+/** Return true when a suppressed/failed async proactive delivery should be rolled back and retried later. */
+export function isRetryableProactiveFailure(reason: string | undefined): boolean {
+  return reason === undefined || !NON_RETRYABLE_DELIVERY_REASONS.has(reason)
+}
+
+/** Re-enqueue an ambient candidate into `gate` preserving its original ID, deadline, and payload metadata. */
+export function requeuePreservingMetadata(gate: AmbientAttentionGate, candidate: AmbientCandidate): void {
   const originalTtlMs = Math.max(1, candidate.expiresAt - candidate.createdAt)
   gate.enqueueAmbient?.({
     id: candidate.id,

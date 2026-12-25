@@ -2,9 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   cancelLiveSpeech,
   fetchLiveStatus,
-  fetchVoicePreview,
   startLiveCall,
-  stopLiveCall,
   stopLiveCallConfirmed,
   stopLiveSessionConfirmed,
 } from '../src/client/api.ts'
@@ -15,14 +13,12 @@ it('resolves HTTP actions beneath the mounted Web application and at the Electro
   vi.stubGlobal('window', { setTimeout, clearTimeout })
   try {
     await fetchLiveStatus()
-    await fetchVoicePreview({ kind: 'tts', voiceId: 'fixture-voice' })
     await startLiveCall({ sessionId: 'session-id', voice: 'Tina' })
-    await stopLiveCall('fixture-token')
     await stopLiveCallConfirmed('fixture-token')
     await cancelLiveSpeech('fixture-token')
-    const ordinary = fetch.mock.calls[2]?.[1]?.body
+    const ordinary = fetch.mock.calls[1]?.[1]?.body
     expect(typeof ordinary === 'string' && JSON.parse(ordinary)).toEqual({ sessionId: 'session-id', voice: 'Tina' })
-    const endpoints = ['status', 'voices/preview', 'calls', 'stop', 'stop', 'cancel']
+    const endpoints = ['status', 'calls', 'stop', 'cancel']
     for (const base of ['https://app.example/', 'https://app.example/shell/dsh/', 'dsh-app://app/']) {
       const resolved = fetch.mock.calls.map(([url]) => {
         if (typeof url !== 'string') throw new Error('Voice fetch should use a document-relative route string')
@@ -56,16 +52,14 @@ describe('voice-confirm interoperates with old and current hosts', () => {
     } finally { fetch.mockRestore() }
   })
 
-  it('accepts the current strict marker while preserving the legacy caller', async () => {
+  it('accepts the current strict confirmation marker', async () => {
     const fetch = vi.spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(new Response(JSON.stringify({ stopped: true, confirmation: 'provider-close-v1' })))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ stopped: true })))
     try {
       await expect(stopLiveCallConfirmed('fixture-token')).resolves.toBeUndefined()
-      await expect(stopLiveCall('fixture-token')).resolves.toBeUndefined()
-      const body = fetch.mock.calls[1]?.[1]?.body
+      const body = fetch.mock.calls[0]?.[1]?.body
       if (typeof body !== 'string') throw new Error('missing stop request body')
-      expect(JSON.parse(body)).toEqual({ callToken: 'fixture-token' })
+      expect(JSON.parse(body)).toEqual({ callToken: 'fixture-token', requireConfirmation: true })
     } finally { fetch.mockRestore() }
   })
 })

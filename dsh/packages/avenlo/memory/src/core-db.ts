@@ -73,6 +73,11 @@ interface PooledCoreDbHandle {
 type DisposeReason = 'explicit' | 'lru' | 'idle' | 'identity' | 'upgrade' | 'error'
 
 const coreDbPool = new Map<string, PooledCoreDbHandle>()
+const localWriteSeqByPath = new Map<string, number>()
+
+function bumpLocalWriteSeq(key: string): void {
+  localWriteSeqByPath.set(key, (localWriteSeqByPath.get(key) ?? 0) + 1)
+}
 const coreDbCounters = {
   totalOpens: 0,
   handleHits: 0,
@@ -94,7 +99,7 @@ let exitHookRegistered = false
  */
 export function resolveCoreDbPath(targetPath: string): string {
   const resolved = resolve(targetPath)
-  return resolved.endsWith('.sqlite') ? resolved : join(resolved, CORE_DB_FILENAME)
+  return resolved.toLowerCase().endsWith('.sqlite') ? resolved : join(resolved, CORE_DB_FILENAME)
 }
 
 function canonicalDbKey(filePath: string): string {
@@ -179,6 +184,11 @@ function ensureExitHook(): void {
   })
 }
 
+/** 检查当前 SQLite 连接中是否存在指定数据表（纯只读，避免触发 `no such table` 异常淘汰连接）。 */
+export function hasSqliteTable(prepare: (sql: string) => StatementSync, tableName: string): boolean {
+  return prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName) !== undefined
+}
+
 function prepareCached(handle: PooledCoreDbHandle, sql: string): StatementSync {
   const existing = handle.statements.get(sql)
   if (existing !== undefined) {
@@ -216,12 +226,12 @@ function openFreshPooledHandle(
   let db: DatabaseSync | undefined
   try {
     if (mode === 'readonly') {
-      db = new DatabaseSync(filePath, { readOnly: true })
+      db = new DatabaseSync(filePath, { readOnly: true, timeout: 5000 })
       db.exec('PRAGMA busy_timeout = 5000;')
       db.exec('PRAGMA temp_store = MEMORY;')
     } else {
       if (mode === 'write-create') mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 })
-      db = new DatabaseSync(filePath)
+      db = new DatabaseSync(filePath, { timeout: 5000 })
       applyWritablePragmas(db)
       initAvenloCoreSchema(db)
     }
@@ -252,6 +262,7 @@ function openFreshPooledHandle(
     coreDbCounters.handleMisses += 1
     coreDbCounters.totalOpens += 1
     coreDbPool.set(key, handle)
+    bumpLocalWriteSeq(key)
     scheduleIdleClose(handle, idleCloseMs)
     return handle
   } catch (error: unknown) {
@@ -377,7 +388,10 @@ export class AvenloCoreDbService {
       : DEFAULT_CORE_DB_IDLE_CLOSE_MS
   }
 
-  /** 返回当前实例是否已被关闭。 */
+  /**
+   * 返回当前实例是否已被关闭。
+   * @returns 实例已调用 `close()` 时返回 `true`。
+   */
   isClosed(): boolean { return this.closed }
 
   /** 获取已初始化全部表结构的可写 `DatabaseSync` 连接句柄。 */
@@ -388,10 +402,15 @@ export class AvenloCoreDbService {
     if (handle === undefined) {
       throw openError instanceof Error ? openError : new Error(`avenlo-core-db: failed to open ${this.dbPath}`)
     }
+    bumpLocalWriteSeq(handle.key)
     return handle.db
   }
 
-  /** 编译或命中当前句柄的预编译 `StatementSync` 缓存。 */
+  /**
+   * 编译或命中当前句柄的预编译 `StatementSync` 缓存。
+   * @param sql - 待编译的 SQLite 语句文本。
+   * @returns 可复用的预编译语句句柄。
+   */
   prepare(sql: string): StatementSync {
     if (this.closed) throw new Error('avenlo-core-db: database service is closed')
     let openError: unknown
@@ -399,6 +418,7 @@ export class AvenloCoreDbService {
     if (handle === undefined) {
       throw openError instanceof Error ? openError : new Error(`avenlo-core-db: failed to open ${this.dbPath}`)
     }
+    bumpLocalWriteSeq(handle.key)
     return prepareCached(handle, sql)
   }
 
@@ -423,13 +443,16 @@ export class AvenloCoreDbService {
         openFailure.error = err
       })
       if (handle === undefined) {
-        if (openFailure.hasError && mode !== 'readonly') onError?.(openFailure.error)
+        if (openFailure.hasError) onError?.(openFailure.error)
         return undefined
       }
       const active = handle
       clearIdleTimer(active)
       const result = fn(active.db, sql => prepareCached(active, sql))
-      if (mode !== 'readonly' && active.txDepth === 0) refreshHandleIdentity(active)
+      if (mode !== 'readonly' && active.txDepth === 0) {
+        bumpLocalWriteSeq(active.key)
+        refreshHandleIdentity(active)
+      }
       if (this.isClosed() && active.txDepth === 0 && coreDbPool.get(active.key) === active) {
         disposeHandle(active, 'explicit')
       } else if (coreDbPool.get(active.key) === active && active.txDepth === 0) {
@@ -479,6 +502,7 @@ export class AvenloCoreDbService {
       handle.db.exec(nested ? `RELEASE SAVEPOINT ${spName}` : 'COMMIT')
       handle.txDepth -= 1
       if (handle.txDepth === 0) {
+        bumpLocalWriteSeq(handle.key)
         refreshHandleIdentity(handle)
         if (this.isClosed() && coreDbPool.get(handle.key) === handle) disposeHandle(handle, 'explicit')
         else if (coreDbPool.get(handle.key) === handle) scheduleIdleClose(handle, this.idleCloseMs)
@@ -501,7 +525,33 @@ export class AvenloCoreDbService {
     }
   }
 
-  /** 执行 WAL 检查点并刷新池化句柄身份。 */
+  /**
+   * 对既有数据库执行纯 WAL 恢复（不建表、不改 schema），用于只读打开命中脏 WAL 时自愈。
+   * @returns WAL 恢复并完成只读探活时返回 `true`。
+   */
+  recoverWalForRead(): boolean {
+    if (this.closed || !existsSync(this.dbPath)) return false
+    const existing = coreDbPool.get(canonicalDbKey(this.dbPath))
+    if (existing !== undefined && existing.txDepth > 0) return false
+    closeCoreDb(this.dbPath)
+    let db: DatabaseSync | undefined
+    try {
+      db = new DatabaseSync(this.dbPath, { timeout: 5000 })
+      db.exec('PRAGMA busy_timeout = 5000;')
+      db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get()
+      return true
+    } catch {
+      return false
+    } finally {
+      if (db !== undefined) closeSqliteSafely(db)
+    }
+  }
+
+  /**
+   * 执行 WAL 检查点并刷新池化句柄身份。
+   * @param mode - SQLite `wal_checkpoint` 模式，默认为 `'PASSIVE'`。
+   * @returns 检查点成功执行时返回 `true`。
+   */
   checkpointWal(mode: 'PASSIVE' | 'FULL' | 'RESTART' | 'TRUNCATE' = 'PASSIVE'): boolean {
     if (this.closed) return false
     return this.withDb('write-existing', (db) => {
@@ -510,7 +560,10 @@ export class AvenloCoreDbService {
     }) ?? false
   }
 
-  /** 读取 SQLite 跨连接自动递增的 `PRAGMA data_version`（库缺失时零落盘返回 `0`）。 */
+  /**
+   * 读取 SQLite 跨连接自动递增的 `PRAGMA data_version`（库缺失时零落盘返回 `0`）。
+   * @returns 当前连接可见的数据版本号。
+   */
   getSqliteDataVersion(): number {
     return this.withRead((_db, prepare) => {
       const row = prepare('PRAGMA data_version').get() as { data_version?: number } | undefined
@@ -518,7 +571,19 @@ export class AvenloCoreDbService {
     }, 0)
   }
 
-  /** 向进程内同库跨领域监听者广播领域状态变更（异常隔离）。 */
+  /**
+   * 读取当前进程内该核心库路径的单调写入/重开代次序号，供同进程多实例配合 `data_version` 做 O(1) 快跳。
+   * @returns 进程内单调递增代次序号。
+   */
+  getLocalWriteSeq(): number {
+    return localWriteSeqByPath.get(canonicalDbKey(this.dbPath)) ?? 0
+  }
+
+  /**
+   * 向进程内同库跨领域监听者广播领域状态变更（异常隔离）。
+   * @param domain - 发生变更的核心领域名。
+   * @param detail - 可选的附加变更详情载荷。
+   */
   notifyDomainChanged(domain: AvenloCoreDomain, detail?: Record<string, unknown>): void {
     const event: AvenloCoreDomainEvent = detail === undefined ? { domain } : { domain, detail }
     for (const listener of [...this.domainListeners]) {
@@ -530,7 +595,11 @@ export class AvenloCoreDbService {
     }
   }
 
-  /** 订阅进程内跨领域变更事件，返回幂等退订函数。 */
+  /**
+   * 订阅进程内跨领域变更事件，返回幂等退订函数。
+   * @param listener - 领域变更回调。
+   * @returns 调用后解除订阅的幂等清理函数。
+   */
   subscribeDomainChanged(listener: AvenloCoreDomainListener): () => void {
     this.domainListeners.add(listener)
     return () => { this.domainListeners.delete(listener) }

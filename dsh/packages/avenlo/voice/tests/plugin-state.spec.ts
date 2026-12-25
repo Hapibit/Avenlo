@@ -58,12 +58,25 @@ function createFakeAliyunProvider() {
 }
 
 describe('avenlo-voice session-scoped pluginState domain', () => {
-  it('registers bounded session-scoped state across phase transitions and clears + disposes on call close', async () => {
+  it('registers bounded session-scoped coarse lifecycle state without churning on rapid listening/working/speaking ticks', async () => {
     const ctx = new Context()
     await ctx.plugin(SystemPrompt, { includeRuntimeContext: false })
     await ctx.plugin(PluginState)
     try {
-      const registerSpy = vi.spyOn(ctx.pluginState, 'register')
+      const originalRegister = ctx.pluginState.register.bind(ctx.pluginState)
+      const writePayloads: unknown[] = []
+      const registerSpy = vi.spyOn(ctx.pluginState, 'register').mockImplementation((domain, options) => {
+        const handle = originalRegister(domain, options)
+        if (domain !== 'avenlo-voice') return handle
+        const rawWrite = handle.write.bind(handle)
+        return {
+          ...handle,
+          write(value) {
+            writePayloads.push(value)
+            rawWrite(value)
+          },
+        }
+      })
       const sessionA = createFakeAgent(ctx, 'session-a')
       const { provider, getEvents } = createFakeAliyunProvider()
       const registry = new LiveCallRegistry(
@@ -77,18 +90,28 @@ describe('avenlo-voice session-scoped pluginState domain', () => {
         maxBytes: 4096,
       })
 
+      const uiPhases: string[] = []
+      const unsubscribeUi = call.subscribe((event) => {
+        if (event.type === 'phase') uiPhases.push(event.phase)
+      })
+
       const connectingSnap = await readPluginStateSnapshot(ctx, 'session-a')
       expect(connectingSnap).toContain('"domain":"avenlo-voice"')
       expect(connectingSnap).toContain('"active":true')
       expect(connectingSnap).toContain('"provider":"aliyun"')
       expect(connectingSnap).toContain('"phase":"connecting"')
       expect(connectingSnap).toContain('"sessionId":"session-a"')
+      expect(writePayloads).toHaveLength(1)
       // Session-scoped domain must never leak into another session's snapshot.
       expect(await readPluginStateSnapshot(ctx, 'session-b')).toBe('')
 
+      // Coarse transition connecting -> active writes pluginState once while UI receives 'listening'.
       getEvents()?.onEvent({ type: 'session.started', session: { id: 'live-1' } })
-      expect(await readPluginStateSnapshot(ctx, 'session-a')).toContain('"phase":"listening"')
+      expect(await readPluginStateSnapshot(ctx, 'session-a')).toContain('"phase":"active"')
+      expect(writePayloads).toHaveLength(2)
 
+      // Rapid micro-phase transitions (listening -> working -> speaking -> listening) update UI live callbacks
+      // with ZERO pluginState writes so active LLM sessions never suffer runtime-context KV-Cache churn.
       getEvents()?.onEvent({
         type: 'delegation.created',
         item: { type: 'delegation', target: 'client', id: 'del-1', content: [{ type: 'input_text', text: 'check build' }] },
@@ -96,7 +119,12 @@ describe('avenlo-voice session-scoped pluginState domain', () => {
       const sentMessage = sessionA.followup.mock.calls[0]?.[0]
       if (!sentMessage) throw new Error('expected delegation followup')
       sessionA.claim(sentMessage, 1)
-      expect(await readPluginStateSnapshot(ctx, 'session-a')).toContain('"phase":"working"')
+      expect(await readPluginStateSnapshot(ctx, 'session-a')).toContain('"phase":"active"')
+      expect(writePayloads).toHaveLength(2)
+
+      getEvents()?.onEvent({ type: 'turn.created', turn: { role: 'assistant', transcript: '正在检查构建。' } })
+      getEvents()?.onEvent({ type: 'turn.done', turn: { role: 'assistant', transcript: '正在检查构建。' } })
+      expect(writePayloads).toHaveLength(2)
 
       sessionA.pushSessionEvent({
         type: 'assistant/message',
@@ -119,7 +147,12 @@ describe('avenlo-voice session-scoped pluginState domain', () => {
         time: 2,
         data: { turn: 1, reason: { kind: 'completed' } },
       })
-      expect(await readPluginStateSnapshot(ctx, 'session-a')).toContain('"phase":"listening"')
+      getEvents()?.onEvent({ type: 'turn.created', turn: { role: 'assistant', transcript: '构建通过啦。' } })
+      getEvents()?.onEvent({ type: 'turn.done', turn: { role: 'assistant', transcript: '构建通过啦。' } })
+      expect(await readPluginStateSnapshot(ctx, 'session-a')).toContain('"phase":"active"')
+      expect(writePayloads).toHaveLength(2)
+      expect(uiPhases).toEqual(['connecting', 'listening', 'working', 'listening', 'speaking', 'listening'])
+      unsubscribeUi()
 
       await call.close()
       expect(await readPluginStateSnapshot(ctx, 'session-a')).toBe('')

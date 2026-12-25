@@ -1,12 +1,14 @@
 import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { scanSlotFiles, slotRegistrations } from '../../../../scripts/slot-walk.ts'
 
 const transport = vi.hoisted(() => ({
   ttsCalls: 0,
   ttsVoice: '',
+  ttsThrow: undefined as Error | undefined,
   omniCalls: 0,
   omniFrames: [] as Record<string, unknown>[],
   omniAudioDeltaBase64: Buffer.from([1, 2, 3, 4]).toString('base64'),
@@ -21,6 +23,7 @@ vi.mock('../src/aliyun/tts.js', () => ({
   }) => {
     transport.ttsCalls += 1
     transport.ttsVoice = options.voice
+    if (transport.ttsThrow !== undefined) throw transport.ttsThrow
     return {
       speak: () => {},
       finish: () => {
@@ -90,22 +93,30 @@ import { registerLiveVoiceRoutes } from '../src/routes.js'
 import { ALIYUN_CREDENTIAL_KEY, readStoredProviderConfig, writeProviderConfig } from '../src/settings.js'
 import { QWEN_OMNI_DEFAULT_VOICE, QWEN_OMNI_VOICES } from '../src/aliyun/voices-catalog.js'
 import { resolveAliyunConfig, type AliyunConfig } from '../src/aliyun/config.js'
-import { generateOrReadVoicePreview, MAX_PREVIEW_CACHE_FILES, type PreviewKind, wrapPcm16AsWav } from '../src/aliyun/preview.js'
+import { generateOrReadVoicePreview, MAX_PREVIEW_CACHE_FILES, type PreviewKind } from '../src/aliyun/preview.js'
+import { encodePcm16ToWav } from '../src/host-utils.js'
 import { resolveLiveVoice } from '../src/voices.js'
 import { createFakeAliyunProvider, createHttpExchange, createTestAgent, provideOwnerAdmission } from './test-doubles.ts'
 
 let home: string
 let previousHome: string | undefined
 let previousEnvKey: string | undefined
+let previousAiEnvKey: string | undefined
+let previousQwenEnvKey: string | undefined
 
 beforeEach(async () => {
   home = await mkdtemp(join(tmpdir(), 'avenlo-voice-preview-'))
   previousHome = process.env.DSH_HOME
   previousEnvKey = process.env.DASHSCOPE_API_KEY
+  previousAiEnvKey = process.env.AI_DASHSCOPE_API_KEY
+  previousQwenEnvKey = process.env.QWEN_API_KEY
   process.env.DSH_HOME = home
   delete process.env.DASHSCOPE_API_KEY
+  delete process.env.AI_DASHSCOPE_API_KEY
+  delete process.env.QWEN_API_KEY
   transport.ttsCalls = 0
   transport.ttsVoice = ''
+  transport.ttsThrow = undefined
   transport.omniCalls = 0
   transport.omniFrames = []
   transport.omniFailMessage = undefined
@@ -117,6 +128,10 @@ afterEach(async () => {
   else process.env.DSH_HOME = previousHome
   if (previousEnvKey === undefined) delete process.env.DASHSCOPE_API_KEY
   else process.env.DASHSCOPE_API_KEY = previousEnvKey
+  if (previousAiEnvKey === undefined) delete process.env.AI_DASHSCOPE_API_KEY
+  else process.env.AI_DASHSCOPE_API_KEY = previousAiEnvKey
+  if (previousQwenEnvKey === undefined) delete process.env.QWEN_API_KEY
+  else process.env.QWEN_API_KEY = previousQwenEnvKey
   await rm(home, { recursive: true, force: true })
 })
 
@@ -176,7 +191,7 @@ it.each<{ field: string; kind: PreviewKind; config: AliyunConfig }>([
   { field: 'credential', kind: 'omni', config: { ...previewScope, apiKey: 'synthetic-rotated-key' } },
 ])('does not reuse a clone preview when the effective $field changes', async ({ kind, config }) => {
   const request = { kind, voiceId: 'synthetic-clone-same-id' }
-  const wav = wrapPcm16AsWav(Buffer.from([1, 2, 3, 4]))
+  const wav = encodePcm16ToWav(Buffer.from([1, 2, 3, 4]), 24_000)
   const original = vi.fn(async () => wav)
   const denied = new Error('The new workspace does not own the clone')
   await expect(generateOrReadVoicePreview(previewScope, request, { [kind]: original })).resolves.toEqual(wav)
@@ -208,7 +223,7 @@ it('regenerates auditions when the route falls back to a rotated environment cre
 })
 
 it('keeps the same per-home cache identity when first auditions run concurrently', async () => {
-  const tts = vi.fn(async () => wrapPcm16AsWav(Buffer.from([1, 2, 3, 4])))
+  const tts = vi.fn(async () => encodePcm16ToWav(Buffer.from([1, 2, 3, 4]), 24_000))
   const first = { kind: 'tts', voiceId: 'longanyang' } as const
   const other = { kind: 'tts', voiceId: 'longanhuan' } as const
   await Promise.all([first, other].map(request => generateOrReadVoicePreview(previewScope, request, { tts })))
@@ -225,7 +240,7 @@ it('can still synthesize an audition when the cache key metadata is invalid', as
   await mkdir(root, { recursive: true })
   await writeFile(join(root, '.cache-key-v1'), Buffer.alloc(33))
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
-  const wav = wrapPcm16AsWav(Buffer.from([1, 2, 3, 4]))
+  const wav = encodePcm16ToWav(Buffer.from([1, 2, 3, 4]), 24_000)
   try {
     await expect(generateOrReadVoicePreview(previewScope, { kind: 'tts', voiceId: 'longanyang' }, {
       tts: async () => wav,
@@ -436,7 +451,7 @@ describe('POST /plugins/avenlo-voice/voices/preview and C2/D1 route guarantees',
       if (configured) {
         await writeProviderConfig({ transportMode: 'asr-tts', workspaceId: 'ws-private-fixture' })
         expect(await read()).toEqual({
-          skydive: true, ready: true, webrtc: true, voices: [], defaultVoice: 'Tina', provider: { kind: 'aliyun', ready: true },
+          skydive: true, ready: true, webrtc: false, voices: [], defaultVoice: 'Tina', provider: { kind: 'aliyun', ready: true },
         })
       }
       await writeProviderConfig({ provider: 'openai-compatible' })
@@ -445,6 +460,40 @@ describe('POST /plugins/avenlo-voice/voices/preview and C2/D1 route guarantees',
     } finally {
       await ctx.fiber.dispose()
     }
+  })
+
+  it('rejects legacy non-qwen3.8 models without a workspace on ?skydive=1 and exposes all 4 static client slot registrations', async () => {
+    const { ctx, routes } = await setupRoutes(undefined, 'synthetic-legacy-skydive')
+    try {
+      await writeProviderConfig({
+        provider: 'aliyun',
+        transportMode: 'omni',
+        model: 'qwen3-omni-flash-realtime',
+        baseUrl: 'https://dashscope.aliyuncs.com',
+      })
+      const exchange = createHttpExchange({ method: 'GET' })
+      exchange.req.url = `${LIVE_STATUS_PATH}?skydive=1`
+      await routes.get(LIVE_STATUS_PATH)!(exchange.req, exchange.res)
+      expect(exchange.writeHead.mock.calls[0]?.[0]).toBe(200)
+      expect(JSON.parse(exchange.bodyText())).toMatchObject({
+        skydive: true,
+        ready: false,
+        provider: { kind: 'aliyun', ready: false, errorCode: 'WORKSPACE_ID_REQUIRED' },
+      })
+    } finally {
+      await ctx.fiber.dispose()
+    }
+
+    const dshRoot = resolve(import.meta.dirname, '../../../..')
+    const scanned = scanSlotFiles(dshRoot, ['packages/avenlo/voice/src/client/index.tsx'])
+    expect(scanned).toHaveLength(1)
+    const regs = slotRegistrations(scanned[0]!)
+    expect(regs.map(r => ({ key: r.key, component: r.component, id: r.id, entryKey: r.entryKey }))).toEqual([
+      { key: 'settings.section', component: 'LiveVoiceSettings', id: 'avenlo-voice', entryKey: undefined },
+      { key: 'conversation.input.right', component: 'LiveChip', id: 'live', entryKey: undefined },
+      { key: 'conversation.chat.commandview', component: 'LiveSay', id: undefined, entryKey: 'avenlo-voice' },
+      { key: 'conversation.chat.commandview', component: 'LiveHear', id: undefined, entryKey: 'avenlo-voice-hear' },
+    ])
   })
 
   it('reports explicit mute only, not zero proactivity, on the live status route', async () => {
@@ -587,7 +636,7 @@ describe('POST /plugins/avenlo-voice/voices/preview and C2/D1 route guarantees',
         const mtime = new Date(baseTime + idx * 1000)
         await utimes(f, mtime, mtime)
       }
-      const newest = wrapPcm16AsWav(Buffer.from([4, 3, 2, 1]))
+      const newest = encodePcm16ToWav(Buffer.from([4, 3, 2, 1]), 24_000)
       await generateOrReadVoicePreview(
         { apiKey: 'sk-preview-allowlist', baseUrl: 'https://dashscope.aliyuncs.com', model: 'qwen3.8-omni-flash-realtime' },
         { kind: 'tts', voiceId: 'longanhuan_v3' },
@@ -599,6 +648,36 @@ describe('POST /plugins/avenlo-voice/voices/preview and C2/D1 route guarantees',
       expect(after).not.toContain('old-000.wav')
     } finally {
       await ctx.fiber.dispose()
+    }
+  })
+
+  it('A10 regression: settles cleanly, clears and unrefs preview timeout when createAliyunTts throws synchronously', async () => {
+    transport.ttsThrow = new Error('sync ws init failed')
+    let unrefCalled = false
+    const clearSpy = vi.spyOn(globalThis, 'clearTimeout')
+    const realSetTimeout = globalThis.setTimeout
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+      fn: (...args: unknown[]) => void,
+      ms?: number,
+    ) => {
+      const handle = realSetTimeout(fn, ms)
+      const origUnref = handle.unref.bind(handle)
+      handle.unref = () => {
+        unrefCalled = true
+        return origUnref()
+      }
+      return handle
+    }) as typeof setTimeout)
+
+    try {
+      await expect(
+        generateOrReadVoicePreview(previewScope, { kind: 'tts', voiceId: 'longanyang' }),
+      ).rejects.toMatchObject({ status: 502, code: 'PREVIEW_FAILED', message: 'Could not start TTS preview' })
+      expect(unrefCalled).toBe(true)
+      expect(clearSpy).toHaveBeenCalled()
+    } finally {
+      setTimeoutSpy.mockRestore()
+      clearSpy.mockRestore()
     }
   })
 })

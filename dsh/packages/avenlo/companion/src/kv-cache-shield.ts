@@ -15,7 +15,7 @@ import type {
   UserAddressEntry,
   MoodState,
 } from './types.ts'
-import { bucketMinutesStep, lruSet, pickDefined } from './shared.ts'
+import { bucketMinutesStep, lruSet, parseClockMinutes, pickDefined } from './shared.ts'
 
 /** 静态搭子表达边界段落名称，挂载在较低排序的 `systemPrompt.section` 以常驻前缀缓存。 */
 export const COMPANION_PERSONA_STATIC_SECTION_NAME = 'avenlo-companion:persona-static'
@@ -23,8 +23,8 @@ export const COMPANION_PERSONA_STATIC_SECTION_NAME = 'avenlo-companion:persona-s
 /** 静态搭子表达边界段落默认排序权重（位于动态 `tutoring-affect-guide` 之前）。 */
 export const COMPANION_PERSONA_STATIC_SECTION_ORDER = 235
 
-/** 非紧急环境漂移（日程相位、脉冲分桶、学习耗时分桶）的默认前缀冻结冷却窗口（20 分钟）。 */
-export const DEFAULT_AMBIENT_FREEZE_WINDOW_MS = 20 * 60_000
+/** 非紧急环境漂移（日程相位、脉冲分桶、学习耗时分桶、被动心情/体感衰减）的默认前缀冻结冷却窗口（8 分钟）。 */
+export const DEFAULT_AMBIENT_FREEZE_WINDOW_MS = 8 * 60_000
 
 /** 粗粒度日程相位对齐分桶宽度（30 分钟）。 */
 export const DEFAULT_AMBIENT_BUCKET_MINUTES = 30
@@ -56,18 +56,6 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 
 function pad2(value: number): string {
   return String(value).padStart(2, '0')
-}
-
-function parseClockMinutes(clock: string, allow2400: boolean): number | null {
-  const match = /^(\d{1,2}):(\d{2})$/u.exec(clock.trim())
-  if (match === null) return null
-  const hour = Number(match[1])
-  const minute = Number(match[2])
-  if (!Number.isInteger(hour) || !Number.isInteger(minute) || minute < 0 || minute > 59 || hour < 0 || hour > 24) {
-    return null
-  }
-  if (hour === 24 && (!allow2400 || minute !== 0)) return null
-  return hour * 60 + minute
 }
 
 function formatClockMinutes(totalMinutes: number): string {
@@ -203,10 +191,18 @@ export function canonicalizeDuePromises(
     .map(item => ({
       id: item.id.trim(),
       text: item.text.trim(),
-      targetDate: item.targetDate.trim(),
+      ...pickDefined({
+        targetDate: item.targetDate !== undefined && item.targetDate.trim().length > 0
+          ? item.targetDate.trim()
+          : undefined,
+        dueAt: item.dueAt !== undefined && Number.isFinite(item.dueAt)
+          ? Math.trunc(item.dueAt)
+          : undefined,
+      }),
     }))
     .sort((left, right) =>
-      compareCodeUnits(left.targetDate, right.targetDate)
+      compareCodeUnits(left.targetDate ?? '', right.targetDate ?? '')
+      || (left.dueAt ?? 0) - (right.dueAt ?? 0)
       || compareCodeUnits(left.id, right.id)
       || compareCodeUnits(left.text, right.text),
     )
@@ -359,11 +355,19 @@ export interface ExpressionFingerprintInput {
   readonly action?: number | undefined
   /** 可选自定义表达口吻文本。 */
   readonly customStyle?: string | undefined
+  /** 可选粗口策略档位。 */
+  readonly swearLevel?: CompanionStyle['swearLevel'] | undefined
+  /** 可选自定义吐槽词表。 */
+  readonly swearWords?: readonly string[] | undefined
+  /** 可选语气词开关。 */
+  readonly filler?: boolean | undefined
+  /** 可选自嘲表达开关。 */
+  readonly selfMock?: boolean | undefined
   /** 可选用户自定义称呼池。 */
   readonly userAddresses?: readonly UserAddressEntry[] | undefined
-  /** 可选显式心情标签（与 `moodLevel` 协同触发即时失效）。 */
+  /** 可选已结算心情标签（被动时间衰减归入 `ambientKey` 受冷却窗保护，显式改动由 `moodRevision` 即时失效）。 */
   readonly moodLabel?: string | undefined
-  /** 可选量化后的模拟体感提示指纹键（平稳基线时为 `'none'` 或省略）。 */
+  /** 可选量化后的模拟体感提示指纹键（被动时间衰减归入 `ambientKey` 受冷却窗保护，平稳基线时为 `'none'` 或省略）。 */
   readonly bodyCueKey?: string | undefined
   /** 是否使用非内置的定制日程源。 */
   readonly customSchedule?: boolean | undefined
@@ -386,6 +390,8 @@ export interface ExpressionFingerprintInput {
   readonly memoryDigest?: readonly string[] | undefined
   /** 日程相位粗分桶分钟数（默认 30）。 */
   readonly ambientBucketMinutes?: number | undefined
+  /** 当前会话是否处于实时语音通话或 Skydive 接管态（变化时立即失效前缀缓存）。 */
+  readonly spokenOrSkydiveActive?: boolean | undefined
 }
 
 /** 教学自适应上下文双层语义指纹的纯计算输入。 */
@@ -445,14 +451,12 @@ export function buildExpressionSemanticFingerprint(
 
   const urgentKey = canonicalJsonStringify({
     action: input.action ?? 0,
-    bodyCueKey: input.bodyCueKey?.trim() || 'none',
     customSchedule: input.customSchedule === true,
     customStyle: input.customStyle?.trim() ?? '',
     cute: input.cute ?? 0,
     duePromises: stabilizedAmbient?.duePromises ?? [],
     lifeRevision: input.lifeRevision ?? 0,
     memoryDigest: input.silent ? [] : canonicalizeStringSet(input.memoryDigest),
-    moodLabel: input.moodLabel?.trim() ?? '',
     moodLevel: input.moodLevel ?? 'default',
     moodRevision: input.moodRevision ?? 0,
     personaRevision: input.personaRevision ?? 0,
@@ -463,11 +467,22 @@ export function buildExpressionSemanticFingerprint(
     silent: input.silent,
     styleLength: input.styleLength ?? 'normal',
     subjectiveInsights: input.silent ? [] : canonicalizeStringSet(input.subjectiveInsights),
-    ...pickDefined({ userAddresses: canonicalAddresses.length === 0 ? undefined : canonicalAddresses }),
+    ...pickDefined({
+      swearLevel: input.swearLevel === undefined || input.swearLevel === 'off' ? undefined : input.swearLevel,
+      swearWords: input.swearLevel === 'custom' && input.swearWords !== undefined && input.swearWords.length > 0
+        ? canonicalizeStringSet(input.swearWords)
+        : undefined,
+      filler: input.filler,
+      selfMock: input.selfMock,
+      userAddresses: canonicalAddresses.length === 0 ? undefined : canonicalAddresses,
+      spokenOrSkydiveActive: input.spokenOrSkydiveActive === true ? true : undefined,
+    }),
   })
 
   const ambientKey = canonicalJsonStringify({
+    bodyCueKey: input.bodyCueKey?.trim() || 'none',
     desktopPulseBucket,
+    moodLabel: input.moodLabel?.trim() ?? '',
     schedulePhase: stabilizedAmbient === undefined
       ? 'none'
       : {
@@ -525,7 +540,7 @@ export function buildTutoringSemanticFingerprint(
 
 /** `CompanionContextCache` 的可配置构造参数。 */
 export interface CompanionContextCacheOptions {
-  /** 非紧急环境漂移的最小刷新冷却窗口（毫秒，默认 10 分钟；设为 `0` 表示仅按分桶精确匹配不滞后）。 */
+  /** 非紧急环境漂移的最小刷新冷却窗口（毫秒，默认 8 分钟；设为 `0` 表示仅按分桶精确匹配不滞后）。 */
   readonly freezeWindowMs?: number | undefined
   /** 缓存最多追踪的根会话上限，超出后按 LRU 逐出最久未访问会话（默认 128）。 */
   readonly maxSessions?: number | undefined
@@ -574,7 +589,7 @@ interface SessionCacheBucket {
 /**
  * 根会话级搭子上下文 KV-Cache 前缀稳定性屏蔽缓存：
  * - 同一根会话在亚分桶与非边界分钟推进下返回字节级一致的冻结前缀
- * - 在冷却窗（默认 10 分钟）内抑制非紧急环境漂移，同时对静默、人设编辑、显式心情、桌宠互动与教学偏好变更零延迟失效
+ * - 在冷却窗（默认 8 分钟）内抑制非紧急环境漂移，同时对静默、人设编辑、显式心情、桌宠互动与教学偏好变更零延迟失效
  * - 采用有界 LRU `Map` 容量管理，杜绝多会话长程运行下的内存泄漏
  */
 export class CompanionContextCache {

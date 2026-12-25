@@ -55,6 +55,7 @@ export function resolveWorkspaceFileStatus(
   if (
     rawInspection.normalizedPath.length === 0
     || rawInspection.isUnsafeDevice
+    || rawInspection.isDriveRelative
     || rawInspection.hasNtfsAds
     || hasWindowsReservedDeviceSegment(rawInspection.normalizedPath)
   ) {
@@ -64,6 +65,7 @@ export function resolveWorkspaceFileStatus(
   if (
     rootInspection.normalizedPath.length === 0
     || rootInspection.isUnsafeDevice
+    || rootInspection.isDriveRelative
     || hasWindowsReservedDeviceSegment(rootInspection.normalizedPath)
   ) {
     return undefined
@@ -77,6 +79,7 @@ export function resolveWorkspaceFileStatus(
     const cwdInspection = inspectWindowsPathPrefix(callerCwd)
     if (
       cwdInspection.isUnsafeDevice
+      || cwdInspection.isDriveRelative
       || cwdInspection.hasNtfsAds
       || hasWindowsReservedDeviceSegment(cwdInspection.normalizedPath)
       || (cwdInspection.isUnc && !rootInspection.isUnc)

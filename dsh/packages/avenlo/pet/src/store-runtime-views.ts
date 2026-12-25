@@ -10,21 +10,18 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { ValidatedAppearance } from './appearance.ts'
 import type { PetAssets } from './assets.ts'
 import {
-  initialCollection,
   LEGACY_PET_ID,
   parseCollection,
   parsePetId,
   type PetCollectionRead,
   type PetCollectionState,
 } from './collection.ts'
-import type { PetCoreDb } from './core-db-client.ts'
 import { PlaybackStore } from './playback.ts'
-import { isRecord, pickDefined } from './shared.ts'
+import { pickDefined } from './shared.ts'
 import {
   applyMoodLabel as sanitizeMoodLabel,
   buildStartupGreeting,
   desktopInteractionSettings,
-  object,
   parseState,
   pruneSurfacedDigestIds,
   startupGreetingSettings,
@@ -32,6 +29,11 @@ import {
   updateState,
   type PetState,
 } from './state.ts'
+export {
+  loadOrInitializeCollectionInCoreDb,
+  readPetStatePayload,
+  writePetStatePayload,
+} from './store-persistence.ts'
 import {
   assertPetCollectionBudget,
   assertPetViewBudget,
@@ -109,23 +111,6 @@ export interface PreparedReconcileItem {
   readonly added: boolean
 }
 
-/** 以已验证的常驻形象登记阶段 1，保留独立的成长开关与形象修订。 */
-function initializeStandingStage(
-  state: PetState,
-  appearance: Pick<ValidatedAppearance, 'id' | 'version'>,
-): PetState {
-  const stage = { id: 'stage-1', label: '阶段 1', appearanceId: appearance.id, appearanceVersion: appearance.version }
-  return { ...state, growth: { ...state.growth, stages: [stage], currentStageId: stage.id } }
-}
-
-/** Provision the built-in appearance and initial growth stage onto an untouched default pet state. */
-function provisionBuiltin(state: PetState, appearance: ValidatedAppearance): PetState {
-  return initializeStandingStage(updateState(state, {
-    appearance: { id: appearance.id, version: appearance.version },
-    enabled: true,
-  }), appearance)
-}
-
 /**
  * Replace `runtime.pending` while releasing any previously held candidate asset lease.
  * @param runtime - Target live pet runtime.
@@ -165,147 +150,6 @@ export function createPetRuntime(
       maxRecords: limits.maxPlaybackRecords,
     }),
     observers: new Set(),
-  }
-}
-
-/** Load and deduplicate all validated appearances referenced by `collection`. */
-async function loadCollectionAppearances(
-  collection: PetCollectionState,
-  assets: PetAssets,
-): Promise<Map<PetId, ValidatedAppearance | null>> {
-  const loaded = new Map<string, ValidatedAppearance>()
-  const result = new Map<PetId, ValidatedAppearance | null>()
-  for (const [key, state] of Object.entries(collection.pets)) {
-    const id = parsePetId(key), selected = state.appearance
-    if (selected === null) { result.set(id, null); continue }
-    const cacheKey = JSON.stringify([selected.id, selected.version])
-    let appearance = loaded.get(cacheKey)
-    if (appearance === undefined) {
-      appearance = await assets.load(selected.id, selected.version)
-      loaded.set(cacheKey, appearance)
-    }
-    result.set(id, appearance)
-  }
-  return result
-}
-
-/** Read raw `payload_json` from `pet_state` (`singleton = 1`), or `undefined` when uninitialized. */
-export function readPetStatePayload(coreDb: PetCoreDb): string | undefined {
-  return coreDb.withRead((_db, prepare) => {
-    const row = prepare('SELECT payload_json FROM pet_state WHERE singleton = 1').get()
-    return isRecord(row) && typeof row['payload_json'] === 'string' ? row['payload_json'] : undefined
-  }, undefined)
-}
-
-/** Write validated collection JSON into `pet_state` (`singleton = 1`) inside a `BEGIN IMMEDIATE` tx. */
-export function writePetStatePayload(
-  coreDb: PetCoreDb,
-  revision: number,
-  payloadJson: string,
-  expectedPrevious?: string,
-): void {
-  coreDb.withImmediateTx((_db, prepare) => {
-    if (expectedPrevious !== undefined) {
-      const current = prepare('SELECT payload_json FROM pet_state WHERE singleton = 1').get()
-      const currentPayload = isRecord(current) && typeof current['payload_json'] === 'string' ? current['payload_json'] : undefined
-      if (currentPayload !== expectedPrevious) {
-        throw new Error('pet: collection revision conflict')
-      }
-    }
-    prepare(
-      `INSERT INTO pet_state (singleton, revision, payload_json, updated_at)
-       VALUES (1, ?, ?, ?)
-       ON CONFLICT(singleton) DO UPDATE SET
-         revision = excluded.revision,
-         payload_json = excluded.payload_json,
-         updated_at = excluded.updated_at`,
-    ).run(revision, payloadJson, Date.now())
-  })
-}
-
-/**
- * Load or auto-provision the durable pet collection inside `avenlo-core.sqlite` (`pet_state`).
- * Zero legacy JSON or format-1 migration fallback.
- */
-export async function loadOrInitializeCollectionInCoreDb(
-  coreDb: PetCoreDb,
-  autoProvisionBuiltin: boolean,
-  limits: PetLimits,
-  assets: PetAssets,
-  signal: AbortSignal,
-): Promise<{
-  readonly collection: PetCollectionState
-  readonly appearances: Map<PetId, ValidatedAppearance | null>
-  readonly payloadJson: string
-  readonly commitDb: () => void
-}> {
-  const raw = readPetStatePayload(coreDb)
-  if (raw === undefined) {
-    const initial = initialCollection()
-    let defaultAppearance: ValidatedAppearance | null = null
-    if (autoProvisionBuiltin) {
-      defaultAppearance = await assets.installBuiltin(signal)
-      const seedPet = initial.state.pets[LEGACY_PET_ID]
-      if (seedPet !== undefined) {
-        initial.state.pets[LEGACY_PET_ID] = provisionBuiltin(seedPet, defaultAppearance)
-      }
-    }
-    const payloadJson = JSON.stringify(initial.state)
-    return {
-      collection: initial.state,
-      appearances: new Map([[LEGACY_PET_ID, defaultAppearance]]),
-      payloadJson,
-      commitDb: () => {
-        coreDb.withImmediateTx((_db, prepare) => {
-          const existing = prepare('SELECT payload_json FROM pet_state WHERE singleton = 1').get()
-          if (existing !== undefined) return
-          prepare(
-            'INSERT INTO pet_state (singleton, revision, payload_json, updated_at) VALUES (1, ?, ?, ?)',
-          ).run(initial.state.revision, payloadJson, Date.now())
-        })
-      },
-    }
-  }
-  const decoded: unknown = JSON.parse(raw)
-  const collection = parseCollection(decoded, limits)
-  const petKeys = Object.keys(collection.state.pets)
-  const seedPet = collection.state.pets[LEGACY_PET_ID]
-  const untouchedDefault = autoProvisionBuiltin
-    && collection.state.revision === 0
-    && petKeys.length === 1
-    && petKeys[0] === LEGACY_PET_ID
-    && seedPet?.revision === 0
-    && seedPet.growth.stages.length === 0
-  if (untouchedDefault && seedPet.appearance === null && !seedPet.enabled) {
-    const builtin = await assets.installBuiltin(signal)
-    collection.state.pets[LEGACY_PET_ID] = provisionBuiltin(seedPet, builtin)
-    const provisionedPayload = JSON.stringify(collection.state)
-    return {
-      collection: collection.state,
-      appearances: new Map([[LEGACY_PET_ID, builtin]]),
-      payloadJson: provisionedPayload,
-      commitDb: () => {
-        writePetStatePayload(coreDb, collection.state.revision, provisionedPayload, raw)
-      },
-    }
-  }
-  const appearances = await loadCollectionAppearances(collection.state, assets)
-  const installed = appearances.get(LEGACY_PET_ID)
-  const addStage = untouchedDefault && installed?.id === 'dsh-pet-original' && installed.version === 'c253868-1'
-  const rawPets = { ...collection.rawPets }
-  if (addStage) {
-    const withStage = initializeStandingStage(seedPet, installed)
-    collection.state.pets[LEGACY_PET_ID] = withStage
-    rawPets[LEGACY_PET_ID] = { ...object(rawPets[LEGACY_PET_ID]), growth: withStage.growth }
-  }
-  const payloadJson = addStage ? JSON.stringify({ ...collection.state, pets: rawPets }) : raw
-  return {
-    collection: collection.state,
-    appearances,
-    payloadJson,
-    commitDb: () => {
-      if (addStage) writePetStatePayload(coreDb, collection.state.revision, payloadJson, raw)
-    },
   }
 }
 
@@ -386,11 +230,45 @@ export function projectCandidateView(
   }, maxSnapshotBytes)
 }
 
+/** KV-Cache-stable LLM-facing pet summary omitting volatile `placement` coordinates and monotonic `revision`. */
+export interface PetPluginStateSummary {
+  readonly petId: PetId
+  readonly name: string
+  readonly enabled: boolean
+  readonly appearance: { readonly id: string; readonly version: string; readonly revision: number } | null
+  readonly growth: { readonly enabled: boolean; readonly currentStageId: string | null }
+}
+
+/** Bounded global `pluginState` collection snapshot stable across desktop drag/placement/revision churn. */
+export interface PetPluginStateView {
+  readonly pets: readonly PetPluginStateSummary[]
+}
+
+/**
+ * Strip volatile desktop `placement` coordinates and monotonic `revision` counters from a collection view
+ * before publishing to global LLM-facing `pluginState`. Full `placement` and `revision` remain on UI Remote / IPC.
+ * @param collection - Full in-memory pet collection summary.
+ * @returns KV-Cache-stable projection for `avenlo-pet` `pluginState`.
+ */
+export function projectPluginStateCollectionView(
+  collection: PetCollectionView,
+): PetPluginStateView {
+  return {
+    pets: collection.pets.map(({ petId, name, enabled, appearance, growth }) => ({
+      petId,
+      name,
+      enabled,
+      appearance: appearance === null ? null : { ...appearance },
+      growth: { ...growth },
+    })),
+  }
+}
+
 /**
  * Project an in-memory collection summary directly from live runtimes without touching disk.
  * @param collectionRevision - Current collection revision counter.
  * @param runtimes - Live pet runtimes keyed by pet ID.
- * @returns Collection summary view for domain publishing.
+ * @returns Collection summary view for UI Remote / IPC consumers.
  */
 export function projectCachedCollectionView(
   collectionRevision: number,

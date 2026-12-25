@@ -573,5 +573,8 @@ describe('DSH Harness integration fixes (zero core-diff)', () => {
     const draftTexts = afterOverview.pending.map(d => d.text)
     expect(draftTexts.some(t => t.includes('5432'))).toBe(true)
     expect(draftTexts.some(t => t.includes('6432'))).toBe(true)
+    const proposeDef = workerA.agent.ctx.tools.get('avenlo_memory_propose', workerA.agent)
+    expect(proposeDef).toBeDefined()
+    expect(proposeDef?.isConcurrencySafe?.({ text: 'test' })).toBe(false)
   })
 })

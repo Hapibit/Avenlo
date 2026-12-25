@@ -127,6 +127,35 @@ export function mapStopReason(message: AssistantMessage, contextWindow?: number)
   }
 }
 
+interface StreamedToolCallState {
+  readonly id: string
+  readonly name: string
+  rawArgs: string
+  sawDelta: boolean
+}
+
+function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function finalizeToolCallArguments(
+  known: StreamedToolCallState | undefined,
+  parsedArguments: unknown,
+): string {
+  if (known?.sawDelta && known.rawArgs.trim().length > 0) {
+    try {
+      const parsed: unknown = JSON.parse(known.rawArgs)
+      if (isPlainJsonObject(parsed)) {
+        return JSON.stringify(parsedArguments)
+      }
+      return known.rawArgs
+    } catch {
+      return known.rawArgs
+    }
+  }
+  return JSON.stringify(parsedArguments)
+}
+
 /**
  * Translate the pi-ai event stream into StreamChunks. pi-ai never throws
  * mid-stream — failures arrive as `error` events, which become error/aborted
@@ -146,8 +175,9 @@ export async function* toStreamChunks(
   requestedModel?: string,
 ): AsyncGenerator<StreamChunk> {
   // pi-ai contentIndex ↔ our block index map 1:1 (both count blocks from 0
-  // in stream order), but we track ids per index for tool calls.
-  const toolIds = new Map<number, { id: string; name: string }>()
+  // in stream order), tracking id/name and streamed raw JSON deltas per index
+  // so truncated/malformed tool arguments are never silently coerced to `{}`.
+  const toolIds = new Map<number, StreamedToolCallState>()
 
   for await (const event of events) {
     switch (event.type) {
@@ -176,22 +206,31 @@ export async function* toStreamChunks(
         const partial = event.partial.content[event.contentIndex]
         const id = partial?.type === 'toolCall' ? partial.id : ''
         const name = partial?.type === 'toolCall' ? partial.name : ''
-        toolIds.set(event.contentIndex, { id, name })
+        toolIds.set(event.contentIndex, { id, name, rawArgs: '', sawDelta: false })
         yield { type: 'block-start', index: event.contentIndex, blockType: 'tool-call' }
         break
       }
       case 'toolcall_delta': {
-        const known = toolIds.get(event.contentIndex)
+        let known = toolIds.get(event.contentIndex)
+        if (known === undefined) {
+          known = { id: '', name: '', rawArgs: event.delta, sawDelta: true }
+          toolIds.set(event.contentIndex, known)
+        } else {
+          known.rawArgs += event.delta
+          known.sawDelta = true
+        }
         yield {
           type: 'tool-call-delta',
           index: event.contentIndex,
-          id: brandString<ToolCallId>(known?.id ?? ''),
-          ...known?.name !== undefined && known.name.length > 0 ? { name: known.name } : {},
+          id: brandString<ToolCallId>(known.id),
+          ...known.name.length > 0 ? { name: known.name } : {},
           argumentsDelta: event.delta,
         }
         break
       }
-      case 'toolcall_end':
+      case 'toolcall_end': {
+        const known = toolIds.get(event.contentIndex)
+        toolIds.delete(event.contentIndex)
         yield {
           type: 'block-end',
           index: event.contentIndex,
@@ -199,12 +238,13 @@ export async function* toStreamChunks(
             type: 'tool-call',
             id: brandString<ToolCallId>(event.toolCall.id),
             name: event.toolCall.name,
-            // pi-ai hands back the PARSED arguments; the harness vocabulary
-            // keeps the raw string.
-            arguments: JSON.stringify(event.toolCall.arguments),
+            // Preserve raw streamed JSON whenever strict parsing fails or yields
+            // a non-object value so downstream schema validation rejects it cleanly.
+            arguments: finalizeToolCallArguments(known, event.toolCall.arguments),
           },
         }
         break
+      }
       case 'done':
         yield { type: 'usage', usage: mapUsage(event.message.usage) }
         yield {

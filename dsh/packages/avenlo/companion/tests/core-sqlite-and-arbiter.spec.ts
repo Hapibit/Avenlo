@@ -11,7 +11,7 @@ import {
   AttentionArbiter,
   isReasoningModelBlockedForBackground,
 } from '../src/attention-arbiter.ts'
-import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
+import { closeAllCompanionCoreDbs, openCompanionCoreDb } from '../src/core-db-client.ts'
 import { CompanionGenerationBridge, CompanionGenerationFailure } from '../src/generation.ts'
 import { CompanionLifeScheduler } from '../src/life-scheduler.ts'
 import { registerPersonalTodoTool } from '../src/personal-todo-tool.ts'
@@ -101,7 +101,7 @@ describe('Phase A L4: avenlo-core.sqlite single-source, physical cascade, causal
     expect((await reopened.readDayPlan('2026-08-13', sig))?.title).toBe('清爽日常')
   })
 
-  it('2. physically cascades memories status=deleted/DELETE to persona_insight_evidence and orphaned persona_insights (0% orphans) while preserving manual & surviving multi-evidence traits', async () => {
+  it('2. cascades memories status=deleted/DELETE by clearing orphan evidence, protecting pinned=1 & hierarchy, demoting unpinned orphans, and propagating parent needs_review', async () => {
     const dir = await makeTempDir('cascade')
     const dbPath = join(dir, 'avenlo-core.sqlite')
     const store = await CompanionStore.open(dbPath)
@@ -120,16 +120,33 @@ describe('Phase A L4: avenlo-core.sqlite single-source, physical cascade, causal
       insertMem.run('mem-2', '用户偏好简洁直接的沟通节奏', '2026-08-12T08:05:00.000Z')
     })
 
+    const parentTrait = await store.addGrowth({
+      text: '晨间沟通结合生活细节与节奏感',
+      source: 'memory-derived',
+      layer: 'trait',
+      weight: 5,
+    })
+    const pinnedSingle = await store.addGrowth({
+      text: '置顶保护：清晨手冲咖啡话题锚点',
+      source: 'owner-pinned',
+      stream: 'subjective_insight',
+      pinned: true,
+      weight: 5,
+      evidenceMemoryIds: ['mem-1'],
+    })
     const singleEvidence = await store.addGrowth({
       text: '聊到咖啡时会顺手聊聊手冲风味',
       source: 'memory-derived',
       stream: 'subjective_insight',
+      parentId: parentTrait.id,
+      weight: 3,
       evidenceMemoryIds: ['mem-1'],
     })
     const dualEvidence = await store.addGrowth({
       text: '晨间交流保持简短轻快节奏',
       source: 'memory-derived',
       stream: 'subjective_insight',
+      weight: 4,
       evidenceMemoryIds: ['mem-1', 'mem-2'],
     })
     const manualTrait = await store.addGrowth({
@@ -138,34 +155,74 @@ describe('Phase A L4: avenlo-core.sqlite single-source, physical cascade, causal
     })
     expect(singleEvidence.retained).toBe(true)
 
-    // Soft-delete mem-1 in memories -> SQLite trigger MUST immediately cascade!
+    // Soft-delete mem-1 in memories -> SQLite trigger clears evidence & marks states WITHOUT deleting persona_insights!
     store.coreDb().withImmediateTx((_db, prepare) => {
       prepare("UPDATE memories SET status = 'deleted' WHERE id = ?").run('mem-1')
     })
 
-    // Inspect raw SQLite tables: 0% orphan evidence, 0% orphan single-evidence insight
+    // Inspect raw SQLite tables: 0% orphan evidence, 0 deleted persona_insights, pinned=1 protected as needs_review
     const db = new DatabaseSync(dbPath, { readOnly: true })
     cleanupFns.push(() => { db.close() })
-    const remainingInsights = db.prepare('SELECT id, has_memory_evidence FROM persona_insights').all() as { id: string; has_memory_evidence: number }[]
+    const remainingInsights = db.prepare('SELECT id, pinned, evidence_status, weight FROM persona_insights').all() as {
+      id: string
+      pinned: number
+      evidence_status: string | null
+      weight: number
+    }[]
     const remainingEvidence = db.prepare('SELECT insight_id, memory_id FROM persona_insight_evidence').all() as { insight_id: string; memory_id: string }[]
-    expect(remainingInsights.map(r => r.id).sort()).toEqual([dualEvidence.id, manualTrait.id].sort())
+    const byId = new Map(remainingInsights.map(r => [r.id, r]))
+    expect(remainingInsights.map(r => r.id).sort()).toEqual(
+      [parentTrait.id, pinnedSingle.id, singleEvidence.id, dualEvidence.id, manualTrait.id].sort(),
+    )
+    expect(byId.get(pinnedSingle.id)).toMatchObject({ pinned: 1, evidence_status: 'needs_review', weight: 5 })
+    expect(byId.get(singleEvidence.id)).toMatchObject({ pinned: 0, evidence_status: 'demoted', weight: 0.5 })
+    expect(byId.get(dualEvidence.id)).toMatchObject({ pinned: 0, evidence_status: 'needs_review' })
     expect(remainingEvidence).toEqual([{ insight_id: dualEvidence.id, memory_id: 'mem-2' }])
 
-    // Store mirror refreshes cleanly on cross-domain refresh
+    // Store mirror reconciles cleanly: pinned stays visible with needs_review, unpinned orphan demoted & propagates needs_review to parent!
     expect(store.refreshFromCoreDb('memory')).toBe(true)
-    expect(store.persona().growth.map(g => g.id).sort()).toEqual([dualEvidence.id, manualTrait.id].sort())
-    expect(store.persona().growth.find(g => g.id === dualEvidence.id)?.evidenceMemoryIds).toEqual(['mem-2'])
+    const snap1 = store.snapshot()
+    expect(snap1.growth.some(g => g.id === pinnedSingle.id)).toBe(true)
+    expect(snap1.growth.some(g => g.id === singleEvidence.id)).toBe(false)
+    expect(snap1.growth.some(g => g.id === dualEvidence.id)).toBe(true)
 
-    // Physical DELETE of mem-2 cascades away dualEvidence, leaving ONLY manualTrait
+    const growth1 = store.persona().growth
+    expect(growth1.find(g => g.id === pinnedSingle.id)).toMatchObject({
+      pinned: true,
+      evidenceStatus: 'needs_review',
+      evidenceMemoryIds: ['mem-1'],
+      invalidatedEvidenceIds: ['mem-1'],
+    })
+    expect(growth1.find(g => g.id === singleEvidence.id)).toMatchObject({
+      evidenceStatus: 'demoted',
+      weight: 0.5,
+      evidenceMemoryIds: ['mem-1'],
+      invalidatedEvidenceIds: ['mem-1'],
+    })
+    expect(growth1.find(g => g.id === parentTrait.id)?.evidenceStatus).toBe('needs_review')
+    expect(growth1.find(g => g.id === dualEvidence.id)).toMatchObject({
+      evidenceStatus: 'needs_review',
+      evidenceMemoryIds: ['mem-1', 'mem-2'],
+      invalidatedEvidenceIds: ['mem-1'],
+    })
+
+    // Persist first partial forget, then hard DELETE mem-2 -> dualEvidence cleanly transitions from needs_review to demoted!
+    await store.reconcileMemoryChange({ kind: 'forget', affectedIds: ['mem-1'] })
     store.coreDb().withImmediateTx((_db, prepare) => {
       prepare('DELETE FROM memories WHERE id = ?').run('mem-2')
     })
-    const afterSecondDelete = db.prepare('SELECT id FROM persona_insights').all() as { id: string }[]
     const afterSecondEvidence = db.prepare('SELECT * FROM persona_insight_evidence').all()
-    expect(afterSecondDelete.map(r => r.id)).toEqual([manualTrait.id])
     expect(afterSecondEvidence).toEqual([])
     expect(store.refreshFromCoreDb('memory')).toBe(true)
-    expect(store.persona().growth.map(g => g.id)).toEqual([manualTrait.id])
+    expect(store.snapshot().growth.some(g => g.id === dualEvidence.id)).toBe(false)
+    expect(store.snapshot().growth.some(g => g.id === pinnedSingle.id)).toBe(true)
+    expect(store.persona().growth.find(g => g.id === dualEvidence.id)).toMatchObject({
+      evidenceStatus: 'demoted',
+      weight: 0.5,
+      evidenceMemoryIds: ['mem-1', 'mem-2'],
+      invalidatedEvidenceIds: ['mem-1', 'mem-2'],
+    })
+    expect(store.persona().growth.find(g => g.id === manualTrait.id)?.evidenceStatus).toBeUndefined()
   })
 
   it('3. blocks late voice-hangup zombie resurrection via unified commitments + commitment_tombstones (0% zombies) and supports direct SQLite personal todo fallback', async () => {
@@ -323,14 +380,16 @@ describe('Phase A L4: avenlo-core.sqlite single-source, physical cascade, causal
     })
 
     // C. Daily token & call budget caps
-    expect(arbiter.acquireBackgroundLlmPermit({ kind: 'companion-life', modelId: 'deepseek-chat', estimatedTokens: 1_500, nowMs }).allowed).toBe(true)
-    arbiter.recordBackgroundLlmUsage(1_500, nowMs)
+    const firstPermit = arbiter.acquireBackgroundLlmPermit({ kind: 'companion-life', modelId: 'deepseek-chat', estimatedTokens: 1_500, nowMs })
+    expect(firstPermit.allowed).toBe(true)
+    arbiter.recordBackgroundLlmUsage(1_500, nowMs, firstPermit.reservationId)
     expect(arbiter.acquireBackgroundLlmPermit({ kind: 'companion-life', modelId: 'deepseek-chat', estimatedTokens: 2_000, nowMs })).toMatchObject({
       allowed: false,
       reason: 'daily_token_budget_exceeded',
     })
-    expect(arbiter.acquireBackgroundLlmPermit({ kind: 'companion-life', modelId: 'deepseek-chat', estimatedTokens: 1_000, nowMs }).allowed).toBe(true)
-    arbiter.recordBackgroundLlmUsage(1_000, nowMs)
+    const secondPermit = arbiter.acquireBackgroundLlmPermit({ kind: 'companion-life', modelId: 'deepseek-chat', estimatedTokens: 1_000, nowMs })
+    expect(secondPermit.allowed).toBe(true)
+    arbiter.recordBackgroundLlmUsage(1_000, nowMs, secondPermit.reservationId)
     expect(arbiter.acquireBackgroundLlmPermit({ kind: 'companion-life', modelId: 'deepseek-chat', estimatedTokens: 100, nowMs })).toMatchObject({
       allowed: false,
       reason: 'daily_call_budget_exceeded',
@@ -614,10 +673,25 @@ describe('Phase A L4: avenlo-core.sqlite single-source, physical cascade, causal
       layer: 'trait',
       weight: 5,
     })
+    const singleParent = await store.addGrowth({
+      text: '尊重用户的饮品口味偏好',
+      source: 'memory-derived',
+      layer: 'trait',
+      weight: 5,
+    })
+    const pinnedSingle = await store.addGrowth({
+      text: '置顶保护：冰美式提神小习惯',
+      source: 'owner-pinned',
+      stream: 'subjective_insight',
+      pinned: true,
+      weight: 5,
+      evidenceMemoryIds: ['ext-mem-1'],
+    })
     const single = await store.addGrowth({
       text: '上午会顺口聊到冰美式',
       source: 'memory-derived',
       stream: 'subjective_insight',
+      parentId: singleParent.id,
       weight: 4,
       evidenceMemoryIds: ['ext-mem-1'],
     })
@@ -633,29 +707,439 @@ describe('Phase A L4: avenlo-core.sqlite single-source, physical cascade, causal
     // External handle soft-deletes ext-mem-1 WITHOUT calling store.refreshFromCoreDb()!
     extDb.prepare("UPDATE memories SET status = 'deleted' WHERE id = ?").run('ext-mem-1')
 
-    // Live CompanionStore synchronous read accessors MUST immediately stop serving trigger-deleted insight
-    // AND transition surviving 2-evidence insight to needs_review + lowered weight + parent needs_review!
+    // Live CompanionStore synchronous read accessors MUST immediately:
+    // 1. hide demoted unpinned single-evidence insight from snapshot().growth while preserving it for parent propagation
+    // 2. keep pinnedSingle visible with needs_review
+    // 3. keep dual.evidenceMemoryIds aligned with invalidatedEvidenceIds (without liveIds clobbering)
+    // 4. propagate needs_review upward to BOTH parent and singleParent!
     const snap = store.snapshot()
     expect(snap.growth.some(g => g.id === single.id)).toBe(false)
+    expect(snap.growth.some(g => g.id === pinnedSingle.id)).toBe(true)
     const livePersona = store.persona()
-    expect(livePersona.growth.some(g => g.id === single.id)).toBe(false)
+    expect(livePersona.growth.find(g => g.id === single.id)).toMatchObject({
+      evidenceStatus: 'demoted',
+      weight: 0.5,
+      evidenceMemoryIds: ['ext-mem-1'],
+      invalidatedEvidenceIds: ['ext-mem-1'],
+    })
+    expect(livePersona.growth.find(g => g.id === singleParent.id)?.evidenceStatus).toBe('needs_review')
+    expect(livePersona.growth.find(g => g.id === pinnedSingle.id)).toMatchObject({
+      pinned: true,
+      evidenceStatus: 'needs_review',
+      evidenceMemoryIds: ['ext-mem-1'],
+      invalidatedEvidenceIds: ['ext-mem-1'],
+    })
     const liveDual = livePersona.growth.find(g => g.id === dual.id)
-    expect(liveDual?.evidenceMemoryIds).toEqual(['ext-mem-2'])
+    expect(liveDual?.evidenceMemoryIds).toEqual(['ext-mem-1', 'ext-mem-2'])
     expect(liveDual?.evidenceStatus).toBe('needs_review')
     expect(liveDual?.weight).toBeLessThan(4)
     expect(liveDual?.invalidatedEvidenceIds).toEqual(['ext-mem-1'])
     const liveParent = livePersona.growth.find(g => g.id === parent.id)
     expect(liveParent?.evidenceStatus).toBe('needs_review')
 
-    // Subsequent reconcileMemoryChange persists the reconciled needs_review + weight to SQLite
+    // Subsequent reconcileMemoryChange persists the reconciled needs_review + weight + parent propagation to SQLite
     const outcome = await store.reconcileMemoryChange({ kind: 'forget', affectedIds: ['ext-mem-1'] })
+    expect(outcome.demotedIds).toContain(single.id)
     expect(outcome.flaggedIds).toContain(dual.id)
     expect(outcome.flaggedIds).toContain(parent.id)
+    expect(outcome.flaggedIds).toContain(singleParent.id)
+    expect(outcome.flaggedIds).toContain(pinnedSingle.id)
     const row = extDb.prepare('SELECT evidence_status, weight FROM persona_insights WHERE id = ?').get(dual.id) as {
       evidence_status: string | null
       weight: number
     }
     expect(row.evidence_status).toBe('needs_review')
     expect(row.weight).toBeLessThan(4)
+    const survivingEvidence = extDb.prepare('SELECT memory_id FROM persona_insight_evidence WHERE insight_id = ?').all(dual.id) as {
+      memory_id: string
+    }[]
+    expect(survivingEvidence.map(r => r.memory_id)).toEqual(['ext-mem-2'])
+    const persistedSingleParent = extDb.prepare('SELECT evidence_status FROM persona_insights WHERE id = ?').get(singleParent.id) as {
+      evidence_status: string | null
+    }
+    expect(persistedSingleParent.evidence_status).toBe('needs_review')
+  })
+
+  it('9. idempotently upgrades legacy destructive cascade triggers when standalone CompanionStore opens an existing SQLite DB', async () => {
+    const dir = await makeTempDir('legacy-companion-trigger-upgrade')
+    const dbPath = join(dir, 'avenlo-core.sqlite')
+    const initial = await CompanionStore.open(dbPath)
+    await initial.clearGrowth()
+    initial.coreDb().withImmediateTx((db) => {
+      db.exec(`
+        DROP TRIGGER IF EXISTS trg_memories_cascade_persona_evidence_update;
+        CREATE TRIGGER trg_memories_cascade_persona_evidence_update
+        AFTER UPDATE OF status ON memories
+        WHEN NEW.status IN ('deleted', 'invalidated')
+        BEGIN
+          DELETE FROM persona_insight_evidence WHERE memory_id = NEW.id;
+          DELETE FROM persona_insights WHERE has_memory_evidence = 1;
+        END;
+        DROP TRIGGER IF EXISTS trg_memories_cascade_persona_evidence_delete;
+        CREATE TRIGGER trg_memories_cascade_persona_evidence_delete
+        AFTER DELETE ON memories
+        BEGIN
+          DELETE FROM persona_insight_evidence WHERE memory_id = OLD.id;
+          DELETE FROM persona_insights WHERE has_memory_evidence = 1;
+        END;
+      `)
+    })
+    initial.dispose()
+    closeAllCompanionCoreDbs()
+
+    // Reopening standalone CompanionStore must upgrade triggers before any subsequent memory forget
+    const reopened = await CompanionStore.open(dbPath)
+    cleanupFns.push(() => { reopened.dispose() })
+    reopened.coreDb().withImmediateTx((_db, prepare) => {
+      prepare(
+        `INSERT INTO memories (id, status, category, kind, scope_kind, scope_id, text, updated_at, payload_json)
+         VALUES ('m-legacy', 'active', 'user_fact', 'profile', 'global', NULL, 'legacy fact', ?, '{}')`,
+      ).run('2026-08-12T09:00:00.000Z')
+    })
+    const pinned = await reopened.addGrowth({
+      text: '置顶老库特质不可物理删除',
+      source: 'owner-pinned',
+      pinned: true,
+      weight: 5,
+      evidenceMemoryIds: ['m-legacy'],
+    })
+    reopened.coreDb().withImmediateTx((_db, prepare) => {
+      prepare("UPDATE memories SET status = 'deleted' WHERE id = 'm-legacy'").run()
+    })
+    expect(reopened.snapshot().growth.some(g => g.id === pinned.id)).toBe(true)
+    expect(reopened.persona().growth.find(g => g.id === pinned.id)?.evidenceStatus).toBe('needs_review')
+  })
+
+  it('late-binds standalone CompanionCoreDb to host avenloCoreDb and migrates domain listeners cleanly', async () => {
+    const dir = await makeTempDir('late-bind')
+    const dbPath = join(dir, 'avenlo-core.sqlite')
+    const companionDb = openCompanionCoreDb(dbPath)
+    cleanupFns.push(() => { companionDb.close() })
+    expect(companionDb.isSharedPort()).toBe(false)
+
+    const seen: string[] = []
+    const unsub = companionDb.subscribeDomainChanged((event) => { seen.push(event.domain) })
+    // Standalone event flows locally
+    companionDb.notifyDomainChanged('companion')
+    expect(seen).toEqual(['companion'])
+
+    const { openCoreDb } = await import('../../memory/src/core-db.ts')
+    const hostDb = openCoreDb(dbPath)
+    cleanupFns.push(() => { hostDb.close() })
+
+    expect(companionDb.attachExternalPort(hostDb)).toBe(true)
+    expect(companionDb.isSharedPort()).toBe(true)
+    // Idempotent re-attach returns true without duplicating listeners
+    expect(companionDb.attachExternalPort(hostDb)).toBe(true)
+    hostDb.notifyDomainChanged('memory')
+    expect(seen).toEqual(['companion', 'memory'])
+
+    // close() on attached client must not close hostDb
+    companionDb.detachExternalPort(hostDb)
+    expect(companionDb.isSharedPort()).toBe(false)
+    companionDb.notifyDomainChanged('pet')
+    expect(seen).toEqual(['companion', 'memory', 'pet'])
+    unsub()
+    companionDb.notifyDomainChanged('companion')
+    expect(seen).toEqual(['companion', 'memory', 'pet'])
+
+    expect(companionDb.attachExternalPort(hostDb)).toBe(true)
+    companionDb.close()
+    expect(companionDb.isClosed()).toBe(true)
+    expect(hostDb.isClosed()).toBe(false)
+    // Detaching after close() must NOT resurrect the client or register new listeners on hostDb
+    companionDb.detachExternalPort(hostDb)
+    expect(() => companionDb.withImmediateTx(() => 1)).toThrow(/closed/iu)
+    const afterCloseSeen: string[] = []
+    companionDb.subscribeDomainChanged((event) => { afterCloseSeen.push(event.domain) })
+    hostDb.notifyDomainChanged('memory')
+    expect(afterCloseSeen).toEqual([])
+  })
+
+  it('atomically reserves background LLM call/token slots in acquireBackgroundLlmPermit and reconciles or refunds cleanly', () => {
+    const nowMs = new Date(2026, 7, 15, 11, 0, 0).getTime()
+    const arbiter = new AttentionArbiter({
+      now: () => nowMs,
+      maxDailyBackgroundCalls: 2,
+      maxDailyBackgroundTokens: 3_000,
+    })
+    cleanupFns.push(() => { arbiter.dispose() })
+
+    // Concurrent permit #1 immediately reserves 1 call + 2000 estimated tokens
+    const p1 = arbiter.acquireBackgroundLlmPermit({ kind: 'companion-life', modelId: 'deepseek-chat', estimatedTokens: 2_000, nowMs })
+    expect(p1.allowed).toBe(true)
+    expect(typeof p1.reservationId).toBe('string')
+    expect(arbiter.getBackgroundLlmBudget(nowMs)).toMatchObject({ usedCalls: 1, usedTokens: 2_000 })
+
+    // Concurrent permit #2 before #1 settles MUST fail token budget (no TOCTOU over-admission)
+    expect(
+      arbiter.acquireBackgroundLlmPermit({ kind: 'companion-life', modelId: 'deepseek-chat', estimatedTokens: 1_500, nowMs }),
+    ).toMatchObject({ allowed: false, reason: 'daily_token_budget_exceeded' })
+
+    // Concurrent permit #3 fits remaining 1 call + 1000 tokens
+    const p3 = arbiter.acquireBackgroundLlmPermit({ kind: 'companion-life', modelId: 'deepseek-chat', estimatedTokens: 500, nowMs })
+    expect(p3.allowed).toBe(true)
+    expect(arbiter.getBackgroundLlmBudget(nowMs)).toMatchObject({ usedCalls: 2, usedTokens: 2_500 })
+
+    // Concurrent permit #4 MUST fail call budget immediately
+    expect(
+      arbiter.acquireBackgroundLlmPermit({ kind: 'companion-life', modelId: 'deepseek-chat', estimatedTokens: 100, nowMs }),
+    ).toMatchObject({ allowed: false, reason: 'daily_call_budget_exceeded' })
+
+    // Reconciling p1 with lower actual tokens frees unused estimated tokens
+    arbiter.recordBackgroundLlmUsage(800, nowMs, p1.reservationId)
+    expect(arbiter.getBackgroundLlmBudget(nowMs)).toMatchObject({ usedCalls: 2, usedTokens: 1_300 })
+
+    // Refunding p3 (when dispatch never started) releases both reserved call & estimated tokens
+    expect(arbiter.releaseBackgroundLlmPermit(p3.reservationId!, nowMs)).toBe(true)
+    expect(arbiter.getBackgroundLlmBudget(nowMs)).toMatchObject({ usedCalls: 1, usedTokens: 800 })
+    expect(arbiter.releaseBackgroundLlmPermit(p3.reservationId!, nowMs)).toBe(false)
+  })
+
+  it('never evicts an unrelated active reservation when recordBackgroundLlmUsage omits reservationId, and enforces monotonic day transitions', () => {
+    const day1Late = new Date(2026, 7, 15, 23, 59, 50).getTime()
+    const day2Early = new Date(2026, 7, 16, 0, 0, 10).getTime()
+    let clock = day2Early
+    const arbiter = new AttentionArbiter({
+      now: () => clock,
+      maxDailyBackgroundCalls: 4,
+      maxDailyBackgroundTokens: 4_000,
+      readProactivity: () => 80,
+    })
+    cleanupFns.push(() => { arbiter.dispose() })
+
+    // 1. Live reservation on Day 2 MUST NOT be evicted by an unreserved recordBackgroundLlmUsage call
+    const livePermit = arbiter.acquireBackgroundLlmPermit({
+      kind: 'companion-life',
+      modelId: 'deepseek-chat',
+      estimatedTokens: 1_500,
+      nowMs: day2Early,
+    })
+    expect(livePermit.allowed).toBe(true)
+    expect(arbiter.getBackgroundLlmBudget(day2Early)).toMatchObject({ usedCalls: 1, usedTokens: 1_500 })
+
+    arbiter.recordBackgroundLlmUsage(400, day2Early)
+    // Both the live reservation (1 call / 1500 tokens) AND the unreserved usage (1 call / 400 tokens) are accounted
+    expect(arbiter.getBackgroundLlmBudget(day2Early)).toMatchObject({ usedCalls: 2, usedTokens: 1_900 })
+
+    // 2. Monotonic refreshDay/refreshBackgroundDay: stale Day 1 timestamp never regresses Day 2 or wipes counters
+    arbiter.recordAmbientEmitted('checkin', day2Early)
+    expect(arbiter.ambientDailyCount(day2Early)).toBe(1)
+
+    // Pass stale Day 1 timestamp into ambient & background APIs -> Day 2 state stays intact!
+    expect(arbiter.evaluateAmbientGate('other', day1Late, { maxDailyNotices: 1 })).toMatchObject({
+      allowed: false,
+      reason: 'daily_cap',
+    })
+    expect(arbiter.ambientDailyCount(day1Late)).toBe(1)
+    expect(arbiter.getBackgroundLlmBudget(day1Late)).toMatchObject({
+      day: '2026-08-16',
+      usedCalls: 2,
+      usedTokens: 1_900,
+    })
+    // Active Day 2 reservation survived the stale Day 1 timestamp and can still be released cleanly
+    expect(arbiter.releaseBackgroundLlmPermit(livePermit.reservationId!, day1Late)).toBe(true)
+    expect(arbiter.getBackgroundLlmBudget(day2Early)).toMatchObject({
+      day: '2026-08-16',
+      usedCalls: 1,
+      usedTokens: 400,
+    })
+
+    // Advancing strictly forward to Day 3 resets counters as expected
+    clock = new Date(2026, 7, 17, 0, 1, 0).getTime()
+    expect(arbiter.ambientDailyCount(clock)).toBe(0)
+    expect(arbiter.getBackgroundLlmBudget(clock)).toMatchObject({
+      day: '2026-08-17',
+      usedCalls: 0,
+      usedTokens: 0,
+    })
+  })
+
+  it('13. settles and releases midnight-crossing AttentionArbiter reservations against their creation day without eating next-day budget', () => {
+    const day1Late = new Date(2026, 7, 20, 23, 59, 50).getTime()
+    const day2Early = new Date(2026, 7, 21, 0, 0, 10).getTime()
+    let clock = day1Late
+    const arbiter = new AttentionArbiter({
+      now: () => clock,
+      maxDailyBackgroundCalls: 3,
+      maxDailyBackgroundTokens: 3_000,
+      readProactivity: () => 80,
+    })
+    cleanupFns.push(() => { arbiter.dispose() })
+
+    // Acquire two permits right before midnight on Day 1
+    const pSettle = arbiter.acquireBackgroundLlmPermit({
+      kind: 'pet-whisper',
+      modelId: 'deepseek-chat',
+      estimatedTokens: 600,
+      nowMs: day1Late,
+    })
+    const pRelease = arbiter.acquireBackgroundLlmPermit({
+      kind: 'pet-proactive',
+      modelId: 'deepseek-chat',
+      estimatedTokens: 500,
+      nowMs: day1Late,
+    })
+    expect(pSettle.allowed).toBe(true)
+    expect(pRelease.allowed).toBe(true)
+    expect(arbiter.getBackgroundLlmBudget(day1Late)).toMatchObject({
+      day: '2026-08-20',
+      usedCalls: 2,
+      usedTokens: 1_100,
+    })
+
+    // Cross midnight into Day 2 while both Day 1 calls are still in flight
+    clock = day2Early
+    expect(arbiter.getBackgroundLlmBudget(day2Early)).toMatchObject({
+      day: '2026-08-21',
+      usedCalls: 0,
+      usedTokens: 0,
+    })
+
+    // Settling Day 1's reservation on Day 2 MUST settle against Day 1 and NOT charge Day 2!
+    arbiter.recordBackgroundLlmUsage(650, day2Early, pSettle.reservationId)
+    expect(arbiter.getBackgroundLlmBudget(day2Early)).toMatchObject({
+      day: '2026-08-21',
+      usedCalls: 0,
+      usedTokens: 0,
+    })
+
+    // Releasing Day 1's second reservation after midnight still finds and cleans it up (not lost to blind .clear())
+    expect(arbiter.releaseBackgroundLlmPermit(pRelease.reservationId!, day2Early)).toBe(true)
+    expect(arbiter.getBackgroundLlmBudget(day2Early)).toMatchObject({
+      day: '2026-08-21',
+      usedCalls: 0,
+      usedTokens: 0,
+    })
+
+    // Fresh Day 2 call charges Day 2 normally
+    const day2Permit = arbiter.acquireBackgroundLlmPermit({
+      kind: 'pet-whisper',
+      modelId: 'deepseek-chat',
+      estimatedTokens: 300,
+      nowMs: day2Early,
+    })
+    expect(day2Permit.allowed).toBe(true)
+    arbiter.recordBackgroundLlmUsage(280, day2Early, day2Permit.reservationId)
+    expect(arbiter.getBackgroundLlmBudget(day2Early)).toMatchObject({
+      day: '2026-08-21',
+      usedCalls: 1,
+      usedTokens: 280,
+    })
+  })
+
+  it('14. mutatePersonaDb never invokes onCommitted or updates CompanionStore memory when SQLite COMMIT fails', async () => {
+    const dir = await makeTempDir('persona-commit-fail')
+    const store = await CompanionStore.open(join(dir, 'avenlo-core.sqlite'))
+    cleanupFns.push(() => { store.dispose() })
+    const sig = new AbortController().signal
+    const beforeName = store.persona().name
+
+    const db = store.coreDb()
+    const origWithTx = db.withImmediateTx.bind(db)
+    vi.spyOn(db, 'withImmediateTx').mockImplementation((fn) => {
+      try {
+        return origWithTx((rawDb, prepare) => {
+          fn(rawDb, prepare)
+          throw new Error('SQLITE_FULL: simulated COMMIT failure')
+        })
+      } catch (err) {
+        throw err
+      }
+    })
+
+    await expect(
+      store.updatePersona({ name: '绝不该留在内存的新名字' }, sig),
+    ).rejects.toThrow(/simulated COMMIT failure/iu)
+
+    vi.restoreAllMocks()
+    expect(store.persona().name).toBe(beforeName)
+    const reopened = await CompanionStore.open(join(dir, 'avenlo-core.sqlite'))
+    cleanupFns.push(() => { reopened.dispose() })
+    expect(reopened.persona().name).toBe(beforeName)
+  })
+
+  it('15. enforces AttentionArbiter reservation idempotency & embedded creation-day guards (1a double-settle, 1b settle-after-release, 1c midnight double-settle, 1d 49h stale-settle)', () => {
+    const day1 = new Date(2026, 7, 20, 10, 0, 0).getTime()
+    const day1Late = new Date(2026, 7, 20, 23, 59, 50).getTime()
+    const day2Early = new Date(2026, 7, 21, 0, 0, 10).getTime()
+    const day2Mid = new Date(2026, 7, 21, 10, 0, 0).getTime()
+    const day4After49h = day2Mid + 49 * 60 * 60_000
+    let clock = day1
+    const arbiter = new AttentionArbiter({
+      now: () => clock,
+      maxDailyBackgroundCalls: 5,
+      maxDailyBackgroundTokens: 5_000,
+    })
+    cleanupFns.push(() => { arbiter.dispose() })
+
+    // 1a. Double-settle on the same day charges exactly once
+    const p1 = arbiter.acquireBackgroundLlmPermit({
+      kind: 'pet-proactive',
+      modelId: 'deepseek-chat',
+      estimatedTokens: 500,
+      nowMs: day1,
+    })
+    expect(p1.allowed).toBe(true)
+    expect(p1.reservationId).toMatch(/^bg-2026-08-20-/u)
+    arbiter.recordBackgroundLlmUsage(400, day1, p1.reservationId)
+    arbiter.recordBackgroundLlmUsage(400, day1, p1.reservationId)
+    expect(arbiter.getBackgroundLlmBudget(day1)).toMatchObject({
+      day: '2026-08-20',
+      usedCalls: 1,
+      usedTokens: 400,
+    })
+
+    // 1b. Settle-after-release on the same day is a no-op
+    const p2 = arbiter.acquireBackgroundLlmPermit({
+      kind: 'pet-whisper',
+      modelId: 'deepseek-chat',
+      estimatedTokens: 300,
+      nowMs: day1,
+    })
+    expect(p2.allowed).toBe(true)
+    expect(arbiter.releaseBackgroundLlmPermit(p2.reservationId!, day1)).toBe(true)
+    arbiter.recordBackgroundLlmUsage(300, day1, p2.reservationId)
+    expect(arbiter.getBackgroundLlmBudget(day1)).toMatchObject({
+      day: '2026-08-20',
+      usedCalls: 1,
+      usedTokens: 400,
+    })
+
+    // 1c. Midnight double-settle never charges Day 2 even after the reservation is deleted on the first call
+    clock = day1Late
+    const p3 = arbiter.acquireBackgroundLlmPermit({
+      kind: 'companion-life',
+      modelId: 'deepseek-chat',
+      estimatedTokens: 600,
+      nowMs: day1Late,
+    })
+    expect(p3.allowed).toBe(true)
+    clock = day2Early
+    arbiter.recordBackgroundLlmUsage(650, day2Early, p3.reservationId)
+    arbiter.recordBackgroundLlmUsage(650, day2Early, p3.reservationId)
+    expect(arbiter.getBackgroundLlmBudget(day2Early)).toMatchObject({
+      day: '2026-08-21',
+      usedCalls: 0,
+      usedTokens: 0,
+    })
+
+    // 1d. 49h stale-settle after 48h activeBackgroundReservations eviction still checks embedded day and never charges Day 4
+    clock = day2Mid
+    const p4 = arbiter.acquireBackgroundLlmPermit({
+      kind: 'companion-life',
+      modelId: 'deepseek-chat',
+      estimatedTokens: 700,
+      nowMs: day2Mid,
+    })
+    expect(p4.allowed).toBe(true)
+    expect(p4.reservationId).toMatch(/^bg-2026-08-21-/u)
+    clock = day4After49h
+    arbiter.recordBackgroundLlmUsage(700, day4After49h, p4.reservationId)
+    expect(arbiter.getBackgroundLlmBudget(day4After49h)).toMatchObject({
+      day: '2026-08-23',
+      usedCalls: 0,
+      usedTokens: 0,
+    })
   })
 })

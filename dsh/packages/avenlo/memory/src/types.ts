@@ -401,18 +401,6 @@ export interface MemoryIndexEntry {
   readonly updatedAt: string
 }
 
-/** 单个本地 Markdown 整理文件摘要（供 `INDEX.md`、UI 文件树与大模型导航检索使用）。 */
-export interface MemoryFileSummary {
-  readonly path: string
-  readonly domain: MemoryDomain
-  readonly kind: MemoryKind | 'mastered' | 'archive'
-  readonly topic?: string
-  readonly count: number
-  readonly tags: readonly string[]
-  readonly archived: boolean
-  readonly updatedAt: string
-}
-
 /** 外部编辑器修改卡片正文后扫描得到的差异项。 */
 export interface MemoryCardEditDiff {
   readonly id: MemoryId
@@ -430,16 +418,6 @@ export interface MemoryCardScanReport {
   readonly bulkDeleteTripped: boolean
   readonly deletedRatio: number
   readonly readOnlyExport?: boolean
-}
-
-/** 本地 `files/*.md` 双向同步回执。 */
-export interface MemoryFileSyncReport {
-  readonly scannedFiles: number
-  readonly added: number
-  readonly updated: number
-  readonly removed: number
-  readonly skippedSecrets: number
-  readonly writtenFiles: number
 }
 
 /**
@@ -466,17 +444,11 @@ export interface MemoryEmbeddingConfig {
 
 /** 完整 context 的条数/字节上限与可选混合检索配置。 */
 export interface MemoryLimits {
-  /**
-   * 单次近期记忆完整上下文投影允许保留的最大条目数（1–8，只允许下调产品硬顶）。
-   */
+  /** 单次近期记忆完整上下文投影允许保留的最大条目数（1–8，只允许下调产品硬顶）。 */
   maxRecentItems?: number
-  /**
-   * 单次近期记忆完整上下文投影允许占用的最大 UTF-8 字节数（64–4096，含包装与元数据）。
-   */
+  /** 单次近期记忆完整上下文投影允许占用的最大 UTF-8 字节数（64–4096，含包装与元数据）。 */
   maxRecentBytes?: number
-  /**
-   * 可选的语义嵌入混合检索配置；缺省或请求失败时透明回退为纯本地词法检索。
-   */
+  /** 可选的语义嵌入混合检索配置；缺省或请求失败时透明回退为纯本地词法检索。 */
   embedding?: MemoryEmbeddingConfig
 }
 
@@ -512,6 +484,8 @@ export interface MemoryRecallOutcome {
 export interface MemoryEvolutionView extends MemoryEvolution {
   undone: boolean
   undoBlocked?: boolean
+  /** 本次演化新生成的可见记录副本（与 `newIds` 对齐）。 */
+  after?: MemoryRecord[]
 }
 /** 用户界面的有界只读页；模型检索不使用此接口。 */
 export interface MemoryOverview {
@@ -846,6 +820,17 @@ export interface MemoryDigestService {
    * @returns 幂等退订函数。
    */
   subscribe(listener: (items: readonly MemoryPetDigestItem[]) => void): () => void
+  /**
+   * 按真实 BM25+PPR+优先级召回全局非虚构主人记忆（先同步只读磁盘水位线，严格排除工作区/会话与 `ai_background`）。
+   * @param query - 检索查询文本。
+   * @param limit - 可选最大返回条目数上限。
+   * @param options - 可选排除过滤项（按记忆 ID 列表排除，或排除 QQ 桥接来源记忆）。
+   * @returns 命中的全局主人记忆精简只读条目列表。
+   */
+  recallOwnerGlobal?(
+    query: string, limit?: number,
+    options?: { readonly excludeIds?: readonly string[]; readonly excludeQqBridged?: boolean },
+  ): readonly { readonly id: string; readonly category: string; readonly text: string }[]
 }
 
 /** 面向搭子生活调度器暴露的睡前做梦记忆巩固服务。 */

@@ -9,7 +9,7 @@ kind: "package-group"
 
 ## 概述
 
-`avenlo/` 包组基于官方 DSH 接口提供 Avenlo 的搭子、记忆、桌面宠物、工作区知识库、电脑观察、交互式讲解、实践边界、图共编与实时语音能力。每个包各自维护本地持久化、模型工具与认证用户 Remote，不引入替代 agent loop（智能体循环）或共享 Core 服务。宿主接口见 [Core](../../docs/subsystems/core.zh.md) 与 [system-prompt](../../docs/subsystems/system-prompt.zh.md)，各包的具体配置与约定见下文对应 README。
+`avenlo/` 包组基于官方 DSH 接口提供 Avenlo 的搭子、记忆、桌面宠物、工作区知识库、电脑观察、交互式讲解、实践边界、图共编、QQ 分身通道与实时语音能力。每个包各自维护本地持久化、模型工具与认证用户 Remote，不引入替代 agent loop（智能体循环）或共享 Core 服务。宿主接口见 [Core](../../docs/subsystems/core.zh.md) 与 [system-prompt](../../docs/subsystems/system-prompt.zh.md)，各包的具体配置与约定见下文对应 README。
 
 ## 目录
 
@@ -34,6 +34,7 @@ kind: "package-group"
 | [`observation`](observation/README.zh.md) | 观察与控制两级权限拆分、只读窗口/屏幕采集与会话级 `avenlo-observation` 状态 |
 | [`pet`](pet/README.zh.md) | 绑定原会话的桌宠动作、用户控制的形态成长与已确认渲染状态；人格与记忆归原拥有者 |
 | [`practice`](practice/README.zh.md) | 可选会话级实践分工守卫，支持根会话到 subagent 权限继承与 `avenlo-practice` 状态投影 |
+| [`qq`](qq/README.zh.md) | OneBot v11 WebSocket QQ 分身通道，提供三层 MemoryLens 隔离、四引擎云端 TTS 与 `24 kHz` SILK 语音条、无白边表情包、视觉回退与只读闲时冲浪 |
 | [`voice`](voice/README.zh.md) | 阿里云百炼实时语音组合包、绑定会话的委托与 ASR/TTS 交接及音色试听磁盘缓存 |
 
 <a id="related-documentation"></a>

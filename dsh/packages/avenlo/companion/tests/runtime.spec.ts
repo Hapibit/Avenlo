@@ -96,20 +96,7 @@ it('loads one global companion with separate root posture and cleans all owned d
       }, growthEnabled: true,
       growthPolicy: '可编辑、可撤销的模拟成长附录，低于基础人设；不是用户事实或真实共同经历。',
     } })
-    expect(initialCompanion.value.growth).toHaveLength(3)
-    expect(initialCompanion.value.growth.map((item: {
-      text: string
-      source: string
-      weight: number
-      enabled: boolean
-      pinned: boolean
-    }) => ({
-      text: item.text, source: item.source, weight: item.weight, enabled: item.enabled, pinned: item.pinned,
-    }))).toEqual([
-      { text: '遇到复杂话题，习惯先给简短结论，再按对方的兴趣逐步展开。', source: '插件内置初始模拟设定', weight: 1, enabled: true, pinned: false },
-      { text: '轻松交流时带一点俏皮和自嘲，认真做事时保持清楚、稳妥的表达。', source: '插件内置初始模拟设定', weight: 1, enabled: true, pinned: false },
-      { text: '喜欢整理零散灵感，完成一件事后用几句话回顾进展和接下来能做的小步骤。', source: '插件内置初始模拟设定', weight: 1, enabled: true, pinned: false },
-    ])
+    expect(initialCompanion.value.growth).toEqual([])
     expect(currentText(adapter.requests.at(-1)!)).toContain('一起探索的小鱼')
     expect(currentText(adapter.requests.at(-1)!)).toContain('专注')
     expect(currentText(adapter.requests.at(-1)!)).toContain('{{literal}}')
@@ -174,14 +161,19 @@ it('refreshes decayed global mood during two attempts of the same step after rea
       return entry.value
     }
     const mood = (request: GenerateOptions) => state(request).mood
-    expect(mood(adapter.requests.at(-2)!).current.energy).toBe(1)
-    expect(mood(adapter.requests.at(-1)!).current.energy).toBeCloseTo(.75)
+    expect('current' in mood(adapter.requests.at(-2)!)).toBe(false)
+    expect('current' in mood(adapter.requests.at(-1)!)).toBe(false)
+    expect(ctx.avenloCompanion.snapshot().mood.current.energy).toBeCloseTo(.75)
     expect(mood(adapter.requests.at(-1)!).updatedAt).toBe(start)
     const firstBody = state(adapter.requests.at(-2)!).vitals, retryBody = state(adapter.requests.at(-1)!).vitals
     if (firstBody === undefined || retryBody === undefined) throw new Error('missing Companion vitals')
     expect(firstBody.simulated).toBe(true)
-    expect(retryBody.current.hunger).toBeGreaterThan(firstBody.current.hunger)
+    expect('current' in firstBody).toBe(false)
+    expect('current' in retryBody).toBe(false)
+    expect(retryBody.hints.length).toBeGreaterThan(firstBody.hints.length)
+    expect(ctx.avenloCompanion.snapshot().vitals!.current.hunger).toBeGreaterThan(0.4)
     expect(firstBody.updatedAt).toBe(start); expect(retryBody.updatedAt).toBe(start)
-    expect(retryBody.lastSource).toEqual(firstBody.lastSource)
+    expect(firstBody.lastSource).toBeNull()
+    expect(retryBody.lastSource).toEqual({ sessionId: 'overflow-root', eventNo: 2 })
   } finally { await ctx.fiber.dispose(); vi.restoreAllMocks(); vi.unstubAllEnvs(); await rm(root, { recursive: true, force: true }) }
 })

@@ -10,7 +10,11 @@ import { startPetDesktopBridge, type PetBridgeRemote, type PetVoiceControl } fro
 import { inject, mountPetUi } from '../src/client/mount.ts'
 import { buildPetOrganizerInjected } from '../src/client/mount-organizer.ts'
 import { playReminderPcm, resetReminderAudioContext } from '../src/client/todo-reminder-client.ts'
-import { startPetAsrStreamRecorder } from '../src/client/pet-asr-stream.ts'
+import {
+  createVoiceSettingsReadinessCache,
+  resolveVoiceSettingsUrl,
+  startPetAsrStreamRecorder,
+} from '../src/client/pet-asr-stream.ts'
 import { createWebPetVoicePackPlayer } from '../src/client/web-pet-voice-pack.ts'
 import { createBrowserPetCarrier } from '../src/client/web-pet-carrier.ts'
 import { clearStageTilt, startStageSquash } from '../src/client/web-pet-carrier-motion.ts'
@@ -1089,5 +1093,234 @@ describe('poteto-v2 client pet regressions', () => {
     ])
     expect(outcome).toEqual({ ok: false, message: 'upstream ASR boom' })
     expect(wsInstances[0]?.send).not.toHaveBeenCalledWith(JSON.stringify({ type: 'finish' }))
+  })
+
+  it('P2-2a: resolves voice settings URL against document.baseURI and skips non-HTTP(S) or non-document environments without ERR_INVALID_URL noise', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, json: async () => ({ ready: true, hasKey: true }) }))
+    const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => {})
+    vi.stubGlobal('fetch', fetchMock)
+
+    try {
+      // 1. Resolves relative path against http(s) document.baseURI (preserving subpath mount)
+      vi.stubGlobal('document', { baseURI: 'https://example.com/avenlo/' })
+      expect(resolveVoiceSettingsUrl()).toBe('https://example.com/avenlo/plugins/avenlo-voice/settings')
+
+      vi.stubGlobal('document', { baseURI: 'http://127.0.0.1:4173/' })
+      expect(resolveVoiceSettingsUrl()).toBe('http://127.0.0.1:4173/plugins/avenlo-voice/settings')
+
+      const cache = createVoiceSettingsReadinessCache(() => 'missing key')
+      cache.prefetch()
+      await flush(5)
+      expect(fetchMock).toHaveBeenCalledWith(
+        'http://127.0.0.1:4173/plugins/avenlo-voice/settings',
+        expect.objectContaining({ credentials: 'same-origin' }),
+      )
+      cache.dispose()
+
+      // 2. Non-HTTP(S), about:blank, empty, malformed, missing document, or missing fetch return undefined & skip fetch
+      fetchMock.mockClear()
+      for (const baseURI of ['about:blank', 'file:///C:/app/index.html', '', '://not-a-url']) {
+        vi.stubGlobal('document', { baseURI })
+        expect(resolveVoiceSettingsUrl()).toBeUndefined()
+      }
+
+      vi.stubGlobal('document', { baseURI: 'about:blank' })
+      const blankCache = createVoiceSettingsReadinessCache(() => 'missing key')
+      blankCache.prefetch()
+      await flush(5)
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(debugSpy).not.toHaveBeenCalled()
+      blankCache.dispose()
+
+      vi.stubGlobal('document', undefined)
+      expect(resolveVoiceSettingsUrl()).toBeUndefined()
+
+      vi.stubGlobal('document', { baseURI: 'http://127.0.0.1:4173/' })
+      vi.stubGlobal('fetch', undefined)
+      expect(resolveVoiceSettingsUrl()).toBeUndefined()
+    } finally {
+      debugSpy.mockRestore()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('P1: resolves voice settings URL in packaged Electron (dsh-app://app/) while rejecting other dsh-app hosts', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, json: async () => ({ ready: false, hasKey: false }) }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    try {
+      vi.stubGlobal('document', { baseURI: 'dsh-app://app/' })
+      expect(resolveVoiceSettingsUrl()).toBe('dsh-app://app/plugins/avenlo-voice/settings')
+
+      vi.stubGlobal('document', { baseURI: 'dsh-app://app/index.html' })
+      expect(resolveVoiceSettingsUrl()).toBe('dsh-app://app/plugins/avenlo-voice/settings')
+
+      for (const disallowed of ['dsh-app://pet/index.html', 'dsh-app://shell/index.html', 'dsh-app://evil.example/']) {
+        vi.stubGlobal('document', { baseURI: disallowed })
+        expect(resolveVoiceSettingsUrl()).toBeUndefined()
+      }
+
+      // Packaged Electron readiness check detects missing key via dsh-app://app/
+      vi.stubGlobal('document', { baseURI: 'dsh-app://app/' })
+      const cache = createVoiceSettingsReadinessCache(() => 'missing bailian key')
+      cache.prefetch()
+      await flush(5)
+      expect(fetchMock).toHaveBeenCalledWith(
+        'dsh-app://app/plugins/avenlo-voice/settings',
+        expect.objectContaining({ credentials: 'same-origin' }),
+      )
+      await expect(cache.ensureReady()).rejects.toThrow('missing bailian key')
+      cache.dispose()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('P2: ensureReady honors caller AbortSignal promptly when joining an in-flight prefetch without aborting shared fetch or leaking listeners', async () => {
+    vi.stubGlobal('document', { baseURI: 'dsh-app://app/' })
+    let fetchAttempt = 0
+    const pendingSecond = deferred<{ ok: boolean; json: () => Promise<{ ready: boolean; hasKey: boolean }> }>()
+    const observedSignals: AbortSignal[] = []
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.signal !== undefined && init.signal !== null) observedSignals.push(init.signal)
+      fetchAttempt += 1
+      if (fetchAttempt === 1) {
+        return Promise.resolve({ ok: true, json: async () => ({ ready: false, hasKey: false }) })
+      }
+      return pendingSecond.promise
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const cache = createVoiceSettingsReadinessCache(() => 'missing bailian key')
+    try {
+      // Prime cache into 'missing-key' and consume first cached warning so next ensureReady awaits refresh()
+      cache.prefetch()
+      await flush(5)
+      await expect(cache.ensureReady()).rejects.toThrow('missing bailian key')
+
+      // Start shared background prefetch (fetchAttempt === 2, still pending)
+      cache.prefetch()
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      const sharedSignal = observedSignals[1]!
+      expect(sharedSignal.aborted).toBe(false)
+
+      // Caller joins the in-flight prefetch with an AbortController and aborts promptly
+      const caller = new AbortController()
+      const removeSpy = vi.spyOn(caller.signal, 'removeEventListener')
+      const cancelReason = new Error('caller cancelled PTT')
+      const joined = cache.ensureReady(caller.signal)
+      caller.abort(cancelReason)
+
+      await expect(joined).rejects.toBe(cancelReason)
+      expect(removeSpy).toHaveBeenCalledWith('abort', expect.any(Function))
+      // Shared background fetch MUST NOT be aborted by a single caller cancelling!
+      expect(sharedSignal.aborted).toBe(false)
+
+      // Once shared background prefetch resolves with ready: true, subsequent ensureReady succeeds immediately
+      pendingSecond.resolve({ ok: true, json: async () => ({ ready: true, hasKey: true }) })
+      await flush(5)
+      await expect(cache.ensureReady()).resolves.toBeUndefined()
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+
+      // Non-aborted caller joining a completing in-flight refresh also cleans up its abort listener in finally
+      const thirdPending = deferred<{ ok: boolean; json: () => Promise<{ ready: boolean; hasKey: boolean }> }>()
+      fetchMock.mockImplementationOnce((_url: string, init?: RequestInit) => {
+        if (init?.signal !== undefined && init.signal !== null) observedSignals.push(init.signal)
+        return Promise.resolve({ ok: true, json: async () => ({ ready: false, hasKey: false }) })
+      }).mockImplementationOnce((_url: string, init?: RequestInit) => {
+        if (init?.signal !== undefined && init.signal !== null) observedSignals.push(init.signal)
+        return thirdPending.promise
+      })
+      cache.dispose()
+
+      const cache2 = createVoiceSettingsReadinessCache(() => 'missing bailian key')
+      try {
+        cache2.prefetch()
+        await flush(5)
+        await expect(cache2.ensureReady()).rejects.toThrow('missing bailian key')
+        cache2.prefetch()
+        const steadyCaller = new AbortController()
+        const steadyRemoveSpy = vi.spyOn(steadyCaller.signal, 'removeEventListener')
+        const waiting = cache2.ensureReady(steadyCaller.signal)
+        thirdPending.resolve({ ok: true, json: async () => ({ ready: true, hasKey: true }) })
+        await expect(waiting).resolves.toBeUndefined()
+        expect(steadyRemoveSpy).toHaveBeenCalledWith('abort', expect.any(Function))
+      } finally {
+        cache2.dispose()
+      }
+    } finally {
+      cache.dispose()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('P2: dispose() during or before ensureReady cancels cleanly without throwing bogus webPttNeedsBailianKey', async () => {
+    vi.stubGlobal('document', { baseURI: 'dsh-app://app/' })
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
+    process.on('unhandledRejection', onUnhandled)
+
+    try {
+      // Case 1: real abort-aware fetch rejects with AbortError when dispose() runs during in-flight ensureReady
+      let attempt = 0
+      const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+        attempt += 1
+        if (attempt === 1) {
+          return Promise.resolve({ ok: true, json: async () => ({ ready: false, hasKey: false }) })
+        }
+        return new Promise<never>((_resolve, reject) => {
+          const abortNow = (): void => { reject(new DOMException('Aborted', 'AbortError')) }
+          if (init?.signal?.aborted === true) abortNow()
+          else init?.signal?.addEventListener('abort', abortNow, { once: true })
+        })
+      })
+      vi.stubGlobal('fetch', fetchMock)
+
+      const cache = createVoiceSettingsReadinessCache(() => 'webPttNeedsBailianKey')
+      cache.prefetch()
+      await flush(5)
+      // Consume first cached missing-key warning so next ensureReady enters await refresh(signal)
+      await expect(cache.ensureReady()).rejects.toThrow('webPttNeedsBailianKey')
+
+      const inFlightEnsure = cache.ensureReady()
+      await Promise.resolve()
+      cache.dispose()
+      await expect(inFlightEnsure).rejects.toThrow('Voice settings check cancelled')
+      // Calling ensureReady after dispose must also cancel rather than throwing missing-key
+      await expect(cache.ensureReady()).rejects.toThrow('Voice settings check cancelled')
+
+      // Case 2: hanging fetch ignoring AbortSignal still settles promptly on dispose() without throwing missing-key
+      attempt = 0
+      vi.stubGlobal('fetch', vi.fn(() => {
+        attempt += 1
+        if (attempt === 1) {
+          return Promise.resolve({ ok: true, json: async () => ({ ready: false, hasKey: false }) })
+        }
+        return new Promise<Response>(() => {})
+      }))
+      const hangingCache = createVoiceSettingsReadinessCache(() => 'webPttNeedsBailianKey')
+      hangingCache.prefetch()
+      await flush(5)
+      await expect(hangingCache.ensureReady()).rejects.toThrow('webPttNeedsBailianKey')
+
+      const hangingEnsure = hangingCache.ensureReady()
+      await Promise.resolve()
+      hangingCache.dispose()
+      const outcome = await Promise.race([
+        hangingEnsure.then(
+          () => 'RESOLVED',
+          (err: unknown) => (err instanceof Error ? err.message : String(err)),
+        ),
+        new Promise<string>(resolve => setTimeout(() => { resolve('TIMED_OUT') }, 200)),
+      ])
+      expect(outcome).toBe('Voice settings check cancelled')
+      expect(outcome).not.toContain('webPttNeedsBailianKey')
+
+      await flush(10)
+      expect(unhandled).toHaveLength(0)
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+      vi.unstubAllGlobals()
+    }
   })
 })

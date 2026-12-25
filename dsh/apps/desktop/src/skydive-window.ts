@@ -62,8 +62,9 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
   let unregisterOwner: (() => void) | undefined
   let lastHotkeyAt = -Infinity
 
+  const isActive = (): boolean => !disposed && !suspended && !unavailable && state?.enabled === true
   const syncActiveState = (): void => {
-    const active = !disposed && state?.enabled === true
+    const active = isActive()
     if (active === lastReportedActive) return
     lastReportedActive = active
     options.onActiveChange?.(active)
@@ -130,11 +131,12 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
     unavailable = true
     resetWindow()
     unregister()
+    syncActiveState()
     deliver({ type: 'unavailable' })
   }
   const ensureOwner = (primary: BrowserWindow): void => {
     if (owner === primary) return
-    resetOwner()
+    if (owner !== undefined) resetOwner()
     owner = primary
     const contents = primary.webContents
     const navigation = (
@@ -161,8 +163,7 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
   }
   const syncCaptureExclusion = (shouldExclude: boolean): void => {
     if (!bar || bar.isDestroyed() || captureExcluded === shouldExclude) return
-    captureExcluded = shouldExclude
-    excludeWindowFromCapture(bar, { enabled: shouldExclude })
+    if (excludeWindowFromCapture(bar, { enabled: shouldExclude })) captureExcluded = shouldExclude
   }
   const syncClickThrough = (): void => {
     if (!bar || bar.isDestroyed() || typeof bar.setIgnoreMouseEvents !== 'function') return
@@ -262,20 +263,23 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
     const wasEnabled = state?.enabled === true
     const prevSessionId = state?.sessionId
     state = next
-    syncActiveState()
-    if (showQuestion && !next.enabled && !options.blocked()) {
-      if (primary.isMinimized()) primary.restore()
-      primary.show()
-      primary.focus()
-    }
-    if (!next.enabled || !wasEnabled) {
+    const sessionSwitchedWhileEnabled = wasEnabled && next.sessionId !== prevSessionId
+    if (!next.enabled) {
       unavailable = false
+    }
+    if (!next.enabled || sessionSwitchedWhileEnabled) {
       takeover = 'idle'
       controlState = undefined
       hoveringControls = false
     }
     if (!next.enabled || !wasEnabled || next.sessionId !== prevSessionId) {
       suspended = false
+    }
+    syncActiveState()
+    if (showQuestion && !next.enabled && !options.blocked()) {
+      if (primary.isMinimized()) primary.restore()
+      primary.show()
+      primary.focus()
     }
     if (unavailable) return { available: false, shortcut: false }
     if (!shortcut) ensureShortcut()
@@ -318,9 +322,7 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
   screen.on('display-removed', reposition)
   screen.on('display-metrics-changed', reposition)
   return {
-    isActive() {
-      return !disposed && state?.enabled === true
-    },
+    isActive,
     pointer(sessionId) {
       if (disposed || !state?.enabled || (sessionId && sessionId !== state.sessionId) || pointerSession === sessionId) return
       pointerSession = sessionId
@@ -346,6 +348,7 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
       hoveringControls = false
       syncCaptureExclusion(false)
       if (bar && !bar.isDestroyed()) bar.hide()
+      syncActiveState()
       deliver({ type: 'emergency' })
     },
     dispose() {

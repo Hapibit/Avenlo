@@ -12,6 +12,7 @@ import type {
   PetOrganizedEntry,
 } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { NS, PetKey } from './locales.ts'
+import { formatFriendlyPetError } from './pet-error.ts'
 import cardCss from './PetOrganizerPreviewCard.module.css'
 
 const SKIP_REASON_KEYS: Readonly<Record<PetOrganizeSkipReason, PetKey>> = {
@@ -154,11 +155,12 @@ export function PetOrganizerPreviewCard({
       setAppliedEntries(result.entries)
       setAppliedFailed(result.failed)
       if (!result.ok && result.entries.length === 0) {
-        setErrorMessage(result.failed[0]?.reason ?? result.reason ?? t('organizerPreviewApplyFailed'))
+        const rawReason = result.failed[0]?.reason ?? result.reason
+        setErrorMessage(rawReason === undefined ? t('organizerPreviewApplyFailed') : formatFriendlyPetError(rawReason, t('organizerPreviewApplyFailed')))
       }
     } catch (error) {
       if (!mountedRef.current) return
-      setErrorMessage(error instanceof Error ? error.message : String(error))
+      setErrorMessage(formatFriendlyPetError(error, t('organizerPreviewApplyFailed')))
     } finally {
       if (mountedRef.current) {
         setApplying(false)
@@ -193,11 +195,11 @@ export function PetOrganizerPreviewCard({
       setAppliedEntries(remainingEntries)
       setUndoneSummary({ undone, failed })
       if (failed > 0) {
-        setErrorMessage(firstError ?? t('organizerPreviewUndoFailed'))
+        setErrorMessage(firstError === undefined ? t('organizerPreviewUndoFailed') : formatFriendlyPetError(firstError, t('organizerPreviewUndoFailed')))
       }
     } catch (error) {
       if (!mountedRef.current) return
-      setErrorMessage(error instanceof Error ? error.message : String(error))
+      setErrorMessage(formatFriendlyPetError(error, t('organizerPreviewUndoFailed')))
     } finally {
       if (mountedRef.current) {
         setUndoing(false)
@@ -310,7 +312,7 @@ export function PetOrganizerPreviewCard({
             {appliedFailed.map(item => (
               <li key={item.path} className={cardCss.failedItem}>
                 <code className={cardCss.path}>{item.path}</code>
-                <small className={cardCss.feedback} data-tone="error">{item.reason}</small>
+                <small className={cardCss.feedback} data-tone="error">{formatFriendlyPetError(item.reason, t('organizerPreviewApplyFailed'))}</small>
               </li>
             ))}
           </ul>

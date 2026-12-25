@@ -3,6 +3,7 @@
  * @module @deepseek-ai/dsh-avenlo-knowledge/src/rerank
  */
 
+import { isPlainRecord } from './shared/utils.ts'
 import {
   BAILIAN_EMBEDDING_REGIONS,
   BAILIAN_RERANK_MODELS,
@@ -64,10 +65,6 @@ function clampRerankDocument(text: string): string {
   return trimmed.slice(0, end)
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
 function parseRerankResults(rows: unknown, docCount: number, errorMessage: string): readonly KnowledgeRerankScore[] {
   if (!Array.isArray(rows) || rows.length > docCount) {
     throw new Error(errorMessage)
@@ -76,7 +73,7 @@ function parseRerankResults(rows: unknown, docCount: number, errorMessage: strin
   const seen = new Set<number>()
   const parsed: KnowledgeRerankScore[] = []
   for (const row of rowList) {
-    if (!isPlainObject(row)) {
+    if (!isPlainRecord(row)) {
       throw new Error(errorMessage)
     }
     const index = row.index

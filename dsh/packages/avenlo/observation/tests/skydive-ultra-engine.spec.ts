@@ -1,8 +1,4 @@
-import { SessionId } from '@deepseek-ai/dsh-session'
 import { describe, expect, it } from 'vitest'
-import { ObservationCaptureStore } from '../src/capture-store.ts'
-import { normalizeObservationTarget } from '../src/consent.ts'
-import { getFreshStandardFrame } from '../src/frame-snapshot.ts'
 import { buildAnnotationCoDriveEvent, sameCoDriveAnnotation } from '../src/skydive-annotations.ts'
 import type { CaptureGeometry } from '../src/types.ts'
 
@@ -39,32 +35,5 @@ describe('Skydive annotations and fresh frame reuse', () => {
     })
     expect(sameCoDriveAnnotation(built.annotation, { ...built.annotation })).toBe(true)
     expect(sameCoDriveAnnotation(built.annotation, { ...built.annotation, stepNumber: 3 })).toBe(false)
-  })
-
-  it('reuses fresh (<650ms) verified standard screenshots and rejects stale or cruise shots', () => {
-    const sid = SessionId('fresh-shot')
-    const store = new ObservationCaptureStore()
-    const targetKey = normalizeObservationTarget('Browser').key
-    const freshGeometry: CaptureGeometry = { ...SAMPLE_GEOMETRY, capturedAt: new Date().toISOString() }
-    const ref = { attachmentId: 'att-fresh', width: 1000, height: 500, mediaType: 'image/png' as const } as never
-    store.setTargetGeometry(sid, targetKey, freshGeometry)
-    store.setLastScreenshot(sid, {
-      png: new Uint8Array([0x89, 0x50, 0x4e, 0x47]), targetKey, geometry: freshGeometry,
-      fused: { owner: {}, mode: 'standard', ref }, expiresAt: Date.now() + 60_000,
-    })
-    expect(getFreshStandardFrame(store, sid, 'Browser', 650)).toMatchObject({ image: ref, geometry: freshGeometry })
-    expect(getFreshStandardFrame(store, sid, 'Notepad', 650)).toBeUndefined()
-    store.setLastScreenshot(sid, {
-      png: new Uint8Array([0x89, 0x50, 0x4e, 0x47]), targetKey, geometry: freshGeometry,
-      fused: { owner: {}, mode: 'cruise', ref }, expiresAt: Date.now() + 60_000,
-    })
-    expect(getFreshStandardFrame(store, sid, 'Browser', 650)).toBeUndefined()
-    const staleGeometry: CaptureGeometry = { ...SAMPLE_GEOMETRY, capturedAt: new Date(Date.now() - 2_000).toISOString() }
-    store.setTargetGeometry(sid, targetKey, staleGeometry)
-    store.setLastScreenshot(sid, {
-      png: new Uint8Array([0x89, 0x50, 0x4e, 0x47]), targetKey, geometry: staleGeometry,
-      fused: { owner: {}, mode: 'standard', ref }, expiresAt: Date.now() + 60_000,
-    })
-    expect(getFreshStandardFrame(store, sid, 'Browser', 650)).toBeUndefined()
   })
 })

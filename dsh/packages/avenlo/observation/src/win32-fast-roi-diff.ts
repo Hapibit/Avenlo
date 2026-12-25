@@ -294,26 +294,6 @@ export function readWin32PrimaryScreenBounds(
 }
 
 /**
- * Query live Win32 primary or multi-monitor virtual screen bounds without static `1920x1080` drift,
- * falling back to `1920x1080` only on non-Windows platforms or when Koffi FFI is unavailable.
- */
-export function resolveWin32FallbackScreenBounds(options: {
-  readonly allMonitors?: boolean
-  readonly platform?: NodeJS.Platform
-} = {}): VirtualScreenBounds {
-  if ((options.platform ?? process.platform) === 'win32') {
-    const ffi = loadWin32RoiCaptureFfi()
-    if (ffi !== null) {
-      const bounds = options.allMonitors === true
-        ? ffi.getVirtualScreenBounds()
-        : (ffi.getPrimaryScreenBounds?.() ?? ffi.getVirtualScreenBounds())
-      if (bounds.width > 0 && bounds.height > 0) return bounds
-    }
-  }
-  return { left: 0, top: 0, width: 1920, height: 1080 }
-}
-
-/**
  * Lazily bind `user32.dll` + `gdi32.dll` (`BitBlt` + `GetDIBits`) via optional `koffi@3.1.1`
  * for native 1:1 local ROI pixel capture. Safely returns `null` on non-Windows platforms or when FFI is unavailable.
  * @param options - Optional directory and `directRequire` test seams passed to `loadWin32KoffiModule`.

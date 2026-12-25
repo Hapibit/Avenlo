@@ -80,9 +80,27 @@ describe('voice auto-hangup tool & coordinator', () => {
     })
 
     const tool = registered.get(VOICE_HANGUP_TOOL_NAME) as {
-      execute(args: unknown, exec: { agent: unknown }): Promise<{ result: string }>
+      timeoutMs?: number
+      execute(args: unknown, exec: { agent: unknown; signal?: AbortSignal }): Promise<{ result: string }>
     }
     expect(tool).toBeDefined()
+    expect(tool.timeoutMs).toBe(10_000)
+
+    // Aborted exec.signal must abort cleanly before hanging up.
+    const aborted = new AbortController()
+    aborted.abort(new Error('user cancelled'))
+    await expect(
+      tool.execute({ reason: 'farewell' }, { agent: fakeAgent, signal: aborted.signal }),
+    ).rejects.toThrow(/user cancelled/)
+    expect(reqSpy).not.toHaveBeenCalled()
+
+    // Reject unexpected non-object, unknown-key, non-string reason, and non-boolean immediate payloads cleanly.
+    for (const badArgs of [null, 'farewell', ['farewell'], { unknown: true }, { reason: 123 }, { immediate: 'true' }]) {
+      await expect(
+        tool.execute(badArgs, { agent: fakeAgent, signal: new AbortController().signal }),
+      ).rejects.toThrow(/avenlo_voice_hangup/)
+    }
+    expect(reqSpy).not.toHaveBeenCalled()
 
     // Subagent cannot hang up root call.
     await expect(
@@ -90,7 +108,15 @@ describe('voice auto-hangup tool & coordinator', () => {
     ).rejects.toThrow(/根会话/)
     expect(reqSpy).not.toHaveBeenCalled()
 
-    // Root agent schedules graceful hangup.
+    // Root agent schedules graceful hangup (and truncates long surrogate-pair reason cleanly).
+    const emojiReason = `${'a'.repeat(119)}👋extra`
+    const emojiRes = await tool.execute(
+      { reason: emojiReason, immediate: false },
+      { agent: fakeAgent, signal: new AbortController().signal },
+    )
+    const parsedEmoji = JSON.parse(emojiRes.result) as { reason: string }
+    expect(parsedEmoji.reason).toBe(`${'a'.repeat(119)}👋`)
+
     const res = await tool.execute({ reason: 'farewell', immediate: false }, { agent: fakeAgent })
     expect(JSON.parse(res.result)).toMatchObject({ ok: true, scheduled: true, mode: 'after_farewell', reason: 'farewell' })
     expect(reqSpy).toHaveBeenCalledWith({ reason: 'farewell', immediate: false })

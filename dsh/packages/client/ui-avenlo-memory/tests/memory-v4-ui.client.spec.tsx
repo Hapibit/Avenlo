@@ -104,10 +104,13 @@ describe('Chrono-Engram Memory 4.0 Consumer UI', () => {
         />
       </ul>,
     )
+    const details = screen.getByRole('button', { name: zh.memoryDetails })
+    expect(details.getAttribute('aria-expanded')).toBe('false')
+    fireEvent.click(details)
+    expect(details.getAttribute('aria-expanded')).toBe('true')
     expect(view.container.textContent).toContain(zh.tierLongTerm)
     expect(view.container.textContent).toContain(zh.reusableConstraint)
     expect(view.container.textContent).toContain(zh.reuseCountBadge.replace('{count}', '5'))
-    fireEvent.click(screen.getByRole('button', { name: zh.memoryDetails }))
     expect(view.container.textContent).toContain(zh.valueScoreLabel.replace('{score}', '91'))
   })
 

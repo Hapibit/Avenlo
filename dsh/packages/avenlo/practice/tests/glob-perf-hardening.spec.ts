@@ -64,9 +64,9 @@ describe('@deepseek-ai/dsh-avenlo-practice glob ReDoS, caching, and path safety'
     }
 
     const mutableGlobs = ['src/**']
-    expect(findMatchingGlob('docs/guide.md', mutableGlobs)).toBeUndefined()
-    mutableGlobs.push('docs/**')
-    expect(findMatchingGlob('docs/guide.md', mutableGlobs)).toBe('docs/**')
+    expect(findMatchingGlob('notes/guide.md', mutableGlobs)).toBeUndefined()
+    mutableGlobs.push('notes/**')
+    expect(findMatchingGlob('notes/guide.md', mutableGlobs)).toBe('notes/**')
   })
 
   it('escapes literal braces/quantifiers, supports nested and >64-branch braces, cleans empty branches, seals slash bypasses, and rejects leading !', () => {

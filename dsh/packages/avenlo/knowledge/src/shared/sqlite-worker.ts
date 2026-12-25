@@ -4,9 +4,10 @@
  */
 
 import { existsSync } from 'node:fs'
-import { resolve as resolvePath, sep as nativeSep } from 'node:path'
+import { sep as nativeSep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
+import { canonicalDbPathKey } from '../raglite/doc-block-cache.ts'
 import {
   RagliteSchemaError,
   type RagliteCheckRevisionResult,
@@ -29,6 +30,7 @@ export const SQLITE_WORKER_PURPOSE = 'avenlo-raglite-sqlite-worker'
 
 const MAX_RESIDENT_WORKERS = 4
 const WORKER_IDLE_TIMEOUT_MS = 15_000
+const WORKER_DISPOSE_QUEUE_TIMEOUT_MS = 2_000
 const WORKER_ENV_KEYS = ['TEMP', 'TMP', 'TMPDIR', 'LOCALAPPDATA', 'SystemRoot', 'SYSTEMROOT', 'WINDIR'] as const
 const RAGLITE_TASK_KINDS = new Set([
   'raglite-replace',
@@ -182,6 +184,7 @@ class ResidentSqliteWorker {
   constructor(
     private readonly key: string,
     private readonly onDisposed: (key: string, instance: ResidentSqliteWorker) => void,
+    private readonly onIdleRecycle: (key: string, instance: ResidentSqliteWorker) => void,
   ) {}
 
   get isDisposed(): boolean { return this.disposed }
@@ -198,7 +201,11 @@ class ResidentSqliteWorker {
   private scheduleIdleRecycle(): void {
     this.clearIdleTimer()
     this.thread?.unref()
-    this.idleTimer = setTimeout(() => { void this.dispose() }, WORKER_IDLE_TIMEOUT_MS)
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null
+      if (this.disposed || !this.isIdle) return
+      this.onIdleRecycle(this.key, this)
+    }, WORKER_IDLE_TIMEOUT_MS)
     this.idleTimer.unref()
   }
 
@@ -224,9 +231,23 @@ class ResidentSqliteWorker {
       env,
     })
     worker.on('message', (raw: unknown) => {
-      if (!isWorkerReply(raw)) return
+      if (!isWorkerReply(raw)) {
+        if (this.inflight !== null) {
+          this.failInflight(worker, new Error('knowledge: SQLite 工作线程返回无法识别的响应。'))
+          void worker.terminate().then(undefined, () => 0)
+        }
+        return
+      }
       const current = this.inflight
-      if (current === null || current.id !== raw.id) return
+      if (current === null) return
+      if (current.id !== raw.id) {
+        this.failInflight(
+          worker,
+          new Error(`knowledge: SQLite 工作线程响应序号不匹配（期望 ${String(current.id)}，收到 ${String(raw.id)}）。`),
+        )
+        void worker.terminate().then(undefined, () => 0)
+        return
+      }
       this.inflight = null
       if (raw.ok) current.resolve(raw.value)
       else current.reject(reconstructWorkerError(raw))
@@ -317,7 +338,7 @@ class ResidentSqliteWorker {
     })
   }
 
-  private terminateThread(): Promise<void> {
+  private terminateThread(forceImmediate = false): Promise<void> {
     this.clearIdleTimer()
     if (this.terminating !== null) return this.terminating
     const worker = this.thread
@@ -336,6 +357,10 @@ class ResidentSqliteWorker {
       const timer = setTimeout(terminate, 1_000)
       timer.unref()
       worker.once('exit', done)
+      if (forceImmediate) {
+        terminate()
+        return
+      }
       try {
         worker.postMessage({ type: 'close' } satisfies SqliteWorkerRequestMessage)
       } catch (postError: unknown) {
@@ -348,14 +373,34 @@ class ResidentSqliteWorker {
     return this.terminating
   }
 
-  async dispose(): Promise<void> {
+  async dispose(queueTimeoutMs = WORKER_DISPOSE_QUEUE_TIMEOUT_MS): Promise<void> {
     if (!this.disposed) {
       this.disposed = true
       this.clearIdleTimer()
       this.onDisposed(this.key, this)
     }
-    await this.queue
-    await this.terminateThread()
+    const timeoutMs = Math.max(0, Math.trunc(queueTimeoutMs))
+    let timedOut = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      timedOut = await Promise.race([
+        this.queue.then(() => false),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => { resolve(true) }, timeoutMs)
+          timer.unref()
+        }),
+      ])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+    if (timedOut) {
+      const current = this.inflight
+      if (current !== null) {
+        this.inflight = null
+        current.reject(new Error('knowledge: SQLite 工作线程释放等待超时，已强制终止。'))
+      }
+    }
+    await this.terminateThread(timedOut)
   }
 }
 
@@ -421,13 +466,21 @@ export async function runSqliteWorkerTask<K extends SqliteWorkerTaskPayload['kin
   options?: { readonly signal?: AbortSignal },
 ): Promise<SqliteWorkerTaskResultMap[K]> {
   options?.signal?.throwIfAborted()
-  const key = resolvePath(dbPath)
+  const key = canonicalDbPathKey(dbPath)
   await waitForPendingDispose(key, options?.signal)
   let worker = residentWorkers.get(key)
   if (worker === undefined || worker.isDisposed) {
-    worker = new ResidentSqliteWorker(key, (closedKey, instance) => {
-      if (residentWorkers.get(closedKey) === instance) residentWorkers.delete(closedKey)
-    })
+    worker = new ResidentSqliteWorker(
+      key,
+      (closedKey, instance) => {
+        if (residentWorkers.get(closedKey) === instance) residentWorkers.delete(closedKey)
+      },
+      (idleKey, instance) => {
+        if (residentWorkers.get(idleKey) !== instance) return
+        residentWorkers.delete(idleKey)
+        void trackDispose(idleKey, instance)
+      },
+    )
     residentWorkers.set(key, worker)
     evictOverflowIdleWorkers(key)
   } else {
@@ -442,7 +495,7 @@ export async function runSqliteWorkerTask<K extends SqliteWorkerTaskPayload['kin
  * @param dbPath - Target workspace SQLite database path.
  */
 export async function disposeKnowledgeWorker(dbPath: string): Promise<void> {
-  const key = resolvePath(dbPath)
+  const key = canonicalDbPathKey(dbPath)
   const worker = residentWorkers.get(key)
   if (worker !== undefined) {
     residentWorkers.delete(key)

@@ -195,7 +195,8 @@ describe('avenlo/silent-changed event contract', () => {
       { kind: 'growth' },
     ])
 
-    // 3. UI body comfort -> kind: 'mood', while reroll does NOT emit mood update
+    // 3. UI body comfort -> kind: 'mood', while reroll (after configuring cycleStart) does NOT emit mood update
+    await owner.updateBody({ cycleStart: '2026-11-15' }, sig)
     const countBeforeBody = updatedEvents.length
     await owner.actBody('comfort', '2026-11-27', sig)
     await owner.actBody('reroll', '2026-11-27', sig)
@@ -261,7 +262,7 @@ describe('avenlo/silent-changed event contract', () => {
     )).resolves.toMatchObject({ persona: { name: '监听器异常不阻断' } })
   })
 
-  it('links focus-silent vibe preset to silent persistence + avenlo/silent-changed and emits updated events for vibe & teaching style', async () => {
+  it('decouples focus-silent vibe preset from global record.silent while emitting updated events for vibe & teaching style', async () => {
     const root = await mkdtemp(join(tmpdir(), 'avenlo-companion-vibe-silent-'))
     cleanups.push(async () => {
       if (!resolve(root).startsWith(`${resolve(tmpdir())}${sep}avenlo-companion-vibe-silent-`)) {
@@ -295,15 +296,17 @@ describe('avenlo/silent-changed event contract', () => {
     const sig = new AbortController().signal
 
     await owner.setVibePreset('focus-silent', sig)
-    expect(ctx.avenloCompanion.silent()).toBe(true)
-    expect(owner.persona(sig).silent).toBe(true)
-    expect(silentEvents).toEqual([true])
+    expect(ctx.avenloCompanion.silent()).toBe(false)
+    expect(owner.persona(sig).silent).toBe(false)
+    expect(ctx.avenloCompanion.proactivity()).toBe(0)
+    expect(silentEvents).toEqual([])
     expect(updatedKinds).toContain('vibe')
 
     await owner.setVibePreset('quiet-companion', sig)
     expect(ctx.avenloCompanion.silent()).toBe(false)
     expect(owner.persona(sig).silent).toBe(false)
-    expect(silentEvents).toEqual([true, false])
+    expect(ctx.avenloCompanion.proactivity()).toBe(25)
+    expect(silentEvents).toEqual([])
 
     const silentCountBeforeNonSilentSwitch = silentEvents.length
     await owner.setVibePreset('chatty-clingy', sig)
@@ -341,7 +344,7 @@ describe('avenlo/silent-changed event contract', () => {
     expect(updatedKinds.slice(countBeforeLearning)).toEqual(['learning'])
   })
 
-  it('clears focus-silent vibe override when setSilent(false) runs, restoring proactivity and expressionStatus().silent === false', async () => {
+  it('keeps expressionStatus().silent false in focus-silent and still clears focus-silent override on setSilent(false)', async () => {
     const root = await mkdtemp(join(tmpdir(), 'avenlo-companion-unmute-vibe-'))
     cleanups.push(async () => {
       if (!resolve(root).startsWith(`${resolve(tmpdir())}${sep}avenlo-companion-unmute-vibe-`)) {
@@ -368,9 +371,10 @@ describe('avenlo/silent-changed event contract', () => {
     const sig = new AbortController().signal
 
     await owner.setVibePreset('focus-silent', sig)
-    expect(ctx.avenloCompanion.silent()).toBe(true)
+    expect(ctx.avenloCompanion.silent()).toBe(false)
     expect(ctx.avenloCompanion.proactivity()).toBe(0)
     expect(ctx.avenloCompanion.snapshotFor(rootAgent.session.id).proactivity).toBe(0)
+    expect(silentEvents).toEqual([])
 
     const eventsBeforeUnmute = updatedKinds.length
     await expect(owner.setSilent(false, sig)).resolves.toEqual({ silent: false })
@@ -379,14 +383,18 @@ describe('avenlo/silent-changed event contract', () => {
     expect(ctx.avenloCompanion.snapshotFor(rootAgent.session.id).proactivity).toBe(50)
     expect(ctx.avenloCompanion.snapshotFor(rootAgent.session.id).posture?.label).toBe('自然')
     expect((await owner.getLifeHeroSnapshot(rootAgent.session.id, sig)).vibePreset).toBe('normal-buddy')
-    expect(silentEvents).toEqual([true, false])
+    expect(silentEvents).toEqual([false])
     expect(updatedKinds.slice(eventsBeforeUnmute)).toContain('vibe')
 
-    // Direct store verification for expressionStatus().silent and preserving non-silent vibe presets
+    // Direct store verification for expressionStatus().silent decoupled from proactivity() === 0
     const store = await CompanionStore.open(join(root, 'avenlo-core.sqlite'))
     const sid = SessionId('direct-store-session')
     await store.attachSession(sid)
     await store.setVibePreset('focus-silent', sig)
+    expect(store.silent()).toBe(false)
+    expect(store.proactivity()).toBe(0)
+    expect(store.expressionStatus().silent).toBe(false)
+    await store.setSilent(true, sig)
     expect(store.expressionStatus().silent).toBe(true)
     await store.setSilent(false, sig)
     expect(store.silent()).toBe(false)
@@ -401,5 +409,64 @@ describe('avenlo/silent-changed event contract', () => {
     expect(store.currentVibePreset()).toBe('quiet-companion')
     expect(store.proactivity()).toBe(25)
     expect(store.expressionStatus().silent).toBe(false)
+    store.dispose()
+  })
+
+  it('P0-3A: setSilent(false) emits avenlo/panic-silent(false), clears attentionArbiter panicSilent, and exposes service setSilent', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'avenlo-companion-unwedge-panic-'))
+    cleanups.push(async () => {
+      if (!resolve(root).startsWith(`${resolve(tmpdir())}${sep}avenlo-companion-unwedge-panic-`)) {
+        throw new Error('unexpected cleanup path')
+      }
+      await rm(root, { recursive: true, force: true })
+    })
+    vi.stubEnv('DSH_HOME', root)
+
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(PluginState)
+    await ctx.plugin(companion)
+
+    const panicEvents: boolean[] = []
+    const silentEvents: boolean[] = []
+    ctx.on('avenlo/panic-silent', (silent) => { panicEvents.push(silent) })
+    ctx.on('avenlo/silent-changed', (silent) => { silentEvents.push(silent) })
+
+    const arbiter = ctx.avenloAttentionArbiter
+    arbiter.raiseEscalation({
+      sessionId: 'panic-esc-root',
+      kind: 'test-alert',
+      severity: 'critical',
+      title: '测试升级',
+      detail: '待恢复确认',
+    })
+    const owner = ownerClient(ctx, 'owner')
+    const sig = new AbortController().signal
+
+    await owner.panicSilence(sig)
+    expect(arbiter.getFocusLevel()).toBe('DND_OR_CALL')
+    expect(arbiter.listEscalations('panic-esc-root').every(item => item.suspended)).toBe(true)
+
+    await owner.setSilent(false, sig)
+    expect(panicEvents).toEqual([true, false])
+    expect(silentEvents).toEqual([false])
+    expect(arbiter.getFocusLevel()).not.toBe('DND_OR_CALL')
+    expect(arbiter.listEscalations('panic-esc-root').every(item => !item.suspended)).toBe(true)
+
+    // Even an external avenlo/silent-changed(false) must clear arbiter panicSilentFlag
+    await owner.panicSilence(sig)
+    expect(arbiter.getFocusLevel()).toBe('DND_OR_CALL')
+    ctx.emit('avenlo/silent-changed', false)
+    expect(arbiter.listEscalations('panic-esc-root').every(item => !item.suspended)).toBe(true)
+    expect(arbiter.getFocusLevel()).not.toBe('DND_OR_CALL')
+
+    // Host service setSilent(true/false) commits and broadcasts cleanly
+    expect(typeof ctx.avenloCompanion.setSilent).toBe('function')
+    await expect(ctx.avenloCompanion.setSilent?.(true, sig)).resolves.toEqual({ silent: true })
+    expect(ctx.avenloCompanion.silent()).toBe(true)
+    await expect(ctx.avenloCompanion.setSilent?.(false, sig)).resolves.toEqual({ silent: false })
+    expect(ctx.avenloCompanion.silent()).toBe(false)
+    expect(panicEvents.at(-1)).toBe(false)
   })
 })

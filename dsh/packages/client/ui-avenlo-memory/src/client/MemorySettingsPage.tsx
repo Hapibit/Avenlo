@@ -2,16 +2,15 @@
 import { useEffect, useRef, useState, type JSX } from 'react'
 import {
   Button,
+  Checkbox,
   PathLabel,
   SegmentedControl,
   SelectMenu,
   SettingsForm,
   SettingsValueField,
-  StateDot,
   useAbortableResource,
   type SegmentedControlOption,
   type SelectMenuOption,
-  type StateDotState,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
@@ -173,11 +172,13 @@ export function MemorySettingsPage({
         ? 'memoryStatusLocal'
         : 'memoryStatusLexical'
 
-  const statusDot: StateDotState = state.savedMode === 'bailian'
-    ? (savedBailianAuthorized ? 'done' : 'warning')
-    : state.savedMode === 'remote'
-      ? (savedRemoteAuthorized && state.configured ? 'done' : 'warning')
-      : 'done'
+  const statusWarning = state.dirty || (
+    state.savedMode === 'bailian'
+      ? !savedBailianAuthorized
+      : state.savedMode === 'remote'
+        ? !(savedRemoteAuthorized && state.configured)
+        : false
+  )
 
   const updateWorkspaceSelection = (updater: (previous: readonly string[]) => readonly string[]): void => {
     const next = updater(workspaceIdsRef.current)
@@ -345,8 +346,7 @@ export function MemorySettingsPage({
           <h2>{t('memorySettingsTitle')}</h2>
         </div>
         {state.available && (
-          <div className={css.statusWrap} role="status">
-            <StateDot state={state.dirty ? 'warning' : statusDot} size={8} />
+          <div className={css.statusWrap} data-tone={statusWarning ? 'warning' : undefined} role="status">
             <span>{t(state.dirty ? 'memoryPendingChanges' : statusKey)}</span>
           </div>
         )}
@@ -494,23 +494,17 @@ export function MemorySettingsPage({
 
                 <div className={css.scopeList}>
                   {scopeToggleRows.map(row => (
-                    <label key={row.id} className={css.scopeRow}>
-                      <input
-                        id={row.id}
-                        type="checkbox"
-                        className={css.checkbox}
-                        disabled={disabled}
-                        aria-label={t(row.labelKey)}
-                        aria-describedby={privacyId}
+                    <div key={row.id} className={css.scopeRow}>
+                      <Checkbox
+                        className={css.scopeCheckbox}
                         checked={row.checked}
-                        onChange={(event) => {
-                          embedding.edit(row.field, String(event.currentTarget.checked))
+                        disabled={disabled}
+                        label={t(row.labelKey)}
+                        onChange={(next) => {
+                          embedding.edit(row.field, String(next))
                         }}
                       />
-                      <span className={css.scopeText}>
-                        <span className={css.scopeTitle}>{t(row.labelKey)}</span>
-                      </span>
-                    </label>
+                    </div>
                   ))}
                 </div>
 
@@ -521,27 +515,19 @@ export function MemorySettingsPage({
                   ) : (
                     <ul className={css.workspaceList}>
                       {workspaces.map(ws => (
-                        <li key={ws.workspaceId}>
-                          <label className={css.scopeRow}>
-                            <input
-                              type="checkbox"
-                              className={css.checkbox}
-                              disabled={disabled}
-                              aria-label={t(remote ? 'memoryRemoteAuthorizeWorkspaceItem' : 'memoryAuthorizeWorkspaceItem', { workspace: ws.title })}
-                              aria-describedby={privacyId}
-                              checked={selectedIds.includes(ws.workspaceId)}
-                              onChange={(event) => {
-                                const checked = event.currentTarget.checked
-                                updateSelection(previous => (checked
-                                  ? (previous.includes(ws.workspaceId) ? previous : [...previous, ws.workspaceId])
-                                  : previous.filter(id => id !== ws.workspaceId)))
-                              }}
-                            />
-                            <span className={css.scopeText}>
-                              <span className={css.scopeTitle}>{ws.title}</span>
-                              <PathLabel path={ws.path} className={css.workspacePath} />
-                            </span>
-                          </label>
+                        <li key={ws.workspaceId} className={`${css.scopeRow} ${css.scopeWorkspaceRow}`}>
+                          <Checkbox
+                            className={css.scopeCheckbox}
+                            checked={selectedIds.includes(ws.workspaceId)}
+                            disabled={disabled}
+                            label={t(remote ? 'memoryRemoteAuthorizeWorkspaceItem' : 'memoryAuthorizeWorkspaceItem', { workspace: ws.title })}
+                            onChange={(checked) => {
+                              updateSelection(previous => (checked
+                                ? (previous.includes(ws.workspaceId) ? previous : [...previous, ws.workspaceId])
+                                : previous.filter(id => id !== ws.workspaceId)))
+                            }}
+                          />
+                          <PathLabel path={ws.path} className={css.workspacePath} />
                         </li>
                       ))}
                     </ul>

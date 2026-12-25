@@ -48,6 +48,7 @@ export interface WmInputInterruptEvent {
   readonly reason: WmInputInterruptReason
   readonly elapsedMs: number
   readonly releasedModifiers: boolean
+  readonly localReleaseStatus?: 'released' | 'skipped' | 'failed'
 }
 
 /** Zero-keylogging structural summary of a raw input packet: device handle, Escape stop flag, and mouse delta/buttons. */

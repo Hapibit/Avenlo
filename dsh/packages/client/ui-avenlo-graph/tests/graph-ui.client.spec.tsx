@@ -22,6 +22,7 @@ import type { GraphSelectionRemote } from '../src/client/selection-remote.ts'
 import { SequenceEditor } from '../src/client/SequenceEditor.tsx'
 import { setSessionDrafter, setSessionSender } from '../src/client/session-send.ts'
 import { flushGraphSessionStore, getGraphSessionStore, resetGraphSessionStores } from '../src/client/session-store.ts'
+import { writeFileAtomicHandle } from '../src/client/useGraphWorkspaceSync.ts'
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean | undefined
@@ -212,6 +213,79 @@ describe('GraphReader, GraphTab, and GraphPanel UI behavior', () => {
       })
       expect(container.querySelector('a')).toBeNull()
       expect(container.textContent).toContain(unsafe.trim())
+    }
+  })
+
+  it('D4 L4: bails out of GraphReader clipboard copy resolution and timeout when unmounted before writeText settles', async () => {
+    vi.useFakeTimers()
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+    const pendingCopy = Promise.withResolvers<undefined>()
+    const writeText = vi.fn(() => pendingCopy.promise)
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    try {
+      act(() => {
+        root?.render(
+          <GraphReader
+            material={{ id: 'm-copy', label: 'Ref Link', material: 'link', href: 'https://example.com/spec' }}
+            index={0}
+            total={1}
+            labels={readerLabels}
+            onClose={() => {}}
+            onPrevious={() => {}}
+            onNext={() => {}}
+            onSave={() => {}}
+          />,
+        )
+      })
+      const copyButton = Array.from(container.querySelectorAll('button'))
+        .find(button => button.textContent === readerLabels.copy)
+      expect(copyButton).toBeDefined()
+
+      // Click copy, then unmount BEFORE clipboard.writeText resolves
+      act(() => { copyButton?.click() })
+      expect(writeText).toHaveBeenCalledWith('https://example.com/spec')
+      act(() => { root?.unmount(); root = undefined })
+
+      const setTimeoutSpy = vi.spyOn(window, 'setTimeout')
+      await act(async () => {
+        pendingCopy.resolve(undefined)
+        await Promise.resolve()
+      })
+      expect(setTimeoutSpy).not.toHaveBeenCalled()
+      expect(vi.getTimerCount()).toBe(0)
+
+      // Mounted path still updates to copied and resets after 1500ms
+      writeText.mockResolvedValueOnce(undefined)
+      root = createRoot(container)
+      act(() => {
+        root?.render(
+          <GraphReader
+            material={{ id: 'm-copy-live', label: 'Ref Link', material: 'link', href: 'https://example.com/live' }}
+            index={0}
+            total={1}
+            labels={readerLabels}
+            onClose={() => {}}
+            onPrevious={() => {}}
+            onNext={() => {}}
+            onSave={() => {}}
+          />,
+        )
+      })
+      const liveCopyButton = Array.from(container.querySelectorAll('button'))
+        .find(button => button.textContent === readerLabels.copy)
+      await act(async () => {
+        liveCopyButton?.click()
+        await Promise.resolve()
+      })
+      expect(liveCopyButton?.textContent).toBe(readerLabels.copied)
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500) })
+      expect(liveCopyButton?.textContent).toBe(readerLabels.copy)
+    } finally {
+      if (originalClipboard !== undefined) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard)
+      } else {
+        Reflect.deleteProperty(navigator, 'clipboard')
+      }
     }
   })
 
@@ -1591,5 +1665,151 @@ describe('GraphReader, GraphTab, and GraphPanel UI behavior', () => {
     expect(chipSignal?.aborted).toBe(true)
     updateDeferred.reject(new DOMException('Aborted', 'AbortError'))
     await act(async () => { await Promise.resolve() })
+  })
+
+  it('renders the editor textarea and saves typed content when editing an empty downloadable file', () => {
+    const onSave = vi.fn()
+    const onDownload = vi.fn()
+    act(() => {
+      root?.render(
+        <GraphReader
+          material={{
+            id: 'file-empty-downloadable',
+            label: 'Empty Attachment',
+            material: 'file',
+            content: '',
+            fileName: 'spec.pdf',
+            mime: 'application/pdf',
+          }}
+          index={0}
+          total={1}
+          labels={{ ...readerLabels, download: zh.downloadAttachment }}
+          onClose={() => {}}
+          onPrevious={() => {}}
+          onNext={() => {}}
+          onSave={onSave}
+          onDownload={onDownload}
+        />,
+      )
+    })
+
+    // At rest, downloadable empty file shows download button without empty placeholder or textarea.
+    const downloadButton = Array.from(container.querySelectorAll('button'))
+      .find(button => button.textContent === zh.downloadAttachment)
+    expect(downloadButton).toBeDefined()
+    expect(container.querySelector('textarea')).toBeNull()
+    expect(container.textContent).not.toContain(readerLabels.empty)
+
+    // Clicking Edit reveals the textarea, accepts input, and saves typed content.
+    const editButton = Array.from(container.querySelectorAll('button'))
+      .find(button => button.textContent === readerLabels.edit)
+    expect(editButton).toBeDefined()
+    act(() => { editButton?.click() })
+
+    const textarea = container.querySelector<HTMLTextAreaElement>('textarea')
+    expect(textarea).not.toBeNull()
+    act(() => {
+      if (textarea !== null) textarea.value = 'Added notes for empty file'
+    })
+    const saveButton = Array.from(container.querySelectorAll('button'))
+      .find(button => button.textContent === readerLabels.save)
+    expect(saveButton).toBeDefined()
+    act(() => { saveButton?.click() })
+    expect(onSave).toHaveBeenCalledWith('Added notes for empty file')
+  })
+
+  it('blocks overwriting corrupted disk .graph.json on save and aborts swap writable on write/close failure', async () => {
+    const sid = 'corrupt-disk-and-swap-abort'
+    const store = getGraphSessionStore(sid, zh.fileName)
+    const initialJson = JSON.stringify({
+      format: 'avenlo-graph',
+      version: 1,
+      name: 'bound.graph.json',
+      nodes: [{ id: 'n1', label: 'Origin', x: 0, y: 0 }],
+      edges: [],
+    })
+    let disk = '{corrupted json on disk'
+    const createWritable = vi.fn(async () => ({
+      write: async (text: string) => { disk = text },
+      close: async () => {},
+      abort: vi.fn(async () => {}),
+    }))
+    const handle = {
+      name: 'bound.graph.json',
+      getFile: async () => Object.assign(new File([], 'bound.graph.json'), { text: async () => disk }),
+      createWritable,
+    }
+    store.loadSynchronizedText(initialJson, 'bound.graph.json', { fileHandle: handle, workspaceFilePath: undefined })
+    store.setNodes([{ id: 'n1', type: 'graph', position: { x: 0, y: 0 }, data: { label: 'Local edit' } }], { markDirty: true })
+
+    // 1. Existing handle save MUST refuse to overwrite corrupted disk file (outcome === 'invalid')
+    await act(async () => {
+      root?.render(
+        <ReactFlowProvider>
+          <GraphCanvas
+            t={key => zh[key]}
+            sessionId={sid}
+            useSessions={select => select(emptySessionList)}
+            useWorkspaces={select => select(emptyWorkspaces)}
+          />
+        </ReactFlowProvider>,
+      )
+    })
+    const saveBtn = container.querySelector<HTMLButtonElement>(`button[aria-label="${zh.save}"]`)
+    expect(saveBtn).not.toBeNull()
+    await act(async () => { saveBtn?.click() })
+    expect(createWritable).not.toHaveBeenCalled()
+    expect(disk).toBe('{corrupted json on disk')
+    expect(store.getState().status?.key).toBe('invalid')
+
+    // 2. Save As targeting a corrupted disk file MUST ALSO refuse to overwrite
+    const saveAsWritable = vi.fn(async () => ({
+      write: async () => {},
+      close: async () => {},
+      abort: vi.fn(async () => {}),
+    }))
+    const saveAsHandle = {
+      name: 'corrupt-target.graph.json',
+      getFile: async () => Object.assign(new File([], 'corrupt-target.graph.json'), { text: async () => '{broken target' }),
+      createWritable: saveAsWritable,
+    }
+    vi.stubGlobal('showSaveFilePicker', vi.fn(async () => saveAsHandle))
+    try {
+      act(() => { container.querySelector<HTMLButtonElement>(`button[aria-label="${zh.moreActions}"]`)?.click() })
+      const saveAsBtn = Array.from(document.body.querySelectorAll('button')).find(btn => btn.textContent === zh.saveAs)
+      expect(saveAsBtn).toBeDefined()
+      await act(async () => { saveAsBtn?.click() })
+      expect(saveAsWritable).not.toHaveBeenCalled()
+      expect(store.getState().status?.key).toBe('invalid')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+
+    // 3. writeFileAtomicHandle calls writable.abort() on write() error AND close() error before rethrowing
+    const abortOnWrite = vi.fn(async () => {})
+    const writeErrHandle = {
+      name: 'fail-write.graph.json',
+      getFile: async () => new File([], 'fail-write.graph.json'),
+      createWritable: async () => ({
+        write: async () => { throw new Error('disk full') },
+        close: async () => {},
+        abort: abortOnWrite,
+      }),
+    }
+    await expect(writeFileAtomicHandle(writeErrHandle, '{}')).rejects.toThrow('disk full')
+    expect(abortOnWrite).toHaveBeenCalledTimes(1)
+
+    const abortOnClose = vi.fn(async () => {})
+    const closeErrHandle = {
+      name: 'fail-close.graph.json',
+      getFile: async () => new File([], 'fail-close.graph.json'),
+      createWritable: async () => ({
+        write: async () => {},
+        close: async () => { throw new Error('EBUSY swap commit') },
+        abort: abortOnClose,
+      }),
+    }
+    await expect(writeFileAtomicHandle(closeErrHandle, '{}')).rejects.toThrow('EBUSY swap commit')
+    expect(abortOnClose).toHaveBeenCalledTimes(1)
   })
 })

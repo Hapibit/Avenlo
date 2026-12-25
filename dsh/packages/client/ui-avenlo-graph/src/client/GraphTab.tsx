@@ -276,7 +276,6 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
     applyPendingDistillMerge,
     copyForAi,
     handleExportAction,
-    handleExportPng,
   } = sessionActions
 
   const fitTimer = useRef<number | undefined>(undefined)
@@ -1214,7 +1213,6 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
           onOpenFile: () => { void openFile() },
           onPromptWorkspaceSave: handlePromptWorkspaceSave,
           onSaveAs: () => { void save(true) },
-          onExportPng: () => { void handleExportPng() },
           onImportClipboard: () => { void importFromClipboard() },
           onCopyForAi: () => { void copyForAi() },
           onAddFrame: addFrame,

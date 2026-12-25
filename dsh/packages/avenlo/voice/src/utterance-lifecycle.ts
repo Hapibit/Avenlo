@@ -122,6 +122,7 @@ export function parseVoiceWebRtcStreamViewport(raw: unknown): VoiceWebRtcStreamV
 export type UtteranceClaimLane =
   | 'local_reflex'
   | 'agent'
+  | 'omni'
   | 'session_owned'
   | 'greeting'
 
@@ -161,6 +162,7 @@ export class UtteranceLifecycleMachine {
   private _state: UtteranceLifecycleState = { phase: 'idle' }
   private speechOrderSeq = 0
   private lastVerifiedSpeechOrder = 0
+  private lastVerifiedCommandOrder = 0
   private readonly speechOrder = new Map<string, number>()
   private readonly unresolvedSpeechOrders = new Map<string, number>()
   private readonly claimedDispatches = new Map<string, { readonly token: number; readonly lane: UtteranceClaimLane }>()
@@ -206,17 +208,42 @@ export class UtteranceLifecycleMachine {
     return false
   }
 
+  /** Return `true` only when a newer *verified command* utterance has superseded `utteranceId` (unresolved noise and greetings do not). */
+  isSupersededByVerifiedSpeech(utteranceId: string): boolean {
+    const idOrder = this.speechOrder.get(utteranceId)
+    return idOrder !== undefined && this.lastVerifiedCommandOrder > idOrder
+  }
+
+  /**
+   * Return `true` when `utteranceId` should NOT execute an irreversible hangup because either a newer
+   * verified command superseded it or a newer utterance is still in-flight (ASR unresolved).
+   * Resolved noise (`dropUnresolvedSpeech`) and non-command greetings (`markVerifiedSpeech(id, false)`)
+   * do not permanently suppress a valid hangup.
+   */
+  isSupersededForHangup(utteranceId: string): boolean {
+    const idOrder = this.speechOrder.get(utteranceId)
+    if (idOrder === undefined) return false
+    if (this.lastVerifiedCommandOrder > idOrder) return true
+    for (const order of this.unresolvedSpeechOrders.values()) {
+      if (order > idOrder) return true
+    }
+    return false
+  }
+
   /** Mark `utteranceId` as resolved without verifying it (e.g. noise, muted, or superseded). */
   dropUnresolvedSpeech(utteranceId: string): void {
     this.unresolvedSpeechOrders.delete(utteranceId)
   }
 
-  /** Mark `utteranceId` as verified non-noise speech and advance the high-water speech order. */
-  markVerifiedSpeech(utteranceId: string): void {
+  /** Mark `utteranceId` as verified non-noise speech and advance speech/command high-water orders. */
+  markVerifiedSpeech(utteranceId: string, supersedesCommand = true): void {
     const idOrder = this.speechOrder.get(utteranceId)
     this.unresolvedSpeechOrders.delete(utteranceId)
     if (idOrder !== undefined) {
       this.lastVerifiedSpeechOrder = Math.max(this.lastVerifiedSpeechOrder, idOrder)
+      if (supersedesCommand) {
+        this.lastVerifiedCommandOrder = Math.max(this.lastVerifiedCommandOrder, idOrder)
+      }
     }
     this.pairSpeechAfterReset = false
   }
@@ -268,6 +295,21 @@ export class UtteranceLifecycleMachine {
     return this.claimedDispatches.has(utteranceId.trim())
   }
 
+  /** Return the lane currently holding the dispatch claim for `utteranceId`, if any. */
+  getClaimLane(utteranceId: string): UtteranceClaimLane | undefined {
+    return this.claimedDispatches.get(utteranceId.trim())?.lane
+  }
+
+  /** Atomically transfer an active claim to `'agent'` once handed off, blocking further Omni calls. */
+  transferClaimToAgent(utteranceId: string, token: number): boolean {
+    const normalizedId = utteranceId.trim()
+    const current = this.claimedDispatches.get(normalizedId)
+    if (current === undefined || current.token !== token) return false
+    setBoundedMapEntry(this.claimedDispatches, normalizedId, { token, lane: 'agent' }, 64)
+    this._state = { phase: 'dispatched', utteranceId: normalizedId, token, lane: 'agent', claimedAt: Date.now() }
+    return true
+  }
+
   /** Transition `utteranceId` to `settled` once execution finishes or is discarded. */
   settle(utteranceId: string, reason: string): void {
     this._state = {
@@ -303,6 +345,7 @@ export class UtteranceLifecycleMachine {
     this._state = { phase: 'idle' }
     this.speechOrderSeq = 0
     this.lastVerifiedSpeechOrder = 0
+    this.lastVerifiedCommandOrder = 0
     this.requireFreshSpeech = false
     this.pairSpeechAfterReset = false
     this.skydiveCommand = undefined

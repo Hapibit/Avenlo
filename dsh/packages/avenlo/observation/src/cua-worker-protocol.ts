@@ -349,6 +349,8 @@ export interface CuaWorkerDispatcherOptions {
   readonly isPidElevated?: (pid: number) => boolean
   /** Optional test hook overriding OS-level modifier and mouse button release (`true` = released at OS level). */
   readonly releaseOsModifiers?: () => boolean
+  /** Optional bounded wait (ms) for aborted in-flight control ops to settle before `release_modifiers` releases OS keys (default `120`). */
+  readonly releaseModifiersDrainTimeoutMs?: number
   /** Optional injectable Win32 mouse FFI binding for deterministic unit tests. */
   readonly win32MouseFfi?: Win32MouseFfi
   /** Optional injectable Win32 ROI capture FFI binding for deterministic unit tests. */
@@ -372,6 +374,7 @@ export const ESCALATION_REASONS = [
 const WORKER_PASSWORD_ROLE_RE = /password|securetext/iu
 const WORKER_PASSWORD_LABEL_RE = /password|passcode|pin|密码|口令|密钥/iu
 const asStr = (value: unknown): string | undefined => typeof value === 'string' ? value : undefined
+const asBool = (value: unknown): boolean | undefined => typeof value === 'boolean' ? value : undefined
 
 /** Create a FIFO promise queue ensuring queued async tasks never overlap. */
 export function createSerialQueue(): <T>(task: () => Promise<T>) => Promise<T> {
@@ -618,4 +621,123 @@ export function parseFastMouseSteps(rawSteps: unknown): FastMouseStep[] {
     steps.push(parsed)
   }
   return steps
+}
+
+/** Throw `ObservationError('BACKEND_FAILED')` when a driver `callTool` envelope reports `isError: true`. */
+export function throwIfCallToolError(
+  performed: string,
+  res: { readonly text: string; readonly rawJson: string; readonly isError: boolean },
+  parsed: unknown,
+): void {
+  if (!res.isError) return
+  const rawError = isPlainObject(parsed)
+    ? (typeof parsed.error === 'string' ? parsed.error : (typeof parsed.message === 'string' ? parsed.message : undefined))
+    : undefined
+  const detail = rawError?.trim() || res.text.trim() || 'callTool returned isError=true'
+  throw new ObservationError('BACKEND_FAILED', `observation: driver ${performed} 调用失败 (${detail})`)
+}
+
+/** Construct a standardized escalation response when background delivery cannot reach the target. */
+export function escalateUnavailable(
+  performed: string,
+  extra: Readonly<Record<string, unknown>> = {},
+  deliveryMode = 'background',
+  reason = 'route_unavailable',
+): Record<string, unknown> {
+  return {
+    performed,
+    deliveryMode,
+    escalated: true,
+    escalationTarget: 'foreground',
+    escalationReason: reason,
+    ...extra,
+  }
+}
+
+/** Normalize a raw `@trycua/cua-driver` `callTool` response into a structured worker act outcome. */
+export function normalizeCallToolOutcome(
+  performed: string,
+  deliveryModeParam: string,
+  res: { readonly text: string; readonly rawJson: string; readonly isError: boolean },
+  extra: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  const parsed = parseToolRawJson(res.rawJson)
+  if (isPlainObject(parsed) && isPlainObject(parsed.escalation)) {
+    const rawTarget = parsed.escalation.target
+    const rawReason = parsed.escalation.reason
+    return {
+      performed,
+      deliveryMode: deliveryModeParam,
+      escalated: true,
+      escalationTarget: typeof rawTarget === 'number'
+        ? (ESCALATION_TARGETS[rawTarget] ?? 'foreground')
+        : (typeof rawTarget === 'string' ? rawTarget : 'foreground'),
+      escalationReason: typeof rawReason === 'number'
+        ? (ESCALATION_REASONS[rawReason] ?? 'delivery_failed')
+        : (typeof rawReason === 'string' ? rawReason : 'route_unavailable'),
+      escalation: parsed.escalation,
+      ...extra,
+    }
+  }
+  if (
+    deliveryModeParam === 'background'
+    && ((isPlainObject(parsed) && (parsed.error === 'background_unavailable' || parsed.code === 'background_unavailable'))
+      || res.text.includes('background_unavailable'))
+  ) {
+    return escalateUnavailable(performed, extra, deliveryModeParam, 'route_unavailable')
+  }
+  throwIfCallToolError(performed, res, parsed)
+  return { performed, deliveryMode: deliveryModeParam, ...extra }
+}
+
+/** Extract a Win32 fast-mouse step candidate when foreground coordinates are eligible for direct `SendInput`. */
+export function extractFastMouseStepCandidate(params: Readonly<Record<string, unknown>>): FastMouseStep | undefined {
+  const deliveryMode = asStr(params.deliveryMode) ?? 'background'
+  if (deliveryMode !== 'foreground' || asBool(params.fastMouse) === false) return undefined
+  if (asStr(params.elementToken) !== undefined) return undefined
+  const fromZoom = asBool(params.fromZoom) === true && asStr(params.coordinateSpace) !== 'screen'
+  if (fromZoom) return undefined
+  return toFastMouseStepFromActParams(params)
+}
+
+/** Normalize Win32 fast-mouse execution options (`speedProfile`, `cornerFailSafe`, `dryRun`, `signal`). */
+export function fastMouseOptionsFromParams(
+  params: Readonly<Record<string, unknown>>,
+  signal: AbortSignal,
+): {
+  readonly speedProfile?: MouseSpeedProfile
+  readonly cornerFailSafe?: boolean
+  readonly dryRun?: boolean
+  readonly signal: AbortSignal
+} {
+  const rawSpeed = params.speedProfile ?? params.mouseSpeed
+  return {
+    ...(isMouseSpeedProfile(rawSpeed) ? { speedProfile: rawSpeed } : {}),
+    ...(typeof params.cornerFailSafe === 'boolean' ? { cornerFailSafe: params.cornerFailSafe } : {}),
+    ...(typeof params.dryRun === 'boolean' ? { dryRun: params.dryRun } : {}),
+    signal,
+  }
+}
+
+function normalizeBatchWindowKey(value: unknown): unknown {
+  return (typeof value === 'string' || typeof value === 'number' || typeof value === 'bigint') ? String(value) : value
+}
+
+function resolveBatchSpeedKey(params: Readonly<Record<string, unknown>>): string {
+  const raw = params.speedProfile ?? params.mouseSpeed
+  return isMouseSpeedProfile(raw) ? raw : 'instant'
+}
+
+/** Check whether two consecutive `batch_act` fast-mouse steps share identical target & safety guards for coalescing. */
+export function sameBatchFastMouseGuardKey(
+  a: Readonly<Record<string, unknown>>,
+  b: Readonly<Record<string, unknown>>,
+): boolean {
+  return asFiniteNumber(a.pid) === asFiniteNumber(b.pid)
+    && normalizeBatchWindowKey(a.windowId) === normalizeBatchWindowKey(b.windowId)
+    && asStr(a.expectedExePath) === asStr(b.expectedExePath)
+    && (a.skydivePointer === true) === (b.skydivePointer === true)
+    && (a.dryRun === true) === (b.dryRun === true)
+    && (asBool(a.cornerFailSafe) ?? true) === (asBool(b.cornerFailSafe) ?? true)
+    && resolveBatchSpeedKey(a) === resolveBatchSpeedKey(b)
 }

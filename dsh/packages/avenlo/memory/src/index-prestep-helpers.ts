@@ -4,11 +4,13 @@ import { basename } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionEvent, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import { createBM25Index } from './bm25.ts'
 import { needsSensitiveConfirmation } from './evolution.ts'
-import { isAbortError, touchLruMap } from './internal-helpers.ts'
+import { isAbortError, pickDefined, touchLruMap } from './internal-helpers.ts'
+import type { RetrievalFeedbackKind } from './retrieval-harness.ts'
 import type { MemoryStore } from './store.ts'
 import { isLiveNonSubagentRoot } from './subagent-bridge.ts'
-import type { MemoryId, MemoryPetDigestOptions, MemoryView, SessionMemoryLens } from './types.ts'
+import type { MemoryDomain, MemoryId, MemoryPetDigestOptions, MemoryRecord, MemoryView, SessionMemoryLens } from './types.ts'
 import { memoryView } from './workspace.ts'
 
 const TRIVIAL_PRE_RECALL_QUERIES = new Set([
@@ -108,6 +110,51 @@ export function schedulePreStepUsagePromotion(params: {
       ctx.logger.debug('avenlo-memory: pre-step usage promotion skipped: %s', error)
     }),
   )
+}
+
+/** 仅在已送达 `<core_memory>` 的小集合内做 BM25 匹配，避免 `pre-step` 在已跑过混合召回后重复全库 `store.search`。 */
+export function matchDeliveredCoreRecords(
+  store: MemoryStore,
+  deliveredIds: ReadonlySet<MemoryId>,
+  view: MemoryView,
+  query: string,
+  limit = 4,
+): MemoryRecord[] {
+  if (deliveredIds.size === 0 || query.trim().length < 2) return []
+  const delivered: MemoryRecord[] = []
+  for (const id of deliveredIds) {
+    const rec = store.get(id, view)
+    if (rec !== undefined) delivered.push(rec)
+  }
+  if (delivered.length === 0) return []
+  const bm25 = createBM25Index(delivered.map(record => ({ record, content: record.text })))
+  return bm25(query).slice(0, limit).map(entry => entry.record)
+}
+
+/** 在 `turn/end` 记录检索反馈，并在正向反馈（`hit_helpful` / `causal_verified_pass`）达到复用阈值时触发短期→长期晋升。 */
+export function settleTurnEndFeedbackAndPromotion(params: {
+  readonly ctx: Context
+  readonly store: MemoryStore
+  readonly kind: RetrievalFeedbackKind
+  readonly ids: readonly MemoryId[]
+  readonly domain?: MemoryDomain | undefined
+  readonly readOnly: boolean
+  readonly allowShortTermPromotion?: boolean | undefined
+  readonly signal: AbortSignal
+  readonly trackInFlight: <T>(task: Promise<T>) => Promise<T>
+}): void {
+  const { ctx, store, kind, ids, domain, readOnly, allowShortTermPromotion = true, signal, trackInFlight } = params
+  if (ids.length === 0) return
+  const cappedIds = ids.slice(0, 5)
+  store.recordRetrievalFeedback({ kind, ...pickDefined({ domain }), recordIds: cappedIds }, { readOnly })
+  if (!readOnly && allowShortTermPromotion && !signal.aborted && (kind === 'hit_helpful' || kind === 'causal_verified_pass')) {
+    void trackInFlight(
+      store.promoteShortTermOnFeedback(cappedIds, signal).catch((error: unknown) => {
+        if (signal.aborted || isAbortError(error)) return
+        ctx.logger.debug('avenlo-memory: turn/end short-term promotion skipped: %s', error)
+      }),
+    )
+  }
 }
 
 const COLLABORATION_CUE_TOOL_RE = /^avenlo_(?:graph|explain|practice)_/u

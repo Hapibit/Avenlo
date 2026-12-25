@@ -37,6 +37,16 @@ type PlatformOwner = Pick<EventEmitter, 'on' | 'removeListener'> & {
 
 type PlatformSender = { sender: object; senderFrame: Pick<WebFrameMain, 'url'> | null }
 
+function parseUrl(raw: string): URL | null {
+  try { return new URL(raw) } catch { return null }
+}
+
+function clearWebRequestHandlers(browserSession: Session): void {
+  browserSession.webRequest.onBeforeSendHeaders(null)
+  browserSession.webRequest.onCompleted(null)
+  browserSession.webRequest.onErrorOccurred(null)
+}
+
 /** Native view and its credential snapshot are discarded together. */
 export class DesktopPlatformView {
   private account: PlatformSession | null = null
@@ -119,7 +129,7 @@ export class DesktopPlatformView {
     browserSession.webRequest.onErrorOccurred((details) => { injectedRequests.delete(details.id) })
     browserSession.webRequest.onBeforeSendHeaders((details, callback) => {
       let headers = Object.fromEntries(Object.entries(details.requestHeaders).map(([name, value]) => [name.toLowerCase(), value]))
-      if (new URL(details.url).origin === account.origin) {
+      if (parseUrl(details.url)?.origin === account.origin) {
         injectedRequests.add(details.id)
         // The document identifies the UI that is asking, so language and UTC offset are sampled now.
         const injected = {
@@ -135,16 +145,23 @@ export class DesktopPlatformView {
       }
       callback({ requestHeaders: headers })
     })
-    const view = new WebContentsView({ webPreferences: {
-      session: browserSession, preload: this.preload, sandbox: true, contextIsolation: true,
-      additionalArguments: [`--dsh-platform-origin=${account.origin}`],
-      nodeIntegration: false, webSecurity: true,
-    } })
+    let view: WebContentsView
+    try {
+      view = new WebContentsView({ webPreferences: {
+        session: browserSession, preload: this.preload, sandbox: true, contextIsolation: true,
+        additionalArguments: [`--dsh-platform-origin=${account.origin}`],
+        nodeIntegration: false, webSecurity: true,
+      } })
+    } catch (error) {
+      clearWebRequestHandlers(browserSession)
+      this.close()
+      throw error
+    }
     this.view = view
     // External payment and documentation pages open without the embedded session or token.
     view.webContents.setWindowOpenHandler(({ url }) => {
-      const destination = new URL(url)
-      if (destination.protocol === 'https:' && !destination.username && !destination.password) {
+      const destination = parseUrl(url)
+      if (destination?.protocol === 'https:' && !destination.username && !destination.password) {
         void shell.openExternal(url).catch((error: unknown) => {
           console.debug('[avenlo-desktop] external link launch failed:', error instanceof Error ? error.message : error)
         })
@@ -152,10 +169,8 @@ export class DesktopPlatformView {
       return { action: 'deny' }
     })
     const allowNavigation = (url: string): boolean => {
-      try {
-        const parsed = new URL(url)
-        return parsed.origin === account.origin && !parsed.username && !parsed.password
-      } catch { return false }
+      const parsed = parseUrl(url)
+      return parsed !== null && parsed.origin === account.origin && !parsed.username && !parsed.password
     }
     view.webContents.on('will-navigate', (event, url) => { if (!allowNavigation(url)) event.preventDefault() })
     view.webContents.on('will-redirect', (event, url) => { if (!allowNavigation(url)) event.preventDefault() })
@@ -194,7 +209,7 @@ export class DesktopPlatformView {
     const view = this.view
     const account = this.account
     if (view === undefined || account === null || event.sender !== view.webContents
-      || event.senderFrame !== view.webContents.mainFrame || new URL(event.senderFrame.url).origin !== account.origin) {
+      || event.senderFrame !== view.webContents.mainFrame || parseUrl(event.senderFrame.url)?.origin !== account.origin) {
       throw new Error('Rejected Platform bootstrap')
     }
     return { origin: account.origin, token: account.token, locale: this.getLocale() }
@@ -227,9 +242,7 @@ export class DesktopPlatformView {
         view.webContents.close({ waitForBeforeUnload: false })
       }
     })
-    browserSession.webRequest.onBeforeSendHeaders(null)
-    browserSession.webRequest.onCompleted(null)
-    browserSession.webRequest.onErrorOccurred(null)
+    clearWebRequestHandlers(browserSession)
     browserSession.flushStorageData()
     void this.cleanStorage(browserSession, destroyed)
   }
@@ -251,6 +264,7 @@ export class DesktopPlatformView {
 
   private cleanStorage(browserSession: Session, destroyed: Promise<void> = Promise.resolve()): Promise<{ error: unknown } | null> {
     const previous = this.storageCleanup.get(browserSession)
+    let succeeded = false
     const cleanup = Promise.all([previous, destroyed]).then(async () => {
       await browserSession.closeAllConnections()
       const results = await Promise.allSettled([
@@ -261,8 +275,13 @@ export class DesktopPlatformView {
       ])
       const failures = results.filter(result => result.status === 'rejected')
       if (failures.length > 0) throw new AggregateError(failures.map((result): unknown => result.reason), 'Platform storage cleanup failed')
-    }).then(() => null, (error: unknown) => ({ error }))
+    }).then(() => { succeeded = true; return null }, (error: unknown) => ({ error }))
     this.storageCleanup.set(browserSession, cleanup)
+    void cleanup.finally(() => {
+      if (succeeded && this.storageCleanup.get(browserSession) === cleanup) {
+        this.storageCleanup.delete(browserSession)
+      }
+    })
     return cleanup
   }
 }

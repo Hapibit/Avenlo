@@ -2,6 +2,7 @@
 
 import { valid } from 'semver'
 import { platformClientHeaders, type AccountClientMetadata } from '@deepseek-ai/dsh-deepseek-account'
+import { asPlainRecord } from './record-guard.ts'
 
 /** Installed release identity; no field is supplied by a renderer. */
 export interface DesktopPolicyIdentity {
@@ -33,10 +34,6 @@ export interface DesktopPolicyState {
   readonly error?: 'unavailable' | 'authentication-required'
 }
 
-function record(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined
-}
-
 function origin(value: unknown, local: boolean): string {
   if (typeof value !== 'string') throw new Error('desktop policy: origin must be a URL')
   const url = new URL(value)
@@ -55,7 +52,7 @@ function origin(value: unknown, local: boolean): string {
  */
 export function resolveDesktopPolicyConfig(input: unknown, allowLoopback = false): DesktopPolicyConfig | undefined {
   if (input === undefined) return undefined
-  const value = record(input)
+  const value = asPlainRecord(input)
   if (value === undefined || !Array.isArray(value.allowedPageOrigins) || value.allowedPageOrigins.length === 0) {
     throw new Error('desktop policy: configure origin and a nonempty allowedPageOrigins list')
   }
@@ -111,10 +108,10 @@ function text(value: unknown, limit: number): string | undefined {
 }
 
 function parsePolicy(body: unknown, ok: boolean, config: DesktopPolicyConfig): DesktopPolicyState {
-  const root = record(body)
-  const data = record(root?.data)
+  const root = asPlainRecord(body)
+  const data = asPlainRecord(root?.data)
   if (root?.code === 40005) {
-    const content = record(data?.show_content)
+    const content = asPlainRecord(data?.show_content)
     const title = text(content?.title, 256)
     const detail = text(content?.detail, 16_384)
     const page = desktopPolicyPage(data?.desktop_app_link, config.allowedPageOrigins)
@@ -191,7 +188,7 @@ export class DesktopMandatoryUpdatePolicy {
           credentials: this.config.authentication === 'feishu-test' ? 'include' : 'omit', cache: 'no-store', redirect: 'error' })
         const body: unknown = await response.json()
         if (this.config.authentication === 'feishu-test' && response.status === 401
-          && record(record(body)?.error)?.code === 'UNAUTHENTICATED') {
+          && asPlainRecord(asPlainRecord(body)?.error)?.code === 'UNAUTHENTICATED') {
           this.failures++
           this.setState({ ...this.current, checking: false, error: 'authentication-required' })
           return this.current

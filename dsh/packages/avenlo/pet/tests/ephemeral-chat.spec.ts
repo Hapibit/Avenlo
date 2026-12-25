@@ -1,8 +1,12 @@
 import { Context } from '@deepseek-ai/cordis'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import { ReasoningEffortId, type LlmResolvedModelInfo } from '@deepseek-ai/dsh-llm'
 import { describe, expect, it, vi } from 'vitest'
+import { EphemeralChatFlightCoordinator } from '../src/ephemeral-chat-flight.ts'
+import type { PetId } from '../src/types.ts'
 import {
   buildEphemeralChatSystemPrompt,
+  buildEphemeralChatUserContext,
   formatTeachingStyleHint,
   formatTemporalGroundingLine,
   pickLowReasoningEffort,
@@ -30,30 +34,63 @@ describe('ephemeral-chat temporal grounding and error sanitization', () => {
     expect(negativeDelta).toContain('刚刚')
   })
 
-  it('embeds current time, mood, tactile afterglow, and todos in system prompt', () => {
-    const nowMs = new Date('2026-11-26T15:30:00+08:00').getTime()
-    const prompt = buildEphemeralChatSystemPrompt({
+  it('splits static KV-cacheable system prompt from volatile transient user context across minutes', () => {
+    const t1 = new Date('2026-11-26T15:30:00+08:00').getTime()
+    const t2 = new Date('2026-11-26T15:47:00+08:00').getTime()
+    const sys1 = buildEphemeralChatSystemPrompt({
       petName: '大肥鱼',
-      nowMs,
-      lastTurnAt: nowMs - 5 * 60_000,
+      nowMs: t1,
+      lastTurnAt: t1 - 5 * 60_000,
       moodLabel: '心情暖洋洋',
       recentTactile: '刚刚被温柔摸了摸头',
+      recentLearning: '用户刚在交互实验台点了没看懂',
       ambientSummary: '下午推进中',
+      duePromises: ['今晚十一点前睡觉'],
+      digest: '最近在练滑动窗口',
       upcomingTodos: ['整理桌面'],
     })
-    expect(prompt).toContain('15:30')
-    expect(prompt).toContain('约 5 分钟前')
-    expect(prompt).toContain('心情暖洋洋')
-    expect(prompt).toContain('刚刚被温柔摸了摸头')
-    expect(prompt).toContain('搭子自身模拟日常（仅虚拟小屋背景，非用户日程）:下午推进中')
-    expect(prompt).toContain('用户个人待办:整理桌面')
-    expect(prompt).toContain('一切以用户为准')
-    expect(prompt).toContain('严禁输出括号动作或神态描写')
+    const sys2 = buildEphemeralChatSystemPrompt({
+      petName: '大肥鱼',
+      nowMs: t2,
+      moodLabel: '困困的',
+      upcomingTodos: ['买牛奶'],
+    })
+    // System prompt stays 100% byte-identical across minutes and volatile state changes
+    expect(sys1).toBe(sys2)
+    expect(sys1).toContain('一切以用户为准')
+    expect(sys1).toContain('严禁输出括号动作或神态描写')
+    expect(sys1).not.toContain('15:30')
+    expect(sys1).not.toContain('约 5 分钟前')
+    expect(sys1).not.toContain('心情暖洋洋')
+    expect(sys1).not.toContain('刚刚被温柔摸了摸头')
+    expect(sys1).not.toContain('下午推进中')
+    expect(sys1).not.toContain('今晚十一点前睡觉')
+    expect(sys1).not.toContain('最近在练滑动窗口')
+    expect(sys1).not.toContain('整理桌面')
+
+    const userCtx = buildEphemeralChatUserContext({
+      nowMs: t1,
+      lastTurnAt: t1 - 5 * 60_000,
+      moodLabel: '心情暖洋洋',
+      recentTactile: '刚刚被温柔摸了摸头',
+      recentLearning: '用户刚在交互实验台点了没看懂',
+      ambientSummary: '下午推进中',
+      duePromises: ['今晚十一点前睡觉'],
+      digest: '最近在练滑动窗口',
+      upcomingTodos: ['整理桌面'],
+    })
+    expect(userCtx).toContain('15:30')
+    expect(userCtx).toContain('约 5 分钟前')
+    expect(userCtx).toContain('心情暖洋洋')
+    expect(userCtx).toContain('刚刚被温柔摸了摸头')
+    expect(userCtx).toContain('学习探索现场:用户刚在交互实验台点了没看懂')
+    expect(userCtx).toContain('搭子自身模拟日常（仅虚拟小屋背景，非用户日程）:下午推进中')
+    expect(userCtx).toContain('近期到期承诺/约定:今晚十一点前睡觉')
+    expect(userCtx).toContain('用户近期真实记忆线索:最近在练滑动窗口')
+    expect(userCtx).toContain('用户个人待办:整理桌面')
 
     const customPrompt = buildEphemeralChatSystemPrompt({
       petName: '小橘',
-      nowMs,
-      upcomingTodos: [],
     })
     expect(customPrompt).toContain('「小橘」')
     expect(customPrompt).not.toContain('「大肥鱼」')
@@ -111,13 +148,16 @@ describe('ephemeral-chat temporal grounding and error sanitization', () => {
 
       const sys = buildEphemeralChatSystemPrompt({
         petName: '阿橘',
-        nowMs: 5_000,
         ...(personaText === undefined ? {} : { personaContext: personaText }),
-        ...(learningText === undefined ? {} : { recentLearning: learningText }),
-        upcomingTodos: [],
       })
-      expect(sys).toContain('学习探索现场:')
-      expect(sys).toContain('双指针实验台')
+      expect(sys).toContain('搭子名:阿橘')
+      expect(sys).not.toContain('学习探索现场:')
+      const userCtx = buildEphemeralChatUserContext({
+        nowMs: 5_000,
+        ...(learningText === undefined ? {} : { recentLearning: learningText }),
+      })
+      expect(userCtx).toContain('学习探索现场:')
+      expect(userCtx).toContain('双指针实验台')
     } finally {
       await ctx.fiber.dispose()
     }
@@ -179,6 +219,7 @@ describe('ephemeral-chat temporal grounding and error sanitization', () => {
         activity: '泡咖啡发呆',
         resting: 'awake',
         summary: '此刻安排: 泡咖啡发呆',
+        duePromises: [{ text: '今晚十一点前睡觉' }, '周六去跑步'],
       }))
       const relationshipSummary = vi.fn(() => ({
         stageLabel: '老熟人',
@@ -219,6 +260,7 @@ describe('ephemeral-chat temporal grounding and error sanitization', () => {
 
       const ambient = readCompanionAmbient(ctx)
       expect(ambient?.activity).toBe('泡咖啡发呆')
+      expect(ambient?.duePromises).toEqual(['今晚十一点前睡觉', '周六去跑步'])
       expect(ambientNow).toHaveBeenCalledTimes(1)
     } finally {
       await ctx.fiber.dispose()
@@ -306,5 +348,57 @@ describe('ephemeral-chat temporal grounding and error sanitization', () => {
     expect(pickLowReasoningEffort({}, modelWith(['low', 'minimal'])).reasoningEffort).toBe('minimal')
     expect(pickLowReasoningEffort({}, modelWith(['high', 'low'])).reasoningEffort).toBe('low')
     expect(pickLowReasoningEffort({}, modelWith(['medium'])).reasoningEffort).toBe('medium')
+  })
+
+  it('isolates rolling history per petId and clears it immediately on EphemeralChatFlightCoordinator.dispose()', async () => {
+    const ctx = new Context()
+    try {
+      type Msg = { readonly role: string; readonly content: ReadonlyArray<{ readonly text?: string }> }
+      const calls: Array<{ readonly system?: string | undefined; readonly messages: readonly Msg[] }> = []
+      ctx.reflect.provide('agents', { roots: () => [], get: () => undefined })
+      ctx.reflect.provide('agentDefaultModel', {
+        currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }),
+      })
+      ctx.reflect.provide('llm', {
+        prepareCall: vi.fn(async () => ({
+          config: {},
+          async *stream(input: { system?: string; messages: readonly Msg[] }) {
+            calls.push({ system: input.system, messages: input.messages })
+            yield { type: 'text-delta', text: `回应-${String(calls.length)}` }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          },
+        })),
+      })
+
+      const coordinator = new EphemeralChatFlightCoordinator({
+        store: {
+          viewFor: (id: PetId) => ({ profile: { name: String(id) === 'pet-b' ? '小橘' : '大肥鱼' } }),
+          publishChatReply: vi.fn(),
+        } as never,
+        todos: { cachedUpcoming: () => [] } as never,
+        resolvePetId: raw => brandString<PetId>(raw ?? 'pet-a'),
+        readRecentInteraction: () => undefined,
+      })
+
+      const sig = new AbortController().signal
+      const callCtx = { ctx, readPosture: () => ({ silent: false }), combineWithLifetime: (s: AbortSignal) => s }
+
+      await coordinator.execute({ petId: 'pet-a', text: '宠物A第一句', requestId: 'a-1' }, sig, callCtx)
+      await coordinator.execute({ petId: 'pet-b', text: '宠物B第一句', requestId: 'b-1' }, sig, callCtx)
+      expect(calls[1]?.messages).toHaveLength(1)
+      expect(JSON.stringify(calls[1]?.messages)).not.toContain('宠物A第一句')
+
+      await coordinator.execute({ petId: 'pet-a', text: '宠物A第二句', requestId: 'a-2' }, sig, callCtx)
+      expect(calls[2]?.messages).toHaveLength(3)
+      expect(JSON.stringify(calls[2]?.messages)).toContain('宠物A第一句')
+      expect(JSON.stringify(calls[2]?.messages)).not.toContain('宠物B第一句')
+
+      coordinator.dispose()
+      await coordinator.execute({ petId: 'pet-a', text: '销毁后首句', requestId: 'a-3' }, sig, callCtx)
+      expect(calls[3]?.messages).toHaveLength(1)
+      expect(JSON.stringify(calls[3]?.messages)).not.toContain('宠物A第一句')
+    } finally {
+      await ctx.fiber.dispose()
+    }
   })
 })

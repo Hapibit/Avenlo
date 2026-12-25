@@ -10,8 +10,9 @@ import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
 import { ensureCurrentProcessDpiAware, loadCuaDriverModule } from './cua-driver-loader.ts'
 import {
-  createSerialQueue, ESCALATION_REASONS, ESCALATION_TARGETS, parseBigIntWindowId, parseFastMouseSteps,
-  parseToolRawJson, serializeCallToolPayload, serializeCuaWindow, serializeCuaWindowState, toFastMouseStepFromActParams,
+  createSerialQueue, escalateUnavailable, ESCALATION_REASONS, ESCALATION_TARGETS, extractFastMouseStepCandidate,
+  fastMouseOptionsFromParams, normalizeCallToolOutcome, parseBigIntWindowId, parseFastMouseSteps, parseToolRawJson,
+  sameBatchFastMouseGuardKey, serializeCallToolPayload, serializeCuaWindow, serializeCuaWindowState, throwIfCallToolError,
   type CuaWorkerDispatcher, type CuaWorkerDispatcherOptions, type CuaWorkerOp, type CuaWorkerRequest,
   type CuaWorkerResponse, type CuaWorkerRoiCaptureResult, type SerializedCuaElement, type SerializedCuaWindow,
   type SerializedCuaWindowState, type SerializedDesktopState,
@@ -34,6 +35,7 @@ import {
 import {
   assertWin32SecureDesktopReady,
   createPreClickRoiCaptureSlot,
+  drainAbortedControlOpsAndRelease,
   loadWin32ElevationProbe,
   loadWin32ModifierReleaser,
   loadWin32SecureDesktopProbe,
@@ -98,7 +100,12 @@ export function createCuaWorkerDispatcher(
   let mod: CuaDriverModule | undefined
   let driver: CuaDriverInstance | undefined
   let driverInitPromise: Promise<{ readonly mod: CuaDriverModule; readonly driver: CuaDriverInstance }> | undefined
-  const inFlight = new Map<string, { readonly controller: AbortController; readonly kind: 'control' | 'observe' }>()
+  const inFlight = new Map<string, {
+    readonly controller: AbortController
+    readonly kind: 'control' | 'observe'
+    readonly settled: Promise<void>
+  }>()
+  let disposed = false
   const CONTROL_IN_FLIGHT_OPS = new Set<CuaWorkerRequest['op']>(['act', 'batch_act', 'fast_mouse_batch', 'browser_tool', 'cursor_control'])
   const SERIAL_CONTROL_OPS = new Set<CuaWorkerRequest['op']>(['act', 'batch_act', 'fast_mouse_batch'])
   const serialControl = createSerialQueue()
@@ -240,6 +247,7 @@ export function createCuaWorkerDispatcher(
   }
 
   const dispose = async (): Promise<void> => {
+    disposed = true
     for (const entry of inFlight.values()) entry.controller.abort(toAbortedObservationError(new Error('worker disposed')))
     flushPendingClipboardRestore()
     inFlight.clear()
@@ -259,68 +267,6 @@ export function createCuaWorkerDispatcher(
       })
       current.uniffiDestroy?.()
     }
-  }
-
-  const throwIfCallToolError = (
-    performed: string,
-    res: { readonly text: string; readonly rawJson: string; readonly isError: boolean },
-    parsed: unknown,
-  ): void => {
-    if (!res.isError) return
-    const rawError = isPlainObject(parsed)
-      ? (typeof parsed.error === 'string' ? parsed.error : (typeof parsed.message === 'string' ? parsed.message : undefined))
-      : undefined
-    const detail = rawError?.trim() || res.text.trim() || 'callTool returned isError=true'
-    throw new ObservationError('BACKEND_FAILED', `observation: driver ${performed} 调用失败 (${detail})`)
-  }
-
-  const escalateUnavailable = (
-    performed: string,
-    extra: Readonly<Record<string, unknown>> = {},
-    deliveryMode = 'background',
-    reason = 'route_unavailable',
-  ): Record<string, unknown> => ({
-    performed,
-    deliveryMode,
-    escalated: true,
-    escalationTarget: 'foreground',
-    escalationReason: reason,
-    ...extra,
-  })
-
-  const normalizeCallToolOutcome = (
-    performed: string,
-    deliveryModeParam: string,
-    res: { readonly text: string; readonly rawJson: string; readonly isError: boolean },
-    extra: Readonly<Record<string, unknown>>,
-  ): Record<string, unknown> => {
-    const parsed = parseToolRawJson(res.rawJson)
-    if (isPlainObject(parsed) && isPlainObject(parsed.escalation)) {
-      const rawTarget = parsed.escalation.target
-      const rawReason = parsed.escalation.reason
-      return {
-        performed,
-        deliveryMode: deliveryModeParam,
-        escalated: true,
-        escalationTarget: typeof rawTarget === 'number'
-          ? (ESCALATION_TARGETS[rawTarget] ?? 'foreground')
-          : (typeof rawTarget === 'string' ? rawTarget : 'foreground'),
-        escalationReason: typeof rawReason === 'number'
-          ? (ESCALATION_REASONS[rawReason] ?? 'delivery_failed')
-          : (typeof rawReason === 'string' ? rawReason : 'route_unavailable'),
-        escalation: parsed.escalation,
-        ...extra,
-      }
-    }
-    if (
-      deliveryModeParam === 'background'
-      && ((isPlainObject(parsed) && (parsed.error === 'background_unavailable' || parsed.code === 'background_unavailable'))
-        || res.text.includes('background_unavailable'))
-    ) {
-      return escalateUnavailable(performed, extra, deliveryModeParam, 'route_unavailable')
-    }
-    throwIfCallToolError(performed, res, parsed)
-    return { performed, deliveryMode: deliveryModeParam, ...extra }
   }
 
   const resolveFastMouseFfi = (): Win32MouseFfi | null => {
@@ -346,26 +292,6 @@ export function createCuaWorkerDispatcher(
       return null
     }
     return loadWin32RoiCaptureFfi()
-  }
-
-  const extractFastMouseStepCandidate = (params: Readonly<Record<string, unknown>>): FastMouseStep | undefined => {
-    const deliveryMode = asString(params.deliveryMode) ?? 'background'
-    if (deliveryMode !== 'foreground' || asBoolean(params.fastMouse) === false) return undefined
-    const elementToken = asString(params.elementToken)
-    if (elementToken !== undefined) return undefined
-    const fromZoom = asBoolean(params.fromZoom) === true && asString(params.coordinateSpace) !== 'screen'
-    if (fromZoom) return undefined
-    return toFastMouseStepFromActParams(params)
-  }
-
-  const fastMouseOptionsFromParams = (params: Readonly<Record<string, unknown>>, signal: AbortSignal) => {
-    const rawSpeed = params.mouseSpeed ?? params.speedProfile
-    return {
-      ...(isMouseSpeedProfile(rawSpeed) ? { speedProfile: rawSpeed } : {}),
-      ...(typeof params.cornerFailSafe === 'boolean' ? { cornerFailSafe: params.cornerFailSafe } : {}),
-      ...(typeof params.dryRun === 'boolean' ? { dryRun: params.dryRun } : {}),
-      signal,
-    }
   }
 
   const executeActParams = async (
@@ -451,10 +377,12 @@ export function createCuaWorkerDispatcher(
       : undefined
     if ((params.deliveryMode === 'foreground' || physical) && (actionKind === 'press_key' || actionKind === 'hotkey' || actionKind === 'type_text')) {
       const fgCheck = shellHotkey ? { ok: true as const } : await focusMgr.ensureForegroundForKeyboard(targetWinId)
+      assertSignalNotAborted(signal)
       if (!fgCheck.ok) {
         throw new ObservationError('CONTROL_DENIED', `focus_lost: ${JSON.stringify({ hwnd: fgCheck.current?.hwnd, pid: fgCheck.current?.pid })}`)
       }
       pointerGuard?.()
+      assertSignalNotAborted(signal)
       const fastKeyReceipt = await tryDispatchWin32FastKeyAction(actionKind, params, resolveFastKeyboardFfi(), signal, pointerGuard)
       if (fastKeyReceipt !== undefined) {
         return {
@@ -886,19 +814,14 @@ export function createCuaWorkerDispatcher(
         return await executeActParams(params, signal)
       case 'batch_act': {
         const steps: readonly unknown[] = Array.isArray(params.steps) ? params.steps : []
+        const batchRawSpeed = params.speedProfile ?? params.mouseSpeed
         const sharedBase = pickDefined({
           pid: asFiniteNumber(params.pid), windowId: params.windowId, displayId: asString(params.displayId),
           deliveryMode: asString(params.deliveryMode), fastMouse: asBoolean(params.fastMouse),
-          mouseSpeed: isMouseSpeedProfile(params.mouseSpeed) ? params.mouseSpeed : undefined,
+          mouseSpeed: isMouseSpeedProfile(batchRawSpeed) ? batchRawSpeed : undefined,
           cornerFailSafe: asBoolean(params.cornerFailSafe), dryRun: asBoolean(params.dryRun),
           skydivePointer: asBoolean(params.skydivePointer), expectedExePath: asString(params.expectedExePath),
         })
-        const widKey = (v: unknown) => (typeof v === 'string' || typeof v === 'number' || typeof v === 'bigint') ? String(v) : v
-        const sameGuardKey = (a: Readonly<Record<string, unknown>>, b: Readonly<Record<string, unknown>>): boolean =>
-          asFiniteNumber(a.pid) === asFiniteNumber(b.pid)
-          && widKey(a.windowId) === widKey(b.windowId)
-          && asString(a.expectedExePath) === asString(b.expectedExePath)
-          && (a.skydivePointer === true) === (b.skydivePointer === true)
         const completedSteps: Readonly<Record<string, unknown>>[] = []
         const failBatch = (stepIndex: number, action: string, code: string, error: string) => ({
           batchSucceeded: false, totalSteps: steps.length, completedCount: completedSteps.length, completedSteps,
@@ -921,7 +844,7 @@ export function createCuaWorkerDispatcher(
               if (!isPlainObject(nextRaw)) break
               const nextMerged = { ...sharedBase, ...nextRaw }
               const nextFast = extractFastMouseStepCandidate(nextMerged)
-              if (nextFast === undefined || !sameGuardKey(mergedFirst, nextMerged)) break
+              if (nextFast === undefined || !sameBatchFastMouseGuardKey(mergedFirst, nextMerged)) break
               runSteps.push(nextFast)
               runKinds.push(asString(nextRaw.kind) ?? nextFast.kind)
               runPids.push(asFiniteNumber(nextMerged.pid))
@@ -1049,15 +972,25 @@ export function createCuaWorkerDispatcher(
       }
       case 'release_modifiers': {
         let abortedCount = 0
+        const abortedSettled: Promise<void>[] = []
         for (const [id, entry] of inFlight.entries()) {
           if (id !== req.id && entry.kind === 'control') {
             entry.controller.abort(toAbortedObservationError(new Error('co-drive interrupted: release_modifiers')))
+            abortedSettled.push(entry.settled)
             abortedCount += 1
           }
         }
-        const osReleased = options.releaseOsModifiers !== undefined
-          ? options.releaseOsModifiers()
-          : (loadWin32ModifierReleaser()?.releaseAll() ?? false)
+        const releaseAllOs = (): boolean => (
+          options.releaseOsModifiers !== undefined
+            ? options.releaseOsModifiers()
+            : (loadWin32ModifierReleaser()?.releaseAll() ?? false)
+        )
+        const osReleased = await drainAbortedControlOpsAndRelease(
+          abortedSettled,
+          options.releaseModifiersDrainTimeoutMs,
+          () => disposed,
+          releaseAllOs,
+        )
         return {
           released: osReleased,
           osReleased,
@@ -1086,7 +1019,12 @@ export function createCuaWorkerDispatcher(
       throw toAbortedObservationError(externalSignal.reason)
     }
     const callController = new AbortController()
-    inFlight.set(req.id, { controller: callController, kind: CONTROL_IN_FLIGHT_OPS.has(req.op) ? 'control' : 'observe' })
+    const settled = Promise.withResolvers<void>()
+    inFlight.set(req.id, {
+      controller: callController,
+      kind: CONTROL_IN_FLIGHT_OPS.has(req.op) ? 'control' : 'observe',
+      settled: settled.promise,
+    })
     const onExternalAbort = (): void => {
       callController.abort(toAbortedObservationError(externalSignal?.reason))
     }
@@ -1103,6 +1041,7 @@ export function createCuaWorkerDispatcher(
     } finally {
       externalSignal?.removeEventListener('abort', onExternalAbort)
       inFlight.delete(req.id)
+      settled.resolve()
     }
   }
 

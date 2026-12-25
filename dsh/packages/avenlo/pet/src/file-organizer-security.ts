@@ -4,7 +4,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
-import { link, lstat, mkdir, open, realpath, rename, stat, unlink } from 'node:fs/promises'
+import { copyFile, link, lstat, mkdir, open, realpath, stat, unlink } from 'node:fs/promises'
 import { basename, dirname, extname, isAbsolute, join, normalize, parse, relative, sep } from 'node:path'
 import { reportPetUnexpectedFallback } from './ephemeral-chat.ts'
 import { errnoCode, hasAsciiControl } from './shared.ts'
@@ -16,12 +16,14 @@ const COPY_CHUNK_BYTES = 262_144
 
 const targetDirMutexTails = new Map<string, Promise<void>>()
 
-function dedupKey(filePath: string): string {
+/** Normalize a filesystem path into a deduplication key (case-insensitive on Windows). */
+export function pathDedupKey(filePath: string): string {
   const norm = normalize(filePath)
   return process.platform === 'win32' ? norm.toLowerCase() : norm
 }
 
-function splitNameAndExt(fileName: string): { readonly stem: string; readonly ext: string } {
+/** Split a filename into its stem and extension (including leading dot when present). */
+export function splitNameAndExt(fileName: string): { readonly stem: string; readonly ext: string } {
   const ext = extname(fileName)
   const stem = ext ? fileName.slice(0, -ext.length) : fileName
   return { stem, ext }
@@ -68,7 +70,7 @@ function validateTargetDirectoryPath(
     throw new Error('pet: invalid warehouseDir path (NTFS ADS or Windows reserved device name is forbidden)')
   }
   const parsedRoot = normalize(parse(normalized).root)
-  if (!allowBareRoot && dedupKey(normalized) === dedupKey(parsedRoot)) {
+  if (!allowBareRoot && pathDedupKey(normalized) === pathDedupKey(parsedRoot)) {
     throw new Error('pet: bare drive root warehouseDir is forbidden')
   }
   if (isRestricted(normalized)) {
@@ -125,7 +127,7 @@ async function resolveSafeTargetRealPath(
     }
 
     const parent = dirname(probe)
-    if (parent === probe || dedupKey(probe) === dedupKey(parsedRoot)) {
+    if (parent === probe || pathDedupKey(probe) === pathDedupKey(parsedRoot)) {
       break
     }
     const base = probe.slice(parent.endsWith('\\') || parent.endsWith('/') ? parent.length : parent.length + 1)
@@ -265,7 +267,7 @@ export async function resolveSafeSourceRealPath(
 }
 
 async function withTargetDirMutex<T>(destDir: string, action: () => Promise<T>): Promise<T> {
-  const key = dedupKey(destDir)
+  const key = pathDedupKey(destDir)
   const previous = targetDirMutexTails.get(key) ?? Promise.resolve()
   let releaseCurrent!: () => void
   const currentGate = new Promise<void>((resolve) => { releaseCurrent = resolve })
@@ -304,6 +306,9 @@ async function copyIntoExclusiveHandle(
       let written = 0
       while (written < bytesRead) {
         const res = await destHandle.write(chunk, written, bytesRead - written, offset + written)
+        if (res.bytesWritten <= 0) {
+          throw new Error('File write made zero progress')
+        }
         written += res.bytesWritten
       }
       offset += bytesRead
@@ -350,6 +355,8 @@ async function unlinkBestEffort(filePath: string): Promise<void> {
  */
 export interface AtomicSafeMoveFsOps {
   readonly link?: typeof link
+  readonly copyFile?: typeof copyFile
+  readonly open?: typeof open
   readonly setHandleTimes?: (handle: Awaited<ReturnType<typeof open>>, atime: Date, mtime: Date) => Promise<void>
 }
 
@@ -358,8 +365,8 @@ export interface AtomicSafeMoveFsOps {
  * - Serializes same-directory targets via an in-process mutex.
  * - Uses same-volume `link(src, dest)` + `unlink(src)` retrying with incremented suffix on `EEXIST`.
  * - Falls back cross-volume (`EXDEV` / `ENOTSUP` / etc.) by streaming into an exclusive temporary file
- *   inside `destDir`, verifying copied size, then atomically linking/renaming into the final non-overwriting
- *   destination so AV scanners never observe a half-written target file.
+ *   inside `destDir`, verifying copied size, then publishing via non-overwriting `link` or `COPYFILE_EXCL`
+ *   so concurrent writers never clobber an existing target file.
  */
 export async function atomicSafeMoveFile(
   srcPath: string,
@@ -368,6 +375,8 @@ export async function atomicSafeMoveFile(
   ops?: AtomicSafeMoveFsOps,
 ): Promise<string> {
   const linkFn = ops?.link ?? link
+  const copyFileFn = ops?.copyFile ?? copyFile
+  const openFn = ops?.open ?? open
   return withTargetDirMutex(destDir, async () => {
     await mkdir(destDir, { recursive: true })
     const { stem, ext } = splitNameAndExt(preferredName)
@@ -408,7 +417,7 @@ export async function atomicSafeMoveFile(
     let tempClosed = false
 
     try {
-      tempHandle = await open(tempPath, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR)
+      tempHandle = await openFn(tempPath, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR)
       await copyIntoExclusiveHandle(srcPath, tempHandle, ops?.setHandleTimes)
       await tempHandle.close()
       tempClosed = true
@@ -424,15 +433,15 @@ export async function atomicSafeMoveFile(
             continue
           }
           if (SAFE_MOVE_FALLBACK_CODES.has(code)) {
-            const occupied = await lstat(destPath).then(() => true, (statErr: unknown) => {
-              if (errnoCode(statErr) === 'ENOENT') return false
-              throw statErr
-            })
-            if (occupied) {
-              idx += 1
-              continue
+            try {
+              await copyFileFn(tempPath, destPath, constants.COPYFILE_EXCL)
+            } catch (copyPlaceErr) {
+              if (errnoCode(copyPlaceErr) === 'EEXIST') {
+                idx += 1
+                continue
+              }
+              throw copyPlaceErr
             }
-            await rename(tempPath, destPath)
           } else {
             throw placeErr
           }

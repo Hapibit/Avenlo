@@ -46,16 +46,9 @@ Host compositions may provide `ctx.avenloObservationBackend` (implementing `Obse
 - `UiTreeSnapshot` (`src/types.ts`, `op: 'uia'`) captures a bounded single-window UI Automation control tree (`UiElementNode[]` in physical `'screen'` coordinates with depth, visited-node, element-count, and timeout caps, `automationId` capped at 120 chars, whitelisted `patterns`, secret-scrubbed names/values, and password controls marked `isPassword: true` whose `value` is never read and which `invoke_element` skips).
 - `performAction` executes Win32 coordinate and UIA `invoke_element` controls (scrubbing secret tokens from receipts) or delegates to a custom backend when global `enableControl` is active (ordinary chat also requires Tier-2 consent, whereas Skydive live screen control executes directly under the kernel lifecycle guards); otherwise it rejects with `ACTION_DRIVER_UNAVAILABLE`.
 
------
+### Skydive real-time control planes and capture rules
 
-<a id="model-experience"></a>
-## Model Experience
-
-### Observation projection and tools
-
-#### What the model sees
-
-The desktop host waits for the current task's takeover listener before dispatching input. Interrupt retries use the same request ID across WebSocket and HTTP. Modifier release is reported separately. Action progress matches the session, turn, step, source event sequence and call ID. Directional/scroll/Esc keys and strictly-unique "打开/点击 X" named targets can use the local reflex shortcut. Enter and Space require normal control review. Voice sharing requires an observation grant for a specific window and excludes all display scopes.
+The desktop host waits for the current task's takeover listener before dispatching input. Interrupt retries use the same request ID across WebSocket and HTTP. Modifier release is reported separately. Action progress matches the session, turn, step, source event sequence and call ID. Directional/scroll/Esc keys and strictly-unique "打开/点击 X" named targets can use the local reflex shortcut. Enter and Space require normal control review. Voice sharing requires an observation grant for a specific window and excludes all display scopes. Tool screenshots that the session model is permitted to read still follow DSH attachment policy.
 
 For browser launch, Skydive observes the desktop and clicks a visible browser entry. Direct URL launch is excluded even inside a batch. A partial batch reports the completed step count and stop reason. Automatic continuation pauses after three rounds without verified progress. Revoking control retires pending Skydive instructions while preserving ordinary queued chat. Voice can receive recent frames from an authorized window when sharing is enabled. A desktop control grant alone does not transmit the entire display to voice.
 
@@ -69,9 +62,18 @@ On Windows, Skydive shares the system cursor. After each foreground mouse action
 
 Skydive can start its Windows worker while the model plans. Startup queues no input or capture. For authorized named windows without a usable region sample, foreground verification can compare small grayscale samples tied to the original window and process. It never substitutes a full display for that window. If an immediate check finds no change, a second observation can use the remaining settle time. It never repeats the input. Input acknowledgements, changes in pixels and task success are distinct outcomes.
 
-The root logical Agent receives the current `avenlo-observation` JSON entry inside `<current_plugin_state>` in the official `runtime-context` user message, including the epistemic note stating that visible UI state alone does not prove user emotion, being stuck, or program correctness. `avenlo_observe_windows` and `avenlo_observe_screen` declare `planAccess: 'read'`, while `avenlo_observe_act` omits `planAccess` and stays blocked in Plan Mode.
-
 Live capture prefers an authorized window. Its screenshot fallback uses the standard 1568-pixel long-edge cap. Explicit high-detail and zoom requests remain available. Only a freshly captured, byte-identical image of the same target in the same session can reuse successful local OCR from the same provider or an action attachment of the same quality. Permission, window and coordinate checks still run on each capture.
+
+-----
+
+<a id="model-experience"></a>
+## Model Experience
+
+### Observation projection and tools
+
+#### What the model sees
+
+The root logical Agent receives the current `avenlo-observation` JSON entry inside `<current_plugin_state>` in the official `runtime-context` user message, including the epistemic note stating that visible UI state alone does not prove user emotion, being stuck, or program correctness. `avenlo_observe_windows` and `avenlo_observe_screen` declare `planAccess: 'read'`, while `avenlo_observe_act` omits `planAccess` and stays blocked in Plan Mode. On Skydive live-voice handoffs, when desktop control is active and the session model accepts images, the Host attaches a fresh authorized primary-screen frame and up to 40 interactive, non-password UIA elements with image-space centers; physical cursor readback stays out of the model reply.
 
 #### Token effect
 

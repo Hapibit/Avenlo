@@ -561,6 +561,7 @@ describe('web-app bundle composition', () => {
       ['avenlo-observation', '@deepseek-ai/dsh-avenlo-observation'],
       ['avenlo-explain', '@deepseek-ai/dsh-avenlo-explain'],
       ['avenlo-practice', '@deepseek-ai/dsh-avenlo-practice'],
+      ['avenlo-qq', '@deepseek-ai/dsh-avenlo-qq'],
     ] as const) {
       const row = hostRows.find(candidate => candidate.id === id)
       expect(row, `${id} must be inserted by web-app/cordis.patch.yml so all presets receive it`).toMatchObject({ id, name: entry })
@@ -591,6 +592,7 @@ describe('web-app bundle composition', () => {
       ['avenlo-companion', '@deepseek-ai/dsh-avenlo-companion'],
       ['avenlo-voice', '@deepseek-ai/dsh-avenlo-voice'],
       ['avenlo-pet', '@deepseek-ai/dsh-avenlo-pet'],
+      ['avenlo-qq', '@deepseek-ai/dsh-avenlo-qq'],
       ['ui-avenlo-graph', '@deepseek-ai/dsh-client-ui-avenlo-graph'],
       ['ui-avenlo-memory', '@deepseek-ai/dsh-client-ui-avenlo-memory'],
       ['ui-avenlo-pet', '@deepseek-ai/dsh-client-ui-avenlo-pet'],

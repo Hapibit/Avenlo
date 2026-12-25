@@ -1,26 +1,104 @@
 /** `avenlo-companion` 宿主运行时辅助：隐私滤镜读取、启动期失效记忆证据对账、`pluginState` 离散结构门控与外部只读服务桥接。 */
 
 import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import type { AssembleContext, PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
 import { bucketDesktopPulseMinutes, type ExpressionContextOptions } from './context.ts'
-import { classifyMoodLevel } from './kv-cache-shield.ts'
+import { extractSessionBlockText, isGenuineDesktopHumanUserSource } from './cross-surface-growth-material.ts'
+import { extractExplicitOwnerPromise } from './owner-promise-extract.ts'
 import {
   readDesktopPulseService,
   readMemoryContextService,
   readMemoryDigestService,
   readVoiceProbeService,
 } from './service-contracts.ts'
-import { isRecord, readMemorySessionLens, type CompanionMemoryLens } from './shared.ts'
+import {
+  DESKTOP_OWNER_PROMISE_SOURCE,
+  getOptionalService,
+  isPersonalHistoryIsolatedLens,
+  isRecord,
+  pickDefined,
+  readMemorySessionLens,
+  type CompanionMemoryLens,
+} from './shared.ts'
 import type { CompanionStore } from './store.ts'
-import type { CompanionSnapshot } from './types.ts'
+import type { CompanionOwnerChatPromiseInput, CompanionSnapshot } from './types.ts'
 
-export { readMemorySessionLens, type CompanionMemoryLens }
+export { isPersonalHistoryIsolatedLens, readMemorySessionLens, type CompanionMemoryLens }
+
+/** 投射至全局 `pluginState` 的离散模拟心情载荷（剥离连续 `current` 浮点与易变 `updatedAt` 时间戳，杜绝 KV-Cache 漂移）。 */
+export type CompanionPluginStateMood = Omit<CompanionSnapshot['mood'], 'current' | 'updatedAt'>
+
+/** 投射至全局 `pluginState` 的离散模拟生理载荷（剥离连续 `current` 浮点，保留离散标签与体感提示）。 */
+export type CompanionPluginStateVitals = Omit<NonNullable<CompanionSnapshot['vitals']>, 'current'>
+
+/** 投射至全局 `pluginState` 的离散搭子快照（不改动原始 `CompanionSnapshot` 精确数值）。 */
+export type CompanionPluginStateSnapshot = Omit<CompanionSnapshot, 'mood' | 'vitals'> & {
+  readonly mood: CompanionPluginStateMood
+  readonly vitals?: CompanionPluginStateVitals
+}
 
 /** 搭子全局 `pluginState` 允许写入的快照载荷联合类型。 */
-export type CompanionPluginStatePayload = CompanionSnapshot | Omit<CompanionSnapshot, 'mood'>
+export type CompanionPluginStatePayload = CompanionPluginStateSnapshot | Omit<CompanionPluginStateSnapshot, 'mood'>
 
 /** `publish()` 可选发布控制参数（仅显式状态写入工具可强制同步连续值至 `pluginState`）。 */
 export interface CompanionPublishOptions {
   readonly forcePluginState?: boolean
+}
+
+/** `plugin-state:current` 上下文名称与排序常量，供隐私隔离会话二次脱敏使用。 */
+export const PLUGIN_STATE_CURRENT_CONTEXT_NAME = 'plugin-state:current'
+export const PLUGIN_STATE_CURRENT_CONTEXT_ORDER = 220
+
+/** 只读冻结的 `plugin-state:current` 影子装配种子。 */
+export const PLUGIN_STATE_SHADOW_SEED: PromptAssembly = (() => {
+  const seed: PromptAssembly = {
+    sections: [],
+    contexts: [{ name: PLUGIN_STATE_CURRENT_CONTEXT_NAME, text: '' }],
+    tools: [],
+    variables: {},
+  }
+  Object.freeze(seed.contexts[0])
+  Object.freeze(seed.contexts)
+  Object.freeze(seed.sections)
+  Object.freeze(seed.tools)
+  Object.freeze(seed.variables)
+  return Object.freeze(seed)
+})()
+
+/** 读取宿主全局 `plugin-state:current` 上下文快照文本，供无痕/工作区会话脱敏重投影使用。 */
+export function readGlobalPluginStateText(ctx: Context, context: AssembleContext): string {
+  const { scope: _scope, ...globalContext } = context
+  const probeAgent = context.agent === undefined ? undefined : (Object.create(context.agent) as Agent)
+  const refreshed = ctx.systemPrompt.refreshContext(PLUGIN_STATE_SHADOW_SEED, {
+    ...globalContext,
+    ...(probeAgent === undefined ? {} : { agent: probeAgent }),
+  })
+  return refreshed.contexts.find(entry => entry.name === PLUGIN_STATE_CURRENT_CONTEXT_NAME)?.text ?? ''
+}
+
+/** 将 `avenloDesktopPulse` 快照规整为 `AttentionArbiter` 所需的脱敏专注信号。 */
+export function extractArbiterFocusFromPulse(snap: unknown): {
+  readonly desktopCategory: string | null
+  readonly desktopPaused: boolean
+  readonly pauseReason: string | null
+  readonly continuousMinutes: number
+  readonly idleMs: number
+} | undefined {
+  if (!isRecord(snap)) return undefined
+  const desktopCategory = typeof snap['category'] === 'string' ? snap['category'] : null
+  const desktopPaused = snap['paused'] === true
+  const pauseReason = typeof snap['pauseReason'] === 'string' ? snap['pauseReason'] : null
+  const rawMin = snap['continuousMinutes']
+  const rawMs = snap['continuousCategoryMs']
+  const continuousMinutes = typeof rawMin === 'number' && Number.isFinite(rawMin)
+    ? Math.max(0, Math.floor(rawMin))
+    : typeof rawMs === 'number' && Number.isFinite(rawMs)
+      ? Math.max(0, Math.floor(rawMs / 60_000))
+      : 0
+  const idleMs = typeof snap['idleMs'] === 'number' && Number.isFinite(snap['idleMs']) ? snap['idleMs'] : 0
+  return { desktopCategory, desktopPaused, pauseReason, continuousMinutes, idleMs }
 }
 
 /** 读取脱敏后的桌面脉冲类别与分桶连续分钟数，绝不透传原始窗口标题或进程名。 */
@@ -139,9 +217,30 @@ export function hasActiveVoiceCall(ctx: Context): boolean {
   }
 }
 
-/** 判断当前会话隐私滤镜是否需要屏蔽跨会话个人成长、主观洞察、到期约定与跨会话生活记录（`'incognito'` 与 `'workspace'` 均隔离）。 */
-export function isPersonalHistoryIsolatedLens(lens: CompanionMemoryLens): boolean {
-  return lens === 'incognito' || lens === 'workspace'
+/** 探测指定会话是否处于活跃语音通话或 Skydive 桌面接管态（仅用于收束口吻尾注）。 */
+export function isSessionVoiceOrSkydiveActive(ctx: Context, sessionId: string): boolean {
+  const trimmed = sessionId.trim()
+  if (trimmed.length === 0) return false
+  if (trimmed.startsWith('avenlo-skydive-')) return true
+  const voice = readVoiceProbeService(ctx, 'avenloVoicePresence')
+  if (voice !== undefined && typeof voice.hasActiveCall === 'function') {
+    try {
+      if ((voice as { hasActiveCall(id?: string): unknown }).hasActiveCall(trimmed) === true) return true
+    } catch (callError) {
+      ctx.logger.debug('companion: session voice probe failed: %s', callError)
+    }
+  }
+  const skydiveTurns = getOptionalService(ctx, 'avenloSkydiveTurns')
+  if (skydiveTurns instanceof Set && skydiveTurns.has(trimmed)) return true
+  const pulse = readDesktopPulseService(ctx)
+  if (pulse !== undefined && 'currentSkydiveControlEpoch' in pulse && typeof pulse.currentSkydiveControlEpoch === 'function') {
+    try {
+      if ((pulse.currentSkydiveControlEpoch as (id: string) => unknown)(trimmed) as number > 0) return true
+    } catch (epochError) {
+      ctx.logger.debug('companion: skydive control epoch probe failed: %s', epochError)
+    }
+  }
+  return false
 }
 
 const PLUGIN_STATE_BLOCK_RE = /^<current_plugin_state>\r?\n([\s\S]*)\r?\n<\/current_plugin_state>$/u
@@ -215,16 +314,11 @@ export function redactIncognitoCompanionPluginStateText(
   return `<current_plugin_state>\n${JSON.stringify(redacted)}\n</current_plugin_state>`
 }
 
-function quantizeStep001(value: number): number {
-  const rounded = Math.round(value * 100) / 100
-  return Object.is(rounded, -0) ? 0 : rounded
-}
-
 /**
- * 提取全局 `pluginState` 的离散语义结构骨架（剥离 `0.01` 连续浮点、事件毫秒时间戳与单调递增 `eventNo`），
+ * 提取全局 `pluginState` 的离散语义结构骨架（剥离事件毫秒时间戳与单调递增 `eventNo`），
  * 使微小的桌宠互动数值漂移与自然时间衰减绝不改写 `<current_plugin_state>` 击穿并发会话 KV-Cache。
  * @param payload - 待投影的全局状态载荷。
- * @returns 仅保留离散人设、开关、成长、离散心情档位与体感标签/提示的结构对象。
+ * @returns 仅保留离散人设、开关、成长、离散心情与体感标签/提示的结构对象。
  */
 const NEUTRAL_MOOD_DECAY_REASONS = new Set<string>([
   '当前模拟状态，非用户情绪推断',
@@ -237,7 +331,6 @@ export function zeroCompanionContinuousFloats(payload: CompanionPluginStatePaylo
       mood: {
         label: payload.mood.label,
         reason: NEUTRAL_MOOD_DECAY_REASONS.has(payload.mood.reason) ? 'neutral' : payload.mood.reason,
-        tier: classifyMoodLevel(payload.mood, true),
         simulated: payload.mood.simulated,
       },
     }
@@ -255,36 +348,23 @@ export function zeroCompanionContinuousFloats(payload: CompanionPluginStatePaylo
 }
 
 /**
- * 将投射至 `pluginState` 的模拟心情与生理数值量化到 `0.01` 步长，并过滤已由 `<companion_expression>` 独立投影的
+ * 将投射至 `pluginState` 的模拟心情与生理快照剥离连续 `current` 浮点与易变 `mood.updatedAt`，并过滤已由 `<companion_expression>` 独立投影的
  * `subjective_insight` 避免双写，不改动原始 Store 精确快照。
  * @param snapshot - `CompanionStore.snapshot()` 返回的已结算全局快照。
- * @returns 字段顺序保持不变、连续浮点已按 `0.01` 分桶的新快照副本。
+ * @returns 不含连续 `current` 浮点与 `mood.updatedAt` 的离散全局快照副本。
  */
-export function quantizeCompanionSnapshotForPluginState(snapshot: CompanionSnapshot): CompanionSnapshot {
+export function quantizeCompanionSnapshotForPluginState(snapshot: CompanionSnapshot): CompanionPluginStateSnapshot {
   const dedupedGrowth = snapshot.growth.filter(item => item.stream !== 'subjective_insight')
-  const quantizedMood: CompanionSnapshot['mood'] = {
-    ...snapshot.mood,
-    current: {
-      energy: quantizeStep001(snapshot.mood.current.energy),
-      warmth: quantizeStep001(snapshot.mood.current.warmth),
-      calm: quantizeStep001(snapshot.mood.current.calm),
-    },
-  }
+  const { current: _moodCurrent, updatedAt: _moodUpdatedAt, ...moodWithoutCurrent } = snapshot.mood
   if (snapshot.vitals === undefined) {
-    return { ...snapshot, growth: dedupedGrowth, mood: quantizedMood }
+    return { ...snapshot, growth: dedupedGrowth, mood: moodWithoutCurrent }
   }
+  const { current: _vitalsCurrent, ...vitalsWithoutCurrent } = snapshot.vitals
   return {
     ...snapshot,
     growth: dedupedGrowth,
-    mood: quantizedMood,
-    vitals: {
-      ...snapshot.vitals,
-      current: {
-        hunger: quantizeStep001(snapshot.vitals.current.hunger),
-        thirst: quantizeStep001(snapshot.vitals.current.thirst),
-        sleepiness: quantizeStep001(snapshot.vitals.current.sleepiness),
-      },
-    },
+    mood: moodWithoutCurrent,
+    vitals: vitalsWithoutCurrent,
   }
 }
 
@@ -334,5 +414,97 @@ export async function reconcileStartupMemoryEvidence(params: {
   const outcome = await store.reconcileMemoryChange({ kind: 'forget', affectedIds: missingIds }, { signal })
   if (!isAborted() && outcome.changedIds.length > 0) {
     onChanged()
+  }
+}
+
+/**
+ * 监听桌面根会话真实人类消息，非阻塞提取显式主人承诺并幂等写入统一 `commitments` 表。
+ * 跳过子代理、QQ 桥接、语音转写（`voice-final`/`avenlo-voice`）、Skydive 续步、内部生成注入、
+ * 静默模式、主动度为 0、`promiseEnabled: false` 与无痕/工作区隔离会话。
+ * @param params - 宿主上下文、搭子存储、会话元数据、会话事件、生命周期取消信号与成功落盘通知回调。
+ */
+export function maybeCaptureDesktopOwnerPromise(params: {
+  readonly ctx: Context
+  readonly store: CompanionStore
+  readonly session: { readonly id: string; readonly header: { readonly origin?: string } }
+  readonly event: SessionEvent
+  readonly signal: AbortSignal
+  readonly onRecorded: () => void
+}): void {
+  const { ctx, store, session, event, signal, onRecorded } = params
+  if (signal.aborted || session.header.origin === 'subagent') return
+  if (event.type !== 'user/message') return
+  const agents = ctx.get('agents')
+  if (agents !== undefined && !agents.roots().some(root => root.session.id === session.id)) return
+  const source = event.data.source
+  if (!isGenuineDesktopHumanUserSource(source)) return
+  if ('form' in source && source.form === 'voice-final') return
+  if (store.silent() || store.proactivity() === 0 || !store.lifeSettings().promiseEnabled) return
+  if (isPersonalHistoryIsolatedLens(readMemorySessionLens(ctx, session.id))) return
+  const text = extractSessionBlockText(event.data.content)
+  if (text.length === 0) return
+  const extracted = extractExplicitOwnerPromise(text)
+  if (extracted === null) return
+  const callId = typeof event.data.id === 'string' && event.data.id.trim().length > 0
+    ? `desktop:${event.data.id.trim()}`
+    : `desktop:${session.id}:${String(event.seq)}`
+  const isAborted = (): boolean => signal.aborted
+  void store.recordVoiceCommitment({
+    sessionId: session.id,
+    text: extracted,
+    callId,
+    at: Date.now(),
+    source: DESKTOP_OWNER_PROMISE_SOURCE,
+  }, signal).then((recorded) => {
+    if (recorded && !isAborted()) onRecorded()
+  }).catch((error: unknown) => {
+    if (!isAborted()) {
+      ctx.logger.warn('companion: desktop owner promise capture failed: %s', error)
+    }
+  })
+}
+
+/**
+ * 从主人对话原文（桌面主对话或桌宠自由聊）提取显式承诺并经统一 `recordVoiceCommitment` 幂等落盘。
+ * @param params - 宿主上下文、搭子存储、生命周期信号、输入载荷、可选调用信号与成功落盘通知回调。
+ * @returns 提取命中且成功新增持久化承诺时返回 `true`，否则返回 `false`。
+ */
+export async function recordOwnerChatPromiseThroughStore(params: {
+  readonly ctx: Context
+  readonly store: CompanionStore
+  readonly lifetime: AbortSignal
+  readonly input: CompanionOwnerChatPromiseInput
+  readonly signal?: AbortSignal | undefined
+  readonly onRecorded: () => void
+}): Promise<boolean> {
+  const { ctx, store, lifetime, input, signal, onRecorded } = params
+  const combined = signal === undefined ? lifetime : AbortSignal.any([lifetime, signal])
+  const isAborted = (): boolean => combined.aborted
+  if (isAborted() || store.silent() || store.proactivity() === 0 || !store.lifeSettings().promiseEnabled) {
+    return false
+  }
+  const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : ''
+  if (sessionId.length > 0 && isPersonalHistoryIsolatedLens(readMemorySessionLens(ctx, sessionId))) return false
+  const extracted = extractExplicitOwnerPromise(input.text)
+  if (extracted === null) return false
+  const source = typeof input.source === 'string' && input.source.trim().length > 0
+    ? input.source.trim()
+    : DESKTOP_OWNER_PROMISE_SOURCE
+  const rawMessageId = typeof input.messageId === 'string' ? input.messageId.trim() : ''
+  const callId = rawMessageId.length > 0 ? `${source}:${rawMessageId}` : undefined
+  try {
+    const recorded = await store.recordVoiceCommitment({
+      sessionId: sessionId || source,
+      text: extracted,
+      at: input.at ?? Date.now(),
+      source,
+      ...pickDefined({ callId }),
+    }, combined)
+    if (recorded && !isAborted()) onRecorded()
+    return recorded
+  } catch (error: unknown) {
+    if (error instanceof TypeError || error instanceof ReferenceError || error instanceof SyntaxError) throw error
+    ctx.logger.warn('companion: recordOwnerChatPromise failed: %s', error)
+    return false
   }
 }

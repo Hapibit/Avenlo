@@ -6,6 +6,113 @@
  */
 import type { DatabaseSync } from 'node:sqlite'
 
+/** `memories` 软删/失效时级联清理证据并安全标记洞察状态（严禁物理删除 `persona_insights` 行）。 */
+const TRG_MEMORIES_CASCADE_UPDATE_NAME = 'trg_memories_cascade_persona_evidence_update'
+const TRG_MEMORIES_CASCADE_DELETE_NAME = 'trg_memories_cascade_persona_evidence_delete'
+
+const TRG_MEMORIES_CASCADE_UPDATE_SQL = `CREATE TRIGGER ${TRG_MEMORIES_CASCADE_UPDATE_NAME}
+AFTER UPDATE OF status ON memories
+WHEN NEW.status IN ('deleted', 'invalidated')
+BEGIN
+  UPDATE persona_insights
+  SET evidence_status = CASE
+        WHEN pinned = 0 AND has_memory_evidence = 1 AND NOT EXISTS (
+          SELECT 1 FROM persona_insight_evidence e2
+          WHERE e2.insight_id = persona_insights.id AND e2.memory_id != NEW.id
+        ) THEN 'demoted'
+        WHEN evidence_status = 'demoted' THEN 'demoted'
+        ELSE 'needs_review'
+      END,
+      weight = CASE
+        WHEN pinned = 0 AND has_memory_evidence = 1 AND NOT EXISTS (
+          SELECT 1 FROM persona_insight_evidence e2
+          WHERE e2.insight_id = persona_insights.id AND e2.memory_id != NEW.id
+        ) AND weight > 0.5 THEN 0.5
+        ELSE weight
+      END
+  WHERE id IN (
+    SELECT insight_id FROM persona_insight_evidence WHERE memory_id = NEW.id
+  );
+  DELETE FROM persona_insight_evidence WHERE memory_id = NEW.id;
+END`
+
+const TRG_MEMORIES_CASCADE_DELETE_SQL = `CREATE TRIGGER ${TRG_MEMORIES_CASCADE_DELETE_NAME}
+AFTER DELETE ON memories
+BEGIN
+  UPDATE persona_insights
+  SET evidence_status = CASE
+        WHEN pinned = 0 AND has_memory_evidence = 1 AND NOT EXISTS (
+          SELECT 1 FROM persona_insight_evidence e2
+          WHERE e2.insight_id = persona_insights.id AND e2.memory_id != OLD.id
+        ) THEN 'demoted'
+        WHEN evidence_status = 'demoted' THEN 'demoted'
+        ELSE 'needs_review'
+      END,
+      weight = CASE
+        WHEN pinned = 0 AND has_memory_evidence = 1 AND NOT EXISTS (
+          SELECT 1 FROM persona_insight_evidence e2
+          WHERE e2.insight_id = persona_insights.id AND e2.memory_id != OLD.id
+        ) AND weight > 0.5 THEN 0.5
+        ELSE weight
+      END
+  WHERE id IN (
+    SELECT insight_id FROM persona_insight_evidence WHERE memory_id = OLD.id
+  );
+  DELETE FROM persona_insight_evidence WHERE memory_id = OLD.id;
+END`
+
+function normalizeTriggerSql(sql: string): string {
+  return sql
+    .replace(/^CREATE\s+TRIGGER\s+IF\s+NOT\s+EXISTS\s+/iu, 'CREATE TRIGGER ')
+    .replace(/;\s*$/u, '')
+    .replace(/\s+/gu, ' ')
+    .trim()
+}
+
+function upgradeMemoriesCascadeTriggers(db: DatabaseSync): void {
+  const rows = db.prepare(
+    `SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name IN ('${TRG_MEMORIES_CASCADE_UPDATE_NAME}', '${TRG_MEMORIES_CASCADE_DELETE_NAME}')`,
+  ).all() as { name?: unknown; sql?: unknown }[]
+  const existing = new Map<string, string>()
+  for (const row of rows) {
+    if (typeof row.name === 'string' && typeof row.sql === 'string') {
+      existing.set(row.name, normalizeTriggerSql(row.sql))
+    }
+  }
+  const updateMatches = existing.get(TRG_MEMORIES_CASCADE_UPDATE_NAME) === normalizeTriggerSql(TRG_MEMORIES_CASCADE_UPDATE_SQL)
+  const deleteMatches = existing.get(TRG_MEMORIES_CASCADE_DELETE_NAME) === normalizeTriggerSql(TRG_MEMORIES_CASCADE_DELETE_SQL)
+  if (updateMatches && deleteMatches) return
+  db.exec('SAVEPOINT sp_avenlo_upgrade_triggers')
+  try {
+    db.exec(`DROP TRIGGER IF EXISTS ${TRG_MEMORIES_CASCADE_UPDATE_NAME};`)
+    db.exec(`${TRG_MEMORIES_CASCADE_UPDATE_SQL};`)
+    db.exec(`DROP TRIGGER IF EXISTS ${TRG_MEMORIES_CASCADE_DELETE_NAME};`)
+    db.exec(`${TRG_MEMORIES_CASCADE_DELETE_SQL};`)
+    db.exec('RELEASE SAVEPOINT sp_avenlo_upgrade_triggers')
+  } catch (error: unknown) {
+    db.exec('ROLLBACK TO SAVEPOINT sp_avenlo_upgrade_triggers; RELEASE SAVEPOINT sp_avenlo_upgrade_triggers;')
+    throw error
+  }
+}
+
+/** Budget 账本与策略代次表 DDL（供 `avenlo-core.sqlite` 主模式与独立注入 `DatabaseSync` 共享）。 */
+export const AM_BUDGET_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS am_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  epoch INTEGER NOT NULL DEFAULT 0,
+  generation INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO am_state (id, epoch, generation) VALUES (1, 0, 0);
+CREATE TABLE IF NOT EXISTS am_budget (
+  window TEXT PRIMARY KEY,
+  granted INTEGER NOT NULL DEFAULT 0,
+  used INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS am_credit (
+  id TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL
+);`
+
 /** `avenlo-core.sqlite` 幂等建表、建索引与跨领域级联触发器 DDL。 */
 export const AVENLO_CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS core_meta (
@@ -250,22 +357,7 @@ CREATE INDEX IF NOT EXISTS idx_episodic_ws_occurred ON episodic_events(workspace
 CREATE INDEX IF NOT EXISTS idx_episodic_session_occurred ON episodic_events(session_id, occurred_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_episodic_summary_hash ON episodic_events(summary_hash, occurred_ms DESC);
 CREATE VIRTUAL TABLE IF NOT EXISTS episodic_events_fts USING fts5(event_id UNINDEXED, content);
-
-CREATE TABLE IF NOT EXISTS am_state (
-  id INTEGER PRIMARY KEY CHECK (id = 1),
-  epoch INTEGER NOT NULL DEFAULT 0,
-  generation INTEGER NOT NULL DEFAULT 0
-);
-INSERT OR IGNORE INTO am_state (id, epoch, generation) VALUES (1, 0, 0);
-CREATE TABLE IF NOT EXISTS am_budget (
-  window TEXT PRIMARY KEY,
-  granted INTEGER NOT NULL DEFAULT 0,
-  used INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS am_credit (
-  id TEXT PRIMARY KEY,
-  created_at TEXT NOT NULL
-);
+${AM_BUDGET_SCHEMA_SQL}
 
 CREATE TABLE IF NOT EXISTS companion_kv (
   key TEXT PRIMARY KEY,
@@ -296,25 +388,51 @@ CREATE TRIGGER IF NOT EXISTS trg_memories_cascade_persona_evidence_update
 AFTER UPDATE OF status ON memories
 WHEN NEW.status IN ('deleted', 'invalidated')
 BEGIN
-  DELETE FROM persona_insight_evidence WHERE memory_id = NEW.id;
-  DELETE FROM persona_insights
+  UPDATE persona_insights
+  SET evidence_status = CASE
+        WHEN pinned = 0 AND has_memory_evidence = 1 AND NOT EXISTS (
+          SELECT 1 FROM persona_insight_evidence e2
+          WHERE e2.insight_id = persona_insights.id AND e2.memory_id != NEW.id
+        ) THEN 'demoted'
+        WHEN evidence_status = 'demoted' THEN 'demoted'
+        ELSE 'needs_review'
+      END,
+      weight = CASE
+        WHEN pinned = 0 AND has_memory_evidence = 1 AND NOT EXISTS (
+          SELECT 1 FROM persona_insight_evidence e2
+          WHERE e2.insight_id = persona_insights.id AND e2.memory_id != NEW.id
+        ) AND weight > 0.5 THEN 0.5
+        ELSE weight
+      END
   WHERE id IN (
-    SELECT pi.id FROM persona_insights pi
-    WHERE pi.has_memory_evidence = 1
-      AND NOT EXISTS (SELECT 1 FROM persona_insight_evidence e WHERE e.insight_id = pi.id)
+    SELECT insight_id FROM persona_insight_evidence WHERE memory_id = NEW.id
   );
+  DELETE FROM persona_insight_evidence WHERE memory_id = NEW.id;
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_memories_cascade_persona_evidence_delete
 AFTER DELETE ON memories
 BEGIN
-  DELETE FROM persona_insight_evidence WHERE memory_id = OLD.id;
-  DELETE FROM persona_insights
+  UPDATE persona_insights
+  SET evidence_status = CASE
+        WHEN pinned = 0 AND has_memory_evidence = 1 AND NOT EXISTS (
+          SELECT 1 FROM persona_insight_evidence e2
+          WHERE e2.insight_id = persona_insights.id AND e2.memory_id != OLD.id
+        ) THEN 'demoted'
+        WHEN evidence_status = 'demoted' THEN 'demoted'
+        ELSE 'needs_review'
+      END,
+      weight = CASE
+        WHEN pinned = 0 AND has_memory_evidence = 1 AND NOT EXISTS (
+          SELECT 1 FROM persona_insight_evidence e2
+          WHERE e2.insight_id = persona_insights.id AND e2.memory_id != OLD.id
+        ) AND weight > 0.5 THEN 0.5
+        ELSE weight
+      END
   WHERE id IN (
-    SELECT pi.id FROM persona_insights pi
-    WHERE pi.has_memory_evidence = 1
-      AND NOT EXISTS (SELECT 1 FROM persona_insight_evidence e WHERE e.insight_id = pi.id)
+    SELECT insight_id FROM persona_insight_evidence WHERE memory_id = OLD.id
   );
+  DELETE FROM persona_insight_evidence WHERE memory_id = OLD.id;
 END;
 
 CREATE TABLE IF NOT EXISTS companion_diary (
@@ -370,6 +488,40 @@ CREATE TABLE IF NOT EXISTS pet_organized_entries (
   undone_at INTEGER,
   error TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_pet_organized_at ON pet_organized_entries(organized_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pet_organized_status_at ON pet_organized_entries(status, organized_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pet_organized_category_at ON pet_organized_entries(category, organized_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pet_organized_batch_status ON pet_organized_entries(batch_id, status, organized_at DESC);
+
+CREATE TABLE IF NOT EXISTS token_usage_daily (
+  day TEXT NOT NULL,
+  source TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+  total_tokens INTEGER NOT NULL DEFAULT 0,
+  call_count INTEGER NOT NULL DEFAULT 0,
+  estimated INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (day, source, provider, model, estimated)
+);
+CREATE INDEX IF NOT EXISTS idx_token_usage_daily_day ON token_usage_daily(day DESC);
+
+CREATE TABLE IF NOT EXISTS token_usage_session_cursor (
+  session_id TEXT PRIMARY KEY,
+  revision TEXT NOT NULL,
+  last_seq INTEGER NOT NULL DEFAULT -1,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS token_usage_live_events (
+  session_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  PRIMARY KEY (session_id, seq)
+);
 `
 
 /**
@@ -378,4 +530,5 @@ CREATE TABLE IF NOT EXISTS pet_organized_entries (
  */
 export function initAvenloCoreSchema(db: DatabaseSync): void {
   db.exec(AVENLO_CORE_SCHEMA_SQL)
+  upgradeMemoriesCascadeTriggers(db)
 }

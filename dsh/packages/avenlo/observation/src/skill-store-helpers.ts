@@ -7,6 +7,7 @@
 import { z } from 'zod'
 import { pickDefined } from './internal-utils.ts'
 import { SKILL_ATOMIC_ACTIONS } from './tools-schemas-parse.ts'
+import { ObservationError } from './types.ts'
 import type {
   DesktopSkillRecipe,
   DesktopSkillRecipeStep,
@@ -31,6 +32,11 @@ const skillStepJsonSchema = z.object({
   }).optional(),
   keys: z.array(z.string()).optional(),
   coords: z.object({ x: z.number(), y: z.number() }).optional(),
+  toCoords: z.object({ x: z.number(), y: z.number() }).optional(),
+  button: z.enum(['left', 'right', 'middle']).optional(),
+  deltaX: z.number().optional(),
+  deltaY: z.number().optional(),
+  durationMs: z.number().int().min(50).max(5000).optional(),
   targetSelector: z.string().optional(),
   textTemplate: z.string().optional(),
   expectedState: z.record(z.string(), z.unknown()).optional(),
@@ -71,6 +77,11 @@ export function parseSkillRecipeJson(raw: string): DesktopSkillRecipe | null {
         textTemplate: s.textTemplate,
         keys: s.keys,
         coords: s.coords,
+        toCoords: s.toCoords,
+        button: s.button,
+        deltaX: s.deltaX,
+        deltaY: s.deltaY,
+        durationMs: s.durationMs,
         expectedState: s.expectedState,
         elementSelector: s.elementSelector === undefined ? undefined : pickDefined(s.elementSelector),
       }),
@@ -179,8 +190,13 @@ export function buildAtomicActionsFromStep(
   selector: DesktopSkillRecipeStep['elementSelector'],
   matchedUiaElement: boolean,
 ): readonly ObservationAtomicAction[] {
-  const x = coords?.x ?? 0
-  const y = coords?.y ?? 0
+  const stepNum = String(step.stepIndex + 1)
+  const requireCoords = (): { readonly x: number; readonly y: number } => {
+    if (coords === undefined) {
+      throw new ObservationError('INVALID_ACTION', `observation: 技能第 ${stepNum} 步 ${step.action} 缺少有效坐标`)
+    }
+    return coords
+  }
   const uiaFields = pickDefined({
     automationId: selector?.automationId,
     name: selector?.name,
@@ -189,33 +205,67 @@ export function buildAtomicActionsFromStep(
   switch (step.action) {
     case 'click':
     case 'double_click':
-    case 'triple_click':
-      return [{ kind: step.action, target, x, y, button: 'left' }]
-    case 'hover':
-      return [{ kind: 'hover', target, x, y }]
-    case 'drag':
-      return [{ kind: 'drag', target, x, y, toX: x, toY: y, button: 'left' }]
-    case 'scroll':
-      return [{ kind: 'scroll', target, ...(coords === undefined ? {} : { x: coords.x, y: coords.y }), deltaY: -3 }]
+    case 'triple_click': {
+      const pt = requireCoords()
+      return [{ kind: step.action, target, x: pt.x, y: pt.y, button: step.button ?? 'left' }]
+    }
+    case 'hover': {
+      const pt = requireCoords()
+      return [{ kind: 'hover', target, x: pt.x, y: pt.y }]
+    }
+    case 'drag': {
+      const pt = requireCoords()
+      if (step.toCoords === undefined) {
+        throw new ObservationError('INVALID_ACTION', `observation: 技能第 ${stepNum} 步 drag 缺少终点坐标 toCoords`)
+      }
+      return [{ kind: 'drag', target, x: pt.x, y: pt.y, toX: step.toCoords.x, toY: step.toCoords.y, button: step.button ?? 'left' }]
+    }
+    case 'scroll': {
+      if ((step.deltaX ?? 0) === 0 && (step.deltaY ?? 0) === 0) {
+        throw new ObservationError('INVALID_ACTION', `observation: 技能第 ${stepNum} 步 scroll 缺少非零 deltaX 或 deltaY`)
+      }
+      return [{
+        kind: 'scroll',
+        target,
+        ...(coords === undefined ? {} : { x: coords.x, y: coords.y }),
+        ...pickDefined({ deltaX: step.deltaX, deltaY: step.deltaY }),
+      }]
+    }
     case 'type_text':
-      return [{ kind: 'type_text', target, text: textValue ?? '' }]
-    case 'press_key':
-      return [{ kind: 'press_key', target, key: step.keys?.[0] ?? 'Enter' }]
+      if (textValue === undefined || textValue.length === 0) {
+        throw new ObservationError('INVALID_ACTION', `observation: 技能第 ${stepNum} 步 type_text 缺少非空文本 textTemplate`)
+      }
+      return [{ kind: 'type_text', target, text: textValue }]
+    case 'press_key': {
+      const key = step.keys?.[0]
+      if (key === undefined || (key !== ' ' && key.trim().length === 0)) {
+        throw new ObservationError('INVALID_ACTION', `observation: 技能第 ${stepNum} 步 press_key 缺少有效按键 keys[0]`)
+      }
+      return [{ kind: 'press_key', target, key: key === ' ' ? ' ' : key.trim() }]
+    }
     case 'hotkey':
-      return [{ kind: 'hotkey', target, keys: step.keys ?? ['Enter'] }]
+      if (step.keys === undefined || step.keys.length === 0 || step.keys.some(k => k.trim().length === 0)) {
+        throw new ObservationError('INVALID_ACTION', `observation: 技能第 ${stepNum} 步 hotkey 缺少有效按键列表 keys`)
+      }
+      return [{ kind: 'hotkey', target, keys: step.keys }]
     case 'invoke_element':
       return [{ kind: 'invoke_element', target, ...uiaFields }]
     case 'set_value':
       if (!matchedUiaElement && coords !== undefined) {
         return [
-          { kind: 'click', target, x: coords.x, y: coords.y, button: 'left' },
+          { kind: 'click', target, x: coords.x, y: coords.y, button: step.button ?? 'left' },
           { kind: 'type_text', target, text: textValue ?? '' },
         ]
       }
       return [{ kind: 'set_value', target, ...uiaFields, text: textValue ?? '' }]
     case 'wait':
-      return [{ kind: 'wait', target, durationMs: 100 }]
-    case 'open_url':
-      return [{ kind: 'open_url', target, url: textValue ?? 'https://example.com' }]
+      return [{ kind: 'wait', target, durationMs: step.durationMs ?? 100 }]
+    case 'open_url': {
+      const trimmedUrl = textValue?.trim() ?? ''
+      if (!/^https?:\/\//iu.test(trimmedUrl)) {
+        throw new ObservationError('INVALID_ACTION', `observation: 技能第 ${stepNum} 步 open_url 缺少合法 http(s):// 地址`)
+      }
+      return [{ kind: 'open_url', target, url: trimmedUrl }]
+    }
   }
 }

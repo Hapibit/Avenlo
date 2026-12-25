@@ -181,18 +181,53 @@ it('denies child mood and posture writes while leaving global mood and root post
   await child.dispose()
 })
 
-it('lets a second-turn model recover the growth source from the real tool response', async () => {
+it('auto-resolves omitted source_seq on Turn 2+ to current.at(-1) without failing and documents growth/mood schemas', async () => {
   const h = await fixture()
   const before = await h.reopen()
-  await h.send()
+  await h.send(h.first, '第一轮普通聊天')
   h.adapter.nextName = 'avenlo_companion_growth'
   h.adapter.nextArguments = { action: 'add', text: '更耐心地给提示' }
-  h.adapter.recoverMissingSource = { action: 'add', text: '更耐心地给提示' }
-  await h.send()
-  expect((await h.reopen()).growth.map(row => row.text)).toEqual([...before.growth.map(row => row.text), '更耐心地给提示'])
+  await h.send(h.first, '第二轮希望提示更耐心')
+  const afterTurn2 = await h.reopen()
+  const turn2UserEvent = h.first.session.snapshotEvents().findLast(
+    event => event.type === 'user/message' && event.data.source.kind === 'user',
+  )!
+  const turn2ToolResults = h.first.session.snapshotEvents().filter(event => event.type === 'tool/result')
+  expect(turn2ToolResults).toHaveLength(1)
+  expect(turn2ToolResults[0]?.data.message.isError).not.toBe(true)
+  expect(afterTurn2.growth.map(row => row.text)).toEqual([...before.growth.map(row => row.text), '更耐心地给提示'])
+  expect(afterTurn2.growth.at(-1)?.source).toContain(`source ${turn2UserEvent.seq}`)
   expect(h.questions).toEqual([])
-  expect(h.adapter.requests.some(request => request.messages.some(message => message.role === 'tool'
-    && message.content.some(block => block.type === 'text' && block.text.includes('source_refs='))))).toBe(true)
+
+  // Turn 3 edit omitting source_seq also auto-resolves to Turn 3 user message
+  const addedId = afterTurn2.growth.at(-1)!.id
+  h.adapter.nextName = 'avenlo_companion_growth'
+  h.adapter.nextArguments = { action: 'edit', id: addedId, text: '更耐心地分步给提示', pinned: true }
+  await h.send(h.first, '第三轮可以再分步一点')
+  const afterTurn3 = await h.reopen()
+  const turn3UserEvent = h.first.session.snapshotEvents().findLast(
+    event => event.type === 'user/message' && event.data.source.kind === 'user',
+  )!
+  const edited = afterTurn3.growth.find(row => row.id === addedId)
+  expect(edited?.text).toBe('更耐心地分步给提示')
+  expect(edited?.pinned).toBe(true)
+  expect(edited?.source).toContain(`source ${turn3UserEvent.seq}`)
+
+  // Schema descriptions include action/id/pinned/enabled on growth & [-1, 1] + byte caps on mood
+  const growthProps = h.adapter.requests.at(-1)!.tools!.find(tool => tool.name === 'avenlo_companion_growth')!.parameters.properties as
+    Record<string, { description?: string }>
+  expect(growthProps.action?.description).toContain('add')
+  expect(growthProps.id?.description).toContain('avenlo_companion_get')
+  expect(growthProps.pinned?.description).toBeTruthy()
+  expect(growthProps.enabled?.description).toBeTruthy()
+
+  const moodProps = h.adapter.requests.at(-1)!.tools!.find(tool => tool.name === 'avenlo_companion_mood')!.parameters.properties as
+    Record<string, { description?: string }>
+  expect(moodProps.energy_delta?.description).toContain('[-1, 1]')
+  expect(moodProps.warmth_delta?.description).toContain('[-1, 1]')
+  expect(moodProps.calm_delta?.description).toContain('[-1, 1]')
+  expect(moodProps.label?.description).toContain('128')
+  expect(moodProps.reason?.description).toContain('256')
 })
 
 it.each([
@@ -216,7 +251,7 @@ it.each([
   h.adapter.nextName = 'avenlo_companion_growth'; h.adapter.nextArguments = { action: 'add', text }
   await h.send(h.first, original)
   expect(h.first.session.snapshotEvents().findLast(event => event.type === 'tool/result')?.data.message.isError).toBe(true)
-  expect(await h.reopen()).toEqual(before)
+  expect(await h.reopen()).toEqual({ ...before, growthTurnsSinceLastEvolve: (before.growthTurnsSinceLastEvolve ?? 0) + 1 })
 })
 
 it('allows legitimate AI self-habit growth traits without false-positive user-fact rejection', () => {
@@ -249,7 +284,7 @@ it('applies retention checks to edits while allowing removal after a retention d
   h.adapter.nextArguments = edit; h.adapter.recoverMissingSource = edit
   await h.send(h.first, '不要记住我生病这件事')
   expect(h.first.session.snapshotEvents().findLast(event => event.type === 'tool/result')?.data.message.isError).toBe(true)
-  expect(await h.reopen()).toEqual(before)
+  expect(await h.reopen()).toEqual({ ...before, growthTurnsSinceLastEvolve: (before.growthTurnsSinceLastEvolve ?? 0) + 1 })
   const remove = { action: 'remove', id }
   h.adapter.nextArguments = remove; h.adapter.recoverMissingSource = remove
   await h.send(h.first, '不要保存，删除这条模拟成长')
@@ -306,16 +341,16 @@ it('exposes optional style controls to the Agent and persists their returned val
 it('rejects malformed and oversized style lists without changing durable values or Session projection', async () => {
   const { adapter, reopen, send, call } = await fixture()
   expect((await call({ swear_words: ['原词'], filler: true, self_mock: true })).isError).toBe(false)
-  const before = await reopen()
   await send()
   const projected = projectedStyle(adapter.requests.at(-1)!)
   for (const args of [
     { swear_words: [42] }, { swear_words: [''] }, { swear_words: ['汉'.repeat(22)] },
     { swear_words: Array.from({ length: 13 }, () => '词') }, { filler: 'false' }, { self_mock: 0 },
   ]) {
+    const beforeCall = await reopen()
     const result = await call({ ...args, name: '不能部分提交', custom_style: '不能部分提交' })
     expect(result.isError).toBe(true)
-    expect(await reopen()).toEqual(before)
+    expect(await reopen()).toEqual(beforeCall)
     await send()
     expect(projectedStyle(adapter.requests.at(-1)!)).toEqual(projected)
   }
@@ -489,7 +524,7 @@ it('accepts a complete voice-final source for companion growth and rejects incom
   expect((await h.reopen()).growth.some(row => row.text === '不允许的语音来源特征')).toBe(false)
 })
 
-it('skips companion tools on subagents and mounts avenlo_companion_todo only when avenloPetTodos is available', async () => {
+it('skips companion tools on subagents, mounts avenlo_companion_todo synchronously on Turn 1, and seamlessly switches to avenloPetTodos once provided', async () => {
   const h = await fixture()
   const child = await h.ctx.agents.create({
     sessionId: SessionId('profile-host-child'),
@@ -501,11 +536,59 @@ it('skips companion tools on subagents and mounts avenlo_companion_todo only whe
     expect(h.ctx.tools.get('avenlo_companion_growth', h.first)).toBeDefined()
     expect(h.ctx.tools.get('avenlo_companion_growth', child.agent)).toBeUndefined()
     expect(h.ctx.tools.get('avenlo_companion_get', child.agent)).toBeUndefined()
-    expect(h.ctx.tools.get('avenlo_companion_todo', h.first)).toBeUndefined()
 
-    h.ctx.reflect.provide('avenloPetTodos', {})
-    expect(h.ctx.tools.get('avenlo_companion_todo', h.first)).toBeDefined()
+    // Synchronously mounted on root agent BEFORE avenloPetTodos exists (zero post-Turn-1 tool insertion).
+    const todoBefore = h.ctx.tools.get('avenlo_companion_todo', h.first)
+    expect(todoBefore).toBeDefined()
     expect(h.ctx.tools.get('avenlo_companion_todo', child.agent)).toBeUndefined()
+
+    // Turn 1 tool prefix already includes avenlo_companion_todo and works via direct SQLite fallback.
+    h.first.followup(createUserMessage({ content: [{ type: 'text', text: '打个招呼' }], source: { kind: 'user', rpcId: 'todo-sync-turn1' } }))
+    await h.first.whenIdle()
+    const turn1Tools = h.adapter.requests[0]?.tools?.map(tool => tool.name) ?? []
+    expect(turn1Tools).toContain('avenlo_companion_todo')
+
+    const signal = new AbortController().signal
+    const addedBeforeMount = await h.ctx.tools.execute({
+      name: 'avenlo_companion_todo',
+      arguments: { action: 'add', text: 'SQLite回退待办' },
+      agent: h.first,
+      callId: ToolCallId('todo-sync-add-1'),
+      signal,
+    })
+    expect(addedBeforeMount.isError).toBe(false)
+    expect(JSON.parse((addedBeforeMount.value as { result: string }).result)).toMatchObject({ text: 'SQLite回退待办', done: false })
+
+    // Mounting avenloPetTodos later does NOT re-register tools and execute seamlessly delegates to the live service.
+    const liveList = vi.fn(async () => [{
+      id: 'pet-todo-live-1', text: '桌宠在线待办', dueAt: null, done: false, createdAt: 100, updatedAt: 100,
+    }])
+    h.ctx.reflect.provide('avenloPetTodos', {
+      list: liveList,
+      create: vi.fn(async () => ({ id: 'pet-todo-live-2', text: 'x', dueAt: null, done: false, createdAt: 101, updatedAt: 101 })),
+      update: vi.fn(async () => ({ id: 'pet-todo-live-1', text: 'x', dueAt: null, done: true, createdAt: 100, updatedAt: 102 })),
+      remove: vi.fn(async () => 1),
+    })
+    expect(h.ctx.tools.get('avenlo_companion_todo', h.first)).toBe(todoBefore)
+    expect(h.ctx.tools.get('avenlo_companion_todo', child.agent)).toBeUndefined()
+
+    const listedAfterMount = await h.ctx.tools.execute({
+      name: 'avenlo_companion_todo',
+      arguments: { action: 'list' },
+      agent: h.first,
+      callId: ToolCallId('todo-sync-list-2'),
+      signal,
+    })
+    expect(listedAfterMount.isError).toBe(false)
+    expect(liveList).toHaveBeenCalledTimes(1)
+    expect(JSON.parse((listedAfterMount.value as { result: string }).result)).toMatchObject([
+      { id: 'pet-todo-live-1', text: '桌宠在线待办' },
+    ])
+
+    // Turn 2 tool prefix remains byte-for-byte identical to Turn 1 (KV-Cache stable).
+    h.first.followup(createUserMessage({ content: [{ type: 'text', text: '继续聊' }], source: { kind: 'user', rpcId: 'todo-sync-turn2' } }))
+    await h.first.whenIdle()
+    expect(h.adapter.requests[1]?.tools?.map(tool => tool.name)).toEqual(turn1Tools)
   } finally {
     await child.dispose()
   }

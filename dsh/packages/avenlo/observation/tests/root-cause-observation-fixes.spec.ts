@@ -9,7 +9,6 @@ import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { PluginState } from '@deepseek-ai/dsh-plugin-state'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { alignedOcrLinesForGeometry } from '../src/capture-geometry-utils.ts'
 import { ObservationCaptureStore } from '../src/capture-store.ts'
 import { ObservationConsentManager } from '../src/consent.ts'
 import { attachFrameOcr, commitAtomicFrame, commitZoomPreviewFrame } from '../src/frame-snapshot.ts'
@@ -153,14 +152,6 @@ describe('Root-cause Observation & OCR fixes (P0-2, P0-3, P1-1, P1-3)', () => {
       signal: new AbortController().signal,
     })
     expect(recognizePng).not.toHaveBeenCalled()
-
-    // Mismatched OCR coordinateWidth/Height MUST be rejected by alignedOcrLinesForGeometry.
-    const ocrLines = [{ id: 'o-mismatch', text: '设置', bounds: { x: 100, y: 100, w: 80, h: 30 }, center: { x: 140, y: 115 }, confidence: 0.99, engine: 'paddle_ocr_v5_onnx' as const }]
-    expect(alignedOcrLinesForGeometry(
-      { provider: ocrProvider, lines: ocrLines, fullText: '设置', coordinateWidth: 1568, coordinateHeight: 882 },
-      geo896,
-      geo896,
-    )).toBeUndefined()
 
     // DualLayerOcrService recycles Paddle worker on abort & timeout and enters cooldown on timeout.
     const tempDir = mkdtempSync(join(tmpdir(), 'avenlo-ocr-rc-'))

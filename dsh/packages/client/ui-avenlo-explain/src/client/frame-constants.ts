@@ -66,6 +66,9 @@ export const MAX_EXPLAIN_ERROR_REPORTS = 5
 /** PostMessage wire kind pushed from the host to update iframe CSS variables and scheme in place. */
 export const EXPLAIN_THEME_WIRE_KIND = 'avenlo-explain-theme'
 
+/** PostMessage wire kind pushed from the host to sync throttled HTML previews during streaming. */
+export const EXPLAIN_STREAM_UPDATE_WIRE_KIND = 'avenlo-explain:stream-update'
+
 const SAFE_INLINE_JSON_ESCAPE_RE = /[<>/\u2028\u2029]/gu
 const SAFE_INLINE_JSON_ESCAPES: Readonly<Record<string, string>> = {
   '<': '\\u003c',
@@ -85,4 +88,29 @@ export function serializeSafeInlineJson(value: unknown): string {
   if (!SAFE_INLINE_JSON_ESCAPE_RE.test(serialized)) return serialized
   SAFE_INLINE_JSON_ESCAPE_RE.lastIndex = 0
   return serialized.replace(SAFE_INLINE_JSON_ESCAPE_RE, ch => SAFE_INLINE_JSON_ESCAPES[ch] ?? ch)
+}
+
+const HTML_ESCAPE_TEST_RE = /[&<>"']/u
+const HTML_ESCAPE_REPLACE_RE = /[&<>"']/gu
+const HTML_ATTR_ESCAPE_TEST_RE = /[&"<>]/u
+const HTML_ATTR_ESCAPE_REPLACE_RE = /[&"<>]/gu
+const HTML_ESCAPE_MAP: Readonly<Record<string, string>> = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+}
+
+/**
+ * Escape HTML special characters for text/attribute interpolation.
+ * @param value - Raw string to escape.
+ * @param mode - `'html'` (default) escapes `& < > " '`; `'double-quoted-attr'` preserves `'` inside double-quoted attributes.
+ * @returns Escaped HTML-safe string.
+ */
+export function escapeHtml(value: string, mode: 'html' | 'double-quoted-attr' = 'html'): string {
+  const testPattern = mode === 'double-quoted-attr' ? HTML_ATTR_ESCAPE_TEST_RE : HTML_ESCAPE_TEST_RE
+  if (!testPattern.test(value)) return value
+  const replacePattern = mode === 'double-quoted-attr' ? HTML_ATTR_ESCAPE_REPLACE_RE : HTML_ESCAPE_REPLACE_RE
+  return value.replace(replacePattern, ch => HTML_ESCAPE_MAP[ch] ?? ch)
 }

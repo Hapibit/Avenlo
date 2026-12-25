@@ -19,6 +19,7 @@ import type { GraphSelectionRemote } from './selection-remote.ts'
 export interface WritableFile {
   write(data: string): Promise<void>
   close(): Promise<void>
+  abort?(reason?: unknown): Promise<void>
 }
 
 /** Minimal browser `FileSystemFileHandle` contract used by open/save/poll. */
@@ -821,5 +822,28 @@ export function migrateWorkspaceRenameStorage(
     localStorage.removeItem(`${oldBaseKey}:meta`)
   } catch (error: unknown) {
     reportStorageFallback('migrateWorkspaceRenameStorage', error)
+  }
+}
+
+/**
+ * Write UTF-8 text atomically to a browser `FileSystemFileHandle`, aborting the swap stream
+ * if `write()` or `close()` fails so temporary `.crswap` locks are never leaked on Windows.
+ * @param handle - Target browser file handle.
+ * @param content - Serialized `.graph.json` text.
+ */
+export async function writeFileAtomicHandle(handle: PickedFileHandle, content: string): Promise<void> {
+  const writable = await handle.createWritable()
+  try {
+    await writable.write(content)
+    await writable.close()
+  } catch (error) {
+    if (typeof writable.abort === 'function') {
+      try {
+        await writable.abort(error)
+      } catch (abortErr: unknown) {
+        console.warn('graph-sync: writable.abort failed', abortErr)
+      }
+    }
+    throw error
   }
 }

@@ -3025,3 +3025,151 @@ it('does not re-attach legacy single-pet mirror while hidden/closed or emit dupl
     await bridge.done
   }
 })
+
+it('replays panic-hide on initial activation and across re-activation when setPanicHidden(true) was called before activation', async () => {
+  const f = fixture()
+  f.first.appearance = f.first.pendingAppearance
+  f.first.pendingAppearance = null
+  f.first.renderer.ready = true
+  const bridge = f.start()
+  try {
+    await flush()
+    // Set panicHidden before the native renderer finishes activating.
+    bridge.setPanicHidden?.(true)
+    expect(f.desktop.command).not.toHaveBeenCalledWith(expect.objectContaining({ kind: 'panic-hide' }))
+
+    f.asset.resolve({ mime: 'video/webm', dataBase64: 'video', digest: 'digest' }); await flush()
+    f.emit({ type: 'prepared', generation: 2, requestId: 'resume:1', appearanceRevision: 1, ok: true }); await flush()
+    f.emit({ type: 'activated', generation: 2, requestId: 'resume:1', appearanceRevision: 1 }); await flush()
+
+    expect(f.desktop.command).toHaveBeenCalledWith({
+      kind: 'panic-hide',
+      generation: 2,
+      hidden: true,
+    })
+
+    // A later generation re-activation (e.g. reconnect / window recreate) must also receive panic-hide.
+    vi.mocked(f.desktop.command).mockClear()
+    f.push({
+      ...f.first,
+      revision: f.first.revision + 1,
+      renderer: { ...f.first.renderer, generation: 3, ready: false },
+    })
+    await flush()
+    f.emit({ type: 'prepared', generation: 3, requestId: 'resume:1', appearanceRevision: 1, ok: true }); await flush()
+    f.emit({ type: 'activated', generation: 3, requestId: 'resume:1', appearanceRevision: 1 }); await flush()
+
+    expect(f.desktop.command).toHaveBeenCalledWith({
+      kind: 'panic-hide',
+      generation: 3,
+      hidden: true,
+    })
+
+    // Clearing panicHidden sends hidden: false, and subsequent re-activation does not emit spurious panic-hide.
+    vi.mocked(f.desktop.command).mockClear()
+    bridge.setPanicHidden?.(false)
+    expect(f.desktop.command).toHaveBeenCalledWith({
+      kind: 'panic-hide',
+      generation: 3,
+      hidden: false,
+    })
+    vi.mocked(f.desktop.command).mockClear()
+    f.push({
+      ...f.first,
+      revision: f.first.revision + 2,
+      renderer: { ...f.first.renderer, generation: 4, ready: false },
+    })
+    await flush()
+    f.emit({ type: 'prepared', generation: 4, requestId: 'resume:1', appearanceRevision: 1, ok: true }); await flush()
+    f.emit({ type: 'activated', generation: 4, requestId: 'resume:1', appearanceRevision: 1 }); await flush()
+
+    expect(f.desktop.command).not.toHaveBeenCalledWith(expect.objectContaining({ kind: 'panic-hide' }))
+  } finally {
+    await bridge.dispose()
+    await bridge.done
+  }
+})
+
+it('P1-6: reverts visible when hide-request configure fails, never skips fail(error) when discard throws, and preserves dragged placement on revision conflict', async () => {
+  // 1. hide-request configure failure reverts visible so subsequent global-voice-toggle still works.
+  const f1 = fixture()
+  f1.remote.transcribeSpeech = vi.fn(async () => '测试')
+  f1.remote.sendEphemeralChat = vi.fn(async () => ({ ok: true, reply: '收到' }))
+  const recordSpeech = vi.fn(async () => ({ stop: vi.fn(async () => 'AQID'), cancel: vi.fn() }))
+  const f1Bridge = startPetDesktopBridge({
+    remote: f1.remote,
+    desktop: f1.desktop,
+    failureText: '桌宠操作失败',
+    actionFailedText: '动作未执行',
+    sessionFailedText: '无法打开新会话',
+    queryBalance: vi.fn(async () => null),
+    startChat: f1.startChat,
+    newSession: f1.newSession,
+    currentSession: () => SessionId('hide-revert-sess'),
+    openSession: f1.openSession,
+    recordSpeech,
+    onError: f1.onError,
+  })
+  try {
+    await flush()
+    f1.asset.resolve({ mime: 'video/webm', dataBase64: 'video', digest: 'digest' }); await flush()
+    f1.emit({ type: 'prepared', generation: 2, requestId: 'candidate', appearanceRevision: 1, ok: true }); await flush()
+    f1.emit({ type: 'activated', generation: 2, requestId: 'candidate', appearanceRevision: 1 }); await flush()
+    f1.emit({ type: 'visibility-state', generation: 2, visible: true }); await flush()
+
+    vi.mocked(f1.remote.configure).mockRejectedValueOnce(new Error('hide revision conflict'))
+    f1.emit({ type: 'hide-request', generation: 2 }); await flush()
+    expect(f1.onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'hide revision conflict' }))
+
+    f1.emit({ type: 'global-voice-toggle', generation: 2 }); await flush()
+    expect(recordSpeech).toHaveBeenCalledOnce()
+  } finally {
+    await f1Bridge.dispose()
+    await f1Bridge.done
+  }
+
+  // 2. prepared catch still calls fail(error) even when desktop.discard rejects.
+  const f2 = fixture()
+  const f2Bridge = f2.start()
+  try {
+    await flush()
+    f2.asset.resolve({ mime: 'video/webm', dataBase64: 'video', digest: 'digest' }); await flush()
+    const confirmError = new Error('confirm rpc dropped')
+    vi.mocked(f2.remote.confirmAppearance).mockRejectedValueOnce(confirmError)
+    vi.mocked(f2.desktop.discard).mockRejectedValueOnce(new Error('discard ipc closed'))
+
+    f2.emit({ type: 'prepared', generation: 2, requestId: 'candidate', appearanceRevision: 1, ok: true }); await flush()
+    expect(f2.onError).toHaveBeenCalledWith(confirmError)
+    expect(f2.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({ generation: 2 }))
+  } finally {
+    await f2Bridge.dispose()
+    await f2Bridge.done
+  }
+
+  // 3. placement revision conflict keeps the user's dragged position instead of snapping back to stale frame.placement.
+  const f3 = fixture()
+  const f3Bridge = await activateCommitted(f3)
+  try {
+    const opensBeforeDrag = vi.mocked(f3.desktop.open).mock.calls.length
+    const dragged = { ...f3.first.placement, x: 520, y: 410 }
+    vi.mocked(f3.remote.configure).mockRejectedValueOnce(new Error('revision conflict'))
+
+    f3.emit({ type: 'placement', generation: 2, bounds: dragged }); await flush()
+    expect(f3.desktop.open).toHaveBeenCalledTimes(opensBeforeDrag)
+
+    // A later watch frame with bumped revision and same stale placement also must NOT snap back.
+    f3.push({ ...f3.first, revision: 4, placement: { ...f3.first.placement } }); await flush()
+    expect(f3.desktop.open).toHaveBeenCalledTimes(opensBeforeDrag)
+
+    // An explicit Settings placement change (different from stale origin) DOES apply.
+    const explicitSettings = { x: 800, y: 600, width: 320, height: 320 }
+    f3.push({ ...f3.first, revision: 5, placement: explicitSettings }); await flush()
+    expect(f3.desktop.open).toHaveBeenCalledTimes(opensBeforeDrag + 1)
+    expect(f3.desktop.open).toHaveBeenLastCalledWith({
+      generation: 2, bounds: explicitSettings, visible: true, sizePercent: 20,
+    })
+  } finally {
+    await f3Bridge.dispose()
+    await f3Bridge.done
+  }
+})

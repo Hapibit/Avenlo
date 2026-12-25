@@ -18,6 +18,7 @@ import {
 import { boundedText } from './store-evolution.ts'
 import type {
   MemoryDomain,
+  MemoryDraft,
   MemoryId,
   MemoryKind,
   MemoryMastery,
@@ -149,6 +150,9 @@ export function validateProposalWriteInputs(params: {
     confirmed = false,
     deferSensitiveConfirmation = false,
   } = params
+  if (input.source.kind === 'owner-ui' && (typeof input.source.operationId !== 'string' || input.source.operationId.trim().length === 0)) {
+    throw new Error('memory: owner-ui source requires a non-empty operationId')
+  }
   refuseSecrets(verifiedSourceText ?? input.text)
   refuseSecrets(input.text)
   refuseSecrets(input.source.detail)
@@ -759,6 +763,15 @@ export type RememberWriteOptions = {
   beforeCommit?: () => void
   expectedRev?: number
   policyEpoch?: number
+  writeGate?: WriteGateSnapshot
+}
+
+/** 暂存待审记忆草稿的可选参数。 */
+export type ProposeWriteOptions = {
+  deferSensitiveConfirmation?: boolean
+  draftReason?: MemoryDraft['draftReason']
+  conflictPeerIds?: readonly MemoryId[]
+  beforeCommit?: () => void
   writeGate?: WriteGateSnapshot
 }
 

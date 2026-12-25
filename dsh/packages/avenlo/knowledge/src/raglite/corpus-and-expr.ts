@@ -240,7 +240,7 @@ export function collectCorpusLexicalHits<TChunk extends CorpusLexicalChunk>(para
   collect(tier1Keys)
   if (shouldScanTier2() && tier2Keys.length > 0) collect(tier2Keys)
 
-  if (ftsHits.length === 0) return ftsHits
+  if (ftsHits.length <= tier1Limit) return ftsHits
   const termIdfs = [...scoreTerms].flatMap((tok) => {
     const dfVal = corpusIndex.postings.get(tok)?.length ?? 0
     return dfVal === 0 ? [] : [{ tok, idf: Math.max(1e-6, Math.log((corpusIndex.totalChunks - dfVal + 0.5) / (dfVal + 0.5))) }]
@@ -260,7 +260,5 @@ export function collectCorpusLexicalHits<TChunk extends CorpusLexicalChunk>(para
     }
     ftsHits[i] = { rid: hit.rid, ftsBm25: -bm25Score }
   }
-  return ftsHits.length > tier1Limit
-    ? ftsHits.sort((a, b) => a.ftsBm25 - b.ftsBm25 || a.rid - b.rid).slice(0, tier1Limit)
-    : ftsHits
+  return ftsHits.sort((a, b) => a.ftsBm25 - b.ftsBm25 || a.rid - b.rid).slice(0, tier1Limit)
 }

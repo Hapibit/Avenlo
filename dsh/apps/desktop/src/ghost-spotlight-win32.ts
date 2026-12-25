@@ -6,7 +6,7 @@ import type { BrowserWindow, Rectangle } from 'electron'
 import {
   convertPhysicalRectToDip,
   type PhysicalToDipScreenApi,
-} from './pet-window.ts'
+} from './pet-window-win32.ts'
 import { loadWin32Koffi } from './win32-koffi.ts'
 import { reportDesktopMainFallback } from './pet-ipc.ts'
 import {
@@ -31,8 +31,9 @@ const SWP_FRAMECHANGED = 0x0020
 
 export interface SpotlightWebContentsLike {
   on(event: 'will-navigate' | 'will-frame-navigate' | 'will-redirect', listener: (event: { preventDefault(): void }) => void): unknown
-  on(event: 'did-finish-load', listener: () => void): unknown
+  on(event: 'did-finish-load' | 'render-process-gone' | 'preload-error', listener: (...args: unknown[]) => void): unknown
   setWindowOpenHandler(handler: () => { action: 'deny' }): void
+  isDestroyed?(): boolean
   send?(channel: string, ...args: unknown[]): void
   executeJavaScript?(code: string): Promise<unknown>
 }
@@ -111,12 +112,15 @@ export interface Win32NativeHandleWindowLike {
   getNativeWindowHandle?(): Buffer
 }
 
-export interface NonActivatingWin32OverlayStyleOptions {
-  readonly clickThrough?: boolean
+export interface Win32ToolWindowStyleOptions {
   readonly loadKoffi?: typeof loadWin32Koffi
   readonly platform?: NodeJS.Platform
   readonly arch?: string
   readonly hasExplicitLoader?: boolean
+}
+
+export interface NonActivatingWin32OverlayStyleOptions extends Win32ToolWindowStyleOptions {
+  readonly clickThrough?: boolean
 }
 
 function readWindowHandleBigInt(window: Win32NativeHandleWindowLike): bigint | undefined {
@@ -131,6 +135,44 @@ function readWindowHandleBigInt(window: Win32NativeHandleWindowLike): bigint | u
     return undefined
   }
   return undefined
+}
+
+/**
+ * Apply ONLY Win32 `WS_EX_TOOLWINDOW` (`0x80`) via `SetWindowLongPtrW(GWL_EXSTYLE)` +
+ * `SetWindowPos(SWP_FRAMECHANGED)` without touching `WS_EX_NOACTIVATE`, `WS_EX_TRANSPARENT`,
+ * or `WS_EX_LAYERED` so focusable transparent overlays never leak into Alt+Tab or Win+Tab.
+ */
+export function applyWin32ToolWindowStyle(
+  window: Win32NativeHandleWindowLike,
+  options: Win32ToolWindowStyleOptions = {},
+): boolean {
+  const loadKoffiFn = options.loadKoffi ?? loadWin32Koffi
+  const hasExplicitLoader = options.hasExplicitLoader ?? (options.loadKoffi !== undefined)
+  const platform = options.platform ?? process.platform
+  const arch = options.arch ?? process.arch
+  const api = resolveWin32StyleApi(loadKoffiFn, platform, arch, hasExplicitLoader)
+  if (api === null) return false
+  const hwnd = readWindowHandleBigInt(window)
+  if (hwnd === undefined || hwnd === 0n) return false
+  try {
+    const currentRaw = api.getWindowLongPtr(hwnd, GWL_EXSTYLE)
+    const current = typeof currentRaw === 'bigint' ? currentRaw : BigInt(currentRaw)
+    const desired = current | BigInt(WS_EX_TOOLWINDOW)
+    api.setWindowLongPtr(hwnd, GWL_EXSTYLE, arch === 'ia32' ? Number(BigInt.asIntN(32, desired)) : desired)
+    api.setWindowPos(
+      hwnd,
+      0n,
+      0,
+      0,
+      0,
+      0,
+      SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+    )
+    return true
+  } catch (error: unknown) {
+    reportDesktopMainFallback('pet-win32-toolwindow', error, true)
+    return false
+  }
 }
 
 /**

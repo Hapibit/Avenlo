@@ -1,239 +1,48 @@
 /** Runs opt-in PDF recognition and pre-save environment diagnostics in a disposable local Node subprocess. */
 import { spawn } from 'node:child_process'
 import { addAbortListener } from 'node:events'
-import { existsSync } from 'node:fs'
-import { isAbsolute, resolve, sep } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { toAbortError } from './abort-error.ts'
 import { reportKnowledgeUnexpectedFallback } from './events.ts'
+import {
+  OCR_KILL_CODES,
+  buildCleanOcrSubprocessEnv,
+  createOnceSettler,
+  defaultSkippedChecklist,
+  isPersistentReply,
+  normalizeInspectionReport,
+  normalizeOcrConfig,
+  readRecognizedPages,
+  resolveBundledLocalPdfOcrPaths,
+  resolveEffectiveLocalPdfOcr,
+  resolveOcrWorkerPath,
+  safeKillInspectChild,
+  tryNormalizeOcrConfig,
+  type EffectiveLocalPdfOcrResolution,
+  type LocalPdfOcrConfig,
+} from './local-pdf-ocr-helpers.ts'
 import { MAX_PDF_INDEX_PAGES, MAX_PDF_PAGE_CHARS, MAX_PDF_TEXT_BYTES } from './parsers.ts'
 import type {
-  KnowledgeLocalPdfOcrStatus,
-  KnowledgeOcrCheckItem,
   KnowledgeOcrInspectionResult,
   KnowledgeOcrPage,
   KnowledgePdfOcr,
 } from './types.ts'
 
+export {
+  buildCleanOcrSubprocessEnv,
+  resolveBundledLocalPdfOcrPaths,
+  resolveEffectiveLocalPdfOcr,
+  type EffectiveLocalPdfOcrResolution,
+  type LocalPdfOcrConfig,
+}
+
 const MAX_OCR_PAGES = 100
-const OCR_KILL_CODES = new Set(['ESRCH', 'EPERM'])
 const MAX_OCR_PDF_BYTES = 100 * 1024 * 1024
 const MAX_WAITING_OCR_REQUESTS = 4
 const OCR_TIMEOUT_MS = 120_000
 const OCR_IDLE_TIMEOUT_MS = 60_000
 const OCR_GRACEFUL_SHUTDOWN_MS = 1_500
+const OCR_ERROR_CLOSE_FALLBACK_MS = 2_000
 const OCR_DIAGNOSE_TIMEOUT_MS = 5_000
-
-const OCR_ENV_ALLOWLIST = [
-  'TEMP',
-  'TMP',
-  'TMPDIR',
-  'LOCALAPPDATA',
-  'SystemRoot',
-  'SYSTEMROOT',
-  'WINDIR',
-] as const
-
-const WHITELISTED_CHECK_SPEC: ReadonlyArray<{
-  readonly name: string
-  readonly kind: KnowledgeOcrCheckItem['kind']
-  readonly expected: string
-}> = [
-  { name: 'mupdf', kind: 'package', expected: '1.28.0' },
-  { name: 'ppu-paddle-ocr', kind: 'package', expected: '6.4.0' },
-  { name: 'onnxruntime-node', kind: 'package', expected: '1.31.1' },
-  { name: 'onnxruntime-common', kind: 'package', expected: '1.31.1' },
-  { name: 'ppu-ocv', kind: 'package', expected: '4.0.0' },
-  { name: '@napi-rs/canvas', kind: 'package', expected: '1.0.6' },
-  { name: '@techstark/opencv-js', kind: 'package', expected: '5.0.0-release.1' },
-  { name: 'ppocrv5_det.onnx', kind: 'model', expected: '4826518 bytes' },
-  { name: 'ppocrv5_rec.onnx', kind: 'model', expected: '16534782 bytes' },
-  { name: 'ppocrv5_dict.txt', kind: 'model', expected: '74013 bytes' },
-  { name: 'PaddleOcrService', kind: 'engine', expected: 'cpu' },
-]
-
-const VALID_CHECK_STATUSES = new Set<KnowledgeOcrCheckItem['status']>([
-  'ok',
-  'missing',
-  'version_mismatch',
-  'corrupt',
-  'failed',
-  'skipped',
-])
-
-const VALID_FAILURE_REASONS = new Set<NonNullable<KnowledgeOcrInspectionResult['failureReason']>>([
-  'invalid_paths',
-  'runtime_missing',
-  'model_dir_missing',
-  'timeout',
-  'subprocess_crashed',
-  'engine_init_failed',
-])
-
-/** Absolute runtime and PP-OCRv5 model directories used by the local PDF OCR runner. */
-export interface LocalPdfOcrConfig {
-  /** Absolute path to the directory containing `node_modules`. */
-  readonly runtimeDirectory: string
-  /** Absolute path to the directory containing verified PP-OCRv5 model files. */
-  readonly modelDirectory: string
-}
-
-/** Resolved effective OCR directory pair paired with its configuration origin. */
-export interface EffectiveLocalPdfOcrResolution extends KnowledgeLocalPdfOcrStatus {
-  /** Effective runtime and model directories when `source !== 'none'`. */
-  readonly paths?: LocalPdfOcrConfig
-}
-
-/**
- * Resolve built-in desktop PP-OCRv5 directories only when `AVENLO_BUNDLED_OCR_DIR` is set to an
- * existing directory containing both `runtime/` and `models/` subdirectories on disk.
- * @param sourceEnv - Environment variables to inspect (defaults to `process.env`).
- * @returns Normalized `{ runtimeDirectory, modelDirectory }`, or `undefined` when unavailable.
- */
-export function resolveBundledLocalPdfOcrPaths(sourceEnv: NodeJS.ProcessEnv = process.env): LocalPdfOcrConfig | undefined {
-  const rawRoot = sourceEnv.AVENLO_BUNDLED_OCR_DIR
-  if (typeof rawRoot !== 'string' || /[\r\n\t\0]/u.test(rawRoot)) return undefined
-  const root = rawRoot.trim()
-  if (root.length === 0 || !isAbsolute(root)) return undefined
-  const runtimeDirectory = resolve(root, 'runtime')
-  const modelDirectory = resolve(root, 'models')
-  if (!existsSync(runtimeDirectory) || !existsSync(modelDirectory)) return undefined
-  return { runtimeDirectory, modelDirectory }
-}
-
-/**
- * Resolve the active PDF OCR source (`custom` override, `bundled` desktop payload, or `none`) along with
- * whether the built-in desktop PP-OCRv5 payload is available.
- * @param configured - Explicitly configured user runtime and model directories, if any.
- * @param sourceEnv - Environment variables to inspect for `AVENLO_BUNDLED_OCR_DIR`.
- * @returns Active OCR source status and resolved path pair when available.
- */
-export function resolveEffectiveLocalPdfOcr(
-  configured?: LocalPdfOcrConfig,
-  sourceEnv: NodeJS.ProcessEnv = process.env,
-): EffectiveLocalPdfOcrResolution {
-  const bundled = resolveBundledLocalPdfOcrPaths(sourceEnv)
-  const bundledAvailable = bundled !== undefined
-  if (configured !== undefined) {
-    return { source: 'custom', bundledAvailable, paths: configured }
-  }
-  if (bundled !== undefined) {
-    return { source: 'bundled', bundledAvailable: true, paths: bundled }
-  }
-  return { source: 'none', bundledAvailable: false }
-}
-
-/**
- * Build a minimal credential-free subprocess environment carrying only valid OS temp/system directory paths.
- * Prevents undefined path interpolation (`undefined/temp/tsx-*`) while stripping all API keys and tokens.
- * @param sourceEnv - Parent process environment map (defaults to `process.env`).
- * @returns Sanitized environment dictionary for disposable OCR subprocesses.
- */
-export function buildCleanOcrSubprocessEnv(sourceEnv: NodeJS.ProcessEnv = process.env): Record<string, string> {
-  const env: Record<string, string> = { ELECTRON_RUN_AS_NODE: '1' }
-  for (const key of OCR_ENV_ALLOWLIST) {
-    const value = sourceEnv[key]
-    if (typeof value === 'string' && value.trim().length > 0) {
-      env[key] = value
-    }
-  }
-  return env
-}
-
-function defaultSkippedChecklist(): readonly KnowledgeOcrCheckItem[] {
-  return WHITELISTED_CHECK_SPEC.map(({ name, kind, expected }) => ({
-    name,
-    kind,
-    expected,
-    status: 'skipped',
-  }))
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function normalizeInspectionReport(raw: unknown): KnowledgeOcrInspectionResult | undefined {
-  if (!isRecord(raw) || typeof raw.ready !== 'boolean' || !Array.isArray(raw.items)) {
-    return undefined
-  }
-  const rawItems: readonly unknown[] = raw.items
-  const byName = new Map<string, Record<string, unknown>>()
-  for (const entry of rawItems) {
-    if (isRecord(entry) && typeof entry.name === 'string') {
-      byName.set(entry.name, entry)
-    }
-  }
-  const items: KnowledgeOcrCheckItem[] = WHITELISTED_CHECK_SPEC.map(({ name, kind, expected }) => {
-    const candidate = byName.get(name)
-    const rawStatus = candidate?.status
-    const status = typeof rawStatus === 'string' && VALID_CHECK_STATUSES.has(rawStatus as KnowledgeOcrCheckItem['status'])
-      ? (rawStatus as KnowledgeOcrCheckItem['status'])
-      : 'skipped'
-    const actual = typeof candidate?.actual === 'string' && /^[A-Za-z0-9._+-]{1,64}$/u.test(candidate.actual)
-      ? candidate.actual
-      : undefined
-    return {
-      name,
-      kind,
-      expected,
-      status,
-      ...(actual === undefined ? {} : { actual }),
-    }
-  })
-  const allOk = items.every(item => item.status === 'ok')
-  const rawReason = 'failureReason' in raw && typeof raw.failureReason === 'string'
-    && VALID_FAILURE_REASONS.has(raw.failureReason as NonNullable<KnowledgeOcrInspectionResult['failureReason']>)
-    ? (raw.failureReason as NonNullable<KnowledgeOcrInspectionResult['failureReason']>)
-    : undefined
-  return {
-    ready: raw.ready && allOk,
-    items,
-    ...(rawReason === undefined ? {} : { failureReason: rawReason }),
-  }
-}
-
-function readRecognizedPages(value: unknown, requested: readonly number[]): KnowledgeOcrPage[] {
-  const invalid = () => new Error('Local PDF OCR returned invalid page results.')
-  if (typeof value === 'object' && value !== null && 'failure' in value && typeof value.failure === 'string') {
-    throw new Error(`Local PDF OCR failed: ${value.failure}`)
-  }
-  if (!Array.isArray(value) || value.length > requested.length) throw invalid()
-  const pending = new Set(requested)
-  const recognized = new Map<number, KnowledgeOcrPage>()
-  let total = 0
-  for (const item of value as unknown[]) {
-    if (typeof item !== 'object' || item === null || !('page' in item) || !('text' in item)) throw invalid()
-    const { page, text } = item
-    if (typeof page !== 'number' || !pending.delete(page)
-      || typeof text !== 'string' || text.length > MAX_PDF_PAGE_CHARS || text.trim().length === 0) throw invalid()
-    total += Buffer.byteLength(text)
-    if (total > MAX_PDF_TEXT_BYTES) throw invalid()
-    recognized.set(page, { page, text })
-  }
-  return requested.flatMap(page => recognized.get(page) ?? [])
-}
-
-function resolveOcrWorkerPath(): string {
-  const bundled = fileURLToPath(new URL('../assets/local-pdf-ocr.mjs', import.meta.url))
-  const marker = `${sep}app.asar${sep}`
-  const index = bundled.indexOf(marker)
-  if (index !== -1) {
-    const unpacked = `${bundled.slice(0, index)}${sep}app.asar.unpacked${bundled.slice(index + marker.length - 1)}`
-    if (existsSync(unpacked)) return unpacked
-  }
-  return bundled
-}
-
-function createOnceSettler(cleanup: () => void): (action: () => void) => void {
-  let settled = false
-  return (action: () => void): void => {
-    if (settled) return
-    settled = true
-    cleanup()
-    action()
-  }
-}
 
 /** IPC request sent from {@link PersistentLocalPdfOcrHost} to the persistent OCR worker subprocess. */
 export type LocalPdfOcrWorkerRequest =
@@ -259,18 +68,12 @@ export interface LocalPdfOcrWorkerProcess {
   on(event: 'error', listener: (error: Error) => void): unknown
   /** Subscribe once to subprocess exit and IPC channel closure. */
   once(event: 'close', listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown
-  /** Detach a previously registered listener when available. */
-  off?(event: 'message', listener: (message: unknown) => void): unknown
-  /** Detach an error listener when available. */
-  off?(event: 'error', listener: (error: Error) => void): unknown
-  /** Detach a close listener when available. */
-  off?(event: 'close', listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown
-  /** Legacy EventEmitter listener removal fallback when `off` is unavailable. */
-  removeListener?(event: 'message', listener: (message: unknown) => void): unknown
-  /** Legacy EventEmitter error listener removal fallback when `off` is unavailable. */
-  removeListener?(event: 'error', listener: (error: Error) => void): unknown
-  /** Legacy EventEmitter close listener removal fallback when `off` is unavailable. */
-  removeListener?(event: 'close', listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown
+  /** Detach a previously registered message listener. */
+  off(event: 'message', listener: (message: unknown) => void): unknown
+  /** Detach a previously registered error listener. */
+  off(event: 'error', listener: (error: Error) => void): unknown
+  /** Detach a previously registered close listener. */
+  off(event: 'close', listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown
   /** Send one IPC message to the worker subprocess. */
   send(message: LocalPdfOcrWorkerRequest, callback?: (error: Error | null) => void): boolean
   /** Terminate the worker subprocess with the given signal. */
@@ -307,6 +110,8 @@ interface WorkerSlot {
   readonly process: LocalPdfOcrWorkerProcess
   readonly configKey: string
   closed: boolean
+  errored: boolean
+  errorCloseFallbackTimer: ReturnType<typeof setTimeout> | undefined
   readonly closePromise: Promise<void>
   resolveClose: () => void
   readonly onMessage: (message: unknown) => void
@@ -347,33 +152,6 @@ function defaultSpawnPersistentWorker(
     stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
     windowsHide: true,
   })
-}
-
-function normalizeOcrConfig(config: LocalPdfOcrConfig): LocalPdfOcrConfig {
-  const rawRuntime = config.runtimeDirectory
-  const rawModel = config.modelDirectory
-  if (typeof rawRuntime !== 'string' || typeof rawModel !== 'string'
-    || /[\r\n\t\0]/u.test(rawRuntime) || /[\r\n\t\0]/u.test(rawModel)) {
-    throw new Error('Local PDF OCR requires absolute runtime and model directories.')
-  }
-  const runtimeDirectory = rawRuntime.trim()
-  const modelDirectory = rawModel.trim()
-  if (!isAbsolute(runtimeDirectory) || !isAbsolute(modelDirectory)) {
-    throw new Error('Local PDF OCR requires absolute runtime and model directories.')
-  }
-  return { runtimeDirectory, modelDirectory }
-}
-
-function isPersistentReply(
-  value: unknown,
-): value is {
-  readonly id: number
-  readonly ok: boolean
-  readonly pages?: unknown
-  readonly failure?: unknown
-  readonly engineUninitialized?: unknown
-} {
-  return isRecord(value) && typeof value.id === 'number' && typeof value.ok === 'boolean'
 }
 
 /**
@@ -497,9 +275,16 @@ export class PersistentLocalPdfOcrHost {
         this.preparingReject = undefined
         cancelPreparing(disposedError)
       }
+      const refErrorCloseFallbackTimers = (): void => {
+        for (const slot of this.liveSlots) {
+          slot.errorCloseFallbackTimer?.ref()
+        }
+      }
+      refErrorCloseFallbackTimers()
       const active = this.activeRequest
       if (active !== undefined) {
         this.failAndKillActive(active, disposedError)
+        refErrorCloseFallbackTimers()
         await active.worker.closePromise
       }
       const current = this.worker
@@ -511,6 +296,7 @@ export class PersistentLocalPdfOcrHost {
         await this.loopPromise
       }
       while (this.pendingShutdowns.size > 0) {
+        refErrorCloseFallbackTimers()
         await Promise.allSettled([...this.pendingShutdowns])
       }
     })()
@@ -595,7 +381,7 @@ export class PersistentLocalPdfOcrHost {
           }
         }
       }, OCR_GRACEFUL_SHUTDOWN_MS)
-      fallbackTimer.unref()
+      if (!this.disposed) fallbackTimer.unref()
     }
     try {
       slot.process.send({ op: 'shutdown' }, (error) => {
@@ -626,15 +412,9 @@ export class PersistentLocalPdfOcrHost {
 
   private detachWorkerListeners(slot: WorkerSlot): void {
     const proc = slot.process
-    if (proc.off !== undefined) {
-      proc.off('message', slot.onMessage)
-      proc.off('error', slot.onError)
-      proc.off('close', slot.onClose)
-    } else if (proc.removeListener !== undefined) {
-      proc.removeListener('message', slot.onMessage)
-      proc.removeListener('error', slot.onError)
-      proc.removeListener('close', slot.onClose)
-    }
+    proc.off('message', slot.onMessage)
+    proc.off('error', slot.onError)
+    proc.off('close', slot.onClose)
   }
 
   private spawnSlot(configKey: string): WorkerSlot {
@@ -646,6 +426,8 @@ export class PersistentLocalPdfOcrHost {
       process: proc,
       configKey,
       closed: false,
+      errored: false,
+      errorCloseFallbackTimer: undefined,
       closePromise,
       resolveClose,
       onMessage: (message: unknown) => {
@@ -736,18 +518,67 @@ export class PersistentLocalPdfOcrHost {
     }
   }
 
-  private handleWorkerError(slot: WorkerSlot): void {
+  private finalizeSlotClose(slot: WorkerSlot, fromClose: boolean): void {
+    if (slot.errorCloseFallbackTimer !== undefined) {
+      clearTimeout(slot.errorCloseFallbackTimer)
+      slot.errorCloseFallbackTimer = undefined
+    }
+    if (slot.closed) {
+      if (fromClose) {
+        this.detachWorkerListeners(slot)
+      }
+      return
+    }
     slot.closed = true
     this.liveSlots.delete(slot)
     if (this.worker === slot) this.worker = undefined
-    this.detachWorkerListeners(slot)
+    if (fromClose) {
+      this.detachWorkerListeners(slot)
+    } else {
+      const proc = slot.process
+      proc.off('message', slot.onMessage)
+      proc.off('close', slot.onClose)
+      proc.once('close', () => { proc.off('error', slot.onError) })
+    }
+    slot.resolveClose()
+  }
+
+  private isSlotOpen(slot: WorkerSlot): boolean {
+    return !slot.closed
+  }
+
+  private handleWorkerError(slot: WorkerSlot): void {
+    if (slot.closed || slot.errored) return
+    slot.errored = true
+    if (this.worker === slot) this.worker = undefined
+    const proc = slot.process
+    proc.off('message', slot.onMessage)
+    void this.trackShutdown(slot.closePromise)
+
+    let processAlreadyGone = false
     try {
-      slot.process.kill('SIGKILL')
+      proc.kill('SIGKILL')
     } catch (error: unknown) {
       // Ignore secondary kill failure when spawn itself errored.
       reportKnowledgeUnexpectedFallback('ocr-error-kill', error, OCR_KILL_CODES)
+      const code = typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
+        ? error.code
+        : undefined
+      if (code === 'ESRCH') {
+        processAlreadyGone = true
+      }
     }
-    slot.resolveClose()
+
+    if (processAlreadyGone) {
+      this.finalizeSlotClose(slot, false)
+    } else if (this.isSlotOpen(slot)) {
+      slot.errorCloseFallbackTimer = setTimeout(() => {
+        slot.errorCloseFallbackTimer = undefined
+        this.finalizeSlotClose(slot, false)
+      }, OCR_ERROR_CLOSE_FALLBACK_MS)
+      if (!this.disposed) slot.errorCloseFallbackTimer.unref()
+    }
+
     const active = this.activeRequest
     if (active !== undefined && active.worker === slot) {
       const err = active.pendingError !== undefined ? active.pendingError.value : new Error('Local PDF OCR failed.')
@@ -756,11 +587,7 @@ export class PersistentLocalPdfOcrHost {
   }
 
   private handleWorkerClose(slot: WorkerSlot): void {
-    slot.closed = true
-    this.liveSlots.delete(slot)
-    if (this.worker === slot) this.worker = undefined
-    this.detachWorkerListeners(slot)
-    slot.resolveClose()
+    this.finalizeSlotClose(slot, true)
     const active = this.activeRequest
     if (active !== undefined && active.worker === slot) {
       const err = active.pendingError !== undefined ? active.pendingError.value : new Error('Local PDF OCR failed.')
@@ -981,26 +808,11 @@ export async function inspectLocalPdfOcr(
   signal?: AbortSignal,
 ): Promise<KnowledgeOcrInspectionResult> {
   signal?.throwIfAborted()
-  const rawRuntime = config.runtimeDirectory
-  const rawModel = config.modelDirectory
-  if (
-    typeof rawRuntime !== 'string'
-    || typeof rawModel !== 'string'
-    || /[\r\n\t\0]/u.test(rawRuntime)
-    || /[\r\n\t\0]/u.test(rawModel)
-  ) {
+  const normalized = tryNormalizeOcrConfig(config)
+  if (normalized === undefined) {
     return { ready: false, items: defaultSkippedChecklist(), failureReason: 'invalid_paths' }
   }
-  const runtimeDirectory = rawRuntime.trim()
-  const modelDirectory = rawModel.trim()
-  if (
-    runtimeDirectory.length === 0
-    || modelDirectory.length === 0
-    || !isAbsolute(runtimeDirectory)
-    || !isAbsolute(modelDirectory)
-  ) {
-    return { ready: false, items: defaultSkippedChecklist(), failureReason: 'invalid_paths' }
-  }
+  const { runtimeDirectory, modelDirectory } = normalized
 
   return new Promise<KnowledgeOcrInspectionResult>((resolve, reject) => {
     const worker = resolveOcrWorkerPath()
@@ -1016,14 +828,14 @@ export async function inspectLocalPdfOcr(
 
     const timeout = setTimeout(() => {
       timedOut = true
-      child.kill('SIGKILL')
+      safeKillInspectChild(child, 'ocr-diagnose-timeout-kill')
     }, OCR_DIAGNOSE_TIMEOUT_MS)
 
     const abort = signal === undefined
       ? undefined
       : addAbortListener(signal, () => {
         callerAborted = true
-        child.kill('SIGKILL')
+        safeKillInspectChild(child, 'ocr-diagnose-abort-kill')
       })
 
     const finish = createOnceSettler(() => {
@@ -1032,7 +844,7 @@ export async function inspectLocalPdfOcr(
     })
 
     child.on('error', () => {
-      child.kill('SIGKILL')
+      safeKillInspectChild(child, 'ocr-diagnose-error-kill')
       finish(() => {
         if (callerAborted) {
           reject(toAbortError(signal))
@@ -1044,7 +856,7 @@ export async function inspectLocalPdfOcr(
 
     child.on('message', (message: unknown) => {
       if (rawReply === undefined) rawReply = message
-      else child.kill('SIGKILL')
+      else safeKillInspectChild(child, 'ocr-diagnose-extra-message-kill')
     })
 
     child.once('close', (code) => {
@@ -1068,10 +880,10 @@ export async function inspectLocalPdfOcr(
 
     try {
       child.send({ mode: 'diagnose', runtimeDirectory, modelDirectory }, (error) => {
-        if (error) child.kill('SIGKILL')
+        if (error) safeKillInspectChild(child, 'ocr-diagnose-send-cb-kill')
       })
     } catch {
-      child.kill('SIGKILL')
+      safeKillInspectChild(child, 'ocr-diagnose-send-kill')
     }
   })
 }

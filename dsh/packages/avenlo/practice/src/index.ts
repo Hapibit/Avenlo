@@ -89,7 +89,20 @@ import type {
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
+    /**
+     * Broadcast structured verification results after a whitelisted test run settles
+     * under `'protected-core'` practice protection (on both pass and failure).
+     * @param payload - Verified paths, slot completion snapshot, and pass/fail verdict.
+     * @mode emit
+     */
     'avenlo/practice-verified'(payload: PracticeVerifiedEvent): void
+    /**
+     * Read-only pedagogical transfer-check and FSRS-6 review rating signal broadcast after
+     * `avenlo/practice-verified` settles under `'protected-core'`. Never writes directly
+     * into `memory` or `graph` stores.
+     * @param payload - Suggested FSRS-6 rating (`again`/`hard`/`good`/`easy`) and protected topic summary.
+     * @mode emit
+     */
     'avenlo/pedagogy-transfer-check'(payload: PedagogyTransferCheckEvent): void
   }
 }
@@ -176,14 +189,11 @@ function emitPracticeVerified(
   ctx: Context, payload: PracticeVerifiedEvent, trackers: Map<SessionId, SessionVerificationTracker>,
   controller: PracticeBoundaryController, locale?: 'zh' | 'en', errorSignals?: readonly string[],
 ): void {
-  const safeEmit = (eventName: 'avenlo/practice-verified' | 'avenlo/pedagogy-transfer-check', data: unknown, label: string): void => {
-    try {
-      if (typeof ctx.emit === 'function') (ctx.emit as (name: string, value: unknown) => void)(eventName, data)
-    } catch (error: unknown) {
-      ctx.logger.warn('%s listener failed for %s (%s)', label, payload.sessionId, error instanceof Error ? error.name : typeof error)
-    }
+  try {
+    if (typeof ctx.emit === 'function') ctx.emit('avenlo/practice-verified', payload)
+  } catch (error: unknown) {
+    ctx.logger.warn('Practice verification listener failed for %s (%s)', payload.sessionId, error instanceof Error ? error.name : typeof error)
   }
-  safeEmit('avenlo/practice-verified', payload, 'Practice verification')
 
   const tracker = trackers.get(payload.sessionId) ?? { consecutiveFailures: 0, priorFailures: 0 }
   const currentScaffold = tracker.scaffoldState ?? INITIAL_SCAFFOLD_STATE
@@ -215,7 +225,11 @@ function emitPracticeVerified(
     consecutiveFailures: payload.passed ? 0 : tracker.consecutiveFailures,
     ...pickDefined({ hintsUsed: priorHintsUsed > 0 ? priorHintsUsed : undefined }),
   })
-  safeEmit('avenlo/pedagogy-transfer-check', transferEvent, 'Pedagogy transfer-check')
+  try {
+    if (typeof ctx.emit === 'function') ctx.emit('avenlo/pedagogy-transfer-check', transferEvent)
+  } catch (error: unknown) {
+    ctx.logger.warn('Pedagogy transfer-check listener failed for %s (%s)', payload.sessionId, error instanceof Error ? error.name : typeof error)
+  }
 }
 
 interface OptionalJobsServiceLike {
@@ -303,6 +317,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
   const teardownRootSession = (sessionId: SessionId): void => {
     verificationTrackers.delete(sessionId)
+    mandates.revokeForRoot(sessionId)
     revisions.deleteSession(sessionId)
     void controller.teardownSession(sessionId).catch((error: unknown) => {
       if (!lifetime.signal.aborted) {

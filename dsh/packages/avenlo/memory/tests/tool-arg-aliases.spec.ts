@@ -25,16 +25,16 @@ describe('memory tool strict alias normalization & zero-silent-drop guards', () 
 
     expect(normalizeMemoryWriteArgs({
       text: 'Prefers dark roast',
-      expiresAt: '2026-12-31',
+      expiresAt: '2026-12-31T00:00:00Z',
       derivedFrom: ['m1'],
       sourceSeq: 7,
-      artifactRef: 'docs/a.md',
+      artifactRef: 'notes/a.md',
       evolutionIntent: 'change',
     } as never, 'remember')).toMatchObject({
-      expires_at: '2026-12-31',
+      expires_at: '2026-12-31T00:00:00.000Z',
       derived_from: ['m1'],
       source_seq: 7,
-      artifact_ref: 'docs/a.md',
+      artifact_ref: 'notes/a.md',
       evolution_intent: 'change',
     })
 
@@ -66,6 +66,34 @@ describe('memory tool strict alias normalization & zero-silent-drop guards', () 
       .toThrow('安全整数')
     expect(() => normalizeMemoryWriteArgs({ expires_at: '2026-01-01', expiresAt: '2026-02-01' } as never, 'remember'))
       .toThrow('冲突')
+    expect(() => normalizeMemoryWriteArgs({ expires_at: '2026-02-31T00:00:00Z' }, 'remember'))
+      .toThrow(ToolArgsError)
+    expect(() => normalizeMemoryWriteArgs({ expires_at: '2025-02-29T00:00:00Z' }, 'remember'))
+      .toThrow(ToolArgsError)
+    expect(() => normalizeMemoryWriteArgs({ expires_at: '2026-12-31' }, 'remember'))
+      .toThrow(ToolArgsError)
+    expect(() => normalizeMemoryWriteArgs({ expires_at: '2026-12-31T10:00:00' }, 'remember'))
+      .toThrow(ToolArgsError)
+    expect(() => normalizeMemoryWriteArgs({ expires_at: '2026-12-31T10:00:00+25:00' }, 'remember'))
+      .toThrow(ToolArgsError)
+    expect(normalizeMemoryWriteArgs({ expires_at: '2024-02-29T12:00:00+08:00' }, 'remember').expires_at)
+      .toBe('2024-02-29T04:00:00.000Z')
+    expect(() => normalizeMemoryWriteArgs({ merge: ['m1'] } as never, 'remember'))
+      .toThrow(ToolArgsError)
+    expect(() => normalizeMemoryWriteArgs({ merge: ['m1', ' m1 '] } as never, 'remember'))
+      .toThrow(ToolArgsError)
+    expect(() => normalizeMemoryWriteArgs({ merge: ['m1', ''] } as never, 'remember'))
+      .toThrow(ToolArgsError)
+    expect(() => normalizeMemoryWriteArgs({ merge: ['m1', 'm2'], replaces: 'm3' } as never, 'remember'))
+      .toThrow(ToolArgsError)
+    expect(() => normalizeMemoryReviewArgs({ ids: [] }))
+      .toThrow(ToolArgsError)
+    expect(() => normalizeMemoryReviewArgs({ ids: ['d1', ' d1 '] }))
+      .toThrow(ToolArgsError)
+    expect(() => normalizeMemoryReviewArgs({ ids: ['d1', ''] }))
+      .toThrow(ToolArgsError)
+    expect(() => normalizeMemoryReviewArgs({ ids: ['d1', 'd2', 'd3', 'd4', 'd5', 'd6', 'd7', 'd8', 'd9'] }))
+      .toThrow(ToolArgsError)
     expect(() => normalizeMemoryWriteArgs({ evolutionIntent: 'overwrite' } as never, 'correct'))
       .toThrow('evolution_intent')
   })

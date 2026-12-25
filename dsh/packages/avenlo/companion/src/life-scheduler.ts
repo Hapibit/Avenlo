@@ -6,7 +6,7 @@ import type { AttentionArbiterService } from './attention-arbiter.ts'
 import { CompanionGenerationFailure } from './generation.ts'
 import type { CompanionGenerationBridge } from './generation.ts'
 import type { LifeSchedulerSnapshot } from './life-store.ts'
-import { builtinLifeSource, normalizeAutoScheduleSettings, periodKey } from './life.ts'
+import { normalizeAutoScheduleSettings, periodKey } from './life.ts'
 import type { LifeSettings } from './life.ts'
 import {
   awaitWithAbortSignal,
@@ -20,7 +20,6 @@ import {
   nextBackoffEntry,
   nextLocalDay,
   readSilentModelKey,
-  toIsoWeekday,
   type SilentConfigIssue,
 } from './life-scheduler-probes.ts'
 import {
@@ -29,8 +28,26 @@ import {
   readLlmService,
   readMemoryConsolidateService,
 } from './service-contracts.ts'
+import {
+  buildDueScheduleCandidates,
+  collectDreamCandidateIds,
+  computeNextLifeWakeupAt,
+  DEFAULT_DREAM_ESTIMATED_TOKENS,
+  extractDreamBilledTokens,
+  LifeSchedulerTelemetry,
+  MAX_DREAM_RETRY_ATTEMPTS,
+  NIGHTLY_DIARY_DREAM_RESERVED_TOKENS,
+  nextLocalMidnight,
+  NON_LLM_DREAM_SKIP_REASONS,
+  RETRYABLE_DREAM_SKIP_REASONS,
+  shouldDeferSlotForNightlyBudget,
+  type CompanionScheduleSkipReason,
+  type CompanionScheduleSlot,
+  type CompanionScheduleTriggerResult,
+  type ScheduleRetryBackoffEntry,
+} from './life-scheduler-status.ts'
 import type { CompanionStore } from './store.ts'
-import type { CompanionGenerationKind } from './types.ts'
+import type { CompanionGenerationKind, CompanionLifeSchedulerStatus } from './types.ts'
 import {
   awaitWithTimeout,
   DEFAULT_SILENT_GENERATION_TIMEOUT_MS,
@@ -55,49 +72,13 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-/** 支持受控自主调度的生活槽位标识。 */
-export type CompanionScheduleSlot = 'diary' | 'dayplan' | 'review-weekly' | 'review-monthly' | 'schedule'
-
-/** 自主调度触发被守卫静默跳过的原因分类。 */
-export type CompanionScheduleSkipReason =
-  | 'disposed'
-  | 'disabled'
-  | 'silent'
-  | 'dnd'
-  | 'voice-active'
-  | 'missing-session'
-  | 'model-unavailable'
-  | 'enqueue-failed'
-
-/** 单次自主调度触发的执行结果。 */
-export interface CompanionScheduleTriggerResult {
-  readonly executed: boolean
-  readonly slot: CompanionScheduleSlot
-  readonly requestId?: string
-  readonly reason?: CompanionScheduleSkipReason
-}
+export type {
+  CompanionScheduleSkipReason,
+  CompanionScheduleSlot,
+  CompanionScheduleTriggerResult,
+} from './life-scheduler-status.ts'
 
 const TRANSIENT_CHECK_COOLDOWN_MS = 60_000
-
-function nextLocalMidnight(nowMs: number): number {
-  const d = new Date(nowMs)
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 0, 0).getTime()
-}
-
-/** 睡前记忆巩固属于临时阻塞或可重试失败的跳过原因；仅 `'already-dreamed-today'` 等终态不重置当日门闩。 */
-const RETRYABLE_DREAM_SKIP_REASONS = new Set<string>([
-  'missing-session-id',
-  'missing-root-session',
-  'no-unconsolidated-cues',
-  'agent-busy',
-  'model-unavailable',
-  'llm-failed',
-  'parse-failed',
-  'in-flight',
-  'voice-active',
-  'silent',
-  'candidates-rejected',
-])
 
 /**
  * 管理搭子模拟生活的全静默后台调度与守卫，同时自动清理历史残留的 `avenlo-companion:` 显式定时任务。
@@ -110,7 +91,14 @@ export class CompanionLifeScheduler {
   private inFlightCheckPromise: Promise<void> | undefined
   private disposeTask: Promise<void> | undefined
   private pendingSyncBatch: PromiseWithResolvers<void> | undefined
-  private suppressedConfigError: { readonly day: string; readonly modelKey: string; readonly signature: string } | undefined
+  private suppressedConfigError: {
+    readonly day: string
+    readonly modelKey: string
+    readonly signature: string
+    readonly message: string
+    readonly deferUntil: number
+  } | undefined
+  private readonly telemetry = new LifeSchedulerTelemetry()
   private readonly warnedConfigSignatures = new Set<string>()
   private readonly lastSessionActivityAt = new Map<SessionId, number>()
   private readonly pendingDreamSessions = new Set<string>()
@@ -120,18 +108,15 @@ export class CompanionLifeScheduler {
   private readonly silentCheckGeneratedKeys = new WeakMap<Promise<void>, Set<string>>()
   private readonly listeners: (() => void)[] = []
   private readonly lastDreamDayBySession = new Map<string, string>()
-  private readonly dreamRetryBySession = new Map<
-    string,
-    { readonly day: string; readonly attempts: number; readonly nextRetryAt: number }
-  >()
-  private readonly slotFailureCooldowns = new Map<
-    CompanionScheduleSlot,
-    { readonly day: string; readonly attempts: number; readonly nextRetryAt: number }
-  >()
+  private readonly dreamInFlightSessions = new Set<string>()
+  private readonly activeDreamPromises = new Set<Promise<void>>()
+  private readonly dreamRetryBySession = new Map<string, ScheduleRetryBackoffEntry>()
+  private readonly slotFailureCooldowns = new Map<CompanionScheduleSlot, ScheduleRetryBackoffEntry>()
   private lastPrunedDay = ''
   private bootGraceUntil = Date.now() + 5 * 60_000
   private checkCooldownUntil = 0
   private readonly explicitArbiter: AttentionArbiterService | undefined
+  private readonly onBackgroundGrowthSync: (() => Promise<void> | void) | undefined
   private unregisterWakeup: (() => void) | undefined
   private disposed = false
   private readonly disposeController = new AbortController()
@@ -152,9 +137,11 @@ export class CompanionLifeScheduler {
       readonly silentTimeoutMs?: number
       readonly disposeTimeoutMs?: number
       readonly arbiter?: AttentionArbiterService
+      readonly onBackgroundGrowthSync?: () => Promise<void> | void
     } = {},
   ) {
     this.explicitArbiter = options.arbiter
+    this.onBackgroundGrowthSync = options.onBackgroundGrowthSync
     this.silentTimeoutMs = resolvePositiveTimeoutMs(options.silentTimeoutMs, DEFAULT_SILENT_GENERATION_TIMEOUT_MS)
     this.disposeTimeoutMs = resolvePositiveTimeoutMs(
       options.disposeTimeoutMs,
@@ -187,14 +174,15 @@ export class CompanionLifeScheduler {
       }, { global: true }),
     )
     this.listeners.push(
-      ctx.on('agent/created', () => {
-        this.suppressedConfigError = undefined
-        void this.sync().catch(this.ignoreSyncError('agent/created'))
+      ctx.on('agent/created', ({ agent }) => {
+        if (!this.isRootAgent(agent)) return
+        this.handleRootAgentLifecycle(agent)
       }, { global: true }),
     )
     this.listeners.push(
-      ctx.on('agent/disposed', () => {
-        void this.sync().catch(this.ignoreSyncError('agent/disposed'))
+      ctx.on('agent/disposed', ({ agent }) => {
+        if (!this.isRootAgent(agent)) return
+        this.handleRootAgentLifecycle()
       }, { global: true }),
     )
     this.listeners.push(
@@ -202,6 +190,7 @@ export class CompanionLifeScheduler {
         if (!this.isInactive()) {
           this.ctx.emit('avenlo/companion-life-generated', info)
           if (info.kind === 'diary') {
+            this.telemetry.recordDiaryDate(localDay(Date.now()))
             const activeSessionId = info.sessionId.trim().length > 0
               ? info.sessionId
               : this.resolveDreamSessionId('')
@@ -259,77 +248,19 @@ export class CompanionLifeScheduler {
     const today = localDay(safeNow)
     const tomorrow = nextLocalDay(safeNow)
     const overview = this.store.lifeSchedulerSnapshot(today, tomorrow)
-    const settings = overview.settings
-    const { autoScheduleEnabled } = normalizeAutoScheduleSettings(settings)
+    const { autoScheduleEnabled } = normalizeAutoScheduleSettings(overview.settings)
     if (!autoScheduleEnabled || this.store.silent() || this.store.currentVibePreset() === 'focus-silent') return null
-
-    const d = new Date(safeNow)
-    const startOfToday = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0).getTime()
-    const startOfTomorrow = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 0, 0).getTime()
-    const atLocalHour = (baseDayStart: number, hour: number): number => (
-      baseDayStart + Math.max(0, Math.min(23, Math.trunc(hour))) * 3_600_000
-    )
-    const clampWithCooldown = (slot: CompanionScheduleSlot, targetAt: number): number => {
-      const cd = this.slotFailureCooldowns.get(slot)
-      return cd !== undefined && cd.day === today && cd.nextRetryAt > targetAt ? cd.nextRetryAt : targetAt
-    }
-
-    const candidates: number[] = []
-    if (settings.scheduleEnabled) {
-      const rawEvolve = Number.isFinite(settings.scheduleEvolveHours) ? settings.scheduleEvolveHours : 24
-      const evolveHours = Math.min(168, Math.max(4, Math.trunc(rawEvolve)))
-      const rawWake = Number.isFinite(overview.schedule.wakeHour) ? overview.schedule.wakeHour : 9
-      const wakeHour = Math.min(23, Math.max(0, Math.trunc(rawWake)))
-      const lastScheduleAt = overview.schedule.source === builtinLifeSource
-        ? 0
-        : Math.max(overview.schedule.evolvedAt, overview.schedule.updatedAt)
-      if (evolveHours < 24) {
-        const dueAt = lastScheduleAt === 0 ? safeNow : Math.max(safeNow, lastScheduleAt + evolveHours * 3_600_000)
-        candidates.push(clampWithCooldown('schedule', dueAt))
-      } else if (evolveHours === 24) {
-        const dueAt = lastScheduleAt !== 0 && localDay(lastScheduleAt) === today
-          ? atLocalHour(startOfTomorrow, wakeHour)
-          : Math.max(safeNow, atLocalHour(startOfToday, wakeHour))
-        candidates.push(clampWithCooldown('schedule', dueAt))
-      } else {
-        const nextInterval = lastScheduleAt === 0 ? safeNow : lastScheduleAt + evolveHours * 3_600_000
-        candidates.push(clampWithCooldown('schedule', Math.max(safeNow, nextInterval, atLocalHour(startOfToday, wakeHour))))
-      }
-    }
-    if (settings.dayplanEnabled) {
-      const dayplanDate = settings.dayplanHour >= 12 ? tomorrow : today
-      const existingPlan = settings.dayplanHour >= 12 ? overview.tomorrow : overview.today
-      const needsDayplan = existingPlan === null || existingPlan.date !== dayplanDate || existingPlan.source === builtinLifeSource
-      const dueAt = needsDayplan
-        ? Math.max(safeNow, atLocalHour(startOfToday, settings.dayplanHour))
-        : atLocalHour(startOfTomorrow, settings.dayplanHour)
-      candidates.push(clampWithCooldown('dayplan', dueAt))
-    }
-    if (settings.diaryEnabled) {
-      const dueAt = !overview.hasDiaryForDate(today)
-        ? Math.max(safeNow, atLocalHour(startOfToday, settings.diaryHour))
-        : atLocalHour(startOfTomorrow, settings.diaryHour)
-      candidates.push(clampWithCooldown('diary', dueAt))
-    }
-    if (settings.reviewEnabled) {
-      const weeklyKey = periodKey('weekly', today)
-      const isoWeekday = toIsoWeekday(d.getDay())
-      const targetIsoWeekday = toIsoWeekday(settings.reviewWeeklyDay)
-      if (!overview.hasReview('weekly', weeklyKey)) {
-        const dayDelta = Math.max(0, targetIsoWeekday - isoWeekday)
-        const baseDay = new Date(d.getFullYear(), d.getMonth(), d.getDate() + dayDelta, 0, 0, 0, 0).getTime()
-        candidates.push(clampWithCooldown('review-weekly', Math.max(safeNow, atLocalHour(baseDay, settings.diaryHour))))
-      }
-      const monthlyKey = periodKey('monthly', today)
-      if (!overview.hasReview('monthly', monthlyKey)) {
-        const dayDelta = Math.max(0, settings.reviewMonthlyDay - d.getDate())
-        const baseDay = new Date(d.getFullYear(), d.getMonth(), d.getDate() + dayDelta, 0, 0, 0, 0).getTime()
-        candidates.push(clampWithCooldown('review-monthly', Math.max(safeNow, atLocalHour(baseDay, settings.diaryHour))))
-      }
-    }
-    if (candidates.length === 0) return null
-    const earliest = Math.min(...candidates)
-    return Math.max(earliest, this.checkCooldownUntil, this.bootGraceUntil)
+    const configDeferUntil =
+      this.suppressedConfigError !== undefined && this.suppressedConfigError.day === today
+        ? this.suppressedConfigError.deferUntil
+        : 0
+    return computeNextLifeWakeupAt({
+      safeNow, today, tomorrow, overview,
+      slotFailureCooldowns: this.slotFailureCooldowns,
+      dreamRetryBySession: this.dreamRetryBySession,
+      checkCooldownUntil: Math.max(this.checkCooldownUntil, configDeferUntil),
+      bootGraceUntil: this.bootGraceUntil,
+    })
   }
 
   /** 拥有者显式开启自动调度后解除冷启动静默保护期，允许立即可调度。 */
@@ -337,14 +268,34 @@ export class CompanionLifeScheduler {
     this.bootGraceUntil = 0
   }
 
+  /** 读取后台生活调度器的只读运行遥测状态（诚实反映开关、保护期、守卫原因、错误与下次唤醒时刻）。 */
+  status(nowMs = Date.now()): CompanionLifeSchedulerStatus {
+    const safeNow = Number.isFinite(nowMs) ? nowMs : Date.now()
+    const today = localDay(safeNow)
+    const overview = this.store.lifeSchedulerSnapshot(today, null)
+    const { autoScheduleEnabled, autoScheduleSessionId } = normalizeAutoScheduleSettings(overview.settings)
+    const focusLevel = this.resolveArbiter()?.getFocusLevel(safeNow)
+    const dndActive = isDesktopDndActive(this.ctx)
+      || focusLevel === 'DND_OR_CALL'
+      || this.isAnyVoiceActive(autoScheduleSessionId)
+    return this.telemetry.snapshot({
+      nowMs: safeNow,
+      autoEnabled: autoScheduleEnabled,
+      silentMode: this.store.silent() || this.store.currentVibePreset() === 'focus-silent',
+      bootGraceUntil: this.bootGraceUntil,
+      dndActive,
+      l0FocusActive: focusLevel === 'L0_CODING_FLOW',
+      persistedLatestDiaryDate: this.store.latestDiaryDate(),
+      hasDiaryToday: overview.hasDiaryForDate(today),
+      latestDreamDay: this.dreamConsolidatedDay() ?? null,
+      nextWakeupAt: this.computeNextWakeupAt(safeNow),
+    })
+  }
+
   private deferCheckUntil(targetAt: number): void {
     if (Number.isFinite(targetAt) && targetAt > this.checkCooldownUntil) {
       this.checkCooldownUntil = targetAt
     }
-  }
-
-  private readonly ignoreSyncError = (source: string) => (error: unknown): void => {
-    this.ctx.logger.debug('companion: life schedule sync skipped (%s): %s', source, error)
   }
 
   private createSilentSignal(): { readonly signal: AbortSignal; readonly timeoutSignal: AbortSignal } {
@@ -357,6 +308,27 @@ export class CompanionLifeScheduler {
 
   private isInactive(): boolean {
     return this.disposed || this.lifetime.aborted
+  }
+
+  private isRootAgent(agent: Agent): boolean {
+    return agent.session.id === agent.id && agent.session.header.origin !== 'subagent'
+  }
+
+  private handleRootAgentLifecycle(createdAgent?: Agent): void {
+    if (this.isInactive()) return
+    if (this.suppressedConfigError !== undefined) {
+      const { autoScheduleSessionId } = normalizeAutoScheduleSettings(this.store.lifeSettings())
+      const preferredAgent = this.resolvePreferredAgent(autoScheduleSessionId)
+        ?? (createdAgent !== undefined && readMemorySessionLens(this.ctx, createdAgent.session.id) !== 'incognito'
+          ? createdAgent
+          : undefined)
+      const currentModelKey = readSilentModelKey(this.ctx, preferredAgent)
+      if (currentModelKey !== this.suppressedConfigError.modelKey) {
+        this.suppressedConfigError = undefined
+        this.telemetry.clearTransientError()
+      }
+    }
+    this.resolveArbiter()?.rescheduleWakeups()
   }
 
   private liveRoots(): Agent[] {
@@ -489,6 +461,7 @@ export class CompanionLifeScheduler {
   private performSyncPass(): Promise<void> {
     if (this.isInactive()) return Promise.resolve()
     this.suppressedConfigError = undefined
+    this.telemetry.clearSkipState()
     this.checkCooldownUntil = 0
     this.slotFailureCooldowns.clear()
     this.resolveArbiter()?.rescheduleWakeups()
@@ -595,6 +568,7 @@ export class CompanionLifeScheduler {
           })
           generatedOk = true
           this.slotFailureCooldowns.delete(slot)
+          this.telemetry.recordCompleted(safeNow, slot === 'diary' ? resolvedDate : undefined)
           this.notifyPublished()
           return { executed: true, slot }
         } finally {
@@ -684,7 +658,17 @@ export class CompanionLifeScheduler {
     }
   }
 
-  private async maybeConsolidateDream(sessionId: string, now = Date.now()): Promise<void> {
+  private maybeConsolidateDream(sessionId: string, now = Date.now()): Promise<boolean> {
+    const run = this.executeConsolidateDream(sessionId, now)
+    const settled: Promise<void> = run.then(() => undefined, () => undefined)
+    this.activeDreamPromises.add(settled)
+    void settled.finally(() => {
+      this.activeDreamPromises.delete(settled)
+    })
+    return run
+  }
+
+  private async executeConsolidateDream(sessionId: string, now = Date.now()): Promise<boolean> {
     const today = localDay(now)
     this.pruneDailyState(today, now)
     const targetSessionId = this.resolveDreamSessionId(sessionId)
@@ -693,8 +677,11 @@ export class CompanionLifeScheduler {
     const focusLevel = arbiter?.getFocusLevel(now)
     if (
       targetSessionId.length === 0
+      || this.dreamInFlightSessions.has(targetSessionId)
       || this.lastDreamDayBySession.get(targetSessionId) === today
-      || (retryState !== undefined && retryState.day === today && (retryState.attempts >= 4 || now < retryState.nextRetryAt))
+      || (retryState !== undefined
+        && retryState.day === today
+        && (retryState.attempts >= MAX_DREAM_RETRY_ATTEMPTS || now < retryState.nextRetryAt))
       || this.isInactive()
       || this.store.silent()
       || this.store.currentVibePreset() === 'focus-silent'
@@ -704,91 +691,120 @@ export class CompanionLifeScheduler {
       || isVoiceCallActive(this.ctx)
       || isVoiceCallActive(this.ctx, targetSessionId)
     ) {
-      return
+      return false
     }
     const memoryConsolidate = readMemoryConsolidateService(this.ctx)
     if (memoryConsolidate === undefined) {
-      return
+      return false
     }
-    if (typeof memoryConsolidate.hasUnconsolidatedCues === 'function') {
-      try {
-        const hasCues: unknown = memoryConsolidate.hasUnconsolidatedCues(targetSessionId)
-        if (hasCues === false) {
-          let needsHygiene = false
-          if (typeof memoryConsolidate.needsHygieneConsolidation === 'function') {
-            try {
-              needsHygiene = memoryConsolidate.needsHygieneConsolidation(targetSessionId) === true
-            } catch (hygieneProbeError) {
-              this.ctx.logger.debug('companion: needsHygieneConsolidation probe skipped: %s', hygieneProbeError)
-            }
-          }
-          if (!needsHygiene) return
-        }
-      } catch (probeError) {
-        this.ctx.logger.debug('companion: dream precheck probe skipped: %s', probeError)
-      }
-    }
-    if (arbiter !== undefined) {
-      const dreamAgent = this.findLiveRoot(targetSessionId) ?? this.resolvePreferredAgent(null)
-      const defaultModel = readDefaultModelSelectionService(dreamAgent?.ctx) ?? readDefaultModelSelectionService(this.ctx)
-      const selection = defaultModel?.currentSelection()
-      const provider = dreamAgent?.options.provider?.trim() || selection?.provider?.trim() || ''
-      const modelId = dreamAgent?.options.model?.trim() || selection?.model?.trim() || ''
-      let hasReasoningCapability = false
-      let reasoningEfforts: readonly string[] = []
-      if (provider && modelId) {
-        const llmSvc = readLlmService(dreamAgent?.ctx) ?? readLlmService(this.ctx)
-        if (typeof llmSvc?.resolveModelInfo === 'function') {
-          try {
-            const { signal: probeSignal } = this.createSilentSignal()
-            const info = await Promise.resolve(llmSvc.resolveModelInfo(provider, modelId, probeSignal))
-            if (typeof info !== 'object' || info === null) return
-            const caps = extractReasoningModelCapabilities(info)
-            hasReasoningCapability = caps.hasReasoningCapability
-            reasoningEfforts = caps.reasoningEfforts
-          } catch (infoError: unknown) {
-            this.ctx.logger.debug('companion: dream resolveModelInfo fail-closed: %s', infoError)
-            return
-          }
-        }
-      }
-      const permit = arbiter.acquireBackgroundLlmPermit({
-        kind: 'memory-dream',
-        allowReasoningModels: false,
-        modelId,
-        hasReasoningCapability,
-        reasoningEfforts,
-        lens: readMemorySessionLens(this.ctx, targetSessionId),
-        nowMs: now,
-      })
-      if (!permit.allowed) return
-    }
-    this.lastDreamDayBySession.set(targetSessionId, today)
-    const recordDreamRetry = (): void => {
-      if (this.lastDreamDayBySession.get(targetSessionId) === today) this.lastDreamDayBySession.delete(targetSessionId)
-      this.dreamRetryBySession.set(
-        targetSessionId,
-        nextBackoffEntry(this.dreamRetryBySession.get(targetSessionId), today, now, [5, 5, 15, 30]),
-      )
-    }
+    this.dreamInFlightSessions.add(targetSessionId)
+    let dreamReservationId: string | undefined
+    let dreamDispatched = false
+    let dreamSkippedWithoutLlm = false
+    let dreamOutcome: unknown
     try {
-      const { signal: dreamSignal, timeoutSignal: dreamTimeout } = this.createSilentSignal()
-      const outcome: unknown = await raceAbortSignal(
-        Promise.resolve(memoryConsolidate.consolidateDream(targetSessionId, today, dreamSignal)),
-        dreamTimeout,
-        'companion: dream memory consolidation timed out',
-      )
-      const skippedReason = isRecord(outcome) ? outcome['skippedReason'] : undefined
-      if (typeof skippedReason === 'string' && RETRYABLE_DREAM_SKIP_REASONS.has(skippedReason)) {
-        recordDreamRetry()
-      } else {
-        this.dreamRetryBySession.delete(targetSessionId)
+      if (typeof memoryConsolidate.hasUnconsolidatedCues === 'function') {
+        try {
+          const hasCues: unknown = memoryConsolidate.hasUnconsolidatedCues(targetSessionId)
+          if (hasCues === false) {
+            let needsHygiene = false
+            if (typeof memoryConsolidate.needsHygieneConsolidation === 'function') {
+              try {
+                needsHygiene = memoryConsolidate.needsHygieneConsolidation(targetSessionId) === true
+              } catch (hygieneProbeError) {
+                this.ctx.logger.debug('companion: needsHygieneConsolidation probe skipped: %s', hygieneProbeError)
+              }
+            }
+            if (!needsHygiene) return false
+          }
+        } catch (probeError) {
+          this.ctx.logger.debug('companion: dream precheck probe skipped: %s', probeError)
+        }
       }
-    } catch (dreamError) {
-      recordDreamRetry()
-      this.ctx.logger.warn(
-        `companion: dream memory consolidation failed: ${dreamError instanceof Error ? dreamError.message : String(dreamError)}`,
-      )
+      if (arbiter !== undefined) {
+        const dreamAgent = this.findLiveRoot(targetSessionId) ?? this.resolvePreferredAgent(null)
+        const defaultModel = readDefaultModelSelectionService(dreamAgent?.ctx) ?? readDefaultModelSelectionService(this.ctx)
+        const selection = defaultModel?.currentSelection()
+        const provider = dreamAgent?.options.provider?.trim() || selection?.provider?.trim() || ''
+        const modelId = dreamAgent?.options.model?.trim() || selection?.model?.trim() || ''
+        const llmSvc = readLlmService(dreamAgent?.ctx) ?? readLlmService(this.ctx)
+        if (!provider || !modelId || llmSvc === undefined || typeof llmSvc.resolveModelInfo !== 'function') {
+          this.ctx.logger.debug('companion: dream model capability probe unavailable (fail-closed)')
+          return false
+        }
+        let hasReasoningCapability = false
+        let reasoningEfforts: readonly string[] = []
+        try {
+          const { signal: probeSignal } = this.createSilentSignal()
+          const info = await Promise.resolve(llmSvc.resolveModelInfo(provider, modelId, probeSignal))
+          if (typeof info !== 'object' || info === null) return false
+          const caps = extractReasoningModelCapabilities(info)
+          hasReasoningCapability = caps.hasReasoningCapability
+          reasoningEfforts = caps.reasoningEfforts
+        } catch (infoError: unknown) {
+          this.ctx.logger.debug('companion: dream resolveModelInfo fail-closed: %s', infoError)
+          return false
+        }
+        const permitNow = Math.max(now, Date.now())
+        const permit = arbiter.acquireBackgroundLlmPermit({
+          kind: 'memory-dream',
+          allowReasoningModels: false,
+          modelId,
+          hasReasoningCapability,
+          reasoningEfforts,
+          lens: readMemorySessionLens(this.ctx, targetSessionId),
+          estimatedTokens: DEFAULT_DREAM_ESTIMATED_TOKENS,
+          nowMs: permitNow,
+        })
+        if (!permit.allowed) return false
+        dreamReservationId = permit.reservationId
+      }
+      const recordDreamRetry = (): void => {
+        const retryNow = Math.max(now, Date.now())
+        const retryDay = localDay(retryNow)
+        this.dreamRetryBySession.set(
+          targetSessionId,
+          nextBackoffEntry(this.dreamRetryBySession.get(targetSessionId), retryDay, retryNow, [5, 5, 15, 30]),
+        )
+        this.resolveArbiter()?.rescheduleWakeups(retryNow)
+      }
+      try {
+        const { signal: dreamSignal, timeoutSignal: dreamTimeout } = this.createSilentSignal()
+        dreamDispatched = true
+        const outcome: unknown = await raceAbortSignal(
+          Promise.resolve(memoryConsolidate.consolidateDream(targetSessionId, today, dreamSignal)),
+          dreamTimeout,
+          'companion: dream memory consolidation timed out',
+        )
+        dreamOutcome = outcome
+        const skippedReason = isRecord(outcome) ? outcome['skippedReason'] : undefined
+        if (typeof skippedReason === 'string' && RETRYABLE_DREAM_SKIP_REASONS.has(skippedReason)) {
+          if (NON_LLM_DREAM_SKIP_REASONS.has(skippedReason)) dreamSkippedWithoutLlm = true
+          recordDreamRetry()
+          return false
+        }
+        if (skippedReason === 'already-dreamed-today') dreamSkippedWithoutLlm = true
+        this.lastDreamDayBySession.set(targetSessionId, today)
+        this.dreamRetryBySession.delete(targetSessionId)
+        this.telemetry.recordDreamDate(today)
+        return true
+      } catch (dreamError) {
+        recordDreamRetry()
+        this.ctx.logger.warn(
+          `companion: dream memory consolidation failed: ${dreamError instanceof Error ? dreamError.message : String(dreamError)}`,
+        )
+        return false
+      }
+    } finally {
+      if (arbiter !== undefined && dreamReservationId !== undefined) {
+        const settleNow = Math.max(now, Date.now())
+        if (!dreamDispatched || dreamSkippedWithoutLlm) {
+          arbiter.releaseBackgroundLlmPermit?.(dreamReservationId, settleNow)
+        } else {
+          arbiter.recordBackgroundLlmUsage(extractDreamBilledTokens(dreamOutcome), settleNow, dreamReservationId)
+        }
+      }
+      this.dreamInFlightSessions.delete(targetSessionId)
     }
   }
 
@@ -818,6 +834,12 @@ export class CompanionLifeScheduler {
 
   private async executeSilentBackgroundCheck(safeNow: number, generatedKeys: Set<string>): Promise<void> {
     if (this.isInactive()) return
+    this.telemetry.markRun(safeNow)
+    if (this.onBackgroundGrowthSync !== undefined) {
+      void Promise.resolve(this.onBackgroundGrowthSync()).catch((error: unknown) => {
+        this.ctx.logger.debug('companion: background growth turn sync skipped: %s', error)
+      })
+    }
     const today = localDay(safeNow)
     const tomorrow = nextLocalDay(safeNow)
     this.pruneDailyState(today, safeNow)
@@ -825,22 +847,28 @@ export class CompanionLifeScheduler {
     const settings = overview.settings
     const { autoScheduleEnabled, autoScheduleSessionId } = normalizeAutoScheduleSettings(settings)
     const focusLevel = this.resolveArbiter()?.getFocusLevel(safeNow)
-    if (!autoScheduleEnabled || this.store.silent() || this.store.currentVibePreset() === 'focus-silent') {
-      return
+    if (!autoScheduleEnabled) { this.telemetry.recordSkip('disabled', safeNow); return }
+    if (this.store.silent() || this.store.currentVibePreset() === 'focus-silent') {
+      this.telemetry.recordSkip('silent_mode', safeNow); return
     }
-    if (isDesktopDndActive(this.ctx) || focusLevel === 'L0_CODING_FLOW' || focusLevel === 'DND_OR_CALL') {
-      this.deferCheckUntil(safeNow + TRANSIENT_CHECK_COOLDOWN_MS)
-      return
+    if (isDesktopDndActive(this.ctx) || focusLevel === 'DND_OR_CALL') {
+      this.telemetry.recordSkip('dnd', safeNow); this.deferCheckUntil(safeNow + TRANSIENT_CHECK_COOLDOWN_MS); return
+    }
+    if (focusLevel === 'L0_CODING_FLOW') {
+      this.telemetry.recordSkip('l0_focus', safeNow); this.deferCheckUntil(safeNow + TRANSIENT_CHECK_COOLDOWN_MS); return
     }
     const preferredAgent = this.resolvePreferredAgent(autoScheduleSessionId)
     if (this.isAnyVoiceActive(autoScheduleSessionId, preferredAgent)) {
-      this.deferCheckUntil(safeNow + TRANSIENT_CHECK_COOLDOWN_MS)
-      return
+      this.telemetry.recordSkip('dnd', safeNow); this.deferCheckUntil(safeNow + TRANSIENT_CHECK_COOLDOWN_MS); return
     }
     const initialModelKey = readSilentModelKey(this.ctx, preferredAgent)
     if (this.suppressedConfigError !== undefined) {
       if (this.suppressedConfigError.day === today && this.suppressedConfigError.modelKey === initialModelKey) {
-        this.deferCheckUntil(safeNow + TRANSIENT_CHECK_COOLDOWN_MS)
+        this.suppressedConfigError = {
+          ...this.suppressedConfigError,
+          deferUntil: Math.max(this.suppressedConfigError.deferUntil, nextLocalMidnight(safeNow)),
+        }
+        this.telemetry.recordSkip('model_error', safeNow, this.suppressedConfigError.message)
         return
       }
       this.suppressedConfigError = undefined
@@ -858,19 +886,27 @@ export class CompanionLifeScheduler {
           day: today,
           modelKey: modelCheck.modelKey,
           signature: modelCheck.issue.signature,
+          message: modelCheck.issue.message,
+          deferUntil: nextLocalMidnight(safeNow),
         }
+        this.telemetry.recordSkip('model_error', safeNow, modelCheck.issue.message)
+        return
+      } else if (preferredAgent === undefined && readDefaultModelSelectionService(this.ctx) === undefined) {
+        this.telemetry.recordSkip('no_idle_session', safeNow)
+      } else {
+        this.telemetry.recordSkip('model_error', safeNow, '默认模型当前不可用')
       }
       this.deferCheckUntil(safeNow + TRANSIENT_CHECK_COOLDOWN_MS)
       return
     }
+    this.telemetry.clearTransientError()
 
-    const localDate = new Date(safeNow)
-    const hour = localDate.getHours()
-    const weekday = localDate.getDay()
-    const isoWeekday = toIsoWeekday(weekday)
-    const dayOfMonth = localDate.getDate()
+    const hour = new Date(safeNow).getHours()
 
-    type SlotOutcome = 'proceed' | 'abort-config' | 'abort-budget'
+    type SlotOutcome = 'proceed' | 'abort-config' | 'abort-budget' | 'skip-budget'
+    let lastSlotError: unknown
+    let lastBudgetError: unknown
+    let abortedByBudget = false
     const recordSlotFailureCooldown = (slot: CompanionScheduleSlot): void => {
       this.slotFailureCooldowns.set(slot, nextBackoffEntry(this.slotFailureCooldowns.get(slot), today, safeNow, [5, 15, 30, 60]))
     }
@@ -922,17 +958,19 @@ export class CompanionLifeScheduler {
         this.suppressedConfigError !== undefined
         && this.suppressedConfigError.day === today
         && this.suppressedConfigError.modelKey === latestModelKey
-      ) {
-        return 'abort-config'
+      ) return 'abort-config'
+      const budget = this.resolveArbiter()?.getBackgroundLlmBudget(safeNow)
+      if (shouldDeferSlotForNightlyBudget({
+        slot, diaryEnabled: latestSettings.diaryEnabled, hasDiaryToday: latestOverview.hasDiaryForDate(today), budget,
+      })) {
+        this.ctx.logger.debug('companion: deferring %s to preserve %d tokens for diary/dream', slot, NIGHTLY_DIARY_DREAM_RESERVED_TOKENS)
+        this.slotFailureCooldowns.set(slot, { day: today, attempts: 1, nextRetryAt: nextLocalMidnight(safeNow) })
+        return 'skip-budget'
       }
       this.silentTriggeredSlots.add(marker)
       let settleGenerating: ((succeeded: boolean) => void) | undefined
-      const generatingPromise = new Promise<boolean>((resolve) => {
-        settleGenerating = resolve
-      })
-      generatingPromise.catch((error: unknown) => {
-        this.ctx.logger.debug('companion: silent check generatingPromise unexpected error: %s', error)
-      })
+      const generatingPromise = new Promise<boolean>((resolve) => { settleGenerating = resolve })
+      generatingPromise.catch((error: unknown) => { this.ctx.logger.debug('companion: silent check generatingPromise unexpected error: %s', error) })
       this.activeSlotGenerating.set(slotKey, generatingPromise)
       let generatedOk = false
       try {
@@ -945,6 +983,7 @@ export class CompanionLifeScheduler {
         generatedOk = true
         this.slotFailureCooldowns.delete(slot)
         generatedKeys.add(slotKey)
+        if (slot === 'diary') this.telemetry.recordDiaryDate(targetDate)
         this.notifyPublished()
         return 'proceed'
       } catch (error: unknown) {
@@ -956,14 +995,24 @@ export class CompanionLifeScheduler {
             day: today,
             modelKey: latestModelKey,
             signature: issue.signature,
+            message: issue.message,
+            deferUntil: nextLocalMidnight(safeNow),
           }
-          this.deferCheckUntil(safeNow + TRANSIENT_CHECK_COOLDOWN_MS)
+          this.telemetry.recordSkip('model_error', safeNow, issue.message)
           return 'abort-config'
         }
         if (error instanceof CompanionGenerationFailure && error.code === 'DAILY_BUDGET_EXCEEDED') {
+          if (slot !== 'diary') {
+            this.ctx.logger.debug('companion: non-critical slot %s skipped on DAILY_BUDGET_EXCEEDED; continuing for diary/dream', slot)
+            this.slotFailureCooldowns.set(slot, { day: today, attempts: 1, nextRetryAt: nextLocalMidnight(safeNow) })
+            lastBudgetError = error
+            return 'skip-budget'
+          }
+          this.telemetry.recordSkip('budget_exhausted', safeNow, error)
           this.deferCheckUntil(nextLocalMidnight(safeNow))
           return 'abort-budget'
         }
+        lastSlotError = error
         if (!this.isInactive()) {
           recordSlotFailureCooldown(slot)
         }
@@ -976,144 +1025,69 @@ export class CompanionLifeScheduler {
       }
     }
 
-    const isScheduleDue = (currentOverview: LifeSchedulerSnapshot, currentSettings: LifeSettings): boolean => {
-      const rawHours = Number.isFinite(currentSettings.scheduleEvolveHours) ? currentSettings.scheduleEvolveHours : 24
-      const evolveHours = Math.min(168, Math.max(4, Math.trunc(rawHours)))
-      const rawWake = Number.isFinite(currentOverview.schedule.wakeHour) ? currentOverview.schedule.wakeHour : 9
-      const wakeHour = Math.min(23, Math.max(0, Math.trunc(rawWake)))
-      const lastScheduleAt = currentOverview.schedule.source === builtinLifeSource
-        ? 0
-        : Math.max(currentOverview.schedule.evolvedAt, currentOverview.schedule.updatedAt)
-      if (evolveHours < 24) {
-        return lastScheduleAt === 0 || safeNow - lastScheduleAt >= evolveHours * 3_600_000
-      }
-      if (evolveHours === 24) {
-        return hour >= wakeHour && (lastScheduleAt === 0 || localDay(lastScheduleAt) !== today)
-      }
-      return hour >= wakeHour && (lastScheduleAt === 0 || safeNow - lastScheduleAt >= evolveHours * 3_600_000)
-    }
-
-    const dayplanDate = settings.dayplanHour >= 12 ? tomorrow : today
-    const isDayplanDue = (currentOverview: LifeSchedulerSnapshot, currentSettings: LifeSettings): boolean => {
-      if (hour < currentSettings.dayplanHour) return false
-      const targetDayplanDate = currentSettings.dayplanHour >= 12 ? tomorrow : today
-      if (targetDayplanDate !== dayplanDate) return false
-      const existingPlan = currentSettings.dayplanHour >= 12 ? currentOverview.tomorrow : currentOverview.today
-      return existingPlan === null
-        || existingPlan.date !== dayplanDate
-        || existingPlan.source === builtinLifeSource
-    }
-    const isDiaryDue = (_currentOverview: LifeSchedulerSnapshot, currentSettings: LifeSettings): boolean => (
-      hour >= currentSettings.diaryHour && !_currentOverview.hasDiaryForDate(today)
-    )
-    const weeklyKey = periodKey('weekly', today)
-    const isWeeklyReviewDue = (currentOverview: LifeSchedulerSnapshot, currentSettings: LifeSettings): boolean => {
-      const targetIsoWeekday = toIsoWeekday(currentSettings.reviewWeeklyDay)
-      const windowReached = isoWeekday > targetIsoWeekday
-        || (isoWeekday === targetIsoWeekday && hour >= currentSettings.diaryHour)
-      return windowReached && !currentOverview.hasReview('weekly', weeklyKey)
-    }
-    const monthlyKey = periodKey('monthly', today)
-    const isMonthlyReviewDue = (currentOverview: LifeSchedulerSnapshot, currentSettings: LifeSettings): boolean => {
-      const windowReached = dayOfMonth > currentSettings.reviewMonthlyDay
-        || (dayOfMonth === currentSettings.reviewMonthlyDay && hour >= currentSettings.diaryHour)
-      return windowReached && !currentOverview.hasReview('monthly', monthlyKey)
-    }
-
-    const rawScheduleHours = Number.isFinite(settings.scheduleEvolveHours) ? settings.scheduleEvolveHours : 24
-    const scheduleEvolveHours = Math.min(168, Math.max(4, Math.trunc(rawScheduleHours)))
-    const scheduleMarker = scheduleEvolveHours < 24
-      ? `schedule:${today}:${String(Math.floor(hour / scheduleEvolveHours))}`
-      : `schedule:${today}`
-
-    const slotCandidates: readonly {
-      readonly slot: CompanionScheduleSlot
-      readonly enabled: boolean
-      readonly marker: string
-      readonly kind: CompanionGenerationKind
-      readonly targetDate: string
-      readonly isDue: (snap: LifeSchedulerSnapshot, currentSettings: LifeSettings) => boolean
-    }[] = [
-      { slot: 'schedule', enabled: settings.scheduleEnabled, marker: scheduleMarker, kind: 'schedule', targetDate: today, isDue: isScheduleDue },
-      { slot: 'dayplan', enabled: settings.dayplanEnabled && hour >= settings.dayplanHour, marker: `dayplan:${dayplanDate}`, kind: 'dayplan', targetDate: dayplanDate, isDue: isDayplanDue },
-      { slot: 'diary', enabled: settings.diaryEnabled, marker: `diary:${today}`, kind: 'diary', targetDate: today, isDue: isDiaryDue },
-      { slot: 'review-weekly', enabled: settings.reviewEnabled, marker: `review-weekly:${weeklyKey}`, kind: 'weekly', targetDate: today, isDue: isWeeklyReviewDue },
-      { slot: 'review-monthly', enabled: settings.reviewEnabled, marker: `review-monthly:${monthlyKey}`, kind: 'monthly', targetDate: today, isDue: isMonthlyReviewDue },
-    ]
-
+    const slotCandidates = buildDueScheduleCandidates({ safeNow, today, tomorrow, settings })
     for (const candidate of slotCandidates) {
       if (!candidate.enabled || !candidate.isDue(overview, settings)) continue
       const outcome = await maybeSilent(candidate.slot, candidate.marker, candidate.kind, candidate.targetDate, candidate.isDue)
-      if (outcome === 'abort-config') {
-        this.deferCheckUntil(safeNow + TRANSIENT_CHECK_COOLDOWN_MS)
-        return
-      }
-      if (outcome === 'abort-budget') {
-        this.deferCheckUntil(nextLocalMidnight(safeNow))
-        break
-      }
+      if (outcome === 'abort-config') return
+      if (outcome === 'abort-budget') { abortedByBudget = true; this.deferCheckUntil(nextLocalMidnight(safeNow)); break }
     }
-
-    // 解耦日记与睡前巩固重试：若当日已过 diaryHour 且尚未巩固过（即使日记已存在），独立检查并触发或排队做梦巩固。
     const postSettings = this.store.lifeSettings()
     const postAuto = normalizeAutoScheduleSettings(postSettings)
     const postFocus = this.resolveArbiter()?.getFocusLevel(safeNow)
-    if (
-      !this.isInactive()
-      && postAuto.autoScheduleEnabled
-      && !this.store.silent()
-      && this.store.currentVibePreset() !== 'focus-silent'
-      && postFocus !== 'L0_CODING_FLOW'
-      && postFocus !== 'DND_OR_CALL'
-      && !isDesktopDndActive(this.ctx)
+    if (!this.isInactive() && postAuto.autoScheduleEnabled && !this.store.silent() && this.store.currentVibePreset() !== 'focus-silent'
+      && postFocus !== 'L0_CODING_FLOW' && postFocus !== 'DND_OR_CALL' && !isDesktopDndActive(this.ctx)
       && !isVoiceCallActive(this.ctx, postAuto.autoScheduleSessionId ?? undefined)
-      && !isVoiceCallActive(this.ctx)
-      && hour >= postSettings.diaryHour
-    ) {
-      const candidateIds: string[] = []
-      const seenIds = new Set<string>()
-      const addCandidate = (candidate: string | null | undefined): void => {
-        const trimmed = candidate?.trim() ?? ''
-        if (trimmed.length === 0 || seenIds.has(trimmed)) return
-        seenIds.add(trimmed)
-        candidateIds.push(trimmed)
-      }
-      addCandidate(postAuto.autoScheduleSessionId)
-      for (const root of this.liveRoots()) {
-        addCandidate(root.session.id)
-      }
-      if (candidateIds.length === 0) {
-        addCandidate(this.resolveDreamSessionId(postAuto.autoScheduleSessionId ?? ''))
-      }
+      && !isVoiceCallActive(this.ctx) && hour >= postSettings.diaryHour) {
       const memoryConsolidate = readMemoryConsolidateService(this.ctx)
+      let pendingPetIds: readonly unknown[] = []
       if (memoryConsolidate !== undefined && typeof memoryConsolidate.listPendingPetSessionIds === 'function') {
         try {
           const rawPetIds: unknown = memoryConsolidate.listPendingPetSessionIds()
-          if (Array.isArray(rawPetIds)) {
-            for (const petSid of rawPetIds) {
-              if (typeof petSid === 'string') addCandidate(petSid)
-            }
-          }
-        } catch (error) {
-          this.ctx.logger.debug('companion: listPendingPetSessionIds in check skipped: %s', error)
-        }
+          if (Array.isArray(rawPetIds)) pendingPetIds = rawPetIds
+        } catch (error) { this.ctx.logger.debug('companion: listPendingPetSessionIds in check skipped: %s', error) }
       }
+      const candidateIds = collectDreamCandidateIds({
+        autoScheduleSessionId: postAuto.autoScheduleSessionId,
+        liveRootIds: this.liveRoots().map(root => root.session.id),
+        fallbackSessionId: this.resolveDreamSessionId(postAuto.autoScheduleSessionId ?? ''),
+        pendingPetIds,
+      })
+      let dreamCompleted = false
+      let deferredBusyRoot = false
       for (const dreamSessionId of candidateIds) {
         if (this.isInactive()) break
-        if (this.lastDreamDayBySession.get(dreamSessionId) === today) continue
-        if (this.dreamTimers.has(dreamSessionId)) continue
+        if (
+          this.lastDreamDayBySession.get(dreamSessionId) === today
+          || this.dreamInFlightSessions.has(dreamSessionId)
+          || this.dreamTimers.has(dreamSessionId)
+        ) continue
         const isPetDream = dreamSessionId.startsWith('avenlo-pet:')
         const root = isPetDream ? undefined : this.findLiveRoot(dreamSessionId)
-        const petBlockedByBusyRoots = isPetDream
-          && this.liveRoots().length > 0
-          && !this.liveRoots().some(candidate => this.isRootIdle(candidate))
-        if ((root !== undefined && !this.isRootIdle(root)) || petBlockedByBusyRoots) {
+        const live = this.liveRoots()
+        const petBlocked = isPetDream && live.length > 0 && !live.some(candidate => this.isRootIdle(candidate))
+        if ((root !== undefined && !this.isRootIdle(root)) || petBlocked) {
           this.pendingDreamSessions.add(dreamSessionId)
+          deferredBusyRoot = true
         } else {
           this.pendingDreamSessions.delete(dreamSessionId)
-          await this.maybeConsolidateDream(dreamSessionId, safeNow)
+          if (await this.maybeConsolidateDream(dreamSessionId, safeNow)) dreamCompleted = true
         }
       }
+      if (!abortedByBudget) {
+        if (generatedKeys.size > 0 || dreamCompleted) this.telemetry.recordCompleted(safeNow)
+        else if (lastSlotError !== undefined) this.telemetry.recordSkip('model_error', safeNow, lastSlotError)
+        else if (lastBudgetError !== undefined) this.telemetry.recordSkip('budget_exhausted', safeNow, lastBudgetError)
+        else if (deferredBusyRoot) this.telemetry.recordSkip('no_idle_session', safeNow)
+        else if (overview.hasDiaryForDate(today)) this.telemetry.recordSkip('already_ran_today', safeNow)
+        else this.telemetry.clearSkipState()
+      }
+    } else if (!abortedByBudget) {
+      if (generatedKeys.size > 0) this.telemetry.recordCompleted(safeNow)
+      else if (lastSlotError !== undefined) this.telemetry.recordSkip('model_error', safeNow, lastSlotError)
+      else if (lastBudgetError !== undefined) this.telemetry.recordSkip('budget_exhausted', safeNow, lastBudgetError)
+      else if (overview.hasDiaryForDate(today)) this.telemetry.recordSkip('already_ran_today', safeNow)
+      else this.telemetry.clearSkipState()
     }
   }
 
@@ -1130,6 +1104,7 @@ export class CompanionLifeScheduler {
     this.checkCooldownUntil = 0
     this.warnedConfigSignatures.clear()
     this.slotFailureCooldowns.clear()
+    this.dreamRetryBySession.clear()
     if (this.unregisterWakeup !== undefined) {
       this.unregisterWakeup()
       this.unregisterWakeup = undefined
@@ -1148,12 +1123,14 @@ export class CompanionLifeScheduler {
           Promise.allSettled([
             this.inFlightCheckPromise,
             ...this.coalescedTriggers.values(),
+            ...this.activeDreamPromises,
           ]),
           this.disposeTimeoutMs,
         )
       } finally {
         this.inFlightCheck = false
         this.inFlightCheckPromise = undefined
+        this.dreamInFlightSessions.clear()
       }
     })()
     return this.disposeTask

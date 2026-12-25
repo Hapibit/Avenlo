@@ -29,7 +29,6 @@ vi.mock('../src/client/api.js', () => {
   return {
     fetchLiveStatus: mocks.status,
     startLiveCall: mocks.start,
-    stopLiveCall: mocks.stop,
     stopLiveCallConfirmed: mocks.stop,
     stopLiveSessionConfirmed: mocks.stopSession,
     cancelLiveSpeech: async () => {},

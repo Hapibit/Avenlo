@@ -162,12 +162,14 @@ describe('R8 search repetition, gating, spoken distillation, and desensitized te
       type: 'response.function_call_arguments.done',
       response_id: 'resp-early',
       call_id: 'call-dup-1',
+      name: 'voice_delegate_task',
       arguments: JSON.stringify({ text: '查一下谷歌最新的模型' }),
     })
     server.send({
       type: 'response.function_call_arguments.done',
       response_id: 'resp-early-repeat',
       call_id: 'call-dup-2',
+      name: 'voice_delegate_task',
       arguments: JSON.stringify({ text: '查一下谷歌最新的模型' }),
     })
     await new Promise(resolve => setTimeout(resolve, 30))
@@ -613,6 +615,7 @@ describe('R8 search repetition, gating, spoken distillation, and desensitized te
       type: 'response.function_call_arguments.done',
       response_id: 'resp-tool-first',
       call_id: 'call-tool-first',
+      name: 'voice_delegate_task',
       arguments: JSON.stringify({ text: '查一下谷歌最新的模型' }),
     })
     await waitFor(() => (built.followup.mock.calls.length === 1 ? true : undefined))
@@ -634,6 +637,7 @@ describe('R8 search repetition, gating, spoken distillation, and desensitized te
       type: 'response.function_call_arguments.done',
       response_id: 'resp-tool-first',
       call_id: 'call-tool-first',
+      name: 'voice_delegate_task',
       arguments: JSON.stringify({ text: '查一下谷歌最新的模型' }),
     })
     await new Promise(resolve => setTimeout(resolve, 30))
@@ -753,6 +757,7 @@ describe('R8 search repetition, gating, spoken distillation, and desensitized te
       type: 'response.function_call_arguments.done',
       response_id: 'resp-late-stopped',
       call_id: 'late-repeated-search',
+      name: 'voice_delegate_task',
       arguments: JSON.stringify({ text: '查一下谷歌最新的模型' }),
     })
     await new Promise(resolve => setTimeout(resolve, 35))

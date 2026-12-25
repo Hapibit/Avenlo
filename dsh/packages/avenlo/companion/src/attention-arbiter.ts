@@ -29,6 +29,9 @@ import type {
   EscalationSeverity,
   FocusSignalInput,
   ListEscalationsOptions,
+  ProactiveDeliveryChannel,
+  ProactiveDeliveryRequest,
+  ProactiveDeliveryRouteResult,
   ProactiveFeedbackOutcome,
 } from './attention-arbiter-types.ts'
 import { localDay, lruSet, pickDefined } from './shared.ts'
@@ -54,12 +57,13 @@ const DEFAULT_AMBIENT_MAX_CANDIDATES = 5
 const DEFAULT_AMBIENT_CANDIDATE_TTL_MS = 15 * 60_000
 const DEFAULT_MAX_ESCALATIONS_PER_SESSION = 16
 const DEFAULT_HOT_CHAT_WINDOW_MS = 90_000
-const DEFAULT_MAX_DAILY_BACKGROUND_TOKENS = 12_000
+const DEFAULT_MAX_DAILY_BACKGROUND_TOKENS = 24_000
 const DEFAULT_MAX_DAILY_BACKGROUND_CALLS = 12
 const MAX_WAKEUP_DELAY_MS = 2_147_483_647
 const MIN_WAKEUP_REARM_FLOOR_MS = 1_000
 const GLOBAL_SESSION_BUCKET = '__global__'
 const REASONING_MODEL_ID_RE = /(?:reasoner|thinking|(?:^|[-:_/.])o[134](?=[-:_/.]|$)|(?:^|[-:_/.])r1(?=[-:_/.]|$)|\bqwq\b)/iu
+const RESERVATION_DAY_RE = /^bg-(\d{4}-\d{2}-\d{2})-/u
 const CODING_FLOW_CATEGORIES = new Set(['coding', 'terminal', 'docs'])
 const MIN_CALIBRATION_MULTIPLIER = 0.65
 const MAX_CALIBRATION_MULTIPLIER = 4.0
@@ -173,16 +177,24 @@ export class AttentionArbiter implements AttentionArbiterService {
   private backgroundDayKey: string | undefined
   private backgroundTokensToday = 0
   private backgroundCallsToday = 0
+  private readonly activeBackgroundReservations = new Map<string, {
+    readonly day: string
+    readonly estimatedTokens: number
+    readonly createdAt: number
+  }>()
+  private readonly settledBackgroundReservationIds = new Set<string>()
 
   private explicitFocusLevel: AttentionFocusLevel | undefined
   private desktopCategory: string | undefined
   private desktopPaused = false
   private desktopPauseReason: string | undefined
   private desktopContinuousMinutes = 0
+  private desktopIdleMs = 0
   private activeChatTurn = false
   private lastChatActivityAt = 0
   private inCallFlag = false
   private dndFlag = false
+  private readonly deliveryChannels = new Map<string, ProactiveDeliveryChannel>()
 
   private readonly lastAmbientByCategory = new Map<string, number>()
   private readonly calibrationByCategory = new Map<string, StoredCalibration>()
@@ -215,11 +227,34 @@ export class AttentionArbiter implements AttentionArbiterService {
 
   private refreshDay(nowMs: number): void {
     const key = localDay(nowMs)
-    if (this.currentDayKey !== key) { this.currentDayKey = key; this.ambientCountToday = 0 }
+    if (this.currentDayKey !== undefined && key <= this.currentDayKey) return
+    this.currentDayKey = key
+    this.ambientCountToday = 0
   }
   private refreshBackgroundDay(nowMs: number): void {
     const key = localDay(nowMs)
-    if (this.backgroundDayKey !== key) { this.backgroundDayKey = key; this.backgroundTokensToday = 0; this.backgroundCallsToday = 0 }
+    if (this.backgroundDayKey !== undefined && key <= this.backgroundDayKey) return
+    this.backgroundDayKey = key
+    this.backgroundTokensToday = 0
+    this.backgroundCallsToday = 0
+    this.settledBackgroundReservationIds.clear()
+    const staleCutoff = nowMs - 48 * 60 * 60_000
+    for (const [id, entry] of this.activeBackgroundReservations) {
+      if (entry.day !== key && entry.createdAt < staleCutoff) {
+        this.activeBackgroundReservations.delete(id)
+      }
+    }
+  }
+  private currentDayReservedCounts(): { readonly calls: number; readonly tokens: number } {
+    const day = this.backgroundDayKey
+    let calls = 0
+    let tokens = 0
+    for (const entry of this.activeBackgroundReservations.values()) {
+      if (day !== undefined && entry.day !== day) continue
+      calls += 1
+      tokens += entry.estimatedTokens
+    }
+    return { calls, tokens }
   }
   private isEffectivelyPanicSilent(): boolean { return this.panicSilentFlag || this.isPanicSilentFn() }
   private isDesktopDnd(): boolean {
@@ -250,6 +285,113 @@ export class AttentionArbiter implements AttentionArbiterService {
     return 'L2_IDLE_TRANSITION'
   }
 
+  /** 返回当前已知桌面离线/空闲持续毫秒数（供跨端 QQ 主动触达路由判定）。 */
+  afkDurationMs(nowMs = this.now()): number {
+    if (this.activeChatTurn) return 0
+    if (this.lastChatActivityAt > 0 && nowMs >= this.lastChatActivityAt && nowMs - this.lastChatActivityAt < this.hotChatWindowMs) {
+      return 0
+    }
+    const idleFromMinutes = !this.desktopPaused && this.desktopCategory === 'idle'
+      ? this.desktopContinuousMinutes * 60_000
+      : 0
+    return Math.max(this.desktopIdleMs, idleFromMinutes)
+  }
+
+  /** 注册外部远端主动触达通道（如 `avenlo-qq`），返回幂等卸载函数以支持 HMR 与插件卸载。 */
+  registerProactiveDeliveryChannel(channel: ProactiveDeliveryChannel): () => void {
+    const cleanId = channel.id.trim()
+    if (cleanId.length === 0) throw new Error('companion: proactive delivery channel id is required')
+    this.deliveryChannels.set(cleanId, channel)
+    return () => {
+      if (this.deliveryChannels.get(cleanId) === channel) this.deliveryChannels.delete(cleanId)
+    }
+  }
+
+  /** 只读查询当前是否已注册至少一个远端主动投递通道（供桌面宠等发送方安全门控离桌路由）。 */
+  hasRemoteDeliveryChannel(): boolean {
+    return this.deliveryChannels.size > 0
+  }
+
+  /**
+   * 统一仲裁跨端主动触达（`desktop_pet` vs `qq_owner_dm`）：
+   * 优先通过已注册远端通道（共享 `qq_delivery_leases`）原子占租，确保同一 `eventKey` 绝不双发至桌宠和 QQ。
+   */
+  async dispatchProactiveDelivery(
+    request: ProactiveDeliveryRequest,
+    desktopDeliver?: (request: ProactiveDeliveryRequest) => boolean | Promise<boolean>,
+  ): Promise<ProactiveDeliveryRouteResult> {
+    const nowMs = request.nowMs ?? this.now()
+    const focusState = this.getFocusLevel(nowMs)
+    const hasActiveVoiceCall = request.hasActiveVoiceCall ?? this.hasActiveCallFn()
+    if (this.isEffectivelyPanicSilent() || this.isSilentFn()) {
+      return { delivered: false, surface: 'suppressed', eventKey: request.eventKey, reason: 'silent_mode' }
+    }
+    if (hasActiveVoiceCall || focusState === 'DND_OR_CALL') {
+      return { delivered: false, surface: 'suppressed', eventKey: request.eventKey, reason: 'dnd_or_call' }
+    }
+    if (focusState === 'L0_CODING_FLOW') {
+      return { delivered: false, surface: 'suppressed', eventKey: request.eventKey, reason: 'l0_coding_flow' }
+    }
+    const afkMinutes = request.afkMinutes ?? Math.floor(this.afkDurationMs(nowMs) / 60_000)
+
+    const channel = this.deliveryChannels.values().next().value
+    if (channel !== undefined) {
+      const routed = await channel.routeAndDeliver({
+        eventKey: request.eventKey,
+        category: request.category,
+        text: request.text,
+        focusState,
+        afkMinutes,
+        hasActiveVoiceCall,
+        nowMs,
+      })
+      if (routed.surface === 'qq_owner_dm') {
+        if (routed.delivered) this.recordAmbientEmitted(request.category, Math.max(nowMs, this.now()))
+        return routed
+      }
+      if (routed.surface === 'suppressed') {
+        return routed
+      }
+      if (desktopDeliver === undefined) {
+        channel.confirmDesktopDelivery?.(request.eventKey, false, Math.max(nowMs, this.now()))
+        return { delivered: false, surface: 'suppressed', eventKey: request.eventKey, reason: 'desktop_deliver_unavailable' }
+      }
+      const recheckNowMs = Math.max(nowMs, this.now())
+      const postRouteFocus = this.getFocusLevel(recheckNowMs)
+      const postRouteReason = this.isEffectivelyPanicSilent() || this.isSilentFn()
+        ? 'silent_mode'
+        : this.hasActiveCallFn() || postRouteFocus === 'DND_OR_CALL'
+          ? 'dnd_or_call'
+          : postRouteFocus === 'L0_CODING_FLOW'
+            ? 'l0_coding_flow'
+            : undefined
+      if (postRouteReason !== undefined) {
+        channel.confirmDesktopDelivery?.(request.eventKey, false, recheckNowMs)
+        return { delivered: false, surface: 'suppressed', eventKey: request.eventKey, reason: postRouteReason }
+      }
+      let desktopOk = false
+      try {
+        desktopOk = await desktopDeliver(request)
+      } catch (err) {
+        channel.confirmDesktopDelivery?.(request.eventKey, false, Math.max(nowMs, this.now()))
+        throw err
+      }
+      const settledNowMs = Math.max(nowMs, this.now())
+      channel.confirmDesktopDelivery?.(request.eventKey, desktopOk, settledNowMs)
+      if (desktopOk) {
+        this.recordAmbientEmitted(request.category, settledNowMs)
+        return { delivered: true, surface: 'desktop_pet', eventKey: request.eventKey }
+      }
+      return { delivered: false, surface: 'suppressed', eventKey: request.eventKey, reason: 'desktop_delivery_rejected' }
+    }
+
+    if (desktopDeliver !== undefined && (await desktopDeliver(request))) {
+      this.recordAmbientEmitted(request.category, Math.max(nowMs, this.now()))
+      return { delivered: true, surface: 'desktop_pet', eventKey: request.eventKey }
+    }
+    return { delivered: false, surface: 'suppressed', eventKey: request.eventKey, reason: 'no_delivery_surface' }
+  }
+
   /** 更新实时专注信号并在必要时立即重算合并唤醒定时器。 */
   updateFocusSignal(signal: FocusSignalInput): AttentionFocusLevel {
     if (signal.explicitLevel !== undefined) this.explicitFocusLevel = signal.explicitLevel === null ? undefined : signal.explicitLevel
@@ -264,6 +406,9 @@ export class AttentionArbiter implements AttentionArbiterService {
     }
     if (signal.continuousMinutes !== undefined && Number.isFinite(signal.continuousMinutes)) {
       this.desktopContinuousMinutes = Math.max(0, Math.floor(signal.continuousMinutes))
+    }
+    if (signal.idleMs !== undefined && Number.isFinite(signal.idleMs)) {
+      this.desktopIdleMs = Math.max(0, Math.trunc(signal.idleMs))
     }
     if (signal.activeChatTurn !== undefined) this.activeChatTurn = signal.activeChatTurn
     if (signal.lastChatActivityAt !== undefined && Number.isFinite(signal.lastChatActivityAt)) {
@@ -319,13 +464,17 @@ export class AttentionArbiter implements AttentionArbiterService {
     return this.evaluateAmbientGate(category, nowMs, options).allowed
   }
 
-  /** 后台静默 LLM 许可硬门控（拦截 L0 心流、DND/通话、静默、无痕、推理模型与日预算超限）。 */
+  /** 后台静默 LLM 许可硬门控（拦截 L0 心流、DND/通话、静默、无痕、推理模型与日预算超限，通过时原子预占额度）。 */
   acquireBackgroundLlmPermit(request: BackgroundLlmPermitRequest): BackgroundLlmPermitDecision {
     const nowMs = request.nowMs ?? this.now()
     this.refreshBackgroundDay(nowMs)
+    const day = this.backgroundDayKey ?? localDay(nowMs)
     const focusLevel = this.getFocusLevel(nowMs)
-    const remainingCalls = Math.max(0, this.maxDailyBackgroundCalls - this.backgroundCallsToday)
-    const remainingTokens = Math.max(0, this.maxDailyBackgroundTokens - this.backgroundTokensToday)
+    const reserved = this.currentDayReservedCounts()
+    const effectiveCalls = this.backgroundCallsToday + reserved.calls
+    const effectiveTokens = this.backgroundTokensToday + reserved.tokens
+    const remainingCalls = Math.max(0, this.maxDailyBackgroundCalls - effectiveCalls)
+    const remainingTokens = Math.max(0, this.maxDailyBackgroundTokens - effectiveTokens)
     const deny = (reason: BackgroundLlmDenyReason): BackgroundLlmPermitDecision => ({
       allowed: false, reason, focusLevel, remainingCalls, remainingTokens,
     })
@@ -337,29 +486,62 @@ export class AttentionArbiter implements AttentionArbiterService {
       if (focusLevel === 'L0_CODING_FLOW') return deny('l0_coding_flow')
     }
     if (isReasoningModelBlockedForBackground(request)) return deny('reasoning_model_blocked')
-    if (this.backgroundCallsToday >= this.maxDailyBackgroundCalls) return deny('daily_call_budget_exceeded')
+    if (effectiveCalls >= this.maxDailyBackgroundCalls) return deny('daily_call_budget_exceeded')
     const estimated = Math.max(0, Math.trunc(request.estimatedTokens ?? 0))
-    const overTokenBudget = this.backgroundTokensToday >= this.maxDailyBackgroundTokens
-      || this.backgroundTokensToday + estimated > this.maxDailyBackgroundTokens
+    const overTokenBudget = effectiveTokens >= this.maxDailyBackgroundTokens
+      || effectiveTokens + estimated > this.maxDailyBackgroundTokens
     if (overTokenBudget) {
       return deny('daily_token_budget_exceeded')
     }
-    return { allowed: true, focusLevel, remainingCalls, remainingTokens }
+    const reservationId = `bg-${day}-${randomUUID()}`
+    this.activeBackgroundReservations.set(reservationId, { day, estimatedTokens: estimated, createdAt: nowMs })
+    return {
+      allowed: true,
+      focusLevel,
+      remainingCalls: Math.max(0, this.maxDailyBackgroundCalls - (effectiveCalls + 1)),
+      remainingTokens: Math.max(0, this.maxDailyBackgroundTokens - (effectiveTokens + estimated)),
+      reservationId,
+    }
   }
 
-  recordBackgroundLlmUsage(tokens: number, nowMs = this.now()): void {
+  recordBackgroundLlmUsage(tokens: number, nowMs = this.now(), reservationId?: string): void {
     this.refreshBackgroundDay(nowMs)
+    const today = this.backgroundDayKey ?? localDay(nowMs)
+    if (reservationId !== undefined) {
+      if (this.settledBackgroundReservationIds.has(reservationId)) return
+      const entry = this.activeBackgroundReservations.get(reservationId)
+      if (entry !== undefined) {
+        this.activeBackgroundReservations.delete(reservationId)
+        if (entry.day !== today) return
+        this.settledBackgroundReservationIds.add(reservationId)
+      } else {
+        const embeddedDay = RESERVATION_DAY_RE.exec(reservationId)?.[1]
+        if (embeddedDay !== undefined && embeddedDay !== today) return
+        this.settledBackgroundReservationIds.add(reservationId)
+      }
+    }
     this.backgroundCallsToday += 1
     if (Number.isFinite(tokens) && tokens > 0) this.backgroundTokensToday += Math.trunc(tokens)
   }
 
+  releaseBackgroundLlmPermit(reservationId: string, nowMs = this.now()): boolean {
+    this.refreshBackgroundDay(nowMs)
+    const today = this.backgroundDayKey ?? localDay(nowMs)
+    const entry = this.activeBackgroundReservations.get(reservationId)
+    const removed = entry !== undefined && this.activeBackgroundReservations.delete(reservationId)
+    const resDay = entry?.day ?? RESERVATION_DAY_RE.exec(reservationId)?.[1]
+    if (resDay === today) this.settledBackgroundReservationIds.add(reservationId)
+    return removed
+  }
+
   getBackgroundLlmBudget(nowMs = this.now()): BackgroundLlmBudgetSnapshot {
     this.refreshBackgroundDay(nowMs)
+    const reserved = this.currentDayReservedCounts()
     return {
       day: this.backgroundDayKey ?? localDay(nowMs),
-      usedCalls: this.backgroundCallsToday,
+      usedCalls: this.backgroundCallsToday + reserved.calls,
       maxCalls: this.maxDailyBackgroundCalls,
-      usedTokens: this.backgroundTokensToday,
+      usedTokens: this.backgroundTokensToday + reserved.tokens,
       maxTokens: this.maxDailyBackgroundTokens,
     }
   }
@@ -456,6 +638,7 @@ export class AttentionArbiter implements AttentionArbiterService {
     this.disposed = true
     this.clearWakeupTimer()
     this.wakeupTasks.clear()
+    this.deliveryChannels.clear()
   }
 
   private pruneExpiredAmbient(nowMs: number): void {

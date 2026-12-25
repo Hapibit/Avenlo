@@ -141,13 +141,12 @@
   background: transparent;
   color: var(--tdag-ink-muted);
   font: inherit;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
 }
 
-.distillBannerBtn:hover { background: var(--tdag-wash); color: var(--tdag-ink); }
 .distillBannerPrimary { border-color: var(--tdag-accent); color: var(--tdag-accent); }
 
 .fileName {
@@ -181,7 +180,6 @@
   transition: background-color 120ms ease;
 }
 
-.graphSwitcherBtn:hover,
 .graphSwitcherBtn[data-open] { background: var(--dsw-alias-interactive-bg-hover); }
 .graphSwitcherTitle { min-width: 0; }
 .graphSwitcherChevron { flex: none; color: var(--dsw-alias-label-tertiary); }
@@ -207,7 +205,6 @@
 .graphMenu { width: 288px; max-height: min(360px, calc(100vh - 16px)); padding: 5px; line-height: 18px; }
 .graphMenuList { gap: 2px; }
 .graphMenuRow { display: flex; align-items: center; gap: 4px; border-radius: var(--dsw-radius-md); transition: background-color 120ms ease; }
-.graphMenuRow:hover { background: var(--dsw-alias-interactive-bg-hover); }
 .graphMenuRow[data-active='true'] { background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 10%, transparent); }
 
 .graphMenuSelectBtn {
@@ -234,7 +231,7 @@
 
 .graphMenuTitle { width: 100%; font-size: 13px; font-weight: 600; color: var(--dsw-alias-label-primary); }
 .graphMenuTreePrefix { margin-inline-end: 3px; color: var(--dsw-alias-label-tertiary); font-weight: 500; }
-.graphMenuMeta { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+.graphMenuMeta { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; font-size: 12px; color: var(--dsw-alias-label-tertiary); }
 .graphMenuPath { flex: 1 1 auto; min-width: 0; font-family: var(--ds-font-family-code); }
 .graphMenuCount { flex: none; font-variant-numeric: tabular-nums; }
 
@@ -247,11 +244,10 @@
   background: var(--dsw-alias-bg-layer-1);
   color: var(--dsw-alias-label-secondary);
   font: inherit;
-  font-size: 11px;
+  font-size: 12px;
   cursor: pointer;
 }
 
-.graphMenuRenameBtn:hover { border-color: var(--dsw-alias-border-l4); color: var(--dsw-alias-label-primary); }
 .graphMenuEmpty { margin: 0; padding: 10px 8px; font-size: 12px; color: var(--dsw-alias-label-tertiary); }
 .renameForm { gap: 12px; padding-top: 4px; }
 .renameField { gap: 6px; font-size: 12.5px; font-weight: 600; color: var(--dsw-alias-label-secondary); }
@@ -263,7 +259,7 @@
   background: var(--dsw-alias-bg-layer-2);
   color: var(--dsw-alias-label-secondary);
   font-family: var(--ds-font-family-code);
-  font-size: 11.5px;
+  font-size: 12px;
   overflow-wrap: anywhere;
 }
 
@@ -400,7 +396,7 @@
 .moreSectionHeading {
   padding: 4px 10px 2px;
   color: var(--dsw-alias-label-tertiary);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   line-height: 16px;
   letter-spacing: 0.02em;
@@ -422,7 +418,7 @@
   background: var(--dsw-alias-bg-layer-2);
   color: var(--dsw-alias-label-tertiary);
   font-family: var(--ds-font-family-code);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 16px;
 }
 
@@ -448,7 +444,11 @@
   cursor: pointer;
 }
 
-.moreItem:focus-visible:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); outline: none; }
+.moreItem:focus-visible:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -1px;
+}
 .moreItem:disabled { opacity: 0.38; cursor: default; }
 .moreItemIcon { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 15px; height: 15px; color: var(--dsw-alias-menu-icon); }
 .moreItemLabel { flex: 1 1 auto; min-width: 0; }
@@ -529,7 +529,7 @@
 .emptyStage { bottom: 72px; z-index: 15; align-items: center; gap: 10px; }
 .emptyLead { margin: 0; color: var(--dsw-alias-label-tertiary); font-size: 12px; text-align: center; }
 .emptyTemplateStrip { pointer-events: auto; gap: 8px; box-sizing: border-box; width: min(520px, 100%); padding: 10px 12px; border-radius: var(--dsw-radius-lg); }
-.emptyTemplateHeading { color: var(--dsw-alias-label-secondary); font-size: 11.5px; font-weight: 600; line-height: 16px; text-align: center; }
+.emptyTemplateHeading { color: var(--dsw-alias-label-secondary); font-size: 12px; font-weight: 600; line-height: 16px; text-align: center; }
 .emptyTemplateGrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 6px; }
 
 .emptyTemplateBtn {
@@ -557,7 +557,7 @@
 .shortcutsModal { width: min(460px, calc(100vw - 32px)); }
 .shortcutsBody { gap: 14px; padding-top: 2px; }
 .shortcutsGroup { gap: 6px; }
-.shortcutsGroupHeading { margin: 0; color: var(--dsw-alias-label-tertiary); font-size: 11.5px; font-weight: 600; line-height: 16px; letter-spacing: 0.02em; }
+.shortcutsGroupHeading { margin: 0; color: var(--dsw-alias-label-tertiary); font-size: 12px; font-weight: 600; line-height: 16px; letter-spacing: 0.02em; }
 .shortcutsList { gap: 4px; margin: 0; padding: 0; }
 
 .shortcutsRow {
@@ -584,7 +584,7 @@
   box-shadow: 0 1px 0 var(--dsw-alias-border-l2);
   color: var(--dsw-alias-label-secondary);
   font-family: var(--ds-font-family-code);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   line-height: 16px;
   white-space: nowrap;
@@ -842,9 +842,9 @@
   transition: background-color 120ms ease;
 }
 
-.sourceLocationLine { color: var(--dsw-alias-label-secondary); font-family: var(--ds-font-family-code); font-size: 11px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.sourceLocationLine { color: var(--dsw-alias-label-secondary); font-family: var(--ds-font-family-code); font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .sourceDetailPanel { gap: 6px; margin-top: 6px; padding-top: 6px; border-top: 0.5px solid var(--dsw-alias-border-l2); }
-.sourceDetailPath { color: var(--dsw-alias-label-secondary); font-size: 11px; line-height: 16px; overflow-wrap: anywhere; }
+.sourceDetailPath { color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 16px; overflow-wrap: anywhere; }
 .sourceActions { display: flex; flex-wrap: wrap; gap: 5px; }
 
 .sourceActionBtn {
@@ -858,7 +858,7 @@
   background: var(--dsw-alias-bg-module-platform);
   color: var(--dsw-alias-label-primary);
   font: inherit;
-  font-size: 11px;
+  font-size: 12px;
   line-height: 16px;
   font-weight: 500;
   cursor: pointer;
@@ -1052,10 +1052,14 @@
 .sourceActionBtn:focus-visible { border-radius: var(--dsw-radius-xs); }
 
 @media (hover: hover) and (pointer: fine) {
+  .distillBannerBtn:hover { background: var(--tdag-wash); color: var(--tdag-ink); }
+  .graphSwitcherBtn:hover { background: var(--dsw-alias-interactive-bg-hover); }
+  .graphMenuRow:hover { background: var(--dsw-alias-interactive-bg-hover); }
+  .graphMenuRenameBtn:hover { border-color: var(--dsw-alias-border-l4); color: var(--dsw-alias-label-primary); }
   .footerUndoBtn:hover { background: var(--dsw-alias-interactive-bg-hover); border-color: var(--dsw-alias-border-l4, var(--dsw-alias-border-l3)); }
   .actions button:hover:not(:disabled),
   .pinnedActions button:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
-  .moreItem:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); outline: none; }
+  .moreItem:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
   .moreItemDanger:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover-danger); }
   .canvas :global(.react-flow__controls-button:hover) { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-state-business-primary); }
   .inspectorEditBtn:hover,

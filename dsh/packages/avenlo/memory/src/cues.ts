@@ -10,6 +10,7 @@ import { openCoreDb, resolveCoreDbPath, type AvenloCoreDbService } from './core-
 import { literal as normalized, refuseSecrets } from './evolution.ts'
 import { isPlainRecord, pickDefined } from './internal-helpers.ts'
 import { reportMemoryUnexpectedFallback } from './ops-log.ts'
+import { isSkydiveCueSession } from './sources.ts'
 import type { MemoryCue, MemoryCueKind, MemoryCueStatus } from './types.ts'
 
 /** 环形缓冲最大保留条数硬顶。 */
@@ -548,7 +549,7 @@ export class CueBuffer {
       const outcomes: { item: QueuedCueMutation; value?: unknown; error?: unknown }[] = []
       const commitState = { changed: false }
       try {
-        this.coreDb.withImmediateTx((_db, prepare) => {
+        const txResult = this.coreDb.withImmediateTx((_db, prepare) => {
           for (const item of batch) {
             if (item.signal?.aborted !== true) item.inLock = true
           }
@@ -576,17 +577,15 @@ export class CueBuffer {
           }
           working.cues = trimCueRing(working.cues)
           if (isDeepStrictEqual(before, working)) {
-            this.committedDoc = structuredClone(working)
-            this.lastDiskRev = loaded.rev
-            this.rebuildPreview()
-            return
+            return { doc: structuredClone(working), rev: loaded.rev, changed: false }
           }
           const nextRev = saveCuesDocInTx(prepare, before, working)
-          this.committedDoc = structuredClone(working)
-          this.lastDiskRev = nextRev
-          this.rebuildPreview()
-          commitState.changed = true
+          return { doc: structuredClone(working), rev: nextRev, changed: true }
         })
+        this.committedDoc = txResult.doc
+        this.lastDiskRev = txResult.rev
+        this.rebuildPreview()
+        commitState.changed = txResult.changed
       } catch (ioError) {
         try {
           const recovered = this.coreDb.withRead((_db, prepare) => loadCuesDocFromStmt(prepare), undefined)
@@ -668,6 +667,7 @@ export class CueBuffer {
 
   /** 处理根会话真人或已核实 ASR 消息：若为“不要记/取消记忆”则撤回最后一条未巩固线索，否则按 0-Token 规则入环。 */
   async recordUserMessage(sessionId: SessionId, seq: number, text: string, signal?: AbortSignal): Promise<MemoryCue | undefined> {
+    if (isSkydiveCueSession(sessionId)) return undefined
     if (this.isDeniedWrite(text, 'recordUserMessage denied-write retraction')) {
       await this.retractPendingIfAny(sessionId, signal)
       return undefined
@@ -695,6 +695,7 @@ export class CueBuffer {
     const sessionId = cleanPetId === 'voice' && cleanOriginSession.length > 0
       ? SessionId(`${VOICE_EPHEMERAL_SESSION_PREFIX}${cleanOriginSession}`)
       : SessionId(`avenlo-pet:${cleanPetId}`)
+    if (isSkydiveCueSession(cleanOriginSession) || isSkydiveCueSession(sessionId)) return undefined
     if (this.isDeniedWrite(cleanUserText, 'recordEphemeralCue denied-write retraction')) {
       await this.retractPendingIfAny(sessionId, signal)
       return undefined
@@ -722,6 +723,7 @@ export class CueBuffer {
   async recordToolCollaboration(
     sessionId: SessionId, seq: number, toolName: string, rawArgs: unknown, signal?: AbortSignal,
   ): Promise<MemoryCue | undefined> {
+    if (isSkydiveCueSession(sessionId)) return undefined
     const classified = classifyToolCollaborationCue(toolName, rawArgs)
     return classified === undefined ? undefined : this.appendCue({ sessionId, seq, ...classified }, signal)
   }

@@ -7,7 +7,6 @@ const mocks = vi.hoisted(() => ({
   stopSession: vi.fn(),
   subscribe: vi.fn<(_token: string, callback: (value: unknown) => void) => () => void>(),
   peer: vi.fn(),
-  levels: vi.fn(),
 }))
 
 vi.mock('../src/client/api.js', () => {
@@ -37,7 +36,6 @@ vi.mock('../src/client/api.js', () => {
   return {
     fetchLiveStatus: mocks.status,
     startLiveCall: mocks.start,
-    stopLiveCall: mocks.stop,
     stopLiveCallConfirmed: mocks.stop,
     stopLiveSessionConfirmed: mocks.stopSession,
     cancelLiveSpeech: async () => {},
@@ -46,10 +44,6 @@ vi.mock('../src/client/api.js', () => {
   }
 })
 vi.mock('../src/client/aliyun.js', () => ({ createAliyunPeer: mocks.peer }))
-vi.mock('../src/client/levels.js', async () => {
-  const actual = await vi.importActual<typeof import('../src/client/levels.js')>('../src/client/levels.js')
-  return { ...actual, createLevelMonitor: mocks.levels }
-})
 
 import { LiveClientSession, PTT_STANDBY_TIMEOUT_MS, storedLiveVoice } from '../src/client/session.ts'
 import * as voiceSessionModule from '../src/client/session.ts'
@@ -129,7 +123,6 @@ beforeEach(() => {
   mocks.stop.mockResolvedValue(undefined)
   mocks.subscribe.mockImplementation((_token, callback) => { event = callback; return vi.fn() })
   mocks.peer.mockImplementation(() => peerConnect.promise)
-  mocks.levels.mockReturnValue(vi.fn())
 })
 
 afterEach(async () => {

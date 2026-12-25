@@ -1,6 +1,7 @@
 /** 专用桌宠文档的最小沙箱入口，不注入主应用API或Host认证。 */
 import * as electron from 'electron'
 import type { PetDesktopBounds, PetDesktopMessage, PetRendererApi } from '@deepseek-ai/dsh-avenlo-pet/desktop'
+import { DESKTOP_IPC, PET_DOCUMENT_URL } from './ipc.ts'
 import { PET_IPC, type DesktopPetHudMessage } from './pet-ipc.ts'
 
 const { contextBridge, ipcRenderer } = electron
@@ -32,12 +33,13 @@ function readViewportResult(result: unknown): PetDesktopBounds | undefined {
 
 /** 只有精确静态文档的主frame获得动作、命中、拖入取径和几何回传能力。 */
 export function installPetRendererApi(): void {
-  if (location.href !== 'dsh-app://pet/index.html' || !process.isMainFrame) return
+  if (location.href !== PET_DOCUMENT_URL || !process.isMainFrame) return
   const listeners = new Set<(message: PetDesktopMessage) => void>()
   let moveSeq = 0
   const api: PetRendererApi = {
     ready: () => {
       moveSeq += 1
+      if (typeof ipcRenderer.send === 'function') ipcRenderer.send(DESKTOP_IPC.petLocaleSync)
       return ipcRenderer.invoke(PET_IPC.rendererReady)
     },
     report: event => ipcRenderer.invoke(PET_IPC.rendererReport, event),

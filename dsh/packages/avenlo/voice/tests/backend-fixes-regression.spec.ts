@@ -1125,6 +1125,7 @@ describe('voice backend P0/P1/P2 regression coverage', () => {
     // Fresh speech_started WITHOUT itemId must clear pairSpeechAfterReset so the final transcript is accepted!
     events.onEvent({ type: 'user.speech.started' })
     events.onFinalTranscript?.('seg-after-reset', '打开我的谷歌浏览器')
+    await events.onSkydiveToolCall?.({ callId: 'tc-ar', name: 'voice_delegate_task', args: '{"text":"打开浏览器"}', speechItemId: 'seg-after-reset' })
     await settle()
     expect(built.followup).toHaveBeenCalledTimes(1)
     const firstMsgId = built.followup.mock.calls[0]?.[0]?.id
@@ -1134,8 +1135,9 @@ describe('voice backend P0/P1/P2 regression coverage', () => {
     events.onEvent({ type: 'user.speech.started', itemId: 'seg-2' })
     expect(removeSpy).not.toHaveBeenCalled()
 
-    // Verified non-noise final transcript atomically retires and removes the prior unclaimed command.
+    // Next Omni-delegated command atomically retires and removes the prior unclaimed command.
     events.onFinalTranscript?.('seg-2', '打开记事本')
+    await events.onSkydiveToolCall?.({ callId: 'tc-s2', name: 'voice_delegate_task', args: '{"text":"打开记事本"}', speechItemId: 'seg-2' })
     await settle()
     expect(removeSpy).toHaveBeenCalledWith(firstMsgId)
     expect(built.followup).toHaveBeenCalledTimes(2)
@@ -1181,6 +1183,7 @@ describe('voice backend P0/P1/P2 regression coverage', () => {
     events.onEvent({ type: 'user.speech.started', itemId: 'noise-b' })
     events.onFinalTranscript?.('noise-b', '')
     events.onFinalTranscript?.('utt-a', '帮我打开谷歌浏览器')
+    await events.onSkydiveToolCall?.({ callId: 'tc-a', name: 'voice_delegate_task', args: '{"text":"打开浏览器"}', speechItemId: 'utt-a' })
     await settle()
     expect(built.followup).toHaveBeenCalledTimes(1)
     expect(JSON.stringify(built.followup.mock.calls[0])).toContain('帮我打开谷歌浏览器')
@@ -1189,6 +1192,7 @@ describe('voice backend P0/P1/P2 regression coverage', () => {
     events.onEvent({ type: 'user.speech.started', itemId: 'utt-c' })
     events.onEvent({ type: 'user.speech.started', itemId: 'utt-d' })
     events.onFinalTranscript?.('utt-d', '不用了，打开记事本')
+    await events.onSkydiveToolCall?.({ callId: 'tc-d', name: 'voice_delegate_task', args: '{"text":"打开记事本"}', speechItemId: 'utt-d' })
     await settle()
     expect(built.followup).toHaveBeenCalledTimes(2)
     expect(JSON.stringify(built.followup.mock.calls[1])).toContain('不用了，打开记事本')

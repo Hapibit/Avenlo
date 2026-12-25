@@ -1,20 +1,20 @@
-import { STATUS_CODES, type IncomingMessage } from 'node:http'
-import type { Duplex } from 'node:stream'
 import type { Context } from '@deepseek-ai/cordis'
-import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { WebSocketServer, type RawData, type WebSocket } from 'ws'
 import { createAliyunAsr, type AliyunAsrEvents } from './aliyun/asr.js'
+import { rawDataToString } from './aliyun/client-wire-helpers.js'
 import { audioBuffer, joinVoiceSegments } from './controller-helpers.js'
 import { LiveVoiceError } from './failure.js'
 import { asPlainRecord, pickDefined } from './host-utils.js'
-import { errorMessage, trustedRequest } from './http.js'
+import { admissionError, errorMessage, rejectUpgrade, voiceRequestRejection } from './http.js'
 import { LIVE_ASR_STREAM_PATH } from './ids.js'
 import { aliyunConfigError, readStoredProviderConfig, resolveAliyunConfigFor } from './settings.js'
 
 const MAX_STREAM_PCM_BYTES = 1_920_000
 const MAX_PRE_READY_PCM_BYTES = 320_000
 const DEFAULT_FINISH_TIMEOUT_MS = 5_000
+const DEFAULT_IDLE_TIMEOUT_MS = 60_000
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000
 
 /** Server-to-client JSON control messages emitted on {@link LIVE_ASR_STREAM_PATH}. */
 export type AsrStreamServerMessage =
@@ -40,27 +40,8 @@ export interface AsrStreamRouteOptions {
   readonly resolveConfig?: (ctx: Context) => Promise<AsrStreamConfigResolution>
   readonly createAsr?: (options: AliyunAsrEvents) => AsrStreamHandle
   readonly finishTimeoutMs?: number
-}
-
-function asrStreamRejection(ctx: Context, req: IncomingMessage): 401 | 403 | undefined {
-  if (!trustedRequest(req)) return 403
-  const admission = ctx.get('connection')?.admit(req)
-  if (admission === undefined) return 401
-  if ('rejection' in admission) return admission.rejection
-  const kind: string = admission.peer.principal.kind
-  return kind === 'owner' ? undefined : 403
-}
-
-function rejectUpgrade(socket: Duplex, status: number, message: string): void {
-  if (socket.destroyed) return
-  const body = JSON.stringify({ error: message })
-  socket.end(
-    `HTTP/1.1 ${status} ${STATUS_CODES[status] ?? 'Error'}\r\n`
-    + 'content-type: application/json; charset=utf-8\r\n'
-    + `content-length: ${Buffer.byteLength(body)}\r\n`
-    + 'cache-control: no-store\r\nconnection: close\r\n\r\n'
-    + body,
-  )
+  readonly idleTimeoutMs?: number
+  readonly heartbeatIntervalMs?: number
 }
 
 async function defaultResolveConfig(ctx: Context): Promise<AsrStreamConfigResolution> {
@@ -68,8 +49,8 @@ async function defaultResolveConfig(ctx: Context): Promise<AsrStreamConfigResolu
   if (stored.provider === 'openai-compatible') {
     return {
       ok: false,
-      code: 'API_KEY_REQUIRED',
-      message: 'Streaming ASR requires a configured Aliyun Bailian API key.',
+      code: 'STREAMING_UNSUPPORTED_FOR_PROVIDER',
+      message: 'Streaming ASR is only available for Aliyun Bailian; use batch transcription for openai-compatible.',
     }
   }
   const resolved = await resolveAliyunConfigFor(ctx, process.env, stored)
@@ -91,15 +72,8 @@ async function defaultResolveConfig(ctx: Context): Promise<AsrStreamConfigResolu
 
 function parseClientControl(data: RawData, isBinary: boolean): { readonly type?: string } | undefined {
   if (isBinary) return undefined
-  const raw = typeof data === 'string'
-    ? data
-    : Buffer.isBuffer(data)
-      ? data.toString('utf8')
-      : Array.isArray(data)
-        ? Buffer.concat(data).toString('utf8')
-        : Buffer.from(data).toString('utf8')
   try {
-    const parsed: unknown = JSON.parse(raw)
+    const parsed: unknown = JSON.parse(rawDataToString(data))
     const record = asPlainRecord(parsed)
     return record === undefined ? undefined : { ...(typeof record.type === 'string' ? { type: record.type } : {}) }
   } catch {
@@ -125,6 +99,16 @@ function closeSocketQuietly(ws: WebSocket, code: number, reason: string, logger?
   }
 }
 
+function terminateSocketQuietly(ws: WebSocket, logger?: Context['logger']): void {
+  if (ws.readyState === 3) return
+  try {
+    ws.terminate()
+  } catch (error) {
+    logger?.debug('[avenlo-voice] asr-stream terminate skipped: %s', errorMessage(error))
+    closeSocketQuietly(ws, 1001, 'heartbeat_timeout', logger)
+  }
+}
+
 function attachAsrStreamSession(
   webCtx: Context,
   ws: WebSocket,
@@ -133,6 +117,14 @@ function attachAsrStreamSession(
   const resolveConfig = options.resolveConfig ?? defaultResolveConfig
   const createAsr = options.createAsr ?? createAliyunAsr
   const finishTimeoutMs = options.finishTimeoutMs ?? DEFAULT_FINISH_TIMEOUT_MS
+  const idleTimeoutMs = options.idleTimeoutMs !== undefined
+    && Number.isFinite(options.idleTimeoutMs) && options.idleTimeoutMs > 0
+    ? Math.trunc(options.idleTimeoutMs)
+    : DEFAULT_IDLE_TIMEOUT_MS
+  const heartbeatIntervalMs = options.heartbeatIntervalMs !== undefined
+    && Number.isFinite(options.heartbeatIntervalMs) && options.heartbeatIntervalMs > 0
+    ? Math.trunc(options.heartbeatIntervalMs)
+    : DEFAULT_HEARTBEAT_INTERVAL_MS
 
   type PreReadyBufferState =
     | { readonly status: 'buffering'; readonly chunks: Buffer[]; bytes: number }
@@ -148,6 +140,9 @@ function attachAsrStreamSession(
   let carryByte: Buffer | undefined
   let asr: AsrStreamHandle | undefined
   let finishTimer: ReturnType<typeof setTimeout> | undefined
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
+  let heartbeatTimer: ReturnType<typeof setInterval> | undefined
+  let alive = true
   let committedText = ''
   let currentPartial = ''
 
@@ -156,6 +151,26 @@ function attachAsrStreamSession(
       clearTimeout(finishTimer)
       finishTimer = undefined
     }
+  }
+
+  const clearIdleTimer = (): void => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer)
+      idleTimer = undefined
+    }
+  }
+
+  const clearHeartbeatTimer = (): void => {
+    if (heartbeatTimer !== undefined) {
+      clearInterval(heartbeatTimer)
+      heartbeatTimer = undefined
+    }
+  }
+
+  const clearAllTimers = (): void => {
+    clearFinishTimer()
+    clearIdleTimer()
+    clearHeartbeatTimer()
   }
 
   const joinTranscript = (): string => (
@@ -169,7 +184,7 @@ function attachAsrStreamSession(
   const cleanup = (): void => {
     if (closed) return
     closed = true
-    clearFinishTimer()
+    clearAllTimers()
     if (preReadyState.status !== 'ready') {
       preReadyState.chunks.length = 0
       preReadyState.bytes = 0
@@ -191,7 +206,7 @@ function attachAsrStreamSession(
   const sendDoneAndClose = (): void => {
     if (terminalSent) return
     terminalSent = true
-    clearFinishTimer()
+    clearAllTimers()
     const text = joinTranscript()
     sendJson(ws, { type: 'done', text }, webCtx.logger)
     cleanup()
@@ -201,10 +216,22 @@ function attachAsrStreamSession(
   const sendErrorAndClose = (code: string, message: string, closeCode = 1011): void => {
     if (terminalSent) return
     terminalSent = true
-    clearFinishTimer()
+    clearAllTimers()
     sendJson(ws, { type: 'error', code, message }, webCtx.logger)
     cleanup()
     closeSocketQuietly(ws, closeCode, code, webCtx.logger)
+  }
+
+  const resetIdleTimer = (): void => {
+    clearIdleTimer()
+    if (closed || terminalSent || finishRequested) return
+    idleTimer = setTimeout(() => {
+      idleTimer = undefined
+      if (closed || terminalSent) return
+      webCtx.logger.debug('[avenlo-voice] asr-stream idle timeout (%dms), closing session', idleTimeoutMs)
+      sendDoneAndClose()
+    }, idleTimeoutMs)
+    idleTimer.unref()
   }
 
   const normalizeEvenPcm = (chunk: Buffer): Buffer | undefined => {
@@ -255,6 +282,7 @@ function attachAsrStreamSession(
 
   const beginFinish = (): void => {
     finishRequested = true
+    clearIdleTimer()
     if (closed || terminalSent) return
     armFinishTimer()
     if (preReadyState.status !== 'ready' || asr === undefined || finishDispatched) return
@@ -267,8 +295,38 @@ function attachAsrStreamSession(
     }
   }
 
+  resetIdleTimer()
+  ws.on('pong', () => { alive = true })
+  heartbeatTimer = setInterval(() => {
+    if (closed || terminalSent) {
+      clearHeartbeatTimer()
+      return
+    }
+    if (ws.readyState !== 1) {
+      cleanup()
+      return
+    }
+    if (!alive) {
+      webCtx.logger.debug('[avenlo-voice] asr-stream heartbeat pong timeout, terminating dead socket')
+      cleanup()
+      terminateSocketQuietly(ws, webCtx.logger)
+      return
+    }
+    alive = false
+    try {
+      ws.ping()
+    } catch (error) {
+      webCtx.logger.debug('[avenlo-voice] asr-stream ping failed: %s', errorMessage(error))
+      cleanup()
+      terminateSocketQuietly(ws, webCtx.logger)
+    }
+  }, heartbeatIntervalMs)
+  heartbeatTimer.unref()
+
   ws.on('message', (data: RawData, isBinary: boolean) => {
     if (closed || terminalSent) return
+    alive = true
+    resetIdleTimer()
     if (isBinary) {
       const raw = audioBuffer(data)
       if (raw === undefined || raw.length === 0) return
@@ -293,28 +351,35 @@ function attachAsrStreamSession(
       return
     }
     try {
+      const initState = { initializing: true, readyFired: false }
+      const flushOnReady = (): void => {
+        const isInactive = (): boolean => closed || terminalSent || asr === undefined
+        if (isInactive()) return
+        const activeAsr = asr
+        if (activeAsr === undefined) return
+        const buffered = preReadyState.status === 'ready' ? [] : preReadyState.chunks.splice(0)
+        preReadyState = { status: 'ready' }
+        sendJson(ws, { type: 'ready' }, webCtx.logger)
+        for (const chunk of buffered) {
+          if (isInactive()) return
+          try {
+            activeAsr.appendPcm(chunk)
+          } catch (error) {
+            sendErrorAndClose('ASR_SEND_FAILED', errorMessage(error))
+            return
+          }
+        }
+        if (finishRequested && !finishDispatched) beginFinish()
+      }
       asr = createAsr({
         apiKey: resolved.apiKey,
         baseUrl: resolved.baseUrl,
         ...pickDefined({ workspaceId: resolved.workspaceId }),
         onReady: () => {
-          const isInactive = (): boolean => closed || terminalSent || asr === undefined
-          if (isInactive()) return
-          const activeAsr = asr
-          if (activeAsr === undefined) return
-          const buffered = preReadyState.status === 'ready' ? [] : preReadyState.chunks.splice(0)
-          preReadyState = { status: 'ready' }
-          sendJson(ws, { type: 'ready' }, webCtx.logger)
-          for (const chunk of buffered) {
-            if (isInactive()) return
-            try {
-              activeAsr.appendPcm(chunk)
-            } catch (error) {
-              sendErrorAndClose('ASR_SEND_FAILED', errorMessage(error))
-              return
-            }
-          }
-          if (finishRequested && !finishDispatched) beginFinish()
+          initState.readyFired = true
+          // Defer flush until `createAsr` returns so `asr` is assigned for synchronous readiness.
+          if (initState.initializing) return
+          flushOnReady()
         },
         onPartial: (text) => {
           if (closed || terminalSent) return
@@ -341,6 +406,8 @@ function attachAsrStreamSession(
           sendErrorAndClose(code, errorMessage(error))
         },
       })
+      initState.initializing = false
+      if (initState.readyFired) flushOnReady()
     } catch (error) {
       sendErrorAndClose('ASR_INIT_FAILED', errorMessage(error))
     }
@@ -364,9 +431,9 @@ export function registerAsrStreamRoute(ctx: Context, options: AsrStreamRouteOpti
       const dispose = webCtx.webServer.registerUpgrade({
         path: LIVE_ASR_STREAM_PATH,
         handler: (req, socket, head) => {
-          const rejection = asrStreamRejection(webCtx, req)
+          const rejection = voiceRequestRejection(webCtx, req)
           if (rejection !== undefined) {
-            rejectUpgrade(socket, rejection, rejection === 401 ? 'authentication required' : 'forbidden')
+            rejectUpgrade(socket, rejection, admissionError(rejection))
             return
           }
           sockets.handleUpgrade(req, socket, head, (ws) => {

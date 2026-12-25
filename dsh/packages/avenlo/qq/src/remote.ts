@@ -1,342 +1,891 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import {
-  asQqUserId,
   DAILY_SURF_TOKENS_CAP,
   PANIC_SILENT_EVENT,
   SILENT_CHANGED_EVENT,
   sliceUtf16Safe,
+  type QqAgentSessionOption,
+  type QqChatMessageItem,
   type QqCompanionUiOverview,
   type QqCompanionUiRemote,
-  type QqDeliveryTarget,
-  type QqGatewayStatus,
+  type QqContactSyncResult,
+  type QqContactTrustStatus,
+  type QqConversationSummary,
+  type QqDeleteMemoryInput,
+  type QqExtractMemoriesInput,
+  type QqExtractMemoriesResult,
+  type QqLearnedMemoryItem,
+  type QqListMemoriesInput,
+  type QqLocalNapCatImportInput,
+  type QqLoginActionInput,
+  type QqLoginController,
+  type QqLoginStateSnapshot,
+  type QqManualSendReceipt,
+  type QqOwnerAgentCancelReceipt,
+  type QqOwnerAgentTaskStatus,
   type QqPanicSilentReceipt,
   type QqPeerProfile,
+  type QqProactiveReachoutReceipt,
   type QqSettingsSaveRequest,
   type QqStickerFilter,
   type QqStickerPatchInput,
   type QqStickerRecord,
+  type QqStickerUploadInput,
   type QqSurfItem,
-  type QqTtsBackend,
+  type QqSurfTriggerInput,
+  type QqSurfTriggerResult,
+  type QqTestPushReceipt,
   type QqVoiceAuditionInput,
   type RpcResult,
 } from './types.ts'
 import type { QqMemoryAdapter } from './memory-lens.ts'
-import { parseStickerTagsJson, type QqStickerVault, type StickerRow } from './stickers-store.ts'
-import { PUBLIC_COMMENT_DISABLED, type CompanionSurfLedger } from './video-surf.ts'
+import type { QqChatService } from './qq-chat-service.ts'
+import type { QqMemoryCurator } from './qq-memory-curator.ts'
+import type { QqProactiveReachoutController } from './qq-proactive-reachout.ts'
+import {
+  applyValidatedSettingsPatch,
+  buildQqOverviewSnapshot,
+  buildSurfAndSocialLedgerView,
+  isIsolatedSocialScopeKey,
+  isMaskPlaceholder,
+  isValidGroupReplyMode,
+  isValidOwnerAgentMode,
+  isValidOwnerAgentSessionId,
+  isValidQqId,
+  isValidSpeechRate,
+  isValidVoiceReplyMode,
+  isValidWsUrl,
+  maskIdentifier,
+  MAX_SPEECH_RATE,
+  MIN_SPEECH_RATE,
+  parsePositiveRowId,
+  SECRET_MASK,
+  toneWavBase64,
+  toStickerView,
+  toSurfItemView,
+  validateQqSettingsSaveRequest,
+  type QqAuditionSynthRequest,
+  type QqRemoteConfigState,
+} from './remote-helpers.ts'
+import { decodeUploadedStickerInput } from './sticker-upload.ts'
+import { isArchivedOwnerPrivateSticker, parseStickerTagsJson, type QqStickerVault } from './stickers-store.ts'
+import type { CompanionSurfLedger } from './video-surf.ts'
 
-export type {
-  QqCompanionUiOverview,
-  QqCompanionUiRemote,
-  QqDeliveryTarget,
-  QqGatewayStatus,
-  QqPanicSilentReceipt,
-  QqPeerProfile,
-  QqSettingsSaveRequest,
-  QqStickerFilter,
-  QqStickerPatchInput,
-  QqStickerRecord,
-  QqSurfItem,
-  QqTtsBackend,
-  QqVoiceAuditionInput,
-  RpcResult,
+export type * from './types.ts'
+
+export {
+  DAILY_SURF_TOKENS_CAP,
+  isIsolatedSocialScopeKey,
+  isMaskPlaceholder,
+  isValidGroupReplyMode,
+  isValidOwnerAgentMode,
+  isValidOwnerAgentSessionId,
+  isValidQqId,
+  isValidSpeechRate,
+  isValidVoiceReplyMode,
+  isValidWsUrl,
+  maskIdentifier,
+  MAX_SPEECH_RATE,
+  MIN_SPEECH_RATE,
+  PANIC_SILENT_EVENT,
+  parsePositiveRowId,
+  SECRET_MASK,
+  SILENT_CHANGED_EVENT,
+  type QqAuditionSynthRequest,
+  type QqRemoteConfigState,
 }
 
-export { DAILY_SURF_TOKENS_CAP, PANIC_SILENT_EVENT, SILENT_CHANGED_EVENT }
-
-/** Masked secret placeholder rendered in UI password fields without echoing real credentials. */
-export const SECRET_MASK = '••••••••' as const
-/** Minimum permitted TTS speech rate multiplier. */
-export const MIN_SPEECH_RATE = 0.75 as const
-/** Maximum permitted TTS speech rate multiplier. */
-export const MAX_SPEECH_RATE = 1.5 as const
-
-/** Mask a QQ user or group identifier for safe display (`12****56`).
- * @param raw - Unmasked identifier string.
- * @returns Masked display identifier.
- */
-export const maskIdentifier = (raw: string): string => {
-  const s = raw.trim()
-  return !s ? '' : s.length <= 4 ? '****' : `${s.slice(0, 2)}****${s.slice(-2)}`
+/** Dependencies injected into `createQqCompanionUiRemote`. */
+export interface QqCompanionUiRemoteDeps {
+  config: QqRemoteConfigState
+  memory: QqMemoryAdapter
+  stickers: QqStickerVault
+  surf: CompanionSurfLedger
+  chat?: QqChatService | undefined
+  login?: QqLoginController | undefined
+  proactiveReachout?: QqProactiveReachoutController | undefined
+  memoryCurator?: QqMemoryCurator | undefined
+  getOwnerAgentTaskStatus?: (() => QqOwnerAgentTaskStatus) | undefined
+  listAvailableAgentSessions?: (() => readonly QqAgentSessionOption[]) | undefined
+  cancelOwnerAgentTask?: (() => Promise<QqOwnerAgentCancelReceipt>) | undefined
+  getSurfRuntimeStatus?: (() => {
+    readonly running: boolean
+    readonly lastSurfAt: number | null
+    readonly lastReason: string | null
+  }) | undefined
+  triggerSurfNow?: ((input?: QqSurfTriggerInput) => Promise<{
+    readonly surfed: boolean
+    readonly reason: string
+    readonly entryId?: number | undefined
+  }>) | undefined
+  emitSilentChanged?: ((silent: boolean) => void) | undefined
+  emitPanicSilent?: ((silent: boolean) => void) | undefined
+  syncCompanionSilent?: ((silent: boolean) => Promise<boolean> | boolean | void) | undefined
+  isOwnerAuthenticated?: (() => boolean) | undefined
+  nowMs?: (() => number) | undefined
 }
 
-/** Check whether an input string is a masked secret placeholder (`••••••••` or `****`).
- * @param v - Candidate field value.
- * @returns `true` when `v` is a mask placeholder.
- */
-export const isMaskPlaceholder = (v?: string): boolean => typeof v === 'string' && (v.trim() === SECRET_MASK || /^[•*]+$/u.test(v.trim()))
-
-/** Validate a numeric QQ identifier (`5..18` digits).
- * @param v - Candidate QQ id string.
- * @returns `true` when valid.
- */
-export const isValidQqId = (v: string): boolean => /^\d{5,18}$/u.test(v.trim())
-
-/** Validate that a speech rate multiplier falls within `[0.75, 1.5]`.
- * @param r - Speech rate multiplier.
- * @returns `true` when finite and in range.
- */
-export const isValidSpeechRate = (r: number): boolean => Number.isFinite(r) && r >= MIN_SPEECH_RATE && r <= MAX_SPEECH_RATE
-
-/** Verify that `k` names an isolated `social_dm:*` or `social_group:*` partition (never `owner_main`).
- * @param k - Scope key string.
- * @returns `true` when isolated from `owner_main`.
- */
-export const isIsolatedSocialScopeKey = (k: string): boolean => k.startsWith('social_dm:') || k.startsWith('social_group:')
-
-/** Parse a strictly positive decimal SQLite row primary key, rejecting empty, float, exponential, or unsafe integers.
- * @param raw - Candidate sticker id string.
- * @returns Positive safe integer row id or `null`.
- */
-export function parsePositiveRowId(raw: string): number | null {
-  const s = raw.trim()
-  if (!/^[1-9]\d*$/u.test(s)) return null
-  const n = Number(s)
-  return Number.isSafeInteger(n) ? n : null
-}
-
-/** Validate an OneBot v11 `ws://` or `wss://` endpoint URL.
- * @param url - Candidate WebSocket URL.
- * @returns `true` when well-formed with `ws:` or `wss:` protocol.
- */
-export function isValidWsUrl(url: string): boolean {
-  try { const p = new URL(url.trim()); return (p.protocol === 'ws:' || p.protocol === 'wss:') && p.hostname.length > 0 }
-  catch { return false }
-}
-
-function toneWavBase64(durationMs: number): string {
-  const rate = 24_000; const samples = Math.floor((rate * Math.max(120, Math.min(durationMs, 1_500))) / 1_000)
-  const buf = Buffer.allocUnsafe(44 + samples * 2)
-  buf.write('RIFF', 0); buf.writeUInt32LE(36 + samples * 2, 4); buf.write('WAVEfmt ', 8)
-  buf.writeUInt32LE(16, 16); buf.writeUInt16LE(1, 20); buf.writeUInt16LE(1, 22)
-  buf.writeUInt32LE(rate, 24); buf.writeUInt32LE(rate * 2, 28); buf.writeUInt16LE(2, 32); buf.writeUInt16LE(16, 34)
-  buf.write('data', 36); buf.writeUInt32LE(samples * 2, 40)
-  for (let i = 0; i < samples; i += 1) {
-    const env = Math.min(1, i / 480, (samples - i) / 480)
-    buf.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 523.25 * i) / rate) * 4_200 * env), 44 + i * 2)
-  }
-  return buf.toString('base64')
-}
-
-const toStickerView = (r: StickerRow): QqStickerRecord => ({
-  id: `${r.id}`, caption: r.caption, tags: parseStickerTagsJson(r.tags_json),
-  noRandom: r.no_random === 1, pinManual: r.source_kind === 'manual',
-  sizeBytes: r.byte_size, usageCount: r.use_count, updatedAtMs: r.last_used_at_ms,
-})
-
-/** Mutable Host state backing `createQqCompanionUiRemote`. */
-export interface QqRemoteConfigState {
-  availability: 'available' | 'unavailable'; unavailableReason?: string | undefined; revision: number
-  gatewayStatus: () => QqGatewayStatus; botQq: string; ownerQq: string; wsUrl: string; oneBotToken: string | null
-  activeDeliveryTarget: QqDeliveryTarget; silentLatchActive: boolean
-  ttsBackend: QqTtsBackend; ttsVoiceId: string; ttsSpeechRate: number; ttsApiKey: string | null; surfEnabled: boolean
-  onSilentLatch?: ((silent: boolean) => void) | undefined
-  onGatewayConfigChanged?: (() => void) | undefined
-  synthesizeAuditionWavBase64?: ((req: { backend: QqTtsBackend; voiceId: string; speechRate: number; text: string; apiKey: string | null }) => Promise<{ durationMs: number; audioBase64: string }>) | undefined
-}
-
-/** Create the domain handler backing all 9 owner-authenticated `avenloQq` Remote methods.
+/** Create the domain handler backing all owner-authenticated `avenloQq` Remote methods.
  * @param deps - Config state, SQLite stores, and cross-plugin event callbacks.
  * @returns `QqCompanionUiRemote` implementation.
  */
-export function createQqCompanionUiRemote(deps: {
-  config: QqRemoteConfigState; memory: QqMemoryAdapter; stickers: QqStickerVault; surf: CompanionSurfLedger
-  emitSilentChanged?: ((silent: boolean) => void) | undefined; isOwnerAuthenticated?: (() => boolean) | undefined; nowMs?: (() => number) | undefined
-}): QqCompanionUiRemote {
+export function createQqCompanionUiRemote(deps: QqCompanionUiRemoteDeps): QqCompanionUiRemote {
   const { config: s, memory, stickers, surf } = deps
   const now = deps.nowMs ?? Date.now
   const checkOwner = () => (deps.isOwnerAuthenticated && !deps.isOwnerAuthenticated()
     ? ({ ok: false, code: 'UNAUTHORIZED', message: 'Owner authentication required.' } as const)
     : null)
-  const overview = (): QqCompanionUiOverview => {
-    const t = now()
-    return {
-      availability: s.availability, ...(s.unavailableReason !== undefined ? { unavailableReason: s.unavailableReason } : {}),
-      revision: s.revision, gatewayStatus: s.gatewayStatus(),
-      maskedBotQq: maskIdentifier(s.botQq), maskedOwnerQq: maskIdentifier(memory.getVerifiedOwnerQqId() ?? s.ownerQq),
-      wsUrl: s.wsUrl, hasOneBotToken: Boolean(s.oneBotToken),
-      activeDeliveryTarget: s.silentLatchActive ? 'silent' : s.activeDeliveryTarget, silentLatchActive: s.silentLatchActive,
-      ttsConfig: { backend: s.ttsBackend, voiceId: s.ttsVoiceId, speechRate: s.ttsSpeechRate, hasApiKey: Boolean(s.ttsApiKey) },
-      surfConfig: {
-        enabled: s.surfEnabled, publicCommentLockedOff: PUBLIC_COMMENT_DISABLED,
-        biliPausedUntilMs: surf.getPausedUntilMs('bilibili'), dailyTokensUsed: surf.tokensUsedSince(t - 86_400_000), dailyTokensCap: DAILY_SURF_TOKENS_CAP,
-      },
-      counts: {
-        stickersTotal: stickers.listAll().length, peersTotal: memory.listIsolatedPeerProfiles().length,
-        surfLogsToday: surf.listRecentEntries(50).filter(e => e.createdAtMs >= t - 86_400_000).length,
-      },
-    }
-  }
+
+  const overview = (): QqCompanionUiOverview => buildQqOverviewSnapshot({
+    config: s,
+    memory,
+    stickers,
+    surf,
+    runtimeSurf: deps.getSurfRuntimeStatus?.(),
+    proactiveStatus: deps.proactiveReachout?.getStatus(now()),
+    ownerAgentTask: deps.getOwnerAgentTaskStatus?.(),
+    availableAgentSessions: deps.listAvailableAgentSessions?.(),
+    nowMs: now(),
+  })
+
   return {
-    getOverview() { return Promise.resolve(checkOwner() ?? { ok: true, value: overview() }) },
-    saveSettings(input) {
-      const denied = checkOwner(); if (denied) return Promise.resolve(denied)
-      if (s.availability === 'unavailable') return Promise.resolve({ ok: false, code: 'UNAVAILABLE', message: s.unavailableReason ?? 'Unavailable', currentRevision: s.revision })
+    getOverview() {
+      return Promise.resolve(checkOwner() ?? { ok: true, value: overview() })
+    },
+    async saveSettings(input) {
+      const denied = checkOwner()
+      if (denied) return denied
+      if (s.availability === 'unavailable') {
+        return {
+          ok: false,
+          code: 'UNAVAILABLE',
+          message: s.unavailableReason ?? 'Unavailable',
+          currentRevision: s.revision,
+        }
+      }
       if (input.expectedRevision !== s.revision) {
-        return Promise.resolve({ ok: false, code: 'REVISION_CONFLICT', message: `Expected revision ${input.expectedRevision}, current ${s.revision}`, currentRevision: s.revision })
+        return {
+          ok: false,
+          code: 'REVISION_CONFLICT',
+          message: `Expected revision ${input.expectedRevision}, current ${s.revision}`,
+          currentRevision: s.revision,
+        }
       }
-      const errs: Record<string, string> = {}
-      if (input.wsUrl !== undefined && !isValidWsUrl(input.wsUrl)) errs.wsUrl = 'Invalid ws:// or wss:// URL.'
-      if (input.botQq && !isMaskPlaceholder(input.botQq) && !input.botQq.includes('****') && !isValidQqId(input.botQq)) errs.botQq = 'Bot QQ must be 5-18 digits.'
-      if (input.ownerQq && !isMaskPlaceholder(input.ownerQq) && !input.ownerQq.includes('****') && !isValidQqId(input.ownerQq)) errs.ownerQq = 'Owner QQ must be 5-18 digits.'
-      if (input.ttsSpeechRate !== undefined && !isValidSpeechRate(input.ttsSpeechRate)) errs.ttsSpeechRate = 'Speech rate out of bounds.'
-      if (Object.keys(errs).length) return Promise.resolve({ ok: false, code: 'VALIDATION_ERROR', message: 'Validation failed.', fieldErrors: errs, currentRevision: s.revision })
-      let gatewayDirty = false
-      if (input.wsUrl !== undefined && input.wsUrl.trim() !== s.wsUrl) { s.wsUrl = input.wsUrl.trim(); gatewayDirty = true }
-      if (input.botQq && !isMaskPlaceholder(input.botQq) && !input.botQq.includes('****') && input.botQq.trim() !== s.botQq) { s.botQq = input.botQq.trim(); gatewayDirty = true }
-      if (input.ownerQq && !isMaskPlaceholder(input.ownerQq) && !input.ownerQq.includes('****')) { s.ownerQq = input.ownerQq.trim(); memory.bindVerifiedOwner(asQqUserId(s.ownerQq), 'Owner', now()) }
-      if (input.clearOneBotToken && s.oneBotToken !== null) { s.oneBotToken = null; gatewayDirty = true }
-      else if (input.oneBotToken?.trim() && !isMaskPlaceholder(input.oneBotToken) && input.oneBotToken.trim() !== s.oneBotToken) { s.oneBotToken = input.oneBotToken.trim(); gatewayDirty = true }
-      if (input.clearTtsApiKey) s.ttsApiKey = null
-      else if (input.ttsApiKey?.trim() && !isMaskPlaceholder(input.ttsApiKey)) s.ttsApiKey = input.ttsApiKey.trim()
-      if (input.ttsBackend !== undefined) s.ttsBackend = input.ttsBackend
-      if (input.ttsVoiceId !== undefined) s.ttsVoiceId = sliceUtf16Safe(input.ttsVoiceId.trim(), 64)
-      if (input.ttsSpeechRate !== undefined) s.ttsSpeechRate = input.ttsSpeechRate
-      if (input.surfEnabled !== undefined) s.surfEnabled = input.surfEnabled
+
+      const validated = validateQqSettingsSaveRequest(input)
+      if (Object.keys(validated.fieldErrors).length > 0) {
+        return {
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          message: 'Validation failed.',
+          fieldErrors: validated.fieldErrors,
+          currentRevision: s.revision,
+        }
+      }
+
+      const prev = { ...s }
+      const rollback = (): void => {
+        Object.assign(s, prev)
+      }
+      const { gatewayDirty, silentChanged, ownerAgentModeChanged } = applyValidatedSettingsPatch(s, input, validated)
+      const { validatedOwnerQq } = validated
+      s.revision += 1
+      try {
+        s.onSettingsPersisted?.()
+      } catch {
+        rollback()
+        return {
+          ok: false,
+          code: 'UNAVAILABLE',
+          message: 'Failed to persist settings.',
+          currentRevision: s.revision,
+        }
+      }
+      let ownerReboundFrom: { readonly prevOwnerQq: string; readonly nextOwnerQq: string } | null = null
+      if (validatedOwnerQq !== null) {
+        try {
+          const bindTs = now()
+          const reboundTx = { changed: false, prevOwnerQq: prev.ownerQq }
+          memory.bindVerifiedOwner(
+            validatedOwnerQq,
+            'Owner',
+            bindTs,
+            (info) => {
+              const effectivePrev = info.prevOwnerQqId ?? prev.ownerQq
+              const ownerChanged = info.changedOwner || (prev.ownerQq !== '' && prev.ownerQq !== validatedOwnerQq)
+              if (!ownerChanged) return
+              reboundTx.changed = true
+              reboundTx.prevOwnerQq = effectivePrev
+              if (s.onOwnerRebound) s.onOwnerRebound(effectivePrev, validatedOwnerQq, info.prepare)
+              else deps.chat?.handleOwnerReboundInTx(info.prepare, effectivePrev, validatedOwnerQq, bindTs)
+            },
+          )
+          if (reboundTx.changed) ownerReboundFrom = { prevOwnerQq: reboundTx.prevOwnerQq, nextOwnerQq: validatedOwnerQq }
+        } catch {
+          rollback()
+          try {
+            s.onSettingsPersisted?.()
+          } catch (rollbackErr: unknown) {
+            console.warn('[avenlo-qq] CRITICAL: rollback settings persist failed after bindVerifiedOwner error:', rollbackErr)
+          }
+          return {
+            ok: false,
+            code: 'UNAVAILABLE',
+            message: 'Failed to bind verified owner.',
+            currentRevision: s.revision,
+          }
+        }
+      }
+      if (ownerReboundFrom) s.onOwnerReboundCommitted?.(ownerReboundFrom.prevOwnerQq, ownerReboundFrom.nextOwnerQq)
       if (input.activeDeliveryTarget !== undefined) {
-        const prevSilent = s.silentLatchActive
-        s.activeDeliveryTarget = input.activeDeliveryTarget; s.silentLatchActive = input.activeDeliveryTarget === 'silent'
         s.onSilentLatch?.(s.silentLatchActive)
-        if (s.silentLatchActive !== prevSilent) deps.emitSilentChanged?.(s.silentLatchActive)
       }
-      s.revision += 1; if (gatewayDirty) s.onGatewayConfigChanged?.()
-      return Promise.resolve({ ok: true, value: overview() })
+      if (silentChanged) {
+        const targetSilent = s.silentLatchActive
+        const emittedByCompanion = (await deps.syncCompanionSilent?.(targetSilent)) === true
+        const currentSilent = (): boolean => s.silentLatchActive
+        if (!emittedByCompanion && currentSilent() === targetSilent) deps.emitSilentChanged?.(targetSilent)
+      }
+      if (ownerAgentModeChanged) s.onOwnerAgentModeChanged?.(s.ownerAgentMode ?? 'off')
+      if (gatewayDirty) s.onGatewayConfigChanged?.()
+      return { ok: true, value: overview() }
     },
     async auditionVoice(input) {
-      const denied = checkOwner(); if (denied) return denied
+      const denied = checkOwner()
+      if (denied) return denied
+      if (s.availability === 'unavailable') {
+        return { ok: false, code: 'UNAVAILABLE', message: s.unavailableReason ?? 'Unavailable' }
+      }
       if (!isValidSpeechRate(input.speechRate)) return { ok: false, code: 'VALIDATION_ERROR', message: 'Invalid speech rate' }
+      const voiceId = input.voiceId.trim()
+      if (!voiceId || voiceId.length > 64) {
+        return { ok: false, code: 'VALIDATION_ERROR', message: 'Invalid voice ID', fieldErrors: { voiceId: 'Must be 1-64 characters.' } }
+      }
       if (input.backend !== 'edge-whale' && !s.ttsApiKey) return { ok: false, code: 'MISSING_API_KEY', message: 'Missing TTS API key' }
       const text = sliceUtf16Safe(input.sampleText ?? '你好呀，我是你的搭子。', 120)
       if (s.synthesizeAuditionWavBase64) {
         try {
-          const res = await s.synthesizeAuditionWavBase64({ backend: input.backend, voiceId: input.voiceId, speechRate: input.speechRate, text, apiKey: s.ttsApiKey })
+          const res = await s.synthesizeAuditionWavBase64({
+            backend: input.backend,
+            voiceId,
+            speechRate: input.speechRate,
+            text,
+            apiKey: s.ttsApiKey,
+          })
           return { ok: true, value: { ...res, mimeType: 'audio/wav' } }
-        } catch (err) { return { ok: false, code: 'UNAVAILABLE', message: err instanceof Error ? err.message : String(err) } }
+        } catch (err) {
+          return { ok: false, code: 'UNAVAILABLE', message: err instanceof Error ? err.message : String(err) }
+        }
       }
       const durationMs = Math.max(240, Math.min(1_200, Math.round((text.length * 60) / input.speechRate)))
       return { ok: true, value: { durationMs, mimeType: 'audio/wav', audioBase64: toneWavBase64(durationMs) } }
     },
     listStickers(filter) {
-      const denied = checkOwner(); if (denied) return Promise.resolve(denied)
-      const q = filter?.query?.trim().toLowerCase() ?? ''; const tag = filter?.tag?.trim() ?? ''
-      const list = stickers.listAll().map(toStickerView).filter(item =>
-        (!filter?.onlyPinned || item.pinManual) && (!filter?.onlyNoRandom || item.noRandom)
-        && (!tag || item.tags.includes(tag)) && (!q || `${item.caption} ${item.tags.join(' ')}`.toLowerCase().includes(q)),
-      )
+      const denied = checkOwner()
+      if (denied) return Promise.resolve(denied)
+      const q = filter?.query?.trim().toLowerCase() ?? ''
+      const tag = filter?.tag?.trim() ?? ''
+      const list = stickers.listAll()
+        .filter((row) => {
+          if (isArchivedOwnerPrivateSticker(row)) return false
+          const pinManual = row.source_kind === 'manual'
+          const noRandom = row.no_random === 1
+          const tags = parseStickerTagsJson(row.tags_json)
+          return (!filter?.onlyPinned || pinManual)
+            && (!filter?.onlyNoRandom || noRandom)
+            && (!tag || tags.includes(tag))
+            && (!q || `${row.caption} ${tags.join(' ')}`.toLowerCase().includes(q))
+        })
+        .map(row => toStickerView(row, stickers))
       return Promise.resolve({ ok: true, value: list })
     },
+    uploadSticker(input) {
+      const denied = checkOwner()
+      if (denied) return Promise.resolve(denied)
+      if (s.availability === 'unavailable') {
+        return Promise.resolve({ ok: false, code: 'UNAVAILABLE', message: s.unavailableReason ?? 'Unavailable' })
+      }
+      const decoded = decodeUploadedStickerInput(input)
+      if (!decoded.ok) {
+        return Promise.resolve({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          message: decoded.message,
+          fieldErrors: decoded.fieldErrors,
+        })
+      }
+      try {
+        const row = stickers.admitSticker({
+          bytes: decoded.bytes,
+          sourceKind: 'manual',
+          visibility: 'shared',
+          scopeKey: '',
+          caption: decoded.caption,
+          tags: decoded.tags,
+          noRandom: decoded.noRandom,
+          nowMs: now(),
+        })
+        return Promise.resolve({ ok: true, value: toStickerView(row, stickers) })
+      } catch (err) {
+        return Promise.resolve({
+          ok: false,
+          code: 'UNAVAILABLE',
+          message: err instanceof Error ? err.message : String(err),
+        })
+      }
+    },
     updateSticker(id, patch) {
-      const denied = checkOwner(); if (denied) return Promise.resolve(denied)
+      const denied = checkOwner()
+      if (denied) return Promise.resolve(denied)
       const rowId = parsePositiveRowId(id)
       if (rowId === null) return Promise.resolve({ ok: false, code: 'NOT_FOUND', message: 'Sticker not found.' })
-      if (patch.caption !== undefined && !patch.caption.trim()) return Promise.resolve({ ok: false, code: 'VALIDATION_ERROR', message: 'Caption required.', fieldErrors: { caption: 'Required' } })
+      const existing = stickers.getById(rowId)
+      if (!existing || isArchivedOwnerPrivateSticker(existing)) {
+        return Promise.resolve({ ok: false, code: 'NOT_FOUND', message: 'Sticker not found.' })
+      }
+      if (patch.caption !== undefined && !patch.caption.trim()) {
+        return Promise.resolve({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          message: 'Caption required.',
+          fieldErrors: { caption: 'Required' },
+        })
+      }
       const updated = stickers.updateById(rowId, patch, now())
-      return Promise.resolve(updated ? { ok: true, value: toStickerView(updated) } : { ok: false, code: 'NOT_FOUND', message: 'Sticker not found.' })
+      return Promise.resolve(
+        updated
+          ? { ok: true, value: toStickerView(updated, stickers) }
+          : { ok: false, code: 'NOT_FOUND', message: 'Sticker not found.' },
+      )
     },
     deleteSticker(id) {
-      const denied = checkOwner(); if (denied) return Promise.resolve(denied)
+      const denied = checkOwner()
+      if (denied) return Promise.resolve(denied)
       const rowId = parsePositiveRowId(id)
-      return Promise.resolve(rowId !== null && stickers.deleteById(rowId) ? { ok: true, value: { deletedId: `${rowId}` } } : { ok: false, code: 'NOT_FOUND', message: 'Sticker not found.' })
+      const existing = rowId !== null ? stickers.getById(rowId) : null
+      return Promise.resolve(
+        rowId !== null && existing !== null && !isArchivedOwnerPrivateSticker(existing) && stickers.deleteById(rowId)
+          ? { ok: true, value: { deletedId: `${rowId}` } }
+          : { ok: false, code: 'NOT_FOUND', message: 'Sticker not found.' },
+      )
     },
     listSurfAndSocialLedger() {
-      const denied = checkOwner(); if (denied) return Promise.resolve(denied)
-      return Promise.resolve({
-        ok: true,
-        value: {
-          surfItems: surf.listRecentEntries(30).map(i => ({
-            id: `${i.id}`, platform: i.platform, title: i.title, summary: i.digest, moodTag: i.moodTag,
-            createdAtMs: i.createdAtMs, tokensUsed: i.tokensUsed, simulatedSurf: true, publicCommentSent: false,
-          })),
-          peerProfiles: memory.listIsolatedPeerProfiles().map(p => ({
-            scopeKey: p.scopeKey, scopeType: p.surface === 'group' ? 'social_group' : 'social_dm',
-            displayName: p.nicknameOrTitle || maskIdentifier(p.externalId), maskedPeerId: maskIdentifier(p.externalId),
-            interactionCount: p.interactionCount, lastActiveAtMs: p.updatedAtMs, summaryNote: p.summaryMemo, isolatedFromOwnerMain: true,
-          })),
-        },
-      })
+      const denied = checkOwner()
+      if (denied) return Promise.resolve(denied)
+      return Promise.resolve({ ok: true, value: buildSurfAndSocialLedgerView(surf, memory) })
     },
     clearSocialScope(scopeKey) {
-      const denied = checkOwner(); if (denied) return Promise.resolve(denied)
-      if (!isIsolatedSocialScopeKey(scopeKey)) return Promise.resolve({ ok: false, code: 'FORBIDDEN_SCOPE', message: 'Only social_dm:* and social_group:* can be cleared.' })
+      const denied = checkOwner()
+      if (denied) return Promise.resolve(denied)
+      if (!isIsolatedSocialScopeKey(scopeKey)) {
+        return Promise.resolve({
+          ok: false,
+          code: 'FORBIDDEN_SCOPE',
+          message: 'Only social_dm:* and social_group:* can be cleared.',
+        })
+      }
+      const cleared = memory.clearIsolatedSocialScope(scopeKey)
+      if (cleared) deps.chat?.clearScopeMessages(scopeKey)
       return Promise.resolve(
-        memory.clearIsolatedSocialScope(scopeKey)
+        cleared
           ? { ok: true, value: { clearedScopeKey: scopeKey, remainingPeers: memory.listIsolatedPeerProfiles().length } }
           : { ok: false, code: 'NOT_FOUND', message: 'Scope not found.' },
       )
     },
-    triggerPanicSilent() {
-      const t0 = now(); const denied = checkOwner(); if (denied) return Promise.resolve(denied)
+    async triggerPanicSilent() {
+      const t0 = now()
+      const denied = checkOwner()
+      if (denied) return denied
       const wasSilent = s.silentLatchActive
-      s.silentLatchActive = true; s.activeDeliveryTarget = 'silent'; s.revision += 1; s.onSilentLatch?.(true)
+      const prevRevision = s.revision
+      if (s.activeDeliveryTarget !== 'silent') {
+        s.lastNonSilentTarget = s.activeDeliveryTarget
+      }
+      s.silentLatchActive = true
+      s.activeDeliveryTarget = 'silent'
+      s.revision += 1
+      s.onSilentLatch?.(true)
+      try {
+        s.onSettingsPersisted?.()
+      } catch (err) {
+        s.revision = prevRevision
+        console.warn(`[avenlo-qq] panic-silent persistence failed: ${err instanceof Error ? err.message : String(err)}`)
+      }
       const atMs = now()
-      if (!wasSilent) deps.emitSilentChanged?.(true)
-      return Promise.resolve({ ok: true, value: { silent: true, activeDeliveryTarget: 'silent', triggeredAtMs: atMs, elapsedMs: Math.max(0, atMs - t0), eventName: SILENT_CHANGED_EVENT } })
+      deps.emitPanicSilent?.(true)
+      const emittedByCompanion = (await deps.syncCompanionSilent?.(true)) === true
+      const currentSilent = (): boolean => s.silentLatchActive
+      if (!wasSilent && !emittedByCompanion && currentSilent()) deps.emitSilentChanged?.(true)
+      return {
+        ok: true,
+        value: {
+          silent: true,
+          activeDeliveryTarget: 'silent',
+          triggeredAtMs: atMs,
+          elapsedMs: Math.max(0, atMs - t0),
+          eventName: SILENT_CHANGED_EVENT,
+        },
+      }
+    },
+    async getLoginState() {
+      const denied = checkOwner()
+      if (denied) return denied
+      if (!deps.login) return { ok: false, code: 'UNAVAILABLE', message: 'QQ login coordinator unavailable.' }
+      try {
+        return { ok: true, value: await deps.login.getLoginState() }
+      } catch (err) {
+        return { ok: false, code: 'UNAVAILABLE', message: err instanceof Error ? err.message : String(err) }
+      }
+    },
+    async performLoginAction(input) {
+      const denied = checkOwner()
+      if (denied) return denied
+      if (!deps.login) return { ok: false, code: 'UNAVAILABLE', message: 'QQ login coordinator unavailable.' }
+      try {
+        return await deps.login.performLoginAction(input)
+      } catch (err) {
+        return { ok: false, code: 'UNAVAILABLE', message: err instanceof Error ? err.message : String(err) }
+      }
+    },
+    async importLocalNapCat(input) {
+      const denied = checkOwner()
+      if (denied) return denied
+      if (s.availability === 'unavailable') {
+        return { ok: false, code: 'UNAVAILABLE', message: s.unavailableReason ?? 'Unavailable' }
+      }
+      if (!deps.login) return { ok: false, code: 'UNAVAILABLE', message: 'QQ login coordinator unavailable.' }
+      try {
+        return await deps.login.importLocalNapCat(input)
+      } catch (err) {
+        return { ok: false, code: 'UNAVAILABLE', message: err instanceof Error ? err.message : String(err) }
+      }
+    },
+    async triggerSurfNow(input) {
+      const denied = checkOwner()
+      if (denied) return denied
+      if (s.availability === 'unavailable') {
+        return { ok: false, code: 'UNAVAILABLE', message: s.unavailableReason ?? 'Unavailable' }
+      }
+      if (s.silentLatchActive || s.activeDeliveryTarget === 'silent') {
+        return { ok: false, code: 'UNAVAILABLE', message: 'qq.err.surf_silent_active' }
+      }
+      if (!s.surfEnabled) {
+        return { ok: false, code: 'VALIDATION_ERROR', message: 'qq.err.surf_disabled' }
+      }
+      const rawPlatform: unknown = input?.platform
+      if (
+        rawPlatform !== undefined
+        && rawPlatform !== 'auto'
+        && rawPlatform !== 'bilibili'
+        && rawPlatform !== 'douyin'
+      ) {
+        return {
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          message: 'Surf platform must be auto, bilibili, or douyin.',
+          fieldErrors: { platform: 'Must be auto, bilibili, or douyin.' },
+        }
+      }
+      if (!deps.triggerSurfNow) {
+        return { ok: false, code: 'UNAVAILABLE', message: 'qq.err.surf_unavailable' }
+      }
+      try {
+        const result = await deps.triggerSurfNow(input)
+        const matched = result.entryId !== undefined
+          ? surf.listRecentEntries(10).find(item => item.id === result.entryId)
+          : undefined
+        const currentOv = overview()
+        return {
+          ok: true,
+          value: {
+            surfed: result.surfed,
+            reason: result.reason,
+            ...(matched ? { entry: toSurfItemView(matched) } : {}),
+            surfStatus: currentOv.surfStatus,
+          },
+        }
+      } catch (err) {
+        return { ok: false, code: 'UNAVAILABLE', message: err instanceof Error ? err.message : String(err) }
+      }
+    },
+    listConversations() {
+      const denied = checkOwner()
+      if (denied) return Promise.resolve(denied)
+      if (s.availability === 'unavailable' || !deps.chat) {
+        return Promise.resolve({ ok: false, code: 'UNAVAILABLE', message: s.unavailableReason ?? 'QQ chat service unavailable.' })
+      }
+      return Promise.resolve({ ok: true, value: deps.chat.listConversations() })
+    },
+    listMessages(input) {
+      const denied = checkOwner()
+      if (denied) return Promise.resolve(denied)
+      if (s.availability === 'unavailable' || !deps.chat) {
+        return Promise.resolve({ ok: false, code: 'UNAVAILABLE', message: s.unavailableReason ?? 'QQ chat service unavailable.' })
+      }
+      return Promise.resolve(deps.chat.listMessages(input))
+    },
+    async syncContacts() {
+      const denied = checkOwner()
+      if (denied) return denied
+      if (s.availability === 'unavailable' || !deps.chat) {
+        return { ok: false, code: 'UNAVAILABLE', message: s.unavailableReason ?? 'QQ chat service unavailable.' }
+      }
+      return deps.chat.syncContacts()
+    },
+    async sendManualMessage(input) {
+      const denied = checkOwner()
+      if (denied) return denied
+      if (s.availability === 'unavailable' || !deps.chat) {
+        return { ok: false, code: 'UNAVAILABLE', message: s.unavailableReason ?? 'QQ chat service unavailable.' }
+      }
+      return deps.chat.sendManualMessage(input)
+    },
+    setContactTrust(input) {
+      const denied = checkOwner()
+      if (denied) return Promise.resolve(denied)
+      if (s.availability === 'unavailable' || !deps.chat) {
+        return Promise.resolve({ ok: false, code: 'UNAVAILABLE', message: s.unavailableReason ?? 'QQ chat service unavailable.' })
+      }
+      return Promise.resolve(deps.chat.setContactTrust(input))
+    },
+    async pushTestNudge(input) {
+      const denied = checkOwner()
+      if (denied) return denied
+      if (s.availability === 'unavailable' || !deps.chat) {
+        return { ok: false, code: 'UNAVAILABLE', message: s.unavailableReason ?? 'QQ chat service unavailable.' }
+      }
+      return deps.chat.pushTestNudge(input)
+    },
+    async triggerProactiveReachoutNow() {
+      const denied = checkOwner()
+      if (denied) return denied
+      if (s.availability === 'unavailable' || !deps.proactiveReachout) {
+        return { ok: false, code: 'UNAVAILABLE', message: s.unavailableReason ?? 'QQ proactive reachout unavailable.' }
+      }
+      return { ok: true, value: await deps.proactiveReachout.runTick({ manual: true }) }
+    },
+    listQqMemories(input) {
+      const denied = checkOwner()
+      if (denied) return Promise.resolve(denied)
+      if (s.availability === 'unavailable' || !deps.memoryCurator) {
+        return Promise.resolve({ ok: false, code: 'UNAVAILABLE', message: s.unavailableReason ?? 'QQ memory curator unavailable.' })
+      }
+      return Promise.resolve(deps.memoryCurator.listQqMemories(input))
+    },
+    deleteQqMemory(input) {
+      const denied = checkOwner()
+      if (denied) return Promise.resolve(denied)
+      if (s.availability === 'unavailable' || !deps.memoryCurator) {
+        return Promise.resolve({ ok: false, code: 'UNAVAILABLE', message: s.unavailableReason ?? 'QQ memory curator unavailable.' })
+      }
+      return Promise.resolve(deps.memoryCurator.deleteQqMemory(input))
+    },
+    async extractQqMemoriesNow(input) {
+      const denied = checkOwner()
+      if (denied) return denied
+      if (s.availability === 'unavailable' || !deps.memoryCurator) {
+        return { ok: false, code: 'UNAVAILABLE', message: s.unavailableReason ?? 'QQ memory curator unavailable.' }
+      }
+      return deps.memoryCurator.extractQqMemoriesNow(input)
+    },
+    async cancelOwnerAgentTask() {
+      const denied = checkOwner()
+      if (denied) return denied
+      if (s.availability === 'unavailable' || !deps.cancelOwnerAgentTask) {
+        return { ok: false, code: 'UNAVAILABLE', message: s.unavailableReason ?? 'Owner agent bridge unavailable.' }
+      }
+      return { ok: true, value: await deps.cancelOwnerAgentTask() }
     },
   }
 }
 
 /** Typert `@Remote` Host service exposing `avenloQq` endpoints exclusively to `owner` principals. */
 export class QqCompanionUiService extends TypertRemoteService {
-  readonly #impl: QqCompanionUiRemote
+  private readonly impl: QqCompanionUiRemote
+
   /** Register `avenloQq` remote methods on `ctx`.
    * @param ctx - Active Cordis context.
    * @param impl - Underlying `QqCompanionUiRemote` implementation.
    */
-  constructor(ctx: Context, impl: QqCompanionUiRemote) { super(ctx, 'avenloQqUi', { namespace: 'avenloQq' }); this.#impl = impl }
-  private requireOwner(): void {
-    const kind = this.ctx.invocation?.peer.principal.kind
-    if (kind !== 'owner') throw new Error(`avenloQq requires owner principal (received: ${kind ?? 'anonymous'})`)
+  constructor(ctx: Context, impl: QqCompanionUiRemote) {
+    super(ctx, 'avenloQqUi', { namespace: 'avenloQq' })
+    this.impl = impl
   }
+
+  private requireOwner(): void {
+    const kind: string | undefined = this.ctx.invocation?.peer.principal.kind
+    if (kind !== 'owner') {
+      throw new Error(`avenloQq requires owner principal (received: ${kind ?? 'anonymous'})`)
+    }
+  }
+
   /** Read the masked QQ companion overview and active budgets.
    * @returns Masked overview RPC result.
    */
   @Remote
-  async getOverview(): Promise<RpcResult<QqCompanionUiOverview, 'UNAVAILABLE' | 'UNAUTHORIZED'>> { this.requireOwner(); return this.#impl.getOverview() }
+  async getOverview(): Promise<RpcResult<QqCompanionUiOverview, 'UNAVAILABLE' | 'UNAUTHORIZED'>> {
+    this.requireOwner()
+    return this.impl.getOverview()
+  }
+
   /** Commit CAS-checked QQ gateway, voice, and surf settings.
    * @param input - Settings save request.
    * @returns Updated overview.
    */
   @Remote
-  async saveSettings(input: QqSettingsSaveRequest): Promise<RpcResult<QqCompanionUiOverview, 'REVISION_CONFLICT' | 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>> { this.requireOwner(); return this.#impl.saveSettings(input) }
+  async saveSettings(
+    input: QqSettingsSaveRequest,
+  ): Promise<RpcResult<QqCompanionUiOverview, 'REVISION_CONFLICT' | 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>> {
+    this.requireOwner()
+    return this.impl.saveSettings(input)
+  }
+
   /** Synthesize a 24 kHz WAV audition clip.
    * @param input - Voice audition params.
    * @returns Base64 WAV audio result.
    */
   @Remote
-  async auditionVoice(input: QqVoiceAuditionInput): Promise<RpcResult<{ durationMs: number; mimeType: 'audio/wav'; audioBase64: string }, 'VALIDATION_ERROR' | 'MISSING_API_KEY' | 'UNAVAILABLE' | 'UNAUTHORIZED'>> { this.requireOwner(); return this.#impl.auditionVoice(input) }
+  async auditionVoice(
+    input: QqVoiceAuditionInput,
+  ): Promise<RpcResult<{ durationMs: number; mimeType: 'audio/wav'; audioBase64: string }, 'VALIDATION_ERROR' | 'MISSING_API_KEY' | 'UNAVAILABLE' | 'UNAUTHORIZED'>> {
+    this.requireOwner()
+    return this.impl.auditionVoice(input)
+  }
+
   /** List stored stickers.
    * @param filter - Optional sticker filter.
    * @returns Filtered sticker records.
    */
   @Remote
-  async listStickers(filter?: QqStickerFilter): Promise<RpcResult<QqStickerRecord[], 'UNAVAILABLE' | 'UNAUTHORIZED'>> { this.requireOwner(); return this.#impl.listStickers(filter) }
+  async listStickers(filter?: QqStickerFilter): Promise<RpcResult<QqStickerRecord[], 'UNAVAILABLE' | 'UNAUTHORIZED'>> {
+    this.requireOwner()
+    return this.impl.listStickers(filter)
+  }
+
+  /** Validate and store a manually uploaded sticker image.
+   * @param input - Uploaded sticker filename, base64 payload, and optional metadata.
+   * @returns Stored sticker record with optional inline preview data URL.
+   */
+  @Remote
+  async uploadSticker(
+    input: QqStickerUploadInput,
+  ): Promise<RpcResult<QqStickerRecord, 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>> {
+    this.requireOwner()
+    return this.impl.uploadSticker(input)
+  }
+
   /** Update one sticker.
    * @param id - Sticker id.
    * @param patch - Fields to update.
    * @returns Updated sticker record.
    */
   @Remote
-  async updateSticker(id: string, patch: QqStickerPatchInput): Promise<RpcResult<QqStickerRecord, 'NOT_FOUND' | 'VALIDATION_ERROR' | 'UNAUTHORIZED'>> { this.requireOwner(); return this.#impl.updateSticker(id, patch) }
+  async updateSticker(id: string, patch: QqStickerPatchInput): Promise<RpcResult<QqStickerRecord, 'NOT_FOUND' | 'VALIDATION_ERROR' | 'UNAUTHORIZED'>> {
+    this.requireOwner()
+    return this.impl.updateSticker(id, patch)
+  }
+
   /** Delete one sticker.
    * @param id - Sticker id.
    * @returns Deleted id receipt.
    */
   @Remote
-  async deleteSticker(id: string): Promise<RpcResult<{ deletedId: string }, 'NOT_FOUND' | 'UNAUTHORIZED'>> { this.requireOwner(); return this.#impl.deleteSticker(id) }
+  async deleteSticker(id: string): Promise<RpcResult<{ deletedId: string }, 'NOT_FOUND' | 'UNAUTHORIZED'>> {
+    this.requireOwner()
+    return this.impl.deleteSticker(id)
+  }
+
   /** List recent idle video surfing diary rows and isolated social peer profiles.
    * @returns Surf ledger and peer list.
    */
   @Remote
-  async listSurfAndSocialLedger(): Promise<RpcResult<{ surfItems: QqSurfItem[]; peerProfiles: QqPeerProfile[] }, 'UNAVAILABLE' | 'UNAUTHORIZED'>> { this.requireOwner(); return this.#impl.listSurfAndSocialLedger() }
+  async listSurfAndSocialLedger(): Promise<RpcResult<{ surfItems: QqSurfItem[]; peerProfiles: QqPeerProfile[] }, 'UNAVAILABLE' | 'UNAUTHORIZED'>> {
+    this.requireOwner()
+    return this.impl.listSurfAndSocialLedger()
+  }
+
   /** Clear one isolated social scope.
    * @param scopeKey - Isolated social scope key.
    * @returns Cleared scope receipt.
    */
   @Remote
-  async clearSocialScope(scopeKey: string): Promise<RpcResult<{ clearedScopeKey: string; remainingPeers: number }, 'FORBIDDEN_SCOPE' | 'NOT_FOUND' | 'UNAUTHORIZED'>> { this.requireOwner(); return this.#impl.clearSocialScope(scopeKey) }
+  async clearSocialScope(scopeKey: string): Promise<RpcResult<{ clearedScopeKey: string; remainingPeers: number }, 'FORBIDDEN_SCOPE' | 'NOT_FOUND' | 'UNAUTHORIZED'>> {
+    this.requireOwner()
+    return this.impl.clearSocialScope(scopeKey)
+  }
+
   /** Engage the `< 10 ms` outbound QQ panic-silent latch.
    * @returns Panic-silent receipt.
    */
   @Remote
-  async triggerPanicSilent(): Promise<RpcResult<QqPanicSilentReceipt, 'UNAUTHORIZED'>> { this.requireOwner(); return this.#impl.triggerPanicSilent() }
+  async triggerPanicSilent(): Promise<RpcResult<QqPanicSilentReceipt, 'UNAUTHORIZED'>> {
+    this.requireOwner()
+    return this.impl.triggerPanicSilent()
+  }
+
+  /** Read the masked QQ NapCat provisioning and Bilibili QR login state.
+   * @returns Masked login state RPC result.
+   */
+  @Remote
+  async getLoginState(): Promise<RpcResult<QqLoginStateSnapshot, 'UNAVAILABLE' | 'UNAUTHORIZED'>> {
+    this.requireOwner()
+    return this.impl.getLoginState()
+  }
+
+  /** Perform an owner-authorized QQ NapCat or Bilibili QR login action.
+   * @param input - Login action request payload.
+   * @returns Updated login state RPC result.
+   */
+  @Remote
+  async performLoginAction(
+    input: QqLoginActionInput,
+  ): Promise<RpcResult<QqLoginStateSnapshot, 'SAFETY_REQUIRED' | 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>> {
+    this.requireOwner()
+    return this.impl.performLoginAction(input)
+  }
+
+  /** Import a local NapCat `.zip` package or already-extracted NapCat directory into managed storage.
+   * @param input - Local source path request payload.
+   * @returns Updated login state RPC result.
+   */
+  @Remote
+  async importLocalNapCat(
+    input: QqLocalNapCatImportInput,
+  ): Promise<RpcResult<QqLoginStateSnapshot, 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>> {
+    this.requireOwner()
+    return this.impl.importLocalNapCat(input)
+  }
+
+  /** Trigger one read-only Bilibili or Douyin surf check immediately and return the updated surf status.
+   * @param input - Optional target platform (`auto`, `bilibili`, or `douyin`).
+   * @returns Manual surf trigger result.
+   */
+  @Remote
+  async triggerSurfNow(
+    input?: QqSurfTriggerInput,
+  ): Promise<RpcResult<QqSurfTriggerResult, 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>> {
+    this.requireOwner()
+    return this.impl.triggerSurfNow(input)
+  }
+
+  /** List synced friends, groups, and recent QQ conversations.
+   * @returns Conversation summary list RPC result.
+   */
+  @Remote
+  async listConversations(): Promise<RpcResult<QqConversationSummary[], 'UNAVAILABLE' | 'UNAUTHORIZED'>> {
+    this.requireOwner()
+    return this.impl.listConversations()
+  }
+
+  /** List stored chat messages for a QQ conversation scope.
+   * @param input - Conversation scope key and optional message limit.
+   * @returns Stored chat message items RPC result.
+   */
+  @Remote
+  async listMessages(
+    input: { scopeKey: string; limit?: number },
+  ): Promise<RpcResult<QqChatMessageItem[], 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>> {
+    this.requireOwner()
+    return this.impl.listMessages(input)
+  }
+
+  /** Sync friends and groups from the connected OneBot v11 gateway.
+   * @returns Contact sync counts RPC result.
+   */
+  @Remote
+  async syncContacts(): Promise<RpcResult<QqContactSyncResult, 'UNAVAILABLE' | 'UNAUTHORIZED'>> {
+    this.requireOwner()
+    return this.impl.syncContacts()
+  }
+
+  /** Send a manual QQ message to a friend or group.
+   * @param input - Target conversation type, recipient id, and message text.
+   * @returns Manual send receipt RPC result.
+   */
+  @Remote
+  async sendManualMessage(
+    input: { targetType: 'private' | 'group'; targetId: string; text: string },
+  ): Promise<RpcResult<QqManualSendReceipt, 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>> {
+    this.requireOwner()
+    return this.impl.sendManualMessage(input)
+  }
+
+  /** Update contact or group trust status (`known`, `allowlisted`, or `blocked`).
+   * @param input - Target scope key and desired trust status.
+   * @returns Updated scope key and trust status RPC result.
+   */
+  @Remote
+  async setContactTrust(
+    input: { scopeKey: string; trustStatus: QqContactTrustStatus },
+  ): Promise<RpcResult<{ scopeKey: string; trustStatus: QqContactTrustStatus }, 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>> {
+    this.requireOwner()
+    return this.impl.setContactTrust(input)
+  }
+
+  /** Push a test nudge message to the verified owner QQ DM.
+   * @param input - Optional custom nudge text payload.
+   * @returns Test push receipt RPC result.
+   */
+  @Remote
+  async pushTestNudge(
+    input?: { text?: string },
+  ): Promise<RpcResult<QqTestPushReceipt, 'UNAVAILABLE' | 'UNAUTHORIZED'>> {
+    this.requireOwner()
+    return this.impl.pushTestNudge(input)
+  }
+
+  /** Trigger a manual proactive reachout message to the verified owner QQ DM.
+   * @returns Proactive reachout receipt RPC result.
+   */
+  @Remote
+  async triggerProactiveReachoutNow(): Promise<RpcResult<QqProactiveReachoutReceipt, 'UNAVAILABLE' | 'UNAUTHORIZED'>> {
+    this.requireOwner()
+    return this.impl.triggerProactiveReachoutNow()
+  }
+
+  /** List learned QQ memories and social impressions across active scopes.
+   * @param input - Optional memory query filter payload.
+   * @returns Learned QQ memory items RPC result.
+   */
+  @Remote
+  async listQqMemories(
+    input?: QqListMemoriesInput,
+  ): Promise<RpcResult<readonly QqLearnedMemoryItem[], 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>> {
+    this.requireOwner()
+    return this.impl.listQqMemories(input)
+  }
+
+  /** Delete one QQ learned memory row and invalidate any linked desktop Memory Book row.
+   * @param input - Target memory deletion request payload.
+   * @returns Deletion outcome RPC result.
+   */
+  @Remote
+  async deleteQqMemory(
+    input: QqDeleteMemoryInput,
+  ): Promise<RpcResult<{ readonly deleted: boolean }, 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>> {
+    this.requireOwner()
+    return this.impl.deleteQqMemory(input)
+  }
+
+  /** Distill concise memories or social impressions from recent QQ chat messages in one scope.
+   * @param input - Scope and extraction options payload.
+   * @returns Memory extraction result RPC result.
+   */
+  @Remote
+  async extractQqMemoriesNow(
+    input: QqExtractMemoriesInput,
+  ): Promise<RpcResult<QqExtractMemoriesResult, 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>> {
+    this.requireOwner()
+    return this.impl.extractQqMemoriesNow(input)
+  }
+
+  /** Cancel an in-flight QQ-triggered desktop Agent task initiated by the verified owner.
+   * @returns Cancellation receipt RPC result.
+   */
+  @Remote
+  async cancelOwnerAgentTask(): Promise<RpcResult<QqOwnerAgentCancelReceipt, 'UNAVAILABLE' | 'UNAUTHORIZED'>> {
+    this.requireOwner()
+    return this.impl.cancelOwnerAgentTask()
+  }
 }

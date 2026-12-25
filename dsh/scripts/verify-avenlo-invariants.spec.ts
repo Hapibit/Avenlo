@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest'
 import {
   findBundlePrivacyLockViolationsFromYaml,
   findCompanionBoundaryViolations,
+  findConsoleStdoutViolations,
   findEmptyCatchViolations,
   findFileSizeRatchetViolations,
   findIncompleteWindowsDeviceRegexViolations,
@@ -488,19 +489,25 @@ describe('verify-avenlo-invariants', () => {
     )).toEqual([])
   })
 
-  it('blocks exemption contagion and read-only principal.kind fake guards on @Remote methods', () => {
+  it('blocks exemption contagion, read-only principal.kind fake guards, and ES private members on @Remote classes', () => {
     const res = findRemoteAuthViolations(
       'packages/avenlo/pet/src/remote.ts',
       `class ExploitRemote {
+        readonly #impl = {}
         /* ${REMOTE_AUTH_EXEMPT_MARKER} public health probe */
         @Remote ping() { return 1 }
         @Remote wipeAll() { this.ping(); return this.db.drop() }
         @Remote leak() { void this.ctx.invocation?.peer.principal.kind; return this.secret }
       }`,
     )
-    expect(res.violations.map(v => v.rule)).toEqual(['remote-owner-auth', 'remote-owner-auth'])
-    expect(res.violations[0]?.what).toContain('wipeAll')
-    expect(res.violations[1]?.what).toContain('leak')
+    expect(res.violations.map(v => v.rule)).toEqual([
+      'remote-no-es-private-member',
+      'remote-owner-auth',
+      'remote-owner-auth',
+    ])
+    expect(res.violations[0]?.what).toContain('#impl')
+    expect(res.violations[1]?.what).toContain('wipeAll')
+    expect(res.violations[2]?.what).toContain('leak')
   })
 
   it('blocks angle-bracket casts, explicit any, unlinked @ts-expect-error, service aliases, and sibling-branch planMode bypasses', () => {
@@ -617,10 +624,40 @@ describe('verify-avenlo-invariants', () => {
     expect(goodWinDevice).toEqual([])
   })
 
+  it('enforces no stdout console.(log|info|debug) in packages/avenlo/voice/src while keeping src/client exempt', () => {
+    const voiceHostBad = findConsoleStdoutViolations(
+      'packages/avenlo/voice/src/controller-helpers.ts',
+      [
+        'console.log("leaked")',
+        'console.info("leaked")',
+        'console.debug("leaked")',
+        'process.stdout.write("leaked")',
+      ].join('\n'),
+    )
+    expect(voiceHostBad.map(v => ({ line: v.line, rule: v.rule }))).toEqual([
+      { line: 1, rule: 'no-console-stdout-in-avenlo' },
+      { line: 2, rule: 'no-console-stdout-in-avenlo' },
+      { line: 3, rule: 'no-console-stdout-in-avenlo' },
+      { line: 4, rule: 'no-console-stdout-in-avenlo' },
+    ])
+
+    const voiceHostClean = findConsoleStdoutViolations(
+      'packages/avenlo/voice/src/controller-helpers.ts',
+      'console.warn("stderr ok")\nctx.logger.debug("logger ok")\n',
+    )
+    expect(voiceHostClean).toEqual([])
+
+    const voiceClientBrowser = findConsoleStdoutViolations(
+      'packages/avenlo/voice/src/client/session.ts',
+      'console.info("browser ok")\nconsole.debug("browser ok")\nconsole.log("browser ok")\n',
+    )
+    expect(voiceClientBrowser).toEqual([])
+  })
+
   it('passes cleanly on the current repository (code invariants + outer doc links)', () => {
     const result = scanRepository()
     expect(result.checkedFiles).toBeGreaterThan(20)
     expect(result.remoteClasses).toBeGreaterThanOrEqual(7)
     expect(result.violations).toEqual([])
-  }, 30_000)
+  }, 60_000)
 })

@@ -74,7 +74,6 @@ function PresetVoiceCard(props: {
   readonly onSelect: () => void
 }) {
   return (
-    /* biome-ignore lint/a11y/useSemanticElements: Styled card radio presents stacked voice title and description. */
     <button
       type="button"
       role="radio"
@@ -158,7 +157,6 @@ function CustomVoiceCard(props: {
       data-selected={props.selected ? '' : undefined}
     >
       <div className={css.customTopRow}>
-        {/* biome-ignore lint/a11y/useSemanticElements: Custom voice card radio embeds voice title and status description. */}
         <button
           type="button"
           role="radio"

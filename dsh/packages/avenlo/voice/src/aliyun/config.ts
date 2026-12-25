@@ -67,7 +67,7 @@ export function resolveAliyunConfig(env: NodeJS.ProcessEnv = process.env): Aliyu
       ? aliyunWorkspaceBaseUrl(workspaceId, region)
       : configuredBase || aliyunInferenceBaseUrl(region),
     inferenceBaseUrl: aliyunInferenceBaseUrl(region),
-    apiKey: env.DASHSCOPE_API_KEY?.trim() || '',
+    apiKey: env.DASHSCOPE_API_KEY?.trim() || env.AI_DASHSCOPE_API_KEY?.trim() || env.QWEN_API_KEY?.trim() || '',
     model: env.ALIYUN_REALTIME_MODEL?.trim() || ALIYUN_DEFAULT_MODEL,
     voiceId: env.ALIYUN_VOICE_ID?.trim() || undefined,
     targetModel: env.ALIYUN_TARGET_MODEL?.trim() || undefined,

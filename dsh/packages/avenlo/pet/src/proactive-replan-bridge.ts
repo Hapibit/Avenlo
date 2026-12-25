@@ -2,6 +2,7 @@
  * ProactiveEngine helper bridge handling meme selection, deferred candidate queueing under
  * deep flow / active typing, and replanned queue dispatch into `ProactiveEngine`.
  */
+import { z } from 'zod'
 import type { PetBubbleAction } from './desktop.ts'
 import {
   buildAmbientContextFingerprint,
@@ -9,7 +10,9 @@ import {
   dispatchReplannedAmbientQueue,
   enqueueDeferredAmbient,
   isDeepFlowPulse,
+  isRetryableProactiveFailure,
   parseQueuedBubbleMetadata,
+  requeuePreservingMetadata,
   type AmbientAttentionGate,
   type AmbientCandidate,
   type AmbientPulseContextSlice,
@@ -18,6 +21,7 @@ import { MEME_DESCRIPTIONS } from './meme-descriptions.ts'
 import { pickDefined } from './shared.ts'
 import type { PetNoticeActionHint } from './types.ts'
 import type { ProactiveFeedbackOutcome } from './inner-state-notices.ts'
+import type { PetProactiveDeliveryInput, PetProactiveDeliveryOutcome } from './proactive-delivery-bridge.ts'
 
 /**
  * 统一事件驱动唤醒控制器：优先向宿主 `AttentionArbiter.registerWakeupTask` 注册合并唤醒任务，
@@ -274,6 +278,38 @@ const PROACTIVE_MEME_BY_KIND: Readonly<Record<string, string>> = {
 }
 
 /** Pick a valid meme asset name associated with a proactive notice kind. */
+/** Parse persisted Pro-Memory feedback state JSON into a validated v1 snapshot, or `undefined` if malformed. */
+const ProactiveFeedbackFileSchema = z.object({
+  version: z.literal(1),
+  calibration: z.array(z.unknown()),
+  retiredIntentIds: z.array(z.unknown()),
+})
+
+const FeedbackCalibrationItemSchema = z.object({
+  kind: z.string(),
+  cooldownMultiplier: z.number(),
+  consecutiveNegative: z.number().catch(0),
+  positiveStreak: z.number().catch(0),
+  replied: z.number().catch(0),
+  dismissed: z.number().catch(0),
+  ignored: z.number().catch(0),
+  silencedAfter: z.number().catch(0),
+  lastFeedbackAt: z.number().optional().catch(undefined),
+})
+
+export function parseProactiveFeedbackStateJson(
+  rawJson: string,
+): import('./proactive-engine.ts').ProactiveFeedbackState | undefined {
+  const doc = ProactiveFeedbackFileSchema.safeParse(JSON.parse(rawJson))
+  if (!doc.success) return undefined
+  const calibration = doc.data.calibration
+    .map(item => FeedbackCalibrationItemSchema.safeParse(item))
+    .filter(parsed => parsed.success)
+    .map(parsed => pickDefined({ ...parsed.data })) as import('./proactive-engine.ts').ProactiveCalibrationSnapshot[]
+  const retiredIntentIds = doc.data.retiredIntentIds.filter((entry): entry is string => typeof entry === 'string')
+  return { version: 1, calibration, retiredIntentIds }
+}
+
 export function pickProactiveMemeImage(kind: string): string | undefined {
   const candidate = PROACTIVE_MEME_BY_KIND[kind] ?? '可爱'
   return Object.hasOwn(MEME_DESCRIPTIONS, candidate) ? candidate : undefined
@@ -349,7 +385,19 @@ export interface RunProactiveReplannerInput {
       imageName?: string
     },
   ) => boolean
-  readonly recordEmitted: (noticeId: string, kind: string, nowMs: number) => void
+  readonly deliverNotice?: (input: PetProactiveDeliveryInput) => Promise<PetProactiveDeliveryOutcome>
+  /** Shared single-flight ref preventing concurrent multi-candidate async delivery bursts. */
+  readonly pendingDeliveryRef?: { current: Promise<void> | undefined }
+  /** Optional clock provider used when checking candidate expiry on async rollback (defaults to `Date.now`). */
+  readonly now?: () => number
+  /** Optional live check preventing rollback requeue after silence/dispose engages. */
+  readonly isBlockedNow?: () => boolean
+  readonly recordEmitted: (
+    noticeId: string,
+    kind: string,
+    nowMs: number,
+    opts?: { readonly skipArbiterRecord?: boolean; readonly trackDesktopFeedback?: boolean },
+  ) => void
   readonly resolveActionHint: (kind: string) => PetNoticeActionHint
 }
 
@@ -393,12 +441,55 @@ export function runProactiveAmbientReplan(input: RunProactiveReplannerInput): nu
       const noticeId = `proactive-${kind}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
       const targetSid = candidate.sessionId ?? input.defaultSessionId
       const imageName = meta.imageName ?? pickProactiveMemeImage(kind)
-      const ok = input.pushNotice(targetSid, candidate.text, meta.ttlMs ?? input.defaultNoticeTtlMs, {
+      const noticeOpts = {
         noticeId,
-        priority: resolvedMode === 'peripheral-glow' || isGlow ? 'normal' : (meta.priority ?? 'interactive'),
+        priority: resolvedMode === 'peripheral-glow' || isGlow ? 'normal' as const : (meta.priority ?? 'interactive' as const),
         actionHint: meta.actionHint ?? input.resolveActionHint(kind),
         ...pickDefined({ actions: meta.actions, imageName }),
-      })
+      }
+      const ttlMs = meta.ttlMs ?? input.defaultNoticeTtlMs
+      if (input.deliverNotice !== undefined) {
+        const inFlightRef = input.pendingDeliveryRef
+        if (inFlightRef !== undefined && inFlightRef.current !== undefined) return false
+        const dedupeKey = candidate.dedupeKey || candidate.id
+        const rollbackFailed = (reason?: string): void => {
+          input.recentlyDispatchedKeys.delete(dedupeKey)
+          const blockedNow = input.isBlockedNow?.() ?? (input.isDisposed || input.isFocusSilent
+            || input.isSilent || input.isPanicSilent || input.hasActiveCall)
+          const currentNow = input.now?.() ?? Date.now()
+          if (!blockedNow && isRetryableProactiveFailure(reason) && candidate.expiresAt > currentNow) {
+            requeuePreservingMetadata(gate, candidate)
+          }
+        }
+        const task = input.deliverNotice({
+          source: 'proactive-engine',
+          category: kind,
+          sessionId: targetSid as import('@deepseek-ai/dsh-session/types').SessionId | null,
+          text: candidate.text,
+          ttlMs,
+          options: noticeOpts,
+          nowMs,
+        }).then((result) => {
+          if (result.delivered) {
+            if (!input.isDisposed && input.isBlockedNow?.() !== true) {
+              input.recordEmitted(noticeId, kind, nowMs, {
+                skipArbiterRecord: result.viaArbiter,
+                trackDesktopFeedback: result.surface === 'desktop_pet',
+              })
+            }
+            return
+          }
+          rollbackFailed(result.reason)
+        }).catch((error: unknown) => {
+          console.warn('pet: replan proactive delivery failed:', error instanceof Error ? error.message : String(error))
+          rollbackFailed('arbiter_dispatch_error')
+        }).finally(() => {
+          if (inFlightRef !== undefined && inFlightRef.current === task) inFlightRef.current = undefined
+        })
+        if (inFlightRef !== undefined) inFlightRef.current = task
+        return true
+      }
+      const ok = input.pushNotice(targetSid, candidate.text, ttlMs, noticeOpts)
       if (!ok) return false
       input.recordEmitted(noticeId, kind, nowMs)
       return true

@@ -410,13 +410,13 @@ Source: [`packages/boot/hmr/src/index.ts`](../../packages/boot/hmr/src/index.ts)
 
 #### `loader/volatile-update` — emit
 
-Volatile config values committed into the running fiber without remounting.
+The loader updated volatile configuration. Listeners can refresh dependent settings.
 
 ```ts cordis-catalog
 /**
- * Volatile config values committed into the running fiber without remounting.
- * @param paths - Updated volatile config paths.
+ * The loader updated volatile configuration. Listeners can refresh dependent settings.
  * @mode emit
+ * @param paths - Paths of changed configuration entries.
  */
 'loader/volatile-update'(paths: readonly (readonly string[])[]): void
 ```

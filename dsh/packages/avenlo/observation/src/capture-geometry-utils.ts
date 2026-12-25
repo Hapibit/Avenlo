@@ -283,38 +283,9 @@ export function rescaleLocalOcrResult<T extends CachedLocalOcrSnapshot>(
   }
 }
 
-/**
- * Return cached OCR lines only when both `shotGeometry` and any stamped `(coordinateWidth, coordinateHeight)`
- * match `targetGeometry`, preventing cross-resolution OCR coordinate mis-clicks.
- */
-export function alignedOcrLinesForGeometry(
-  localOcr: CachedLocalOcrSnapshot | undefined,
-  shotGeometry: CaptureGeometry | undefined,
-  targetGeometry: CaptureGeometry | undefined,
-): readonly OcrTextLine[] | undefined {
-  if (localOcr === undefined || localOcr.lines.length === 0) return undefined
-  if (targetGeometry === undefined) return localOcr.lines
-  if (shotGeometry !== undefined && !sameCaptureGeometry(shotGeometry, targetGeometry)) return undefined
-  if (
-    localOcr.coordinateWidth !== undefined
-    && localOcr.coordinateHeight !== undefined
-    && (localOcr.coordinateWidth !== targetGeometry.outputWidth || localOcr.coordinateHeight !== targetGeometry.outputHeight)
-  ) {
-    return undefined
-  }
-  return localOcr.lines
-}
-
 /** Map a normalized `[0..1000]` Skydive grid coordinate to a bounded pixel offset in `[0, size - 1]`. */
 export function norm1000ToPixel(value: number, size: number): number {
   if (!Number.isFinite(size) || size <= 0) return 0
   const clamped = Math.min(Math.max(value, 0), 999)
   return Math.floor((clamped * size) / 1000)
-}
-
-/** Map a pixel offset back into the canonical `[0..999]` normalized grid using cell-center rounding. */
-export function pixelToNorm1000(pixel: number, size: number): number {
-  if (!Number.isFinite(size) || size <= 0) return 0
-  const clamped = Math.min(Math.max(pixel, 0), size - 1)
-  return Math.min(999, Math.max(0, Math.floor(((clamped + 0.5) * 1000) / size)))
 }

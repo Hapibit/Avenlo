@@ -35,6 +35,7 @@
     "apps/desktop/tests/pet-preload-race.spec.ts",
     "apps/desktop/tests/pet-speech-sfx.spec.ts",
     "apps/desktop/tests/poteto-v2-pet-desktop.client.spec.ts",
+    "apps/desktop/tests/pet-bubble-history-and-skydive-passive.client.spec.ts",
     // Source-subpath test imports can arrive through workspace links whose
     // realpath semantics vary by host. Load package CSS declarations directly.
     "packages/client/*/src/css-modules.d.ts",

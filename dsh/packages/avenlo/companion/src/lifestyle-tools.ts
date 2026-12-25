@@ -9,11 +9,23 @@ import type { LifeReadQuery } from './context.ts'
 import type { CompanionGenerationBridge } from './generation.ts'
 import { isPersonalHistoryIsolatedLens, readMemorySessionLens } from './index-runtime-helpers.ts'
 import { inspectCompanionSession } from './session-evidence.ts'
+import { calendarDate } from './life.ts'
 import type { LifeCommand, LifeOverview } from './life.ts'
 import type { CompanionStore } from './store.ts'
 import { renderCompanionBodyOutput, renderCompanionLifeOutput } from './tool-render.ts'
 import type { BodyActionOutcome, BodyOverview } from './types.ts'
-import { collectLifeCommandTexts, localDay, pickDefined, registerAgentToolOrFallback, verifiedPetTextForEvent } from './shared.ts'
+import {
+  collectLifeCommandTexts,
+  DUE_AT_FORMAT_EXAMPLE,
+  isRecord,
+  localDay,
+  parseClockMinutes,
+  parseDueAtMs,
+  pickDefined,
+  registerAgentToolOrFallback,
+  verifiedPetTextForEvent,
+  verifiedVoiceTextForEvent,
+} from './shared.ts'
 
 const outputSchema = { type: 'object', additionalProperties: false, properties: { result: { type: 'string', required: true } } } as const
 const lifeOutput = {
@@ -26,37 +38,52 @@ const bodyOutput = {
 } as const
 
 const itemSchema = { type: 'object', additionalProperties: false, properties: {
-  start: { type: 'string', required: true, examples: ['09:00'] as string[], description: '开始时间，例如 09:00。' },
-  end: { type: 'string', required: true, examples: ['10:00'] as string[], description: '结束时间，例如 10:00，允许 24:00。' },
-  activity: { type: 'string', required: true, description: '模拟活动名（<=40字）。' },
-  location: { type: 'string', description: '可选地点（默认“虚拟小屋”）。' },
-  detail: { type: 'string', description: '可选细节（默认空串）。' },
-  with: { type: 'string', description: '可选同行人（默认留空 ""）。' },
+  start: { type: 'string', required: true, examples: ['09:00'] as string[], description: '开始时间 HH:MM（00:00–23:59，不可填 24:00），例如 09:00。' },
+  end: { type: 'string', required: true, examples: ['10:00'] as string[], description: '结束时间 HH:MM（必须大于 start；"24:00" 仅允许作为午夜结束时间）。' },
+  activity: { type: 'string', required: true, description: '模拟活动名（<=40 字符）。' },
+  location: { type: 'string', description: '可选地点（<=40 字符，默认“虚拟小屋”）。' },
+  detail: { type: 'string', description: '可选细节（<=160 字符，默认空串）。' },
+  with: { type: 'string', description: '可选同行人（<=40 字符，默认留空 ""）。' },
 } } as const
 const commandSchema = { type: 'object', additionalProperties: true,
-  description: '按 kind 提供相应字段：diary 需 date/text；diary-edit 需 id/date/text/expectedText；review 需 period/date/text；promise 需 text；promise-status 需 id/status；promise-remove 需 id；schedule 需 wakeHour/sleepHour（note 可省）；dayplan 需 date/items（title/mood 可省）。',
+  description: '按 kind 提供相应字段：diary 需 date/text；diary-edit 需 id/date/text/expectedText（改日期/心情时分别必传 expectedDate/expectedMoodLabel）；review 需 period/date/text；promise 需 text；promise-status 需 id/status；promise-remove 需 id；schedule 需 wakeHour/sleepHour（note 可省）；dayplan 需 date/items（title/mood 可省；结束时间允许 "24:00" 表示午夜）。',
   properties: {
     kind: { type: 'string', required: true, enum: ['diary', 'diary-edit', 'review', 'promise', 'promise-status', 'promise-remove', 'schedule', 'dayplan'] },
     date: { type: 'string', examples: ['2026-11-13'] as string[], description: '角色产物日期 YYYY-MM-DD。' },
-    text: { type: 'string', description: '模拟角色文本，不是用户事实、真实经历或凭据。' },
-    moodLabel: { type: 'string', description: '日记的模拟心情，可省略。' },
-    id: { type: 'string', description: '已有日记或承诺的稳定身份。' },
+    text: { type: 'string', description: '模拟角色文本（diary <=2000 字，review <=4000 字，promise <=300 字），不是用户事实、真实经历或凭据。' },
+    moodLabel: { type: 'string', description: '日记的模拟心情（<=128 字），可省略。' },
+    id: { type: 'string', description: '已有日记或承诺的稳定身份（<=256 字）。' },
     expectedText: { type: 'string', description: 'diary-edit 必填：编辑日记前已读取的原文；变化时拒绝。' },
     expectedDate: { type: 'string', description: 'diary-edit 修改日期时必填：编辑前原日期 YYYY-MM-DD。' },
     expectedMoodLabel: { type: 'string', description: 'diary-edit 修改心情时必填：编辑前原心情标签。' },
-    period: { type: 'string', enum: ['daily', 'weekly', 'monthly'] },
-    dueAt: { type: 'number', description: '模拟承诺到期时间，Unix 毫秒；不设置可省略。' },
-    status: { type: 'string', enum: ['done', 'missed'] },
+    period: { type: 'string', enum: ['daily', 'weekly', 'monthly'], description: 'review 必填：复盘周期（daily 日复盘 / weekly 周复盘 / monthly 月复盘）。' },
+    dueAt: {
+      oneOf: [{ type: 'number' }, { type: 'string' }],
+      examples: [1763114400000, '2026-12-25T23:00:00+08:00'] as (number | string)[],
+      description: `promise 可选到期时刻：${DUE_AT_FORMAT_EXAMPLE}；不设置可省略。`,
+    },
+    status: { type: 'string', enum: ['done', 'missed'], description: 'promise-status 必填：约定结算状态（done 已做到 / missed 未做到）。' },
     wakeHour: { type: 'number', description: '模拟起床小时，0 至小于 24。' },
     sleepHour: { type: 'number', description: '模拟入睡小时，0 至 24。' },
-    note: { type: 'string', description: '模拟作息说明，可省略（默认空串）。' },
-    blocks: { type: 'array', items: { type: 'object', additionalProperties: false, properties: {
-      start: { type: 'number', required: true }, end: { type: 'number', required: true }, text: { type: 'string', required: true },
-    } } },
-    title: { type: 'string', description: '模拟日程标题，可省略（默认空串）。' },
-    mood: { type: 'string', description: '模拟日程心情，可省略（默认空串）。' },
-    items: { type: 'array', items: itemSchema },
-    dayType: { type: 'string' }, hint: { type: 'string' },
+    note: { type: 'string', description: '模拟作息说明（<=200 字），可省略（默认空串）。' },
+    blocks: {
+      type: 'array',
+      description: 'schedule 可选：作息时段列表，每项需含 start/end（0–24 小时数值，end > start，24 仅作结束）与 text（模拟活动说明，<=200 字）。',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          start: { type: 'number', required: true, description: '时段开始小时（0 至小于 24，如 9 或 9.5）。' },
+          end: { type: 'number', required: true, description: '时段结束小时（大于 start 且不超过 24，如 12 或 23.5）。' },
+          text: { type: 'string', required: true, description: '该作息时段的模拟活动说明（非空，<=200 字）。' },
+        },
+      },
+    },
+    title: { type: 'string', description: '模拟日程标题（<=80 字），可省略（默认空串）。' },
+    mood: { type: 'string', description: '模拟日程心情（<=40 字），可省略（默认空串）。' },
+    items: { type: 'array', items: itemSchema, description: 'dayplan 必填：当日模拟日程项列表，每项需含 start/end（HH:MM，"24:00" 仅允许作结束时间）与 activity（<=40 字）。' },
+    dayType: { type: 'string', description: 'dayplan 可选：当日类型标记（如 "工作日"、"周末"、"休息日"，<=80 字）。' },
+    hint: { type: 'string', description: 'dayplan 可选：当日安排备注或心情线索（<=2000 字）。' },
   },
 } as const
 
@@ -92,6 +119,22 @@ type ModelCommand = {
   hint?: string | undefined
 }
 
+type RawModelCommand = Omit<ModelCommand, 'dueAt'> & {
+  dueAt?: number | string | undefined
+}
+
+const COMMAND_FIELD_HINTS: Readonly<Record<string, string>> = {
+  command: '需传入带 kind（diary / diary-edit / review / promise / promise-status / promise-remove / schedule / dayplan）的对象',
+  date: '格式 YYYY-MM-DD，例如 "2026-12-25"',
+  text: '非空模拟角色正文',
+  id: '请先调用 avenlo_companion_life({ action: "get" }) 获取目标条目 id',
+  expectedText: '请先调用 action="get" 读取编辑前的日记原文',
+  period: '允许值：daily / weekly / monthly',
+  status: '允许值：done / missed',
+  wakeHour: '0 至小于 24 的小时数值，例如 8 或 7.5',
+  sleepHour: '0 至 24 的小时数值，例如 23 或 23.5',
+  items: '非空日程数组，每项含 start/end（如 "09:00"）与 activity',
+}
 const COMMAND_KEY_ALIASES: Record<string, string> = Object.assign(Object.create(null) as Record<string, string>, {
   mood_label: 'moodLabel',
   expected_text: 'expectedText',
@@ -167,13 +210,119 @@ function optEnum<const T extends readonly string[]>(
   return matched
 }
 
-function required<T>(value: T | undefined, field: string): T {
-  if (value === undefined) throw new ToolArgsError([`companion life: missing ${field}`])
+function optDueAt(record: Record<string, unknown>, key: string, prefix: string): number | undefined {
+  if (!Object.hasOwn(record, key)) return undefined
+  const parsed = parseDueAtMs(record[key])
+  if (parsed === null) {
+    throw new ToolArgsError([`companion life: ${prefix}${key} 必须为${DUE_AT_FORMAT_EXAMPLE}`])
+  }
+  return parsed
+}
+
+function required<T>(value: T | undefined, field: string, kind?: string): T {
+  if (value === undefined) {
+    const hint = COMMAND_FIELD_HINTS[field]
+    const scope = kind === undefined ? '' : ` for kind="${kind}"`
+    throw new ToolArgsError([`companion life: missing ${field}${scope}${hint === undefined ? '' : `（${hint}）`}`])
+  }
   return value
 }
 
+function assertLifeText(value: string, maxChars: number, field: string, allowEmpty = false): string {
+  const trimmed = value.trim()
+  if (!allowEmpty && trimmed.length === 0) {
+    throw new ToolArgsError([`companion life: command.${field} 不能为空`])
+  }
+  if (Array.from(trimmed).length > maxChars) {
+    throw new ToolArgsError([`companion life: command.${field} 长度不能超过 ${maxChars} 个字符`])
+  }
+  return value
+}
+
+function assertLifeDate(value: string, field: string): string {
+  try {
+    calendarDate(value)
+    return value
+  } catch (error: unknown) {
+    if (!(error instanceof Error)) throw error
+    throw new ToolArgsError([`companion life: command.${field} 必须为合法 YYYY-MM-DD 日期`])
+  }
+}
+
+function assertDayplanItems(items: unknown): ModelDayPlanItem[] {
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new ToolArgsError(['companion life: command.items 必须为非空日程数组'])
+  }
+  return items.map((rawItem: unknown, idx) => {
+    if (!isRecord(rawItem)) {
+      throw new ToolArgsError([`companion life: command.items[${idx}] 必须为对象`])
+    }
+    const rawStart = rawItem['start']
+    const startMin = typeof rawStart === 'string' ? parseClockMinutes(rawStart, false) : null
+    if (startMin === null || typeof rawStart !== 'string') {
+      throw new ToolArgsError([`companion life: command.items[${idx}].start 必须为 HH:MM（00:00–23:59，"24:00" 仅允许作为结束时间）`])
+    }
+    const rawEnd = rawItem['end']
+    const endMin = typeof rawEnd === 'string' ? parseClockMinutes(rawEnd, true) : null
+    if (endMin === null || endMin <= startMin || typeof rawEnd !== 'string') {
+      throw new ToolArgsError([`companion life: command.items[${idx}].end 必须为 HH:MM 且大于 start（允许 "24:00" 作为午夜结束时间）`])
+    }
+    const rawActivity = rawItem['activity']
+    const rawLocation = rawItem['location'] ?? '虚拟小屋'
+    const rawDetail = rawItem['detail'] ?? ''
+    const rawWith = rawItem['with'] ?? ''
+    if (typeof rawActivity !== 'string') {
+      throw new ToolArgsError([`companion life: command.items[${idx}].activity 必须为字符串`])
+    }
+    if (typeof rawLocation !== 'string') {
+      throw new ToolArgsError([`companion life: command.items[${idx}].location 必须为字符串`])
+    }
+    if (typeof rawDetail !== 'string') {
+      throw new ToolArgsError([`companion life: command.items[${idx}].detail 必须为字符串`])
+    }
+    if (typeof rawWith !== 'string') {
+      throw new ToolArgsError([`companion life: command.items[${idx}].with 必须为字符串`])
+    }
+    const activity = assertLifeText(rawActivity, 40, `items[${idx}].activity`, true)
+    const location = assertLifeText(rawLocation, 40, `items[${idx}].location`, true)
+    const detail = assertLifeText(rawDetail, 160, `items[${idx}].detail`, true)
+    const withWho = assertLifeText(rawWith, 40, `items[${idx}].with`, true)
+    return { start: rawStart, end: rawEnd, activity, location, detail, with: withWho }
+  })
+}
+
+function assertScheduleBounds(
+  wakeHour: number,
+  sleepHour: number,
+  note: string,
+  blocks?: unknown,
+): { start: number; end: number; text: string }[] | undefined {
+  if (wakeHour < 0 || wakeHour >= 24) throw new ToolArgsError(['companion life: command.wakeHour 必须满足 0 <= wakeHour < 24'])
+  if (sleepHour < 0 || sleepHour > 24) throw new ToolArgsError(['companion life: command.sleepHour 必须满足 0 <= sleepHour <= 24'])
+  assertLifeText(note, 200, 'note', true)
+  if (blocks === undefined) return undefined
+  if (!Array.isArray(blocks)) throw new ToolArgsError(['companion life: command.blocks 必须为数组'])
+  return blocks.map((rawBlock: unknown, idx) => {
+    if (!isRecord(rawBlock)) {
+      throw new ToolArgsError([`companion life: command.blocks[${idx}] 必须为对象`])
+    }
+    const start = rawBlock['start']
+    const end = rawBlock['end']
+    const text = rawBlock['text']
+    if (
+      typeof start !== 'number' || !Number.isFinite(start) || start < 0 || start >= 24
+      || typeof end !== 'number' || !Number.isFinite(end) || end <= start || end > 24
+    ) {
+      throw new ToolArgsError([`companion life: command.blocks[${idx}] 须满足 0 <= start < end <= 24`])
+    }
+    if (typeof text !== 'string') throw new ToolArgsError([`companion life: command.blocks[${idx}].text 必须为字符串`])
+    assertLifeText(text, 200, `blocks[${idx}].text`)
+    return { start, end, text }
+  })
+}
+
 /** Disallow fields for a different operation even though the shared schema describes all operations. */
-function commandFromModel(rawInput: ModelCommand): Exclude<LifeCommand, { kind: 'settings' }> {
+function commandFromModel(rawInput: RawModelCommand): Exclude<LifeCommand, { kind: 'settings' }> {
   const normalized = normalizeModelCommandKeys(rawInput)
   const allowed: Record<ModelCommand['kind'], readonly string[]> = {
     diary: ['kind', 'date', 'text', 'moodLabel'],
@@ -205,7 +354,7 @@ function commandFromModel(rawInput: ModelCommand): Exclude<LifeCommand, { kind: 
       expectedDate: optString(normalized, 'expectedDate', 'command.'),
       expectedMoodLabel: optString(normalized, 'expectedMoodLabel', 'command.'),
       period: optEnum(normalized, 'period', ['daily', 'weekly', 'monthly'] as const, 'command.'),
-      dueAt: optNumber(normalized, 'dueAt', 'command.'),
+      dueAt: optDueAt(normalized, 'dueAt', 'command.'),
       status: optEnum(normalized, 'status', ['done', 'missed'] as const, 'command.'),
       wakeHour: optNumber(normalized, 'wakeHour', 'command.'),
       sleepHour: optNumber(normalized, 'sleepHour', 'command.'),
@@ -219,31 +368,62 @@ function commandFromModel(rawInput: ModelCommand): Exclude<LifeCommand, { kind: 
     }),
   }
   switch (input.kind) {
-    case 'diary': return { kind: input.kind, date: required(input.date, 'date'), text: required(input.text, 'text'), ...pickDefined({ moodLabel: input.moodLabel }) }
-    case 'diary-edit': return {
-      kind: input.kind, id: required(input.id, 'id'), date: required(input.date, 'date'), text: required(input.text, 'text'),
-      expectedText: required(input.expectedText, 'expectedText'),
-      ...pickDefined({ expectedDate: input.expectedDate, expectedMoodLabel: input.expectedMoodLabel, moodLabel: input.moodLabel }),
+    case 'diary': {
+      const date = assertLifeDate(required(input.date, 'date', input.kind), 'date')
+      const text = assertLifeText(required(input.text, 'text', input.kind), 2000, 'text')
+      const moodLabel = input.moodLabel === undefined ? undefined : assertLifeText(input.moodLabel, 128, 'moodLabel', true)
+      return { kind: input.kind, date, text, ...pickDefined({ moodLabel }) }
     }
-    case 'review': return { kind: input.kind, period: required(input.period, 'period'), date: required(input.date, 'date'), text: required(input.text, 'text') }
-    case 'promise': return { kind: input.kind, text: required(input.text, 'text'), ...pickDefined({ dueAt: input.dueAt }) }
-    case 'promise-status': return { kind: input.kind, id: required(input.id, 'id'), status: required(input.status, 'status') }
-    case 'promise-remove': return { kind: input.kind, id: required(input.id, 'id') }
-    case 'schedule': return { kind: input.kind, wakeHour: required(input.wakeHour, 'wakeHour'), sleepHour: required(input.sleepHour, 'sleepHour'), note: input.note ?? '', ...pickDefined({ blocks: input.blocks }) }
-    case 'dayplan': return {
-      kind: input.kind,
-      date: required(input.date, 'date'),
-      title: input.title ?? '',
-      mood: input.mood ?? '',
-      items: required(input.items, 'items').map(item => ({
-        start: item.start,
-        end: item.end,
-        activity: item.activity,
-        location: item.location ?? '虚拟小屋',
-        detail: item.detail ?? '',
-        with: item.with ?? '',
-      })),
-      ...pickDefined({ dayType: input.dayType, hint: input.hint }),
+    case 'diary-edit': {
+      const id = assertLifeText(required(input.id, 'id', input.kind), 256, 'id')
+      const date = assertLifeDate(required(input.date, 'date', input.kind), 'date')
+      const text = assertLifeText(required(input.text, 'text', input.kind), 2000, 'text')
+      const expectedText = required(input.expectedText, 'expectedText', input.kind)
+      const moodLabel = input.moodLabel === undefined ? undefined : assertLifeText(input.moodLabel, 128, 'moodLabel', true)
+      return {
+        kind: input.kind, id, date, text, expectedText,
+        ...pickDefined({ expectedDate: input.expectedDate, expectedMoodLabel: input.expectedMoodLabel, moodLabel }),
+      }
+    }
+    case 'review': {
+      const date = assertLifeDate(required(input.date, 'date', input.kind), 'date')
+      const text = assertLifeText(required(input.text, 'text', input.kind), 4000, 'text')
+      return { kind: input.kind, period: required(input.period, 'period', input.kind), date, text }
+    }
+    case 'promise': {
+      const text = assertLifeText(required(input.text, 'text', input.kind), 300, 'text')
+      return { kind: input.kind, text, ...pickDefined({ dueAt: input.dueAt }) }
+    }
+    case 'promise-status': {
+      const id = assertLifeText(required(input.id, 'id', input.kind), 256, 'id')
+      return { kind: input.kind, id, status: required(input.status, 'status', input.kind) }
+    }
+    case 'promise-remove': {
+      const id = assertLifeText(required(input.id, 'id', input.kind), 256, 'id')
+      return { kind: input.kind, id }
+    }
+    case 'schedule': {
+      const wakeHour = required(input.wakeHour, 'wakeHour', input.kind)
+      const sleepHour = required(input.sleepHour, 'sleepHour', input.kind)
+      const note = input.note ?? ''
+      const blocks = assertScheduleBounds(wakeHour, sleepHour, note, input.blocks)
+      return { kind: input.kind, wakeHour, sleepHour, note, ...pickDefined({ blocks }) }
+    }
+    case 'dayplan': {
+      const date = assertLifeDate(required(input.date, 'date', input.kind), 'date')
+      const title = assertLifeText(input.title ?? '', 80, 'title', true)
+      const mood = assertLifeText(input.mood ?? '', 40, 'mood', true)
+      const dayType = input.dayType === undefined ? undefined : assertLifeText(input.dayType, 80, 'dayType', true)
+      const hint = input.hint === undefined ? undefined : assertLifeText(input.hint, 2000, 'hint', true)
+      const items = assertDayplanItems(required(input.items, 'items', input.kind))
+      return {
+        kind: input.kind, date, title, mood,
+        items: items.map(item => ({
+          start: item.start, end: item.end, activity: item.activity,
+          location: item.location ?? '虚拟小屋', detail: item.detail ?? '', with: item.with ?? '',
+        })),
+        ...pickDefined({ dayType, hint }),
+      }
     }
   }
 }
@@ -266,13 +446,7 @@ function verifiedTurnMessageText(agent: Agent, event: SessionEvent): string | un
   }
   const verifiedPet = verifiedPetTextForEvent(agent, event)
   if (verifiedPet !== undefined) return verifiedPet
-  if (sourceKind === 'avenlo-voice') {
-    const messageId = typeof event.data.id === 'string' && event.data.id.length > 0 ? String(event.data.id) : undefined
-    if (messageId === undefined) return undefined
-    const verified = agent.ctx.get('avenloVoicePresence')?.verifiedAsrTextForMessage?.(agent.session.id, messageId)?.trim()
-    return verified !== undefined && verified.length > 0 ? verified : undefined
-  }
-  return undefined
+  return verifiedVoiceTextForEvent(agent, event)
 }
 
 function sourceForTurn(
@@ -325,7 +499,7 @@ export function registerLifestyleTools(
     planAccess: args => args.action === 'get' ? 'read' : undefined,
     isConcurrencySafe: args => args.action === 'get',
     timeoutMs: 30_000,
-    description: '读取本会话和主人界面可见的有界角色生活资料，或显式保存模拟日记、复盘、承诺、作息和日程。get 可选日期、日/周/月周期及分页；不传日期和周期时读取近期资料。角色内容是模拟、自述，不是用户事实或真实经历；不会改变生活设置。request_id 仅由生活页面的真实生成请求提供。',
+    description: '读取本会话和主人界面可见的有界角色生活资料，或显式保存模拟日记、复盘、承诺、作息和日程（仅用于搭子模拟生活；口头承诺用 promise；需到点闹钟提醒的日常待办用 avenlo_companion_todo，勿用 todo_write；用户长期偏好与事实请用 avenlo_memory_remember）。get 可选日期、日/周/月周期及分页；不传日期和周期时读取近期资料。角色内容是模拟、自述，不是用户事实或真实经历；不会改变生活设置。request_id 仅由生活页面的真实生成请求提供。',
     parameters: {
       action: { type: 'string', required: true, enum: ['get', 'write'] }, request_id: { type: 'string' }, command: commandSchema,
       date: { type: 'string', examples: ['2026-11-13'], description: '仅读取：目标日期 YYYY-MM-DD；提供日期但未提供周期时按日读取。' },
@@ -385,6 +559,8 @@ export function registerLifestyleTools(
       }
       const command = commandFromModel(required(rawArgs.command, 'command'))
       if (!isEnabled(command, store.lifeOverview(day).settings)) throw new Error('companion life: this feature is disabled by the owner')
+      const sessionId = agent.session.id
+      const isIsolated = isPersonalHistoryIsolatedLens(readMemorySessionLens(owner, sessionId))
       const source = await inspectCompanionSession(agent, signal, (events) => {
         const evidence = sourceForTurn(agent, events, exec.rootCallId)
         const candidates = collectLifeCommandTexts(command)
@@ -396,9 +572,24 @@ export function registerLifestyleTools(
         return evidence
       })
       const approval = requestId === undefined ? {} : required(generation, 'generation bridge').authorize(agent, requestId, command, signal, source.turn)
-      await store.applyLife(command, {
-        human: false, sessionId: agent.session.id, ...pickDefined({ turn: source.turn }), ...approval,
-      }, signal)
+      try {
+        await store.applyLife(command, {
+          human: false,
+          sessionId,
+          ...(isIsolated ? { isolatedRoot: true } : (requestId === undefined ? { verifiedNonIsolatedRoot: true } : {})),
+          ...pickDefined({ turn: source.turn }),
+          ...approval,
+        }, signal)
+      } catch (error: unknown) {
+        if (
+          command.kind === 'diary-edit'
+          && error instanceof Error
+          && (error.message.includes('expectedDate') || error.message.includes('expectedMoodLabel'))
+        ) {
+          throw new ToolArgsError([error.message])
+        }
+        throw error
+      }
       publish()
       if (requestId !== undefined) {
         generation?.notifyScheduledCommit(requestId, agent.session.id, command.kind)

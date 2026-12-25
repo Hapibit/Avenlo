@@ -70,14 +70,18 @@ it('persists complete simulated defaults once and never rolls the initial plans 
   expect((await HomeLifeStore.open(dbPath)).overview('2026-01-08').today).toBeNull()
 })
 
-it.each([[2026, 0, 5, '2025-12-25'], [2024, 2, 5, '2024-02-23']] as const)(
-  'anchors the simulated cycle once across calendar boundaries (%i/%i/%i)', async (year, month, date, start) => {
+it.each([[2026, 0, 5], [2024, 2, 5]] as const)(
+  'initializes generic body defaults without fabricating a menstrual cycle (%i/%i/%i)', async (year, month, date) => {
     const { root, dbPath } = await fixture(), at = new Date(year, month, date, 12).getTime()
     const body = await HomeBodyStore.open(dbPath, at)
     const dateKey = `${year}-${String(month + 1).padStart(2, '0')}-${String(date).padStart(2, '0')}`
-    const config = body.overview(dateKey.slice(0, 7), dateKey, canonical).config
-    expect(config).toMatchObject({ cycleStart: start, cycleDays: 28, periodDays: 5, jitter: 0, extraPrompt: '' })
-    expect(cycleDay(config, dateKey)).toBe(12)
+    const overview = body.overview(dateKey.slice(0, 7), dateKey, canonical)
+    const config = overview.config
+    expect(config).toMatchObject({ cycleStart: '', cycleDays: 28, periodDays: 5, jitter: 0, extraPrompt: '' })
+    expect(cycleDay(config, dateKey)).toBe(0)
+    expect(overview.phase).toBeNull()
+    expect(overview.forecast).toBeNull()
+    expect(overview.hormones).toBeNull()
     expect(config.note).not.toBe('')
     expect(config.alwaysPrompt).not.toBe('')
     const before = readKvSnapshot(dbPath, ['body'])[0]

@@ -28,6 +28,7 @@ function resolveSingleStepWithElementIndex(
   sessionId: SessionId,
   raw: RawActionInput,
   expectedTargetLabel?: string,
+  skydive = false,
 ): ResolvedRawStep {
   const { captureStore } = runtime
   const explicitElementToken = raw.element_token ?? raw.elementToken
@@ -56,7 +57,9 @@ function resolveSingleStepWithElementIndex(
   if (cached === undefined) {
     throw new ObservationError(
       'INVALID_ACTION',
-      `observation: 当前会话没有可用的 uiTree 元素缓存（element_id="${elementId}" 已过期、已清空或未采集），请先调用 avenlo_observe_screen(include_ui_tree=true)`,
+      skydive
+        ? `observation: 当前截图没有可用的 element_id="${elementId}" 索引，请直接根据最新截图改用 coordinate_space="image" 像素坐标或快捷键操作。`
+        : `observation: 当前会话没有可用的 uiTree 元素缓存（element_id="${elementId}" 已过期、已清空或未采集），请先调用 avenlo_observe_screen(include_ui_tree=true)`,
     )
   }
   const explicitTarget = raw.target?.trim()
@@ -64,14 +67,18 @@ function resolveSingleStepWithElementIndex(
   if (checkTarget !== undefined && normalizeObservationTarget(checkTarget).key !== cached.targetKey) {
     throw new ObservationError(
       'INVALID_ACTION',
-      `observation: element_id "${elementId}" 属于窗口「${cached.targetLabel}」，与当前目标「${checkTarget}」不一致，请先对目标重新调用 avenlo_observe_screen(include_ui_tree=true)`,
+      skydive
+        ? `observation: element_id "${elementId}" 属于窗口「${cached.targetLabel}」，与当前目标「${checkTarget}」不一致，请直接根据最新截图改用 coordinate_space="image" 坐标或使用 target="${cached.targetLabel}"。`
+        : `observation: element_id "${elementId}" 属于窗口「${cached.targetLabel}」，与当前目标「${checkTarget}」不一致，请先对目标重新调用 avenlo_observe_screen(include_ui_tree=true)`,
     )
   }
   const node = cached.elementsById.get(elementId)
   if (node === undefined) {
     throw new ObservationError(
       'INVALID_ACTION',
-      `observation: 未找到或已过期的 element_id "${elementId}"，请先调用 avenlo_observe_screen(include_ui_tree=true) 刷新元素索引`,
+      skydive
+        ? `observation: element_id "${elementId}" 已过期或不在当前元素列表中，请直接根据最新截图改用当前列表中的 element_id 或 coordinate_space="image" 像素坐标。`
+        : `observation: 未找到或已过期的 element_id "${elementId}"，请先调用 avenlo_observe_screen(include_ui_tree=true) 刷新元素索引`,
     )
   }
   const rawCoordSpace = raw.coordinate_space ?? raw.coordinateSpace
@@ -182,6 +189,7 @@ export function resolveBatchOrSingleRaw(
   sessionId: SessionId,
   raw: RawActionInput,
   targetLabel: string,
+  skydive = false,
 ): {
   readonly resolvedRaw: RawActionInput
   readonly resolvedElementId?: string
@@ -195,6 +203,7 @@ export function resolveBatchOrSingleRaw(
       sessionId,
       raw,
       hasExplicitTargetOrElement ? targetLabel : undefined,
+      skydive,
     )
     return {
       resolvedRaw: resolved.raw,
@@ -229,7 +238,7 @@ export function resolveBatchOrSingleRaw(
     if (stepRaw.action === 'batch') {
       throw new ObservationError('INVALID_ACTION', 'observation: batch 动作禁止嵌套 batch')
     }
-    const resolvedStep = resolveSingleStepWithElementIndex(runtime, sessionId, stepRaw, targetLabel)
+    const resolvedStep = resolveSingleStepWithElementIndex(runtime, sessionId, stepRaw, targetLabel, skydive)
     resolvedSteps.push(resolvedStep.raw)
     stepElementIds.push(resolvedStep.resolvedElementId)
     stepMeta.push(resolvedStep)

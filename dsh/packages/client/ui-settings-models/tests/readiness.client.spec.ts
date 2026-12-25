@@ -41,6 +41,23 @@ function otherRow(overrides: Partial<ProviderRow> = {}): ProviderRow {
   }
 }
 
+function bailianRow(overrides: Partial<ProviderRow> = {}): ProviderRow {
+  return {
+    entry: {
+      provider: 'aliyun-bailian',
+      displayName: 'Alibaba Bailian',
+      settingsNs: 'llm-pi-ai',
+      settingsPath: ['providers', 'aliyun-bailian'],
+      active: true,
+    },
+    configured: true,
+    removable: false,
+    apiKeyEnv: 'DASHSCOPE_API_KEY',
+    credential: missingCredential,
+    ...overrides,
+  }
+}
+
 function state(overrides: Partial<ModelsSettingsState> = {}): ModelsSettingsState {
   return {
     status: 'ready',
@@ -126,5 +143,18 @@ describe('onboardingReadiness', () => {
       kind: 'unavailable',
       reason: 'settings-read-only',
     })
+  })
+
+  it('falls back to an active Bailian row when DeepSeek is absent or inactive', () => {
+    expect(onboardingReadiness(state({ rows: [bailianRow()] }))).toEqual({ kind: 'credential-missing' })
+    expect(onboardingReadiness(state({
+      rows: [row({ entry: { ...row().entry, active: false } }), bailianRow()],
+    }))).toEqual({ kind: 'credential-missing' })
+    expect(onboardingReadiness(state({
+      rows: [bailianRow({ credential: { configured: false, writable: false } })],
+    }))).toEqual({ kind: 'unavailable', reason: 'credential-read-only' })
+    expect(onboardingReadiness(state({
+      rows: [bailianRow({ bailianAvailable: true })],
+    }))).toEqual({ kind: 'provider-ready' })
   })
 })

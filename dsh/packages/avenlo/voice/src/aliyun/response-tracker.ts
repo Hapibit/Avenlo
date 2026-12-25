@@ -20,6 +20,7 @@ export class AliyunResponseTracker {
   #busyAttempts = 0
   #pendingSpeakable: PendingSpeakableRetry | undefined
   readonly #cancelledResponseIds = new Set<string>()
+  readonly #audioBargeInCancelledIds = new Set<string>()
 
   /**
    * 检查当前是否存在等待忙态重试的可播报响应请求。
@@ -89,13 +90,30 @@ export class AliyunResponseTracker {
    * @returns 被取消的最近可见响应 ID（如有）。
    */
   cancelInFlightResponses(suppressUnsolicited: boolean): string | undefined {
-    const cancelledId = this.currentVisibleResponseId()
-    this.#markSlotsCancelled(true)
+    return this.cancelInFlightResponsesDetailed(suppressUnsolicited).primaryId
+  }
+
+  /**
+   * 取消当前全部在途请求与服务端响应槽位，返回主响应 ID 及全部受影响的响应 ID 列表。
+   * 当 `options.audioBargeInOnly` 为 `true`（Skydive 原始 VAD 停嘴打断）时，记录仅停播报标记，
+   * 避免后续云端 `response.done(status:'cancelled')` 误杀已通过 ASR 校验的在途桌面操作。
+   */
+  cancelInFlightResponsesDetailed(
+    suppressUnsolicited: boolean,
+    options?: { readonly audioBargeInOnly?: boolean },
+  ): { readonly primaryId: string | undefined; readonly cancelledIds: readonly string[] } {
+    const primaryId = this.currentVisibleResponseId()
+    const cancelledIds = this.#markSlotsCancelled(true)
+    if (options?.audioBargeInOnly === true) {
+      for (const id of cancelledIds) addBoundedSetEntry(this.#audioBargeInCancelledIds, id, 32)
+    } else {
+      for (const id of cancelledIds) this.#audioBargeInCancelledIds.delete(id)
+    }
     if (suppressUnsolicited) this.#suppressUnsolicitedCreates = true
     this.#lastSentSpeakable = false
     this.#busyAttempts = 0
     this.clearPendingSpeakable()
-    return cancelledId
+    return { primaryId, cancelledIds }
   }
 
   /**
@@ -291,12 +309,14 @@ export class AliyunResponseTracker {
   handleResponseDone(
     responseId: string | undefined,
     status: string | undefined,
-  ): { readonly wasCancelled: boolean; readonly shouldFlushPending: boolean } {
+  ): { readonly wasCancelled: boolean; readonly shouldFlushPending: boolean; readonly audioBargeInOnly: boolean } {
     const liveEntry = responseId === undefined ? undefined : this.#liveServerResponses.get(responseId)
     if (responseId !== undefined) this.#liveServerResponses.delete(responseId)
+    const bargeInCancelled = responseId !== undefined && this.#audioBargeInCancelledIds.delete(responseId)
     const wasCancelled = (responseId !== undefined && this.#cancelledResponseIds.has(responseId))
       || liveEntry?.cancelled === true
       || status === 'cancelled'
+    const audioBargeInOnly = bargeInCancelled && status !== 'failed' && status !== 'incomplete'
     if (
       this.#currentRequest !== undefined
       && (
@@ -317,7 +337,7 @@ export class AliyunResponseTracker {
         this.#busyAttempts = 0
       }
     }
-    return { wasCancelled, shouldFlushPending }
+    return { wasCancelled, shouldFlushPending, audioBargeInOnly }
   }
 
   /** 在 WebSocket 重连前清理瞬态槽位与忙态重试状态，保留跨重连去重集合。 */
@@ -337,6 +357,7 @@ export class AliyunResponseTracker {
     this.#unclaimedCreates.length = 0
     this.#liveServerResponses.clear()
     this.#cancelledResponseIds.clear()
+    this.#audioBargeInCancelledIds.clear()
   }
 
   #removeUnclaimedSlot(target: ClientResponseSlot): void {
@@ -344,21 +365,26 @@ export class AliyunResponseTracker {
     if (index >= 0) this.#unclaimedCreates.splice(index, 1)
   }
 
-  #markSlotsCancelled(includeCurrent: boolean): void {
+  #markSlotsCancelled(includeCurrent: boolean): string[] {
+    const ids = new Set<string>()
     if (includeCurrent && this.#currentRequest !== undefined) {
       this.#currentRequest.cancelled = true
+      if (this.#currentRequest.id) ids.add(this.#currentRequest.id)
       this.#markCancelledResponse(this.#currentRequest.id)
       this.#currentRequest = undefined
     }
     for (const slot of this.#unclaimedCreates) {
       slot.cancelled = true
+      if (slot.id) ids.add(slot.id)
       this.#markCancelledResponse(slot.id)
     }
     for (const [id, entry] of this.#liveServerResponses) {
       if (!entry.cancelled) entry.cancelled = true
       if (entry.slot !== undefined) entry.slot.cancelled = true
+      ids.add(id)
       this.#markCancelledResponse(id)
     }
+    return [...ids]
   }
 
   #markCancelledResponse(responseId: string | undefined): void {

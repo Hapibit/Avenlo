@@ -3,17 +3,18 @@
  * backing {@link ObservationUiRemote}.
  */
 
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { pickDefined } from './internal-utils.ts'
 import {
   ObservationError,
   type CoDriveEvent,
+  type CoDriveInterruptInput,
+  type CoDriveInterruptReceipt,
   type DesktopSkillStoreLike,
   type FastControlSettingsPatch,
   type ObservationFeatureSettingsPatch,
   type ObservationSettingsView,
   type ObservationUiStatus,
-  type R2ConfirmationPreview,
 } from './types.ts'
 import { isMouseSpeedProfile } from './types-fast-control.ts'
 import { sameCoDriveAnnotation } from './skydive-annotations.ts'
@@ -115,21 +116,6 @@ export function sameObservationSettingsView(
     && left.dryRunDefault === right.dryRunDefault
     && left.cornerFailSafe === right.cornerFailSafe
   )
-}
-
-/**
- * Compare two R2 confirmation previews by token, expiry, and image payload.
- * @param left - Previous emitted R2 preview or `null`.
- * @param right - Candidate next R2 preview or `null`.
- * @returns `true` when both previews are identical.
- */
-export function sameR2ConfirmationPreview(
-  left: R2ConfirmationPreview | null,
-  right: R2ConfirmationPreview | null,
-): boolean {
-  if (left === right) return true
-  if (left === null || right === null) return false
-  return left.token === right.token && left.expiresAt === right.expiresAt && left.pngBase64 === right.pngBase64
 }
 
 /**
@@ -264,5 +250,199 @@ export async function* streamObservationChanges<T>(
   } finally {
     signal.removeEventListener('abort', onAbort)
     unsubscribe()
+  }
+}
+
+/**
+ * Serialize optimistic disable-first or persist-first boolean setting toggles with rollback on abort.
+ * @param options - Channel callbacks, persistence hook, and rollback logger.
+ */
+export async function runBooleanSettingToggle(options: {
+  readonly enabled: boolean
+  readonly combined: AbortSignal
+  readonly channel: 'control' | 'ambient'
+  readonly nextSeq: () => number
+  readonly readSeq: () => number
+  readonly persist?: ((enabled: boolean) => Promise<void>) | undefined
+  readonly enqueuePersist: <T>(channel: 'control' | 'ambient', task: () => Promise<T>) => Promise<T>
+  readonly notifySettingsChanged: () => void
+  readonly onDisableSync: () => void
+  readonly onEnableSync: () => void
+  readonly onRollbackError: (error: unknown) => void
+}): Promise<void> {
+  const seq = options.nextSeq()
+  if (!options.enabled) {
+    options.onDisableSync()
+    options.notifySettingsChanged()
+    await options.enqueuePersist(options.channel, async () => {
+      if (seq !== options.readSeq()) return
+      await options.persist?.(false)
+    })
+    return
+  }
+  const persistedTrue = await options.enqueuePersist(options.channel, async () => {
+    if (seq !== options.readSeq() || options.combined.aborted) return false
+    await options.persist?.(true)
+    return true
+  })
+  if (options.combined.aborted) {
+    if (persistedTrue && seq === options.readSeq()) {
+      try {
+        await options.enqueuePersist(options.channel, async () => {
+          if (seq !== options.readSeq()) return
+          await options.persist?.(false)
+        })
+      } catch (rollbackError) {
+        options.onRollbackError(rollbackError)
+      }
+    }
+    options.combined.throwIfAborted()
+  }
+  if (seq !== options.readSeq()) return
+  options.onEnableSync()
+  options.notifySettingsChanged()
+}
+
+/**
+ * Execute a CoDrive soft-yield or hard-revoke interruption and await native modifier release confirmation.
+ * @param deps - Runtime callbacks wired from {@link ObservationUiRemote}.
+ * @param input - Interruption request payload.
+ * @returns Interruption receipt with independently confirmed modifier release status.
+ */
+export async function executeCoDriveInterrupt(
+  deps: {
+    readonly shouldSoftYieldCoDrive?: ((sessionId: SessionId) => boolean) | undefined
+    readonly onCoDriveSoftYield?: ((sessionId: SessionId) => boolean) | undefined
+    readonly onCoDriveInterrupt?: ObservationUiRemoteOptions['onCoDriveInterrupt']
+    readonly currentTakeoverSessionId: () => SessionId | undefined
+    readonly currentCoDriveSessionId: () => string
+    readonly retireTakeover: () => void
+    readonly revokeControlSession: (sessionId: SessionId) => void
+    readonly revokeAllControlSessions: () => readonly SessionId[]
+    readonly collectCandidateSessions: () => Set<SessionId>
+    readonly publishCoDriveState: (event: CoDriveEvent) => void
+    readonly logWarn: (message: string, error: unknown) => void
+  },
+  input: CoDriveInterruptInput,
+): Promise<CoDriveInterruptReceipt> {
+  const startedAt = performance.now()
+  const reason = input.reason ?? 'wm_input'
+  const targetSession = input.sessionId?.trim()
+  const targetSid = targetSession ? SessionId(targetSession) : undefined
+  const softYield = (reason === 'wm_input' || reason === 'esc') && targetSid !== undefined && input.mode !== 'hard_revoke'
+    && (input.mode === 'soft_yield' || deps.shouldSoftYieldCoDrive?.(targetSid) === true)
+  let softYielded = false
+  if (softYield) {
+    try {
+      softYielded = deps.onCoDriveSoftYield?.(targetSid) === true
+    } catch (error) {
+      deps.logWarn('observation: soft yield failed, revoking control: %s', error)
+    }
+  }
+  if (!softYielded) {
+    if (!targetSid || targetSid === deps.currentTakeoverSessionId()) deps.retireTakeover()
+    if (targetSid) deps.revokeControlSession(targetSid)
+    else {
+      const revoked = new Set(deps.revokeAllControlSessions())
+      for (const id of deps.collectCandidateSessions()) {
+        if (!revoked.has(id)) deps.revokeControlSession(id)
+      }
+    }
+  }
+  deps.publishCoDriveState({ active: false, sessionId: targetSession ?? deps.currentCoDriveSessionId(), phase: 'paused', reason })
+  let modifierStatus: CoDriveInterruptReceipt['modifierStatus'] = 'unconfirmed'
+  if (deps.onCoDriveInterrupt) {
+    try {
+      const release = await deps.onCoDriveInterrupt({
+        ...pickDefined({ sessionId: targetSession }), reason, mode: softYielded ? 'soft_yield' : 'hard_revoke',
+      })
+      if (release === true) modifierStatus = 'confirmed'
+      else if (release === 'not_needed') modifierStatus = 'not_needed'
+    } catch (error) {
+      deps.logWarn('observation: onCoDriveInterrupt modifier release failed: %s', error)
+    }
+  }
+  return {
+    interrupted: true,
+    elapsedMs: Number((performance.now() - startedAt).toFixed(2)),
+    releasedModifiers: modifierStatus === 'confirmed',
+    modifierStatus,
+    ...pickDefined({ requestId: input.requestId, takeoverId: input.takeoverId, softYielded: softYielded || undefined }),
+  }
+}
+
+/** Lease-scoped idempotency & retry tracker for CoDrive hardware interruption receipts. */
+export class CoDriveInterruptTracker {
+  readonly #interrupts = new Map<string, {
+    promise: Promise<CoDriveInterruptReceipt>
+    status: 'pending' | 'confirmed' | 'unconfirmed'
+  }>()
+  readonly #retryable = new Set<string>()
+
+  /** Clear pending retry markers whenever a new CoDrive takeover lease begins. */
+  clearRetryable(): void {
+    this.#retryable.clear()
+  }
+
+  /** Deduplicate transport retries and allow bounded retries when modifier release stayed unconfirmed. */
+  execute(
+    input: CoDriveInterruptInput,
+    activeTakeover: { readonly id: string; readonly sessionId: SessionId } | undefined,
+    applyInterrupt: () => Promise<CoDriveInterruptReceipt>,
+  ): Promise<CoDriveInterruptReceipt> {
+    const { requestId, takeoverId } = input
+    if (!requestId && !takeoverId) return applyInterrupt()
+    if (!requestId || !takeoverId || !input.sessionId || requestId.length > 80 || takeoverId.length > 80) {
+      return Promise.reject(new Error('中断请求缺少有效的任务或请求标识。'))
+    }
+    const key = JSON.stringify([input.sessionId, takeoverId, requestId, input.reason, input.mode])
+    const mismatchedActive = activeTakeover !== undefined
+      && (activeTakeover.id !== takeoverId || activeTakeover.sessionId !== input.sessionId)
+    const prior = this.#interrupts.get(key)
+    if (prior) {
+      // Reuse in-flight or confirmed receipts; if a newer takeover already started, return the prior receipt without touching it.
+      if (prior.status !== 'unconfirmed' || mismatchedActive) return prior.promise
+      this.#interrupts.delete(key)
+    }
+    const isRetryAfterUnconfirmed = prior !== undefined || this.#retryable.has(key)
+    if (mismatchedActive || (activeTakeover === undefined && input.reason !== 'panic' && !isRetryAfterUnconfirmed)) {
+      return Promise.resolve({
+        interrupted: false, elapsedMs: 0, releasedModifiers: false, modifierStatus: 'unconfirmed', requestId, takeoverId,
+      })
+    }
+    this.#retryable.delete(key)
+    const markRetryable = (): void => {
+      if (this.#retryable.size >= 32) {
+        const oldestRetry = this.#retryable.values().next().value
+        if (oldestRetry !== undefined) this.#retryable.delete(oldestRetry)
+      }
+      this.#retryable.add(key)
+    }
+    const entry: { promise: Promise<CoDriveInterruptReceipt>; status: 'pending' | 'confirmed' | 'unconfirmed' } = {
+      promise: Promise.resolve({ interrupted: false, elapsedMs: 0, releasedModifiers: false, modifierStatus: 'unconfirmed' }),
+      status: 'pending',
+    }
+    entry.promise = applyInterrupt().then(
+      (receipt) => {
+        if (receipt.modifierStatus === 'confirmed' || receipt.modifierStatus === 'not_needed') {
+          entry.status = 'confirmed'
+        } else {
+          entry.status = 'unconfirmed'
+          markRetryable()
+        }
+        return receipt
+      },
+      (error: unknown) => {
+        if (this.#interrupts.get(key) === entry) this.#interrupts.delete(key)
+        markRetryable()
+        throw error
+      },
+    )
+    if (this.#interrupts.size >= 32) {
+      const oldest = this.#interrupts.keys().next().value
+      if (oldest !== undefined) this.#interrupts.delete(oldest)
+    }
+    this.#interrupts.set(key, entry)
+    return entry.promise
   }
 }

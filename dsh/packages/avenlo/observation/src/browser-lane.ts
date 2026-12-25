@@ -8,6 +8,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import { ToolArgsError } from '@deepseek-ai/dsh-tools'
 import type { ExtendedObservationBackend } from './backend.ts'
 import { classifyObservationRisk } from './consent.ts'
 import type { AuthorizeRiskContext, ObservationConsentManager, ObservationRiskClassificationInput } from './consent.ts'
@@ -29,6 +30,66 @@ export const CDP_BROWSER_TOOL_NAMES: ReadonlySet<BrowserLaneRequest['toolName']>
   'browser_download',
   'browser_pointer',
 ])
+
+const hasNonEmptyTrimmedStr = (obj: Readonly<Record<string, unknown>>, key: string): boolean =>
+  typeof obj[key] === 'string' && obj[key].trim().length > 0
+const hasNonEmptyRawStr = (obj: Readonly<Record<string, unknown>>, key: string): boolean =>
+  typeof obj[key] === 'string' && obj[key].length > 0
+const hasFiniteNumericArg = (obj: Readonly<Record<string, unknown>>, key: string): boolean =>
+  typeof obj[key] === 'number' && Number.isFinite(obj[key])
+
+/** Validate per-`tool_name` required sub-arguments for `avenlo_browser_act`, reporting exact required keys on failure. */
+export function assertBrowserActRequiredArgs(toolName: string, args: Readonly<Record<string, unknown>>): void {
+  switch (toolName) {
+    case 'browser_navigate':
+      if (!hasNonEmptyTrimmedStr(args, 'url')) {
+        throw new ToolArgsError(['observation (avenlo_browser_act): browser_navigate 缺少必填参数 args.url（例如 {"url":"https://example.com"}）'])
+      }
+      return
+    case 'browser_click':
+      if (
+        !hasNonEmptyTrimmedStr(args, 'selector')
+        && !hasNonEmptyTrimmedStr(args, 'element_token')
+        && !hasNonEmptyTrimmedStr(args, 'elementToken')
+        && !(hasFiniteNumericArg(args, 'x') && hasFiniteNumericArg(args, 'y'))
+      ) {
+        throw new ToolArgsError(['observation (avenlo_browser_act): browser_click 缺少必填定位参数 args.selector 或 args.x + args.y（例如 {"selector":"#submit"} 或 {"x":200,"y":300}）'])
+      }
+      return
+    case 'browser_type':
+      if (!hasNonEmptyRawStr(args, 'text') && !hasNonEmptyRawStr(args, 'value')) {
+        throw new ToolArgsError(['observation (avenlo_browser_act): browser_type 缺少必填参数 args.text（通常配合 args.selector，例如 {"selector":"#search","text":"关键词"}）'])
+      }
+      return
+    case 'browser_dialog':
+      if (!hasNonEmptyTrimmedStr(args, 'action') && typeof args.accept !== 'boolean') {
+        throw new ToolArgsError(['observation (avenlo_browser_act): browser_dialog 缺少必填参数 args.action（"accept" 或 "dismiss"，可选 args.promptText）'])
+      }
+      return
+    case 'browser_set_input_files': {
+      const hasSelector = hasNonEmptyTrimmedStr(args, 'selector')
+      const hasFiles = Array.isArray(args.files) && args.files.length > 0
+        && args.files.every(f => typeof f === 'string' && f.trim().length > 0)
+      if (!hasSelector || !hasFiles) {
+        const missing = [...(!hasSelector ? ['args.selector'] : []), ...(!hasFiles ? ['args.files (非空字符串数组)'] : [])]
+        throw new ToolArgsError([`observation (avenlo_browser_act): browser_set_input_files 缺少必填参数 ${missing.join(' 与 ')}（例如 {"selector":"input[type=file]","files":["C:\\\\path\\\\file.pdf"]}）`])
+      }
+      return
+    }
+    case 'browser_download':
+      if (!hasNonEmptyTrimmedStr(args, 'url') && !hasNonEmptyTrimmedStr(args, 'selector')) {
+        throw new ToolArgsError(['observation (avenlo_browser_act): browser_download 缺少必填参数 args.url 或 args.selector'])
+      }
+      return
+    case 'browser_pointer':
+      if (!hasFiniteNumericArg(args, 'x') || !hasFiniteNumericArg(args, 'y')) {
+        throw new ToolArgsError(['observation (avenlo_browser_act): browser_pointer 缺少必填数值参数 args.x 与 args.y（可选 args.action）'])
+      }
+      return
+    default:
+      return
+  }
+}
 
 const PROFILE_ATTACH_ARG_KEYS = [
   'userDataDir',

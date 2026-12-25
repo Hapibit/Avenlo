@@ -126,7 +126,7 @@ try {
   assert.equal(global.persona.name, '大肥鱼')
   assert(global.persona.description.includes('虚拟小屋'))
   assert(global.persona.style.custom.length > 0)
-  assert.equal(global.persona.growth.length, 3)
+  assert.equal(global.persona.growth.length, 0)
   assert.equal(global.current.persona.name, global.persona.name)
   const stream = owner.watchLifestyle('2026-11-13', '2026-11', signal)
   assert.equal((await stream.next()).value.life.diary.length, 0)

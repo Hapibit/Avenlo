@@ -2,7 +2,7 @@
 
 import { createHash, randomUUID } from 'node:crypto'
 import { constants, createReadStream } from 'node:fs'
-import { chmod, link, mkdir, open, readFile, unlink } from 'node:fs/promises'
+import { chmod, link, lstat, mkdir, open, readFile, rename, unlink, type FileHandle } from 'node:fs/promises'
 import { dirname, join, parse, resolve } from 'node:path'
 import {
   AttachmentError,
@@ -20,7 +20,114 @@ import { detectImage, probeImage } from './image.ts'
 import type { DetectedImage } from './image.ts'
 
 const ID_PATTERN = /^sha256:([a-f0-9]{64})$/
+const HARDLINK_UNSUPPORTED_CODES: ReadonlySet<string> = new Set(['EPERM', 'EXDEV', 'ENOSYS', 'ENOTSUP'])
+const TRANSIENT_READ_RETRY_CODES: ReadonlySet<string> = new Set(['EBUSY', 'EACCES', 'EPERM'])
+const DEDUP_VERIFY_ATTEMPTS = 4
 const durableHomes = new Set<string>()
+
+function errorCode(error: unknown): string | undefined {
+  return error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : undefined
+}
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+async function closeHandleQuietly(handle: FileHandle | undefined, scope: string): Promise<void> {
+  if (handle === undefined) return
+  try {
+    await handle.close()
+  } catch (closeError) {
+    console.warn(`[attachment-local] unable to close ${scope} handle:`, closeError)
+  }
+}
+
+async function linkOrExclusiveCopy(source: string, target: string): Promise<'created' | 'exists'> {
+  try {
+    await link(source, target)
+    return 'created'
+  } catch (error) {
+    const code = errorCode(error)
+    if (code === 'EEXIST') return 'exists'
+    if (code === undefined || !HARDLINK_UNSUPPORTED_CODES.has(code)) throw error
+  }
+  try {
+    const existing = await lstat(target)
+    if (existing.isFile() && !existing.isSymbolicLink()) return 'exists'
+    throw Object.assign(
+      new Error(`Unexpected non-file entry at attachment target '${target}'`),
+      { code: existing.isDirectory() ? 'EISDIR' : 'EEXIST' },
+    )
+  } catch (statError) {
+    if (errorCode(statError) !== 'ENOENT') throw statError
+  }
+  const tempTarget = join(dirname(target), `.tmp-${randomUUID()}`)
+  let tempHandle: FileHandle | undefined
+  let sourceHandle: FileHandle | undefined
+  let tempCreated = false
+  let published = false
+  try {
+    tempHandle = await open(tempTarget, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600)
+    tempCreated = true
+    sourceHandle = await open(source, 'r')
+    const buffer = Buffer.allocUnsafe(64 * 1024)
+    for (;;) {
+      const { bytesRead } = await sourceHandle.read(buffer, 0, buffer.length, null)
+      if (bytesRead === 0) break
+      let written = 0
+      while (written < bytesRead) {
+        const step = await tempHandle.write(buffer, written, bytesRead - written)
+        if (step.bytesWritten <= 0) throw new Error('Unable to advance attachment fallback copy.')
+        written += step.bytesWritten
+      }
+    }
+    await tempHandle.sync()
+    await tempHandle.close()
+    tempHandle = undefined
+    await sourceHandle.close()
+    sourceHandle = undefined
+
+    try {
+      const existing = await lstat(target)
+      if (existing.isFile() && !existing.isSymbolicLink()) return 'exists'
+      throw Object.assign(
+        new Error(`Unexpected non-file entry at attachment target '${target}'`),
+        { code: existing.isDirectory() ? 'EISDIR' : 'EEXIST' },
+      )
+    } catch (statError) {
+      if (errorCode(statError) !== 'ENOENT') throw statError
+    }
+
+    try {
+      await rename(tempTarget, target)
+      published = true
+      return 'created'
+    } catch (renameError) {
+      const renameCode = errorCode(renameError)
+      if (renameCode === 'EEXIST' || renameCode === 'EPERM' || renameCode === 'EACCES') {
+        try {
+          const existing = await lstat(target)
+          if (existing.isFile() && !existing.isSymbolicLink()) return 'exists'
+        } catch {
+          // Rethrow original renameError when target cannot be verified as a regular file.
+        }
+      }
+      throw renameError
+    }
+  } finally {
+    await closeHandleQuietly(sourceHandle, 'fallback source')
+    await closeHandleQuietly(tempHandle, 'fallback temp target')
+    if (tempCreated && !published) {
+      try {
+        await unlink(tempTarget)
+      } catch (cleanupError) {
+        if (errorCode(cleanupError) !== 'ENOENT') {
+          console.warn('[attachment-local] unable to remove temporary copied attachment:', cleanupError)
+        }
+      }
+    }
+  }
+}
 
 function digest(data: Uint8Array): string {
   return createHash('sha256').update(data).digest('hex')
@@ -299,14 +406,9 @@ export async function publishImmutableAlias(
   try {
     const boundary = await ensureDurableHome(dirname(dirname(resolve(root))))
     await ensureDurableDirectory(parent, boundary)
-    try {
-      await link(source, target)
-    } catch (error) {
-      /* v8 ignore next -- Private same-filesystem directories make EEXIST the only recoverable link race. */
-      if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error
-      if (await digestFile(target) !== sha256) {
-        throw new AttachmentError('Stored attachment failed integrity verification.', 'ATTACHMENT_CORRUPT')
-      }
+    const published = await linkOrExclusiveCopy(source, target)
+    if (published === 'exists' && !await verifyExistingDigest(target, sha256)) {
+      throw new AttachmentError('Stored attachment failed integrity verification.', 'ATTACHMENT_CORRUPT')
     }
     await chmod(target, 0o400)
     const stop = resolve(root)
@@ -375,14 +477,9 @@ async function publishStagedObject(
   const parent = dirname(target)
   try {
     await ensureDurableDirectory(parent, staged.boundary)
-    try {
-      await link(staged.path, target)
-    } catch (error) {
-      /* v8 ignore next -- Private same-filesystem directories make EEXIST the only recoverable link race. */
-      if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error
-      if (await digestFile(target) !== staged.sha256) {
-        throw new AttachmentError('Stored attachment failed integrity verification.', 'ATTACHMENT_CORRUPT')
-      }
+    const published = await linkOrExclusiveCopy(staged.path, target)
+    if (published === 'exists' && !await verifyExistingDigest(target, staged.sha256)) {
+      throw new AttachmentError('Stored attachment failed integrity verification.', 'ATTACHMENT_CORRUPT')
     }
     // Windows shares the read-only attribute across hard links and refuses to
     // unlink either name once it is set, so discard the staging name first.
@@ -411,6 +508,21 @@ async function digestFile(path: string): Promise<string> {
   const hash = createHash('sha256')
   for await (const chunk of createReadStream(path) as AsyncIterable<Buffer>) hash.update(chunk)
   return hash.digest('hex')
+}
+
+async function verifyExistingDigest(path: string, expectedSha256: string): Promise<boolean> {
+  for (let attempt = 0; attempt < DEDUP_VERIFY_ATTEMPTS; attempt += 1) {
+    try {
+      if (await digestFile(path) === expectedSha256) return true
+    } catch (error) {
+      const code = errorCode(error)
+      if (code === undefined || !TRANSIENT_READ_RETRY_CODES.has(code) || attempt + 1 >= DEDUP_VERIFY_ATTEMPTS) {
+        throw error
+      }
+    }
+    if (attempt + 1 < DEDUP_VERIFY_ATTEMPTS) await delayMs(15 + attempt * 5)
+  }
+  return false
 }
 
 async function removeTemporary(path: string): Promise<void> {

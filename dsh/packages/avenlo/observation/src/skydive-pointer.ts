@@ -21,35 +21,134 @@ export function isZOrderToctouError(error: unknown): boolean {
   return error instanceof Error && error.message.includes(Z_ORDER_TOCTOU_TAG)
 }
 
-const SHARED_SYSTEM_DIR_RE = /^[a-z]:\\windows(?:\\system32|\\syswow64)?$/iu
+interface RelatedProcessFamily {
+  readonly members: ReadonlySet<string>
+  readonly vendorSegments: ReadonlySet<string>
+}
+
+const RELATED_PROCESS_FAMILIES: readonly RelatedProcessFamily[] = [
+  {
+    members: new Set(['wechat', 'weixin', 'wechatappex']),
+    vendorSegments: new Set(['tencent', 'wechat', 'weixin', 'xwechat']),
+  },
+  {
+    members: new Set(['wxwork', 'wecom', 'wxworkweb']),
+    vendorSegments: new Set(['tencent', 'wxwork', 'wecom']),
+  },
+  {
+    members: new Set(['qq', 'qqnt']),
+    vendorSegments: new Set(['tencent', 'qq', 'qqnt']),
+  },
+  {
+    members: new Set(['feishu', 'lark']),
+    vendorSegments: new Set(['feishu', 'lark', 'larkshell', 'bytedance']),
+  },
+  {
+    members: new Set(['dingtalk', 'dingtalkwebview']),
+    vendorSegments: new Set(['dingtalk', 'dingding', 'alibaba']),
+  },
+]
+
+const TRUSTED_INSTALL_ROOTS: ReadonlySet<string> = new Set([
+  'program files',
+  'program files (x86)',
+  'programdata',
+])
+
+const APPDATA_SCOPES: ReadonlySet<string> = new Set(['roaming', 'local'])
+
+const UNTRUSTED_SHARED_DROP_DIRS: ReadonlySet<string> = new Set([
+  'downloads',
+  'desktop',
+  'temp',
+  'tmp',
+])
+
+const UNTRUSTED_SHARED_ROOT_LEAF_DIRS: ReadonlySet<string> = new Set([
+  'program files',
+  'program files (x86)',
+  'programdata',
+])
+
+function splitNormalizedWin32Segments(dir: string): readonly string[] | undefined {
+  if (dir.length === 0) return undefined
+  const segments = dir.split('\\').filter(seg => seg.length > 0)
+  if (segments.length === 0 || segments.some(seg => seg === '.' || seg === '..')) return undefined
+  return segments
+}
+
+function isTrustedFamilyDir(dir: string, vendorSegments: ReadonlySet<string>): boolean {
+  const segments = splitNormalizedWin32Segments(dir)
+  if (segments === undefined) return false
+  const drive = segments[0]
+  if (drive === undefined || !/^[a-z]:$/u.test(drive)) return false
+
+  const rootSeg = segments[1]
+  if (rootSeg !== undefined && TRUSTED_INSTALL_ROOTS.has(rootSeg)) {
+    const vendorSeg = segments[2]
+    return vendorSeg !== undefined && vendorSegments.has(vendorSeg)
+  }
+
+  if (
+    segments[1] === 'users'
+    && segments[2] !== undefined
+    && segments[2].length > 0
+    && segments[3] === 'appdata'
+    && segments[4] !== undefined
+    && APPDATA_SCOPES.has(segments[4])
+  ) {
+    const scopeTail = segments[5]
+    if (scopeTail === undefined) return false
+    if (scopeTail === 'programs' && segments[4] === 'local') {
+      const vendorSeg = segments[6]
+      return vendorSeg !== undefined && vendorSegments.has(vendorSeg)
+    }
+    return vendorSegments.has(scopeTail)
+  }
+
+  return false
+}
 
 function normalizeExePathInfo(rawPath: string | undefined): { readonly dir: string; readonly base: string } | undefined {
   const trimmed = rawPath?.trim()
   if (!trimmed) return undefined
   const normalized = trimmed.replace(/\//gu, '\\').toLowerCase()
   const idx = normalized.lastIndexOf('\\')
-  const dir = idx > 0 ? normalized.slice(0, idx) : ''
+  const dir = idx > 0 ? normalized.slice(0, idx).replace(/\\+$/u, '') : ''
   const base = (idx >= 0 ? normalized.slice(idx + 1) : normalized).replace(/\.exe$/u, '')
   return base.length > 0 ? { dir, base } : undefined
 }
 
 /**
- * Return `true` when two executable paths belong to the same application family
- * (identical executable name or non-system shared app installation directory, e.g. `WeChat.exe` <-> `WeChatAppEx.exe`).
+ * Return `true` when two executable paths belong to the same application family:
+ * either identical executable name within the same non-empty directory
+ * or an explicitly allowlisted multi-process sibling family (e.g. `WeChat.exe` <-> `WeChatAppEx.exe`, `QQ.exe` <-> `QQNT.exe`)
+ * in the same non-shared directory (with no untrusted drop/temp ancestor) or under trusted install / `AppData\{Roaming,Local}` roots.
  */
 export function isRelatedProcessFamily(expectedExePath?: string, actualExePath?: string): boolean {
   const expected = normalizeExePathInfo(expectedExePath)
   const actual = normalizeExePathInfo(actualExePath)
   if (expected === undefined || actual === undefined) return false
-  if (expected.base === actual.base) return true
-  if (
-    expected.dir.length > 0
-    && expected.dir === actual.dir
-    && !SHARED_SYSTEM_DIR_RE.test(expected.dir)
-  ) {
-    return true
+  if (expected.base === actual.base) {
+    return expected.dir.length > 0
+      && actual.dir.length > 0
+      && expected.dir === actual.dir
+      && splitNormalizedWin32Segments(expected.dir) !== undefined
   }
-  return false
+  const family = RELATED_PROCESS_FAMILIES.find(
+    entry => entry.members.has(expected.base) && entry.members.has(actual.base),
+  )
+  if (family === undefined) return false
+  if (expected.dir.length === 0 || actual.dir.length === 0) return false
+  if (expected.dir === actual.dir) {
+    const segments = splitNormalizedWin32Segments(expected.dir)
+    const leaf = segments?.at(-1)
+    if (segments === undefined || leaf === undefined) return false
+    if (segments.some(seg => UNTRUSTED_SHARED_DROP_DIRS.has(seg))) return false
+    return !UNTRUSTED_SHARED_ROOT_LEAF_DIRS.has(leaf)
+  }
+  return isTrustedFamilyDir(expected.dir, family.vendorSegments)
+    && isTrustedFamilyDir(actual.dir, family.vendorSegments)
 }
 
 const REGISTERED_POINT_KOFFI = new WeakSet<object>()

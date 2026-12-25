@@ -1,9 +1,11 @@
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { TODO_TEXT_MAX } from '@deepseek-ai/dsh-avenlo-pet/todo-constraints'
 import { assertDesktopSender } from '../src/ipc.ts'
 import {
   catalogPayload,
-  parseR2ConfirmPayload,
   todoText,
   validateDropFilesEvent,
 } from '../src/pet-ipc-validators.ts'
@@ -36,26 +38,6 @@ describe('desktop IPC validators, sender guards, and Win32 handle coercion', () 
       paths: [],
       inlineImages: [{ name: 'bad.png', mime: 'image/png', dataBase64: 'AR==' }],
     }, 1)).toThrow(TypeError)
-  })
-
-  it('strips oversized or non-canonical R2 previewDataUrl payloads while preserving valid PNG URLs', () => {
-    const validPng = `data:image/png;base64,${Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64')}`
-    expect(parseR2ConfirmPayload({
-      token: 'tok-1',
-      sessionId: 's-1',
-      actionSummary: 'click',
-      targetLabel: 'btn',
-      previewDataUrl: validPng,
-    })?.previewDataUrl).toBe(validPng)
-
-    const hugePng = `data:image/png;base64,${'A'.repeat(2 * 1024 * 1024)}`
-    expect(parseR2ConfirmPayload({
-      token: 'tok-1',
-      sessionId: 's-1',
-      actionSummary: 'click',
-      targetLabel: 'btn',
-      previewDataUrl: hugePng,
-    })?.previewDataUrl).toBeUndefined()
   })
 
   it('requires scheduler.categories to be a plain record without getters', () => {
@@ -93,5 +75,68 @@ describe('desktop IPC validators, sender guards, and Win32 handle coercion', () 
     expect(makeProbe(0x1234n)({} as never)?.isSelf).toBe(true)
     expect(makeProbe(0x1234)({} as never)?.isSelf).toBe(true)
     expect(makeProbe(0x5678)({} as never)?.isSelf).toBeUndefined()
+  })
+
+  it('hardens drop-files paths against device prefixes, UNC, reserved names, non-drive roots, symlinks, and type oracles', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'avenlo-drop-files-'))
+    const realFile = join(dir, 'note.txt')
+    writeFileSync(realFile, 'hello')
+    const linkDir = join(dir, 'linked-parent')
+    let createdDirLink = false
+    let createdFileLink = false
+    const fileLink = join(dir, 'note-link.txt')
+    try {
+      const accepted = validateDropFilesEvent({ paths: [realFile] }, 1)
+      expect(accepted.paths).toHaveLength(1)
+      expect(accepted.paths[0]?.toLowerCase()).toBe(resolve(realFile).toLowerCase())
+
+      const rejectedPaths: string[] = [
+        dir,
+        join(dir, 'does-not-exist.txt'),
+        '\\\\?\\C:\\Windows\\System32\\drivers\\etc\\hosts',
+        `\\\\?\\${realFile}`,
+        '\\\\.\\pipe\\test-pipe',
+        '\\??\\C:\\Windows\\win.ini',
+        '/??/C:/Windows/win.ini',
+        '//?/C:/Windows/win.ini',
+        '//./pipe/test-pipe',
+        '\\\\server\\share\\file.txt',
+        '//server/share/file.txt',
+        join(dir, 'CON'),
+        join(dir, 'PRN'),
+        join(dir, 'AUX'),
+        join(dir, 'NUL'),
+        join(dir, 'COM1'),
+        join(dir, 'COM9.txt'),
+        join(dir, 'LPT1.log'),
+        join(dir, 'lpt9'),
+      ]
+      if (process.platform === 'win32') {
+        rejectedPaths.push('\\Windows\\System32\\cmd.exe', 'C:relative.txt')
+      }
+
+      try {
+        symlinkSync(dir, linkDir, process.platform === 'win32' ? 'junction' : 'dir')
+        createdDirLink = true
+        rejectedPaths.push(join(linkDir, 'note.txt'))
+      } catch {
+        // Non-elevated environments without symlink/junction privileges skip this vector.
+      }
+      try {
+        symlinkSync(realFile, fileLink, 'file')
+        createdFileLink = true
+        rejectedPaths.push(fileLink)
+      } catch {
+        // Non-elevated Windows without developer mode skips file symlink creation.
+      }
+      expect(createdDirLink || createdFileLink || process.platform !== 'win32').toBe(true)
+
+      for (const badPath of rejectedPaths) {
+        expect(() => validateDropFilesEvent({ paths: [badPath] }, 1), badPath)
+          .toThrow(new TypeError('invalid pet drop-files path'))
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

@@ -1,6 +1,6 @@
 import { resolve } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { resolveAppearance, resolveAppearanceAction } from '../src/appearance.ts'
+import { resolveAppearance } from '../src/appearance.ts'
 
 const root = resolve('synthetic-appearance-root')
 const manifest = () => ({
@@ -75,16 +75,6 @@ describe('current appearance video admission', () => {
   it('does not turn I/O failures into missing files or a fallback appearance', () => {
     const failure = new Error('synthetic permission failure')
     expect(() => resolveAppearance(manifest(), { root, resolveFile: () => { throw failure } })).toThrow(failure)
-  })
-
-  it('rejects stale and other-appearance requests even if their action names match', () => {
-    const old = resolveAppearance(manifest(), assets())
-    const current = resolveAppearance({ ...manifest(), version: 'v2' }, assets())
-    expect(resolveAppearanceAction(current, { appearanceId: '小龙', appearanceVersion: 'v2', name: '挥手' })).toEqual(current.actions[1])
-    expect(current.actions[1]?.identity).not.toBe(old.actions[1]?.identity)
-    expect(() => resolveAppearanceAction(current, { appearanceId: '小龙', appearanceVersion: 'v1', name: '挥手' })).toThrow(/stale/u)
-    expect(() => resolveAppearanceAction(current, { appearanceId: 'another', appearanceVersion: 'v2', name: '挥手' })).toThrow(/stale/u)
-    expect(() => resolveAppearanceAction(current, { appearanceId: '小龙', appearanceVersion: 'v2', name: '不存在' })).toThrow(/unknown/u)
   })
 
   it('does not share mutable manifest objects with the admitted catalog', () => {

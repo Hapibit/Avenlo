@@ -15,6 +15,7 @@ import {
   normalizeSinglePressKey,
   scrubUiSecretValue,
 } from './backend.ts'
+import { assertBrowserActRequiredArgs } from './browser-lane.ts'
 import { normalizeObservationTarget } from './consent.ts'
 import { pickDefined } from './internal-utils.ts'
 import { validateSafeHttpsUrl } from './open-url-launcher.ts'
@@ -22,15 +23,16 @@ import { parseScreenScope } from './screen-target.ts'
 import { ObservationError } from './types.ts'
 import type {
   CoordinateSpace,
-  DesktopSkillRecipeStep,
   InvokeElementPattern,
   L1ConnectorAction,
   MouseButton,
   ObservationAction,
   ObservationAtomicAction,
-  ObservationRiskTier,
 } from './types.ts'
 import { isPlainObject } from './ui-tree-utils.ts'
+import { collectStringRecord, parseDesktopSkillSteps, SKILL_ATOMIC_ACTIONS } from './skill-step-parse.ts'
+
+export { collectStringRecord, parseDesktopSkillSteps, SKILL_ATOMIC_ACTIONS }
 
 /** Raw tool or programmatic input parameters accepted by {@link parseObservationAction}. */
 export interface RawActionInput {
@@ -88,12 +90,6 @@ export interface RawActionInput {
 
 const MAX_SET_VALUE_CODEPOINTS = 16_384
 const DISALLOWED_TEXT_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u
-
-/** Supported atomic desktop action kinds shared across `avenlo_observe_act` and skill recipes. */
-export const SKILL_ATOMIC_ACTIONS = [
-  'click', 'double_click', 'triple_click', 'hover', 'drag', 'scroll',
-  'type_text', 'press_key', 'hotkey', 'invoke_element', 'set_value', 'wait', 'open_url',
-] as const
 
 const READ_ONLY_WINCOM_OPERATIONS = new Set([
   'read_range',
@@ -172,20 +168,6 @@ function parseUiaTargetIdentifiers(actionName: string, raw: RawActionInput): {
   }
   const controlType = parseUiaSelectorField(actionName, 'controlType', raw.controlType ?? raw.control_type, 64)
   return pickDefined({ automationId, name, controlType })
-}
-
-/**
- * Extract string-valued properties from an arbitrary object record.
- * @param raw - Unknown value to scan for string entries.
- * @returns Shallow map containing only string-valued properties.
- */
-export function collectStringRecord(raw: unknown): Record<string, string> {
-  const out: Record<string, string> = {}
-  if (!isPlainObject(raw)) return out
-  for (const [k, v] of Object.entries(raw)) {
-    if (typeof v === 'string') out[k] = v
-  }
-  return out
 }
 
 function parseMouseButton(button: string | undefined): MouseButton {
@@ -630,87 +612,12 @@ export function resolveBrowserActArgs(raw: Record<string, unknown>, toolName: st
   const resolved: Record<string, unknown> = hasNestedArgs
     ? { ...(raw['args'] as Record<string, unknown>) }
     : Object.fromEntries(flatEntries)
-  if (toolName === 'browser_dialog' && resolved['action'] === undefined && resolved['accept'] === undefined) {
-    throw new ObservationError('INVALID_ACTION', 'observation: browser_dialog 必须显式指定 args.action（"accept" 或 "dismiss"）')
-  }
+  assertBrowserActRequiredArgs(toolName, resolved)
   return resolved
 }
 
-const skillActionEnum = z.enum(SKILL_ATOMIC_ACTIONS)
-const skillStepSchema = z.looseObject({
-  riskTier: z.enum(['R0', 'R1', 'R2']).optional(),
-  targetSelector: z.string().optional(),
-  textTemplate: z.string().optional(),
-  keys: z.array(z.unknown()).optional(),
-  coords: z.object({ x: z.number(), y: z.number() }).optional(),
-  elementSelector: z.object({
-    role: z.string().optional(),
-    name: z.string().optional(),
-    automationId: z.string().optional(),
-  }).optional(),
-  expectedState: z.record(z.string(), z.unknown()).optional(),
-})
-
-/**
- * Validate raw desktop skill steps into normalized {@link DesktopSkillRecipeStep} entries.
- * @param steps - Raw step objects passed to `avenlo_observe_save_skill`.
- * @returns Validated recipe step definitions.
- */
-export function parseDesktopSkillSteps(steps: readonly Record<string, unknown>[]): DesktopSkillRecipeStep[] {
-  if (steps.length === 0) {
-    throw new ObservationError('INVALID_ACTION', 'observation: 保存技能配方至少需要 1 个步骤')
-  }
-  return steps.map((rawStep, idx) => {
-    const actionRaw = typeof rawStep.action === 'string' ? rawStep.action.trim() : ''
-    const resolved = skillActionEnum.safeParse(actionRaw)
-    if (!resolved.success) {
-      throw new ObservationError('INVALID_ACTION', `observation: 技能第 ${String(idx + 1)} 步包含非法动作 "${actionRaw}"`)
-    }
-    const riskRaw = rawStep.riskTier
-    const riskTier: ObservationRiskTier = riskRaw === 'R0' || riskRaw === 'R1' || riskRaw === 'R2' ? riskRaw : 'R1'
-    const parsed = skillStepSchema.safeParse(rawStep)
-    const keys = Array.isArray(rawStep.keys) ? rawStep.keys.filter((k): k is string => typeof k === 'string') : undefined
-    const sel = isPlainObject(rawStep.elementSelector)
-      ? pickDefined({
-        role: typeof rawStep.elementSelector.role === 'string' ? rawStep.elementSelector.role : undefined,
-        name: typeof rawStep.elementSelector.name === 'string' ? rawStep.elementSelector.name : undefined,
-        automationId: typeof rawStep.elementSelector.automationId === 'string'
-          ? rawStep.elementSelector.automationId
-          : undefined,
-      })
-      : undefined
-    const rawCoords = isPlainObject(rawStep.coords) && typeof rawStep.coords.x === 'number' && typeof rawStep.coords.y === 'number'
-      ? { x: rawStep.coords.x, y: rawStep.coords.y }
-      : undefined
-    return {
-      stepIndex: idx,
-      action: resolved.data,
-      riskTier,
-      ...(typeof rawStep.targetSelector === 'string' ? { targetSelector: rawStep.targetSelector } : {}),
-      ...(sel !== undefined ? { elementSelector: sel } : {}),
-      ...(typeof rawStep.textTemplate === 'string' ? { textTemplate: rawStep.textTemplate } : {}),
-      ...(keys !== undefined ? { keys } : {}),
-      ...(rawCoords !== undefined ? { coords: rawCoords } : {}),
-      ...(parsed.success && isPlainObject(rawStep.expectedState) ? { expectedState: rawStep.expectedState } : {}),
-    }
-  })
-}
-
 const ACT_SNAKE_CAMEL_ALIASES: ReadonlyArray<readonly [keyof RawActionInput, keyof RawActionInput]> = [
-  ['element_id', 'elementId'],
-  ['element_token', 'elementToken'],
-  ['snapshot_id', 'snapshotId'],
-  ['from_zoom', 'fromZoom'],
-  ['zoom_id', 'zoomId'],
-  ['delivery_mode', 'deliveryMode'],
-  ['to_x', 'toX'],
-  ['to_y', 'toY'],
-  ['coordinate_space', 'coordinateSpace'],
-  ['delta_x', 'deltaX'],
-  ['delta_y', 'deltaY'],
-  ['duration_ms', 'durationMs'],
-  ['automation_id', 'automationId'],
-  ['control_type', 'controlType'],
+  ...STEP_SNAKE_CAMEL_PAIRS as ReadonlyArray<readonly [keyof RawActionInput, keyof RawActionInput]>,
   ['return_screenshot', 'returnScreenshot'],
   ['inter_key_ms', 'interKeyMs'],
   ['stop_on_no_change', 'stopOnNoChange'],

@@ -6,12 +6,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   ALIYUN_CREDENTIAL_KEY,
   LEGACY_ALIYUN_CREDENTIAL_KEY,
-  aliyunKeyConfigured,
   readAliyunKey,
   readStoredProviderConfig,
   resolveAliyunConfigFor,
   resolveAliyunKeyState,
-  selectLiveProviderKindFor,
   storeAliyunKey,
   writeProviderConfig,
 } from '../src/settings.js'
@@ -99,21 +97,17 @@ describe('live voice settings', () => {
       voiceId: 'voice-clone-1',
       apiKey: 'sk-stored',
     })
-    expect(await selectLiveProviderKindFor(ctx, {})).toBe('aliyun')
   })
 
-  it('always selects Aliyun and ignores stored legacy Codex provider entries', async () => {
+  it('ignores stored legacy Codex provider entries', async () => {
     const dir = join(home, 'avenlo-voice')
     await mkdir(dir, { recursive: true })
     await writeFile(join(dir, 'config.json'), JSON.stringify({ provider: 'codex', voiceId: 'Tina' }), 'utf8')
-    const keys = new Map<string, string>([[String(ALIYUN_CREDENTIAL_KEY), 'sk-stored']])
-    expect(await selectLiveProviderKindFor(fakeContext(keys), { LIVE_PROVIDER: 'codex' })).toBe('aliyun')
     expect(await readStoredProviderConfig()).toEqual({ voiceId: 'Tina' })
   })
 
-  it('defaults to Aliyun without a stored or environment key', async () => {
+  it('defaults to empty apiKey without a stored or environment key', async () => {
     const ctx = fakeContext(new Map())
-    expect(await selectLiveProviderKindFor(ctx, {})).toBe('aliyun')
     expect(await resolveAliyunConfigFor(ctx, {})).toMatchObject({ apiKey: '' })
   })
 
@@ -125,7 +119,6 @@ describe('live voice settings', () => {
     const ctx = fakeContext(keys, { resolve })
     const official = { baseUrl: 'https://example-workspace.cn-beijing.maas.aliyuncs.com' }
     expect((await resolveAliyunConfigFor(ctx, {}, official)).apiKey).toBe('synthetic-named-key')
-    expect(await aliyunKeyConfigured(ctx, {})).toBe(true)
     expect(resolve).toHaveBeenCalledWith('DASHSCOPE_API_KEY')
     resolve.mockClear()
     expect((await resolveAliyunConfigFor(ctx, {}, { baseUrl: 'https://voice.example.com' })).apiKey).toBe('')
@@ -198,6 +191,5 @@ describe('live voice settings', () => {
     const ctx = fakeContext(keys)
     expect(await storeAliyunKey(ctx, 'sk-new')).toBe(true)
     expect(keys.get(String(ALIYUN_CREDENTIAL_KEY))).toBe('sk-new')
-    expect(await selectLiveProviderKindFor(ctx, {})).toBe('aliyun')
   })
 })

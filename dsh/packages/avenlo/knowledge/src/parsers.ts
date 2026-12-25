@@ -37,6 +37,7 @@ import {
   extractCsvLines,
   extractPlainTextLines,
   slicePlainTextLines,
+  stripTrailingAtxHashes,
   TEXT_EXTENSIONS,
   yieldToEventLoop,
 } from './parsers-tabular.ts'
@@ -515,16 +516,6 @@ export function buildPdfPageSectionMap(
   return result
 }
 
-function stripOutlineTrailingAtxHashes(rawTitle: string): string {
-  const trimmed = rawTitle.trimEnd()
-  let end = trimmed.length
-  while (end > 0 && trimmed.charAt(end - 1) === '#') end -= 1
-  if (end === 0) return ''
-  const sep = trimmed.charAt(end - 1)
-  if (sep === ' ' || sep === '\t') return trimmed.slice(0, end).trim()
-  return trimmed.trim()
-}
-
 function extractMarkdownOutline(lines: readonly NumberedLine[]): readonly KnowledgeOutlineEntry[] {
   const rawHeadings: Array<{ readonly title: string; readonly level: number; readonly startLine: number }> = []
   let activeFence: { readonly char: string; readonly len: number } | undefined
@@ -548,7 +539,7 @@ function extractMarkdownOutline(lines: readonly NumberedLine[]): readonly Knowle
     const headingMatch = OUTLINE_MD_ATX_HEADING_PATTERN.exec(line.text)
     if (headingMatch?.[1] !== undefined) {
       const level = headingMatch[1].length
-      const title = stripOutlineTrailingAtxHashes(headingMatch[2] ?? '').slice(0, 120)
+      const title = stripTrailingAtxHashes(headingMatch[2] ?? '').slice(0, 120)
       if (title.length > 0) {
         rawHeadings.push({ title, level, startLine: line.lineNumber })
       }

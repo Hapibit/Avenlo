@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { createLocalObservationBackend } from '../src/backend.ts'
 import type { CuaWorkerClient } from '../src/backend-cua-worker.ts'
 import { createCuaWorkerDispatcher } from '../src/cua-worker-entry.ts'
-import { guardPointerOwner, loadPointerOwner, type PointerOwner } from '../src/skydive-pointer.ts'
+import { guardPointerOwner, isRelatedProcessFamily, loadPointerOwner, Z_ORDER_TOCTOU_TAG, type PointerOwner } from '../src/skydive-pointer.ts'
 import { decodeWin32MouseInput, executeFastMouseBatch, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_MOVE, type Win32MouseFfi } from '../src/win32-fast-mouse.ts'
 
 const target = { windowId: 55n, pid: 100, foreground: 55n }
@@ -224,5 +224,62 @@ describe('Windows Skydive visible pointer', () => {
     expect(dragRes.aborted).toBe(false)
     expect(sentFlags.some(f => (f & MOUSEEVENTF_ABSOLUTE) !== 0)).toBe(false)
     expect(sentFlags.filter(f => f === MOUSEEVENTF_MOVE)).toHaveLength(2)
+  })
+
+  it('blocks unrelated cross-PID executables sharing Downloads/Desktop/Temp/Program Files with Z_ORDER_CROSS_PID_TOCTOU while allowing allowlisted sibling families', () => {
+    const blockedPairs: ReadonlyArray<readonly [string, string]> = [
+      ['C:\\Users\\u\\Downloads\\appA.exe', 'C:\\Users\\u\\Downloads\\appB.exe'],
+      ['C:\\Users\\u\\Desktop\\toolA.exe', 'C:\\Users\\u\\Desktop\\toolB.exe'],
+      ['C:\\Users\\u\\AppData\\Local\\Temp\\dropA.exe', 'C:\\Users\\u\\AppData\\Local\\Temp\\dropB.exe'],
+      ['C:\\Program Files\\appA.exe', 'C:\\Program Files\\appB.exe'],
+      ['C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', 'C:\\Users\\u\\Downloads\\chrome.exe'],
+      ['C:\\Program Files\\Tencent\\WeChat\\WeChat.exe', 'C:\\Users\\u\\Downloads\\WeChatAppEx.exe'],
+      ['C:\\Program Files\\Tencent\\WeChat\\WeChat.exe', 'C:\\Users\\u\\Desktop\\WeChatAppEx.exe'],
+      ['C:\\Program Files\\Tencent\\WeChat\\WeChat.exe', 'C:\\Users\\u\\AppData\\Local\\Temp\\WeChatAppEx.exe'],
+      ['C:\\Program Files\\Tencent\\WeChat\\WeChat.exe', 'C:\\Users\\u\\AppData\\Local\\Temp\\Tencent\\WeChatAppEx.exe'],
+      ['C:\\Program Files\\Tencent\\WeChat\\WeChat.exe', 'C:\\Program Files\\Tencent\\WeChat\\..\\..\\Users\\u\\Downloads\\WeChatAppEx.exe'],
+      ['C:\\Users\\u\\Downloads\\WeChat.exe', 'C:\\Users\\u\\Downloads\\WeChatAppEx.exe'],
+      ['C:\\Users\\u\\Downloads\\sub\\WeChat.exe', 'C:\\Users\\u\\Downloads\\sub\\WeChatAppEx.exe'],
+      ['C:\\Users\\u\\Downloads\\Tencent\\WeChat\\WeChat.exe', 'C:\\Users\\u\\Downloads\\Tencent\\WeChat\\WeChatAppEx.exe'],
+      ['C:\\Users\\u\\Desktop\\sub\\WeChat.exe', 'C:\\Users\\u\\Desktop\\sub\\WeChatAppEx.exe'],
+      ['C:\\Users\\u\\AppData\\Local\\Temp\\sub\\WeChat.exe', 'C:\\Users\\u\\AppData\\Local\\Temp\\sub\\WeChatAppEx.exe'],
+      ['C:\\tmp\\sub\\WeChat.exe', 'C:\\tmp\\sub\\WeChatAppEx.exe'],
+      ['C:\\Program Files\\WeChat.exe', 'C:\\Program Files\\WeChatAppEx.exe'],
+      ['C:\\Program Files\\Tencent\\WeChat\\WeChat.exe', 'WeChatAppEx.exe'],
+      ['C:\\Program Files\\Tencent\\WeChat\\WeChat.exe', 'WeChat.exe'],
+      ['chrome.exe', 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'],
+      ['C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', 'chrome.exe'],
+      ['chrome.exe', 'chrome.exe'],
+    ]
+    for (const [expectedExe, actualExe] of blockedPairs) {
+      expect(isRelatedProcessFamily(expectedExe, actualExe), `${expectedExe} vs ${actualExe}`).toBe(false)
+      const check = guardPointerOwner(
+        () => ({ windowId: 999n, pid: 888, foreground: 999n, exePath: actualExe }),
+        100,
+        55n,
+        expectedExe,
+      )
+      expect(() => { check({ x: 320, y: 240 }) }, `${expectedExe} vs ${actualExe}`).toThrow(Z_ORDER_TOCTOU_TAG)
+    }
+
+    const allowedPairs: ReadonlyArray<readonly [string, string]> = [
+      ['C:\\Program Files\\Tencent\\WeChat\\WeChat.exe', 'C:\\Program Files\\Tencent\\WeChat\\WeChatAppEx.exe'],
+      ['C:\\Program Files\\Tencent\\WeChat\\Weixin.exe', 'C:\\Users\\u\\AppData\\Roaming\\Tencent\\WeChat\\WeChatAppEx.exe'],
+      ['C:\\Program Files\\Tencent\\WeChat\\WeChat.exe', 'C:\\Users\\u\\AppData\\Roaming\\Tencent\\WeChat\\XPlugin\\Plugins\\RadiumWMPF\\123\\runtime\\WeChatAppEx.exe'],
+      ['D:\\Portable\\WeChat\\WeChat.exe', 'D:\\Portable\\WeChat\\WeChatAppEx.exe'],
+      ['C:\\Users\\u\\AppData\\Local\\Programs\\Feishu\\Feishu.exe', 'C:\\Users\\u\\AppData\\Roaming\\Feishu\\Lark.exe'],
+      ['C:\\Program Files\\Tencent\\QQNT\\QQ.exe', 'C:\\Program Files\\Tencent\\QQNT\\QQNT.exe'],
+      ['C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'],
+    ]
+    for (const [expectedExe, actualExe] of allowedPairs) {
+      expect(isRelatedProcessFamily(expectedExe, actualExe), `${expectedExe} vs ${actualExe}`).toBe(true)
+      const check = guardPointerOwner(
+        () => ({ windowId: 999n, pid: 888, foreground: 999n, exePath: actualExe }),
+        100,
+        55n,
+        expectedExe,
+      )
+      expect(() => { check({ x: 320, y: 240 }) }, `${expectedExe} vs ${actualExe}`).not.toThrow()
+    }
   })
 })

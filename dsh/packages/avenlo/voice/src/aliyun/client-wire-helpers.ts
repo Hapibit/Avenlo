@@ -3,6 +3,7 @@ import type { RawData } from 'ws'
 import { aliyunSocketFailure, LiveVoiceError } from '../failure.js'
 import { asPlainRecord } from '../host-utils.js'
 import { parseUsageMetrics, type LiveUsageMetric } from '../protocol.js'
+import { ALIYUN_TTS_SYSTEM_VOICES, QWEN_OMNI_DEFAULT_VOICE } from './voices-catalog.js'
 
 /** 阿里云实时 WebSocket 帧的松散对象视图。 */
 export type UnknownRecord = Record<string, unknown>
@@ -314,4 +315,115 @@ export async function openAliyunRealtimeSocket(params: {
       if (!settled) finish(new Error(`Aliyun realtime session closed (${code})`))
     })
   })
+}
+
+const MAX_RECONNECT_AUDIO_BYTES = 96_000
+
+/** Bounded PCM16 ring buffer holding audio chunks captured while the realtime socket reconnects. */
+export class AliyunReconnectAudioBuffer {
+  readonly #chunks: Buffer[] = []
+  #bytes = 0
+
+  get length(): number { return this.#chunks.length }
+
+  enqueue(pcm16: Buffer): void {
+    const copy = Buffer.from(pcm16)
+    this.#chunks.push(copy)
+    this.#bytes += copy.length
+    while (this.#bytes > MAX_RECONNECT_AUDIO_BYTES && this.#chunks.length > 1) {
+      const dropped = this.#chunks.shift()
+      if (dropped !== undefined) this.#bytes -= dropped.length
+    }
+  }
+
+  drain(): Buffer[] {
+    this.#bytes = 0
+    return this.#chunks.splice(0)
+  }
+
+  clear(): void {
+    this.#chunks.length = 0
+    this.#bytes = 0
+  }
+}
+
+/** Resolve the effective Qwen-Omni voice name, mapping TTS-only/CosyVoice names to the Omni default. */
+export function resolveEffectiveAliyunVoice(
+  configuredVoiceId: string | undefined,
+  requestedVoice: string,
+  transcriptionOnly = false,
+): string {
+  const configured = configuredVoiceId?.trim()
+  if (configured) return configured
+  const requested = requestedVoice.trim()
+  if (
+    !transcriptionOnly
+    && ((ALIYUN_TTS_SYSTEM_VOICES as readonly string[]).includes(requested) || requested.startsWith('cosyvoice-'))
+  ) {
+    return QWEN_OMNI_DEFAULT_VOICE
+  }
+  return requested
+}
+
+const INPUT_CLEAR_DEADLINE_MS = 1_200
+
+/** Parse one incoming Aliyun realtime WebSocket text/binary frame into a typed event envelope. */
+export function parseAliyunWireEvent(data: RawData): { readonly type: string; readonly payload: UnknownRecord } | undefined {
+  let payload: unknown
+  try {
+    payload = JSON.parse(rawDataToString(data))
+  } catch {
+    return undefined
+  }
+  const rec = asPlainRecord(payload)
+  if (rec === undefined || typeof rec.type !== 'string') return undefined
+  return { type: rec.type, payload: rec }
+}
+
+/** Tracks pending Skydive `input_audio_buffer.clear` acknowledgements with a bounded safety deadline. */
+export class AliyunInputAudioClearBarrier {
+  #pending = 0
+  #deadline: ReturnType<typeof setTimeout> | undefined
+
+  get active(): boolean {
+    return this.#pending > 0
+  }
+
+  begin(canArm: () => boolean): void {
+    this.#pending += 1
+    this.#armDeadline(canArm)
+  }
+
+  rollback(): void {
+    if (this.#pending > 0) this.#pending -= 1
+    if (this.#pending === 0) this.reset()
+  }
+
+  rearmIfActive(canArm: () => boolean): void {
+    if (this.#pending > 0 && canArm()) this.#armDeadline(canArm)
+  }
+
+  shouldDropEvent(type: string): boolean {
+    if (this.#pending <= 0) return false
+    if (type === 'input_audio_buffer.cleared') {
+      if (--this.#pending === 0) this.reset()
+      return true
+    }
+    return type.startsWith('input_audio_buffer.speech_')
+      || type.startsWith('conversation.item.input_audio_transcription.')
+  }
+
+  reset(): void {
+    clearTimeout(this.#deadline)
+    this.#deadline = undefined
+    this.#pending = 0
+  }
+
+  #armDeadline(canArm: () => boolean): void {
+    clearTimeout(this.#deadline)
+    this.#deadline = setTimeout(() => {
+      if (this.#pending > 0 && canArm()) this.reset()
+    }, INPUT_CLEAR_DEADLINE_MS)
+    this.#deadline.unref()
+  }
 }

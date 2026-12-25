@@ -4,14 +4,14 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
-import type { CompanionSnapshot, VitalsSnapshot } from '../../src/types.ts'
+import type { CompanionSnapshot, VitalsState } from '../../src/types.ts'
 import { readKvSnapshot } from './sqlite-test-helpers.ts'
 
 export const name = 'avenlo-vitals-test-adapter'
 export const inject = ['llm']
 class Adapter extends LlmAdapter {
   private step = 0
-  private initial: VitalsSnapshot | undefined
+  private initial: VitalsState | undefined
   private untouched: (string | undefined)[] | undefined
   override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
     return Promise.resolve({ provider, id: model, name: model, context: { contextWindow: 128000 } })
@@ -23,16 +23,21 @@ class Adapter extends LlmAdapter {
     const entries = JSON.parse(projection) as { domain: string; scope: { kind: string }; value: CompanionSnapshot }[]
     const global = entries.find(row => row.domain === 'avenlo-companion')!
     assert.equal(global.scope.kind, 'global'); assert(global.value.vitals?.simulated)
+    assert.equal('current' in global.value.vitals, false)
     assert(request.tools?.some(tool => tool.name === 'avenlo_companion_vitals'))
     const home = process.env.DSH_HOME
     assert(home)
-    const sameFiles = readKvSnapshot(join(home, 'avenlo', 'avenlo-core.sqlite'), ['persona_base', 'mood'])
-    if (this.step === 0) { this.initial = global.value.vitals; this.untouched = sameFiles }
+    const dbPath = join(home, 'avenlo', 'avenlo-core.sqlite')
+    const sameFiles = readKvSnapshot(dbPath, ['persona_base', 'mood'])
+    const [vitalsRaw] = readKvSnapshot(dbPath, ['vitals'])
+    assert(vitalsRaw)
+    const persisted = (JSON.parse(vitalsRaw) as { vitals: VitalsState }).vitals
+    if (this.step === 0) { this.initial = persisted; this.untouched = sameFiles }
     else assert.deepEqual(sameFiles, this.untouched)
     const initial = this.initial!
-    if (this.step >= 1) assert(Math.abs(global.value.vitals.current.hunger - Math.max(0, initial.current.hunger - 0.22)) < 1e-6)
-    if (this.step >= 2) assert(Math.abs(global.value.vitals.current.thirst - Math.max(0, initial.current.thirst - 0.55)) < 1e-6)
-    if (this.step >= 3) assert(Math.abs(global.value.vitals.current.sleepiness - Math.max(0, initial.current.sleepiness - 0.35)) < 1e-6)
+    if (this.step >= 1) assert(Math.abs(persisted.current.hunger - Math.max(0, initial.current.hunger - 0.22)) < 1e-6)
+    if (this.step >= 2) assert(Math.abs(persisted.current.thirst - Math.max(0, initial.current.thirst - 0.55)) < 1e-6)
+    if (this.step >= 3) assert(Math.abs(persisted.current.sleepiness - Math.max(0, initial.current.sleepiness - 0.35)) < 1e-6)
     const step = this.step++
     if (step < 3) {
       yield { type: 'block-start', index: 0, blockType: 'tool-call' }

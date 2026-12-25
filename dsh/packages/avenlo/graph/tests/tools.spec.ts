@@ -812,4 +812,80 @@ describe('avenlo graph tools', () => {
     expect(Buffer.byteLength(parsed.attachment.content, 'utf8')).toBeLessThanOrEqual(maxAttachmentBytes)
     expect(parsed.attachment.content).toBe('x'.repeat(maxAttachmentBytes - 1))
   })
+
+  it('clarifies expected_hash checks target path itself and safely normalizes object json in avenlo_graph_write pre-wrapper', async () => {
+    const fake = fakeAgent(cwd)
+    registerGraphTools(fake.agent)
+    const write = fake.tools.find(tool => tool.name === 'avenlo_graph_write')!
+    const read = fake.tools.find(tool => tool.name === 'avenlo_graph_read')!
+
+    const hashDesc = write.parameters?.properties?.['expected_hash']?.description ?? ''
+    expect(hashDesc).toContain('目标 path')
+    expect(hashDesc).toContain('parent_path')
+    expect(write.description).toContain('parent_path')
+
+    // 1) Plain JS object passed to `json` is normalized via JSON.stringify without double-escaping
+    const parentObj = {
+      format: 'avenlo-graph',
+      version: 1,
+      name: '对象直传架构图',
+      nodes: [
+        { id: 'gw', label: '网关 "Edge"', description: '含引号与反斜杠 C:\\app' },
+        { id: 'svc', label: '核心服务' },
+      ],
+      edges: [{ id: 'e1', source: 'gw', target: 'svc', label: '转发' }],
+    }
+    const parentWritten = await write.execute({ path: '.avenlo/graphs/parent-obj.graph.json', json: parentObj }) as {
+      result: string
+      hash: string
+    }
+    expect(parentWritten.hash).toMatch(/^[a-f0-9]{64}$/u)
+    const parentRead = await read.execute({ path: '.avenlo/graphs/parent-obj.graph.json' }) as { result: string; hash: string }
+    type ParsedParent = { name: string; nodes: Array<{ id: string; label: string; description?: string }> }
+    const parsedParent = JSON.parse(parentRead.result) as ParsedParent
+    expect(parsedParent.name).toBe('对象直传架构图')
+    expect(parsedParent.nodes.find(n => n.id === 'gw')?.label).toBe('网关 "Edge"')
+    expect(parsedParent.nodes.find(n => n.id === 'gw')?.description).toBe('含引号与反斜杠 C:\\app')
+
+    // 2) Linked child graph written via object `json` with expected_hash omitted (NOT parent's hash!)
+    const childObj = {
+      format: 'avenlo-graph',
+      version: 1,
+      name: '核心服务子图',
+      nodes: [{ id: 'c1', label: '调度器' }],
+      edges: [],
+    }
+    const childWritten = await write.execute({
+      path: '.avenlo/graphs/svc-detail.graph.json',
+      json: childObj,
+      parent_path: '.avenlo/graphs/parent-obj.graph.json',
+      parent_node_id: 'svc',
+      open_in_canvas: false,
+    }) as { result: string; hash: string }
+    expect(childWritten.hash).toMatch(/^[a-f0-9]{64}$/u)
+
+    // 3) Overwriting child graph requires target child `path` hash (NOT parent hash) and works with object json
+    await expect(write.execute({
+      path: '.avenlo/graphs/svc-detail.graph.json',
+      json: { ...childObj, name: '错误用父图hash' },
+      expected_hash: parentWritten.hash,
+      parent_path: '.avenlo/graphs/parent-obj.graph.json',
+      parent_node_id: 'svc',
+    })).rejects.toThrow(/expected_hash/)
+
+    const childUpdated = await write.execute({
+      path: '.avenlo/graphs/svc-detail.graph.json',
+      json: { ...childObj, name: '核心服务子图 v2' },
+      expected_hash: childWritten.hash,
+      parent_path: '.avenlo/graphs/parent-obj.graph.json',
+      parent_node_id: 'svc',
+    }) as { result: string; hash: string }
+    expect(childUpdated.hash).not.toBe(childWritten.hash)
+
+    // 4) Circular object or non-object primitive in json fails cleanly with ToolArgsError
+    const circular: Record<string, unknown> = { format: 'avenlo-graph', version: 1 }
+    circular.self = circular
+    await expect(write.execute({ path: '.avenlo/graphs/circ.graph.json', json: circular })).rejects.toThrow(/无法序列化/)
+    await expect(write.execute({ path: '.avenlo/graphs/bad-num.graph.json', json: 123 })).rejects.toThrow()
+  })
 })

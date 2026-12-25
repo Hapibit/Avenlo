@@ -327,3 +327,132 @@ it('P1-10: lifts click-through on hovered controls when pointerSession is absent
   call(ipc.sync, owner, { ...state, enabled: true })
   expect(bar.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false)
 })
+
+it('notifies onActiveChange(false) when suspend() interrupts an active session and restores active state on resume', () => {
+  desktop.dispose()
+  const onActiveChange = vi.fn<(active: boolean) => void>()
+  const testOwner = new FakeWindow()
+  const testPrimary: unknown = testOwner
+  const localDesktop = installSkydiveWindow({
+    primary: () => testPrimary as BrowserWindow, preload: 'skydive.cjs', blocked: () => false, locale: () => 'zh',
+    onActiveChange,
+    assertProductSender: (event) => {
+      if (!Object.is(event.sender, testOwner.webContents) || event.senderFrame !== event.sender.mainFrame) throw new Error('bad owner')
+    },
+  })
+  try {
+    expect(localDesktop.isActive()).toBe(false)
+    localDesktop.suspend()
+    expect(onActiveChange).not.toHaveBeenCalled()
+
+    call(ipc.sync, testOwner, state)
+    const bar = mocks.windows.at(-1)!
+    call(ipc.ready, bar)
+    expect(localDesktop.isActive()).toBe(true)
+    expect(onActiveChange.mock.calls).toEqual([[true]])
+
+    // Suspending active session resets active state once and clears capture exclusion.
+    localDesktop.suspend()
+    expect(localDesktop.isActive()).toBe(false)
+    expect(onActiveChange.mock.calls).toEqual([[true], [false]])
+    expect(bar.visible).toBe(false)
+    expect(bar.setContentProtection).toHaveBeenLastCalledWith(false)
+
+    // Repeated suspend or same-session sync must not re-emit or falsely reactivate.
+    localDesktop.suspend()
+    call(ipc.sync, testOwner, { ...state, caption: 'stale-same-session' })
+    expect(localDesktop.isActive()).toBe(false)
+    expect(onActiveChange.mock.calls).toEqual([[true], [false]])
+
+    // Switching to a new active session lifts suspension and notifies onActiveChange(true).
+    call(ipc.sync, testOwner, { ...state, sessionId: 'b' })
+    expect(localDesktop.isActive()).toBe(true)
+    expect(onActiveChange.mock.calls).toEqual([[true], [false], [true]])
+    expect(bar.visible).toBe(true)
+    expect(bar.setContentProtection).toHaveBeenLastCalledWith(true)
+
+    // Suspending then disabling does not emit duplicate false; re-enabling emits true again.
+    localDesktop.suspend()
+    expect(onActiveChange.mock.calls).toEqual([[true], [false], [true], [false]])
+    call(ipc.sync, testOwner, { ...state, sessionId: 'b', enabled: false })
+    expect(onActiveChange.mock.calls).toEqual([[true], [false], [true], [false]])
+    call(ipc.sync, testOwner, { ...state, sessionId: 'b', enabled: true })
+    expect(localDesktop.isActive()).toBe(true)
+    expect(onActiveChange.mock.calls).toEqual([[true], [false], [true], [false], [true]])
+
+    // Suspending before dispose avoids duplicate onActiveChange(false).
+    localDesktop.suspend()
+    expect(onActiveChange.mock.calls).toEqual([[true], [false], [true], [false], [true], [false]])
+  } finally {
+    localDesktop.dispose()
+  }
+  expect(onActiveChange.mock.calls).toEqual([[true], [false], [true], [false], [true], [false]])
+})
+
+it('P1-2: resets isActive() to false and notifies onActiveChange(false) immediately when bar crashes or times out', () => {
+  vi.useFakeTimers()
+  desktop.dispose()
+  const onActiveChange = vi.fn<(active: boolean) => void>()
+  const testOwner = new FakeWindow()
+  const testPrimary: unknown = testOwner
+  const localDesktop = installSkydiveWindow({
+    primary: () => testPrimary as BrowserWindow, preload: 'skydive.cjs', blocked: () => false, locale: () => 'zh',
+    onActiveChange,
+    assertProductSender: (event) => {
+      if (!Object.is(event.sender, testOwner.webContents) || event.senderFrame !== event.sender.mainFrame) throw new Error('bad owner')
+    },
+  })
+  try {
+    // 1. Crash via render-process-gone immediately marks inactive and notifies onActiveChange(false).
+    call(ipc.sync, testOwner, state)
+    const bar1 = mocks.windows.at(-1)!
+    call(ipc.ready, bar1)
+    expect(localDesktop.isActive()).toBe(true)
+    expect(onActiveChange.mock.calls).toEqual([[true]])
+
+    bar1.webContents.emit('render-process-gone')
+    expect(localDesktop.isActive()).toBe(false)
+    expect(onActiveChange.mock.calls).toEqual([[true], [false]])
+
+    // Repeated sync while unavailable keeps isActive() false.
+    expect(call(ipc.sync, testOwner, state)).toEqual({ available: false, shortcut: false })
+    expect(localDesktop.isActive()).toBe(false)
+    expect(onActiveChange.mock.calls).toEqual([[true], [false]])
+
+    // 2. Recovery via disable -> re-enable, then ready timeout also marks inactive and notifies onActiveChange(false).
+    call(ipc.sync, testOwner, { ...state, enabled: false })
+    call(ipc.sync, testOwner, state)
+    expect(localDesktop.isActive()).toBe(true)
+    expect(onActiveChange.mock.calls).toEqual([[true], [false], [true]])
+
+    vi.advanceTimersByTime(10_001)
+    expect(localDesktop.isActive()).toBe(false)
+    expect(onActiveChange.mock.calls).toEqual([[true], [false], [true], [false]])
+  } finally {
+    localDesktop.dispose()
+  }
+})
+
+it('P1-8: preserves takeover and executing controlState across enabled false -> true sync, resetting only on disable or active session switch', () => {
+  // 1. Pre-sync takeover/controlState before initial enabled: true MUST survive first sync.
+  desktop.takeover('watching')
+  desktop.setControlState('executing')
+  call(ipc.sync, owner, state)
+  const bar = mocks.windows[0]!
+  call(ipc.ready, bar)
+  expect(bar.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+  expect(bar.webContents.send).toHaveBeenLastCalledWith(ipc.view, expect.objectContaining({ takeover: 'watching' }))
+
+  // 2. Disable clears old state; new takeover/controlState arriving before re-enable MUST survive enabled: false -> true.
+  call(ipc.sync, owner, { ...state, enabled: false })
+  desktop.takeover('watching')
+  desktop.setControlState('executing')
+  call(ipc.sync, owner, { ...state, enabled: true })
+  expect(bar.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+  expect(bar.webContents.send).toHaveBeenLastCalledWith(ipc.view, expect.objectContaining({ takeover: 'watching' }))
+
+  // 3. Direct active session switch (enabled: true, sessionId 'a' -> 'b') resets stale takeover & controlState.
+  call(ipc.sync, owner, { ...state, enabled: true, sessionId: 'b' })
+  expect(bar.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false)
+  expect(bar.webContents.send).toHaveBeenLastCalledWith(ipc.view, expect.objectContaining({ takeover: 'idle' }))
+})

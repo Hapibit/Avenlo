@@ -32,7 +32,7 @@ export function readDiaryEntriesInTx(
   prepare: (sql: string) => StatementSync,
   parseDiaryEntry: (value: unknown) => DiaryEntry,
 ): DiaryEntry[] {
-  const rows = prepare('SELECT payload_json FROM companion_diary ORDER BY created_at ASC, rowid ASC').all()
+  const rows = prepare('SELECT payload_json FROM companion_diary ORDER BY date DESC, created_at DESC, rowid DESC').all()
   return rows.map((row) => {
     if (!isRecord(row) || typeof row['payload_json'] !== 'string') throw new Error('companion life: invalid diary row')
     return parseDiaryEntry(JSON.parse(row['payload_json']))

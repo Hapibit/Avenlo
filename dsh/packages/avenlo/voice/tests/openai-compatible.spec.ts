@@ -24,7 +24,6 @@ import {
   parseOpenAiCompatibleBaseUrl,
   readOpenAiCompatibleKey,
   readStoredProviderConfig,
-  selectLiveProviderKindFor,
   storeAliyunKey,
   storeOpenAiCompatibleKey,
   writeProviderConfig,
@@ -570,7 +569,6 @@ describe('OpenAI-compatible voice provider & settings', () => {
         openaiHasKey: false,
         ready: true,
       })
-      expect(await selectLiveProviderKindFor(ctx)).toBe('openai-compatible')
 
       const localStatus = JSON.parse((await getStatus()).bodyText()) as Record<string, unknown>
       expect(localStatus).toMatchObject({

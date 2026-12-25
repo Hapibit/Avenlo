@@ -9,9 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Live previews use `encodePreviewJpeg` to fit a size and byte budget entirely in memory. They skip persistent attachment storage and the variant cache. A frame is dropped if no encoding fits the budget.
-
-Store images and generic file attachments durably below `DSH_HOME` on the machine running DSH. Images are validated, normalized for model requests, and cached per route; generic files are preserved byte-for-byte without admission limits. Identical bytes are stored once even when uploads use different display names, reads verify file length and content, and admitted images remain readable if limits later tighten. The shipped `dsh` composition uses this package without configuration. Objects remain local to one machine and are never deleted automatically.
+Store images and generic file attachments durably below `DSH_HOME` on the machine running DSH, or encode in-memory live previews with `encodePreviewJpeg` without touching storage or cache. Images are validated, normalized for model requests, and cached per route; generic files are preserved byte-for-byte without admission limits. Identical bytes are stored once across display names, reads verify length and digest, and admitted images stay readable if limits later tighten. The shipped `dsh` composition uses this package without configuration. Objects stay local to this machine and are never deleted automatically.
 
 ## Table of Contents
 
@@ -58,7 +56,7 @@ Attached images are kept below `<DSH_HOME>/attachments/v1` on this machine. Stor
 
 ### What happens when you attach an image
 
-Attach an image and its source limits, media, dimensions, and pixels are checked before it is normalized and saved. EXIF orientation is applied, metadata and color profiles are removed, transparency is preserved, and the raster is reduced under a total-pixel budget plus a long-edge cap. Alpha images use WebP and opaque images use JPEG on the shared 85/75/60 quality ladder; the smallest output is retained when every candidate exceeds the byte target. An accepted image reappears in history and later turns, including after restart; the selected model route receives a cached request version and, when its filesystem maps the host object, a read-only execution-world path.
+Attach an image and its source limits, media, dimensions, and pixels are checked before it is normalized and saved. EXIF orientation is applied, metadata and color profiles are removed, transparency is preserved, and the raster is reduced under a total-pixel budget plus a long-edge cap. Alpha images use WebP and opaque images use JPEG on the shared 85/75/60 quality ladder; the smallest output is retained when every candidate exceeds the byte target. An accepted image reappears in history and later turns, including after restart; the selected model route receives a cached request version and, when its filesystem maps the host object, a read-only execution-world path. Live previews use `encodePreviewJpeg` to fit a size and byte budget entirely in memory, skipping persistent attachment storage and the variant cache; a frame is dropped if no encoding fits the budget.
 
 ### What can go wrong
 

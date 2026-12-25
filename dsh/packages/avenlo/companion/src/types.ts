@@ -3,6 +3,28 @@ import type { Branded } from '@deepseek-ai/dsh-brand'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 export type { LifeSettings, DiaryEntry, Review, LifeHistoryTarget, PromiseItem, HomeSchedule, DayPlanItem, DayPlan, LifeCommand, LifeOverview } from './life.ts'
 export type { HomeBodyConfig, BodyUpdate, BodyAction, BodyMetric, BodyOverview } from './body-state.ts'
+export type { PersonalTodoCreateInput, PersonalTodoPatch, PersonalTodoRecord } from './personal-todo-service.ts'
+export type { PersonaTreeNode, PersonaTreeView, PersonaTreeQueryResult } from './persona-tree.ts'
+export type {
+  TokenUsageCostEstimate,
+  TokenUsageDayDetail,
+  TokenUsageHeatmapCell,
+  TokenUsageModelRow,
+  TokenUsageOverview,
+  TokenUsageOverviewQuery,
+  TokenUsageRangeDays,
+  TokenUsageRecordInput,
+  TokenUsageSource,
+  TokenUsageSourceFilter,
+  TokenUsageSourceRow,
+  TokenUsageStreaks,
+  TokenUsageTotals,
+} from './token-usage-types.ts'
+export {
+  TOKEN_USAGE_PRICING_VERSION,
+  TOKEN_USAGE_SOURCES,
+  TOKEN_USAGE_USD_TO_CNY,
+} from './token-usage-types.ts'
 /** 单次身体互动动作前后的模拟心情与指标变化摘要（仅含本次动作响应，不新增持久化字段）。 */
 export interface BodyActionOutcome {
   readonly action: import('./body-state.ts').BodyAction
@@ -80,6 +102,16 @@ export type PersonaRecord = {
   silent: boolean
   growthEnabled: boolean
   growth: GrowthTrait[]
+  /** 是否开启跨端对话轮数自动成长演化（默认 `true`）。 */
+  readonly growthAutoEvolveEnabled?: boolean
+  /** 跨端自动成长演化触发轮数阈值（默认 `30`，整数夹紧 `10..500`）。 */
+  readonly growthAutoEvolveEvery?: number
+  /** 距离上次成长演化以来已累计的跨端有效对话轮数（默认 `0`）。 */
+  readonly growthTurnsSinceLastEvolve?: number
+  /** 最近一次成长演化完成的毫秒时间戳（未演化时为 `undefined`）。 */
+  readonly growthLastEvolvedAt?: number
+  /** 最近一次成长演化结果的可读摘要（如演化条数或无新变化说明）。 */
+  readonly growthLastEvolveSummary?: string
 }
 /** 基础设定的部分变更，须经用户确认。 */
 export type PersonaUpdate = { name?: string; description?: string; style?: Partial<CompanionStyle> }
@@ -202,6 +234,14 @@ export interface CompanionVoiceCommitmentInput {
   readonly callStartedAt?: number
   readonly source?: string
 }
+/** 电脑桌面主对话或桌宠自由聊自动捕获主人承诺的输入。 */
+export interface CompanionOwnerChatPromiseInput {
+  readonly sessionId: string
+  readonly text: string
+  readonly messageId?: string
+  readonly at?: number
+  readonly source?: string
+}
 
 /** 搭子主页展示的近期共学亮点印记（持久化保存于 persona.json，独立于基础人设与事实记忆库）。 */
 export interface CompanionLearningHighlight {
@@ -244,6 +284,52 @@ export interface CompanionRelationshipSummary {
   readonly promisesKept: number
   readonly milestones: readonly CompanionRelationshipMilestone[]
 }
+/** 搭子后台生活调度器可读状态与跳过原因分类。 */
+export type CompanionLifeSchedulerReason =
+  | 'disabled'
+  | 'startup_grace'
+  | 'silent_mode'
+  | 'dnd'
+  | 'l0_focus'
+  | 'budget_exhausted'
+  | 'model_error'
+  | 'no_idle_session'
+  | 'already_ran_today'
+  | 'completed'
+
+/** 搭子后台生活自主调度器只读运行遥测状态。 */
+export interface CompanionLifeSchedulerStatus {
+  readonly autoEnabled: boolean
+  readonly lastRunAt: number | null
+  readonly lastDiaryDate: string | null
+  readonly lastDreamDate: string | null
+  readonly lastSkipReason: CompanionLifeSchedulerReason | null
+  readonly lastError: string | null
+  readonly nextWakeupAt: number | null
+}
+
+/** 首屏英雄卡片展示的最新一篇角色日记摘要。 */
+export interface CompanionHeroLatestDiary {
+  readonly id: string
+  readonly date: string
+  readonly moodLabel: string
+  readonly snippet: string
+  readonly createdAt: number
+}
+
+/** 面向用户界面的近 7 天本地脱敏桌面节律只读摘要（零窗口标题/URL/进程名）。 */
+export interface CompanionUserRhythmSummary {
+  readonly hasSummary: boolean
+  readonly recordedDays: number
+  readonly sampleDays: number
+  readonly totalBuckets: number
+  readonly activeStartHour: number | null
+  readonly activeEndHour: number | null
+  readonly peakFocusHours: readonly number[]
+  readonly peakRelaxHours: readonly number[]
+  readonly pacingHint: string | null
+}
+
 /** 搭子生命仪表盘首屏只读整合快照。 */
 export interface CompanionLifeHeroSnapshot {
   readonly name: string
@@ -258,6 +344,9 @@ export interface CompanionLifeHeroSnapshot {
   readonly vibePreset: CompanionVibePreset
   readonly teachingStyle: CompanionTeachingStyle
   readonly recentLearningHighlights?: readonly CompanionLearningHighlight[]
+  readonly latestDiary?: CompanionHeroLatestDiary
+  readonly diaryCount: number
+  readonly lifeSchedulerStatus?: CompanionLifeSchedulerStatus
 }
 /** 搭子快层 24h 时间轴单条实时推演条目。 */
 export interface CompanionAmbientTimelineItem {
@@ -272,7 +361,8 @@ export interface CompanionAmbientTimelineItem {
 export interface CompanionAmbientPromiseItem {
   id: string
   text: string
-  targetDate: string
+  targetDate?: string
+  dueAt?: number
 }
 /** 搭子零 Token 快层此刻模拟日常只读快照。 */
 export interface CompanionAmbientNow {
@@ -396,6 +486,13 @@ export interface CompanionService {
   personaTree?(): import('./persona-tree.ts').PersonaTreeView
   /** 按当前话题查询条件化下钻 PersonaTree，返回相关特质/洞察及支撑证据链。 */
   queryPersonaTree?(query: string, maxNodes?: number): import('./persona-tree.ts').PersonaTreeQueryResult
+  /**
+   * 从主人对话原文提取明确承诺并幂等持久化至跨端承诺清单（遵循静默、主动度、`promiseEnabled` 与去重/墓碑门控）。
+   * @param input - 对话会话标识、原文文本、可选消息标识、时间戳与来源标识（缺省为 `desktop_owner_chat`）。
+   * @param signal - 可选取消信号。
+   * @returns 提取命中且成功新增持久化承诺时返回 `true`，否则返回 `false`。
+   */
+  recordOwnerChatPromise?(input: CompanionOwnerChatPromiseInput, signal?: AbortSignal): Promise<boolean>
 }
 export type {
   AttentionEscalation,

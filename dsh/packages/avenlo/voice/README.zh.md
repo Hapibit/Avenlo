@@ -9,9 +9,7 @@ kind: "package-bundle"
 
 ## 概述
 
-通话控件只出现在发起入口。聊天输入框左侧的蓝色声波按钮在接通后原位换为动态小球，再点一次挂断。右侧麦克风用于听写。桌宠通话归属发起的桌宠。Skydive 通话由顶部浮条管理，控屏消息进入独立的 DSH 会话。
-
-`@deepseek-ai/dsh-avenlo-voice` 通过 `Ctrl+Shift+L`、`Cmd+Shift+L`、`/live` 或输入框按钮，将绑定的 DSH 会话接入阿里云百炼 WebSocket 实时语音（`qwen3.8-omni-flash-realtime` 或 `asr-tts`）或 OpenAI 兼容 HTTP 语音端点。针对提醒与桌宠播报（`avenloReminderSpeech`），内置零密钥免费微软 Edge 神经语音与 Windows 本地 SAPI 兜底及二级 PCM 缓存。本包使用 `avenlo-voice` 标识（只读兼容历史 `dsh-livevoice` 日志），涵盖精选与定制音色、麦克风权限恢复、挂断后沉淀、WAV 试听缓存及搭子静默抑制，由 `@deepseek-ai/dsh-web-app` 挂载。
+通过 `Ctrl+Shift+L`、`Cmd+Shift+L`、`/live` 或输入框按钮，在绑定的 DSH 会话上开启阿里云百炼 WebSocket 或 OpenAI 兼容 HTTP ASR/TTS 实时语音通话。提醒与桌宠播报支持零密钥 Edge 神经语音与 Windows SAPI 兜底及二级 PCM 缓存。管理精选或定制音色、试听 WAV、恢复麦克风权限、在挂断后沉淀有效对话并在静默时抑制主动播报。通话控件仅出现在发起入口（输入框、桌宠或 Skydive 顶部浮条），历史 `dsh-livevoice` 日志保持只读兼容。
 
 ## 目录
 
@@ -29,6 +27,8 @@ kind: "package-bundle"
 
 通过 Composer 中的 **Live** 按钮、`Ctrl+Shift+L`（macOS 为 `Cmd+Shift+L`）或 `/live` 开启实时通话。焦点不在输入框与弹窗内时按 `Esc` 结束通话；焦点位于实时语音条时按 `Space` 静音或取消静音。
 
+通话控件只出现在发起入口。聊天输入框左侧的蓝色声波按钮在接通后原位换为动态小球，再点一次挂断。右侧麦克风用于听写。桌宠通话归属发起的桌宠。Skydive 通话由顶部浮条管理，控屏消息进入独立的 DSH 会话。
+
 通话绑定所选主会话。通过宿主鉴权的所有者可从未归档的主会话发起通话，宿主在需要时通过会话控制器恢复其 Agent。若当前会话不可用，打开一个可用的主会话后重试。
 
 ### 安装到 profile
@@ -40,7 +40,7 @@ dsh plugin --profile <name> add @deepseek-ai/dsh-avenlo-voice
 dsh plugin --profile <name> remove @deepseek-ai/dsh-avenlo-voice
 ```
 
-配置调和会激活 [`cordis.patch.yml`](cordis.patch.yml) 并插入 `avenlo-voice` 插件行。部署配置支持四个字段（`Config`），完整定义见[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-avenlo-voice)：
+配置调和会激活 [`cordis.patch.yml`](cordis.patch.yml) 并插入 `avenlo-voice` 插件行（`@deepseek-ai/dsh-web-app` 在 Web 与桌面端挂载本包，支持阿里云百炼 `qwen3.8-omni-flash-realtime` 或 `asr-tts`）。部署配置支持四个字段（`Config`），完整定义见[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-avenlo-voice)：
 
 | 字段 | 默认值 | 含义 |
 |---|---|---|

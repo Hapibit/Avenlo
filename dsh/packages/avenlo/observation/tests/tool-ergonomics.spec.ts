@@ -12,13 +12,14 @@ import UserQuestions from '@deepseek-ai/dsh-user-questions'
 import { ObservationConsentManager } from '../src/consent.ts'
 import { createBrowserLaneProvider } from '../src/browser-lane.ts'
 import observationPlugin from '../src/index.ts'
-import { createPtcGuiBindings } from '../src/ptc-gui-bridge.ts'
+import { createPtcGuiBindings, registerPtcGuiTool, PTC_GUI_TOOL_NAME } from '../src/ptc-gui-bridge.ts'
 import { createDesktopSkillStore } from '../src/skill-store.ts'
 import { ObservationStateRegistry } from '../src/state.ts'
 import { ObservationController } from '../src/tools.ts'
-import { extractBatchStepRaw, isReadOnlyL1Operation, normalizeActToolArgs, normalizeL1ConnectorParams } from '../src/tools-schemas-parse.ts'
-import { CONTROL_ALLOW_SESSION_LABEL, OBSERVE_ALLOW_SESSION_LABEL } from '../src/types.ts'
+import { extractBatchStepRaw, isReadOnlyL1Operation, normalizeActToolArgs, normalizeL1ConnectorParams, parseDesktopSkillSteps } from '../src/tools-schemas-parse.ts'
+import { CONTROL_ALLOW_SESSION_LABEL, OBSERVE_ALLOW_SESSION_LABEL, ObservationError } from '../src/types.ts'
 import type { ObservationAction } from '../src/types.ts'
+import { normalizeSinglePressKey } from '../src/ui-tree-utils.ts'
 
 describe('observation tool ergonomics regressions', () => {
   let tempDir = ''
@@ -248,5 +249,143 @@ describe('observation tool ergonomics regressions', () => {
       .toThrow(ToolArgsError)
     expect(() => extractBatchStepRaw({ action: 'click', element_id: 'e1', elementId: 'e2' }, 0))
       .toThrow(ToolArgsError)
+  })
+
+  it('documents all 9 gui.* PTC methods, enforces per-tool_name browser sub-args, guides press_key/L1/act schemas, and rejects wrong-typed skill step subfields', async () => {
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
+    await ctx.plugin(PluginState)
+    await ctx.plugin(UserQuestions)
+    ctx.on('user-questions/request', async (req) => {
+      const q = req.questions[0]!
+      const label = q.id.includes('control') ? CONTROL_ALLOW_SESSION_LABEL : OBSERVE_ALLOW_SESSION_LABEL
+      return { answers: [{ id: q.id, selected: [label] }] }
+    })
+
+    ctx.provide('avenloObservationBackend', {
+      listWindows: async () => [{ id: 101, processName: 'Editor', title: 'Editor', windowId: '101', isForeground: true }],
+      inspectScreen: async () => ({ target: 'Editor' }),
+      performAction: async (action: ObservationAction) => ({ performed: action.kind }),
+    })
+    await ctx.plugin(observationPlugin, { enableControl: true })
+    const ext = ctx.get('avenloObservationExtensions')!
+    ext.registerL1Connector({
+      id: 'wincom',
+      supports: () => true,
+      execute: async () => ({ handled: true, ok: true, data: {} }),
+    })
+    const browserConsent = new ObservationConsentManager(ctx)
+    cleanups.push(async () => { browserConsent.dispose() })
+    ext.registerBrowserLane(createBrowserLaneProvider({
+      ctx,
+      consent: browserConsent,
+      resolveBackend: () => ({
+        browserTool: async () => ({ ok: true, text: 'ok', rawJson: '{}', isError: false }),
+      }),
+    }))
+
+    const loop = await mountAgentLoopTestHarness(ctx)
+    const agent = await loop.create(SessionId('obs-ergo-v3'), { provider: 'mock', model: 'mock' })
+    const states = new ObservationStateRegistry(ctx, 8192)
+    cleanups.push(async () => { await states.dispose() })
+    const controller = new ObservationController(ctx, browserConsent, states, () => ({
+      listWindows: async () => [],
+      inspectScreen: async () => ({ target: 'screen' }),
+    }))
+    const ptcDispose = registerPtcGuiTool(agent, controller, browserConsent, new AbortController().signal)
+    cleanups.push(async () => { ptcDispose() })
+
+    // 1) avenlo_observe_ptc embeds 1-line signatures for all 9 gui.* methods and contrasts avenlo_readonly_ptc
+    const ptcTool = ctx.tools.get(PTC_GUI_TOOL_NAME, agent)
+    const ptcDesc = ptcTool?.description ?? ''
+    for (const sig of [
+      'avenlo_readonly_ptc', 'gui.observeWindows({})', 'gui.observeScreen(', 'gui.zoom({x1,y1,x2,y2',
+      'gui.ocr(', 'gui.act(', 'gui.verifyState({expect:[', 'gui.browser({toolName,args?})',
+      'gui.l1({connector:', 'gui.replaySkill({skillId',
+    ]) {
+      expect(ptcDesc, `missing "${sig}" in avenlo_observe_ptc.description`).toContain(sig)
+    }
+
+    // 2) avenlo_browser_act documents per-tool_name args cheat-sheet & returns exact missing required keys
+    const browserTool = ctx.tools.get('avenlo_browser_act', agent)
+    const browserArgsDesc = ((browserTool?.parameters as { properties?: { args?: { description?: string } } } | undefined)?.properties?.args?.description) ?? ''
+    for (const keyDoc of ['get_browser_state', 'browser_navigate({url})', 'browser_click({selector}', 'browser_type(', 'browser_dialog(', 'browser_set_input_files(', 'browser_download(', 'browser_pointer(']) {
+      expect(browserArgsDesc, `missing "${keyDoc}" in browser args cheat-sheet`).toContain(keyDoc)
+    }
+    const sig = new AbortController().signal
+    const missingCases: ReadonlyArray<readonly [string, Record<string, unknown>, string]> = [
+      ['browser_navigate', {}, 'args.url'],
+      ['browser_click', {}, 'args.selector'],
+      ['browser_type', { selector: '#q' }, 'args.text'],
+      ['browser_dialog', {}, 'args.action'],
+      ['browser_set_input_files', { selector: 'input[type=file]' }, 'args.files'],
+      ['browser_set_input_files', { files: ['a.txt'] }, 'args.selector'],
+      ['browser_download', {}, 'args.url'],
+      ['browser_pointer', { x: 10 }, 'args.y'],
+    ]
+    for (const [idx, [toolName, subArgs, expectedHint]] of missingCases.entries()) {
+      const res = await ctx.tools.execute({
+        name: 'avenlo_browser_act',
+        callId: ToolCallId(`browser-missing-${String(idx)}`),
+        arguments: { tool_name: toolName, args: subArgs },
+        agent,
+        signal: sig,
+      })
+      expect(res.isError, `${toolName} should fail on missing required sub-args`).toBe(true)
+      const text = res.content.map(b => (b.type === 'text' ? b.text : '')).join('\n')
+      expect(text, `${toolName} should report ${expectedHint}`).toContain(expectedHint)
+    }
+
+    // 3) avenlo_observe_act key examples, cruise vs standard, per-action required line, and close key hints
+    const actTool = ctx.tools.get('avenlo_observe_act', agent)
+    type ActParamSpec = { description?: string; examples?: readonly string[] }
+    const actProps = (actTool?.parameters as { properties?: Record<string, ActParamSpec> } | undefined)?.properties ?? {}
+    expect(actProps.key?.examples).toEqual(expect.arrayContaining(['Enter', 'Escape', 'Tab', 'PageDown']))
+    expect(actProps.key?.description).toContain('Ctrl+S')
+    expect(actProps.return_screenshot?.description).toContain('cruise')
+    expect(actProps.return_screenshot?.description).toContain('standard')
+    expect(actTool?.description).toContain('必填:')
+    expect(actTool?.description).toContain('hotkey(keys[])')
+
+    expect(() => normalizeSinglePressKey('Entr')).toThrow(ObservationError)
+    expect(() => normalizeSinglePressKey('Entr')).toThrow(/Enter/)
+    expect(() => normalizeSinglePressKey('Page_Down')).toThrow(/PageDown/)
+    expect(() => normalizeSinglePressKey('PgDown')).toThrow(/PageDown/)
+    expect(() => normalizeSinglePressKey('Arrow_Up')).toThrow(/ArrowUp/)
+    expect(() => normalizeSinglePressKey('{RETURN}')).toThrow(/Enter/)
+    expect(() => normalizeSinglePressKey('Ctrl+S')).toThrow(/hotkey/)
+
+    // 4) avenlo_observe_save_skill typed steps.items.properties + throws ToolArgsError on wrong-typed subfields
+    const saveSkillTool = ctx.tools.get('avenlo_observe_save_skill', agent)
+    const saveStepProps = (saveSkillTool?.parameters as {
+      properties?: { steps?: { items?: { properties?: Record<string, unknown> } } }
+    } | undefined)?.properties?.steps?.items?.properties ?? {}
+    for (const field of ['action', 'riskTier', 'targetSelector', 'elementSelector', 'coords', 'textTemplate', 'keys', 'expectedState']) {
+      expect(Object.hasOwn(saveStepProps, field), `save_skill steps.items missing ${field}`).toBe(true)
+    }
+    expect(() => parseDesktopSkillSteps([{ action: 'click', coords: { x: '10', y: 20 } }])).toThrow(ToolArgsError)
+    expect(() => parseDesktopSkillSteps([{ action: 'click', coords: [10, 20] }])).toThrow(ToolArgsError)
+    expect(() => parseDesktopSkillSteps([{ action: 'click', elementSelector: 'btnSave' }])).toThrow(ToolArgsError)
+    expect(() => parseDesktopSkillSteps([{ action: 'click', elementSelector: { role: 123 } }])).toThrow(ToolArgsError)
+    expect(() => parseDesktopSkillSteps([{ action: 'hotkey', keys: 'Ctrl+S' }])).toThrow(ToolArgsError)
+    expect(() => parseDesktopSkillSteps([{ action: 'hotkey', keys: ['Ctrl', 1] }])).toThrow(ToolArgsError)
+    expect(parseDesktopSkillSteps([{
+      action: 'click',
+      coords: { x: 10, y: 20 },
+      elementSelector: { role: 'button', name: '保存' },
+      keys: ['Ctrl', 'S'],
+    }])[0]).toMatchObject({
+      action: 'click',
+      coords: { x: 10, y: 20 },
+      elementSelector: { role: 'button', name: '保存' },
+      keys: ['Ctrl', 'S'],
+    })
+
+    // 5) avenlo_observe_l1 documents list_sheets, get_workbook_info, get_document_info & win11_mcp guidance
+    const l1Tool = ctx.tools.get('avenlo_observe_l1', agent)
+    for (const token of ['list_sheets', 'get_workbook_info', 'get_document_info', 'win11_mcp', 'appId']) {
+      expect(l1Tool?.description, `avenlo_observe_l1 missing "${token}"`).toContain(token)
+    }
   })
 })

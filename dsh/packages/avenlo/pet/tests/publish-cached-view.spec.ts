@@ -75,6 +75,7 @@ it('builds cachedCollectionView identically to collectionView without readFileSy
 
   const originalRegister = ctx.pluginState.register.bind(ctx.pluginState)
   let domainWrites = 0
+  let lastDomainValue: unknown
   vi.spyOn(ctx.pluginState, 'register').mockImplementation((domain, options) => {
     const handle = originalRegister(domain, options)
     if (domain !== 'avenlo-pet') return handle
@@ -83,6 +84,7 @@ it('builds cachedCollectionView identically to collectionView without readFileSy
       ...handle,
       write(value) {
         domainWrites += 1
+        lastDomainValue = value
         rawWrite(value)
       },
     }
@@ -90,6 +92,12 @@ it('builds cachedCollectionView identically to collectionView without readFileSy
 
   await ctx.plugin(petPlugin)
   expect(domainWrites).toBe(1)
+  // LLM-facing pluginState strips volatile placement coordinates and monotonic revision counters.
+  expect(lastDomainValue).not.toHaveProperty('revision')
+  const publishedPets = (lastDomainValue as { pets: Array<Record<string, unknown>> }).pets
+  expect(publishedPets).toHaveLength(1)
+  expect(publishedPets[0]).not.toHaveProperty('placement')
+  expect(publishedPets[0]).not.toHaveProperty('revision')
 
   vi.mocked(fs.readFileSync).mockClear()
   agent.followup(createUserMessage({ source: { kind: 'user', rpcId: 'u-work' }, content: [{ type: 'text', text: 'trigger turn work transitions' }] }))
@@ -98,7 +106,7 @@ it('builds cachedCollectionView identically to collectionView without readFileSy
   expect(fs.readFileSync).not.toHaveBeenCalled()
   expect(domainWrites).toBe(1)
 
-  // Verify actual collection mutations still publish the updated summary without readFileSync.
+  // Dragging pet placement updates UI Remote/IPC views (with new placement & revision) without mutating LLM pluginState!
   const sig = new AbortController().signal
   const principal: Principal = { kind: 'owner' }
   const invocation: RemoteInvocation = {
@@ -109,6 +117,15 @@ it('builds cachedCollectionView identically to collectionView without readFileSy
     uplink: <In>(): AsyncIterable<In> => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }) }),
   }
   const owner = ctx.extend({ invocation }).avenloPetUi
+  const dragged1 = await owner.configure({ placement: { x: 420, y: 310, width: 200, height: 200 } }, 0, sig)
+  expect(dragged1.placement).toEqual({ x: 420, y: 310, width: 200, height: 200 })
+  expect(dragged1.revision).toBe(1)
+  const dragged2 = await owner.configure({ placement: { x: 640, y: 180, width: 220, height: 220 } }, dragged1.revision, sig)
+  expect(dragged2.placement).toEqual({ x: 640, y: 180, width: 220, height: 220 })
+  expect(dragged2.revision).toBe(2)
+  expect(domainWrites).toBe(1)
+
+  // Verify actual collection mutations still publish the updated summary without readFileSync.
   vi.mocked(fs.readFileSync).mockClear()
   await owner.addPet(brandString<PetId>('avenlo-pet'), '新伙伴', 0, sig)
   expect(fs.readFileSync).not.toHaveBeenCalled()

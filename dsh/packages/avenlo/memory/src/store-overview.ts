@@ -1,11 +1,12 @@
 /** 记忆存储的只读查询、总览过滤分页、演化视图、巩固上下文与词法/混合召回排序逻辑。 */
-import { isDeepStrictEqual } from 'node:util'
-import { createBM25Index, STOP_HAN_CHARS, type WeightedToken } from './bm25.ts'
+import { createBM25Index, STOP_EN_WORDS, STOP_HAN_CHARS, type WeightedToken } from './bm25.ts'
+import { hasPriorityConstraintHubQuery, isAssociativeConstraintRecord, PRIORITY_CONSTRAINT_HUBS } from './associative-consolidation.ts'
 import { memoryId, type MemoryDocument } from './durable.ts'
 import type { ResolvedMemoryEmbedding } from './embedding.ts'
-import { contentRevision, needsSensitiveConfirmation, visible as inScope } from './evolution.ts'
+import { needsSensitiveConfirmation, visible as inScope } from './evolution.ts'
 import { pickDefined, touchLruMap } from './internal-helpers.ts'
 import { preferenceScore } from './preferences.ts'
+import { mapEvolutionViews } from './store-evolution-view.ts'
 import { closureRootsOf, effectiveRecordDomain } from './store-evolution.ts'
 import { buildEmergentScenes, matchesMemoryScene, type MemorySceneSummary } from './emergent-scenes.ts'
 import type { CausalRippleAlert } from './causal-belief-ripple.ts'
@@ -137,30 +138,7 @@ export function buildEmbeddingOverviewFields(
 }
 
 /**
- * 构建判定单条演化记录是否因后续依赖或守卫变化而禁止直接撤销的谓词函数。
- * @param document - 当前记忆文档快照。
- * @returns 接收演化条目并返回是否被依赖阻塞的只读谓词。
- */
-function buildUndoBlockedPredicate(
-  document: MemoryDocument,
-  precomputedActive?: (id: MemoryId) => boolean,
-): (entry: MemoryDocument['evolutions'][number]) => boolean {
-  if (document.evolutions.length === 0) return () => false
-  const records = new Map(document.records.map(record => [record.id, record]))
-  const active = precomputedActive ?? memoryValidity(document)
-  const activeByFact = new Map(document.records.filter(record => active(record.id)).map(record => [record.factId, record.id]))
-  return entry => (entry.before.length === 0 && entry.newIds.length > 0)
-    || entry.newIds.some(id => !active(id))
-    || entry.guards.some((guard) => {
-      const current = records.get(guard.id)
-      const conflicting = activeByFact.get(guard.factId)
-      return current === undefined || !isDeepStrictEqual(contentRevision(current), contentRevision(guard))
-        || (conflicting !== undefined && !entry.newIds.includes(conflicting))
-    })
-}
-
-/**
- * 构造在指定会话/工作区视图下可见的完整演化审计列表，剥离不可见私有条目并附加撤销状态。
+ * 构造在指定会话/工作区视图下可见的完整演化审计列表，剥离不可见私有条目并附加撤销状态与 `after` 记录。
  * @param document - 当前记忆文档快照。
  * @param resolvedView - 已解析的当前可见会话/工作区视图。
  * @returns 仅含当前可见参与记录的演化视图副本列表。
@@ -169,24 +147,7 @@ export function buildVisibleEvolutions(
   document: MemoryDocument,
   resolvedView: MemoryView,
 ): MemoryEvolutionView[] {
-  const recordById = new Map<MemoryId, MemoryRecord>()
-  for (const row of document.records) {
-    if (!recordById.has(row.id)) recordById.set(row.id, row)
-  }
-  const undone = new Set(document.evolutions.flatMap(entry => entry.undoOf === undefined ? [] : [entry.undoOf]))
-  const visible = (row: MemoryRecord | undefined) => row !== undefined && inScope(row.scope, resolvedView)
-  const undoBlocked = buildUndoBlockedPredicate(document)
-  return structuredClone(document.evolutions.filter(entry => entry.newIds.length > 0
-    ? entry.newIds.some(id => visible(recordById.get(id))) : visible(entry.before[0]))
-    .map(entry => ({
-      ...entry,
-      undone: undone.has(entry.id),
-      undoBlocked: undoBlocked(entry),
-      before: entry.before.filter(visible),
-      guards: entry.guards.filter(visible),
-      oldIds: entry.oldIds.filter(id => visible(recordById.get(id))),
-      newIds: entry.newIds.filter(id => visible(recordById.get(id))),
-    })))
+  return structuredClone(mapEvolutionViews({ document, resolvedView }))
 }
 
 /**
@@ -248,7 +209,7 @@ function createOverviewMatchers(
   const filePath = query.filePath?.trim().toLocaleLowerCase() ?? ''
   const terms = query.text.trim().toLocaleLowerCase().split(/\s+/u).filter(Boolean)
   const matchesQuery = (record: MemoryRecord): boolean => {
-    const manual = record.source.kind === 'owner-ui'
+    const manual = record.source.kind === 'owner-ui' && record.tags?.includes('qq_owner_dm') !== true
     if ((query.source === 'manual' && !manual) || (query.source === 'conversation' && manual)) return false
     if (tierFilter !== 'all' && computeEffectiveTier(record) !== tierFilter) return false
     if (terms.length === 0) return true
@@ -345,33 +306,15 @@ function buildOverviewCore(params: {
       && (m.historyStatus === 'all' || row.status === m.historyStatus) && m.matchesQuery(row))
     .reverse()
 
-  const undone = memories.evolutions.length === 0
-    ? new Set<string>()
-    : new Set(memories.evolutions.flatMap(e => e.undoOf === undefined ? [] : [e.undoOf]))
-  const undoBlocked = buildUndoBlockedPredicate(memories, active)
-  const recordById = resolvedView === undefined || memories.evolutions.length === 0
-    ? undefined
-    : new Map(memories.records.map(row => [row.id, row]))
-  const visibleRow = (row: MemoryRecord | undefined): boolean =>
-    row !== undefined && (resolvedView === undefined || inScope(row.scope, resolvedView))
-
-  const mappedEvolutions = resolvedView === undefined
-    ? memories.evolutions.map(e => ({ ...e, undone: undone.has(e.id), undoBlocked: undoBlocked(e) }))
-    : memories.evolutions
-      .filter(e => e.newIds.length > 0 ? e.newIds.some(id => visibleRow(recordById?.get(id))) : visibleRow(e.before[0]))
-      .map(e => ({
-        ...e,
-        undone: undone.has(e.id),
-        undoBlocked: undoBlocked(e),
-        before: e.before.filter(visibleRow),
-        guards: e.guards.filter(visibleRow),
-        oldIds: e.oldIds.filter(id => visibleRow(recordById?.get(id))),
-        newIds: e.newIds.filter(id => visibleRow(recordById?.get(id))),
-      }))
-      .reverse()
+  const mappedEvolutions = mapEvolutionViews({
+    document: memories,
+    resolvedView,
+    precomputedActive: active,
+    overlayUsage,
+  })
 
   const evolutions = mappedEvolutions.filter((e) => {
-    const rows = [...e.before, ...e.guards]
+    const rows = [...e.before, ...e.guards, ...(e.after ?? [])]
     if (!rows.some(r => matches(r.scope))) return false
     if (m.category !== 'all' && !rows.some(m.matchesCategory)) return false
     if (m.domain !== 'all' && !rows.some(m.matchesDomain)) return false
@@ -380,7 +323,7 @@ function buildOverviewCore(params: {
     if (m.terms.length === 0 && query.source === 'all') return true
     return rows.some(m.matchesQuery) || m.terms.every(term => e.summary.toLocaleLowerCase().includes(term))
   })
-  if (resolvedView === undefined) evolutions.reverse()
+  evolutions.reverse()
 
   const pendingPaging = clampPage(params.pendingPage, pending.length, 8)
   const approvedPaging = clampPage(params.approvedPage, approved.length, 20)
@@ -572,15 +515,6 @@ export function buildConsolidationContext(params: {
   return structuredClone(merged)
 }
 
-const OVERVIEW_STOP_EN = new Set([
-  'the', 'a', 'an', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
-  'to', 'of', 'in', 'on', 'for', 'with', 'at', 'by', 'from', 'as',
-  'it', 'its', 'this', 'that', 'these', 'those', 'my', 'your', 'our',
-  'we', 'me', 'you', 'what', 'how', 'why', 'when', 'where', 'which', 'who',
-  'do', 'does', 'did', 'can', 'could', 'should', 'would', 'will',
-  'have', 'has', 'had', 'and', 'or', 'but', 'if', 'then', 'about', 'into',
-])
-
 const OVERVIEW_EXACT_IDENT_RE = new RegExp([
   String.raw`(?:[a-z]{2,}[_-][a-z0-9_-]{1,24}`,
   String.raw`|\bv?\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?\b`,
@@ -610,7 +544,7 @@ function extractOverviewQueryTerms(query: string): {
   const filtered: string[] = []
   const seen = new Set<string>()
   for (const part of rawParts) {
-    if (OVERVIEW_STOP_EN.has(part) || isPureHanStopword(part)) continue
+    if (STOP_EN_WORDS.has(part) || isPureHanStopword(part)) continue
     if (!seen.has(part)) {
       seen.add(part)
       filtered.push(part)
@@ -651,7 +585,12 @@ export function rankLexicalAndPprSearch(params: {
     query: string,
     seedIds: readonly MemoryId[],
     visibleIds: ReadonlySet<MemoryId>,
-  ) => readonly { readonly recordId: MemoryId; readonly score: number }[]) | undefined
+  ) => readonly {
+    readonly recordId: MemoryId
+    readonly score: number
+    readonly hop?: 1 | 2 | 3
+    readonly bridgeAnchors?: readonly string[]
+  }[]) | undefined
   readonly getNormalizedLower?: ((record: MemoryRecord) => { readonly textLower: string; readonly metaLower: string }) | undefined
   readonly now?: number | undefined
 }): MemoryRecord[] {
@@ -784,19 +723,10 @@ export function rankLexicalAndPprSearch(params: {
   )
 
   const combined: MemoryRecord[] = scoredRows.slice(0, returnLimit).map(row => row.item)
-  if (combined.length === 0 && associativeExpand !== undefined) {
-    const effectiveById = new Map(effective.map(item => [item.id, item]))
-    const visibleIds = new Set<MemoryId>(effective.map(item => item.id))
-    const assocHits = associativeExpand(query, [], visibleIds)
-    for (const hit of assocHits) {
-      if (combined.length >= returnLimit) break
-      const rec = effectiveById.get(hit.recordId)
-      if (rec !== undefined) combined.push(rec)
-    }
-  } else if (combined.length > 0 && combined.length < returnLimit) {
-    const effectiveById = new Map(effective.map(item => [item.id, item]))
-    const combinedIds = new Set(combined.map(item => item.id))
-    const visibleIds = new Set<MemoryId>(effective.map(item => item.id))
+  const effectiveById = new Map(effective.map(item => [item.id, item]))
+  const combinedIds = new Set(combined.map(item => item.id))
+  const visibleIds = new Set<MemoryId>(effective.map(item => item.id))
+  if (combined.length > 0 && combined.length < returnLimit) {
     const seedWeights = new Map<string, number>()
     for (const [idx, item] of combined.slice(0, 5).entries()) {
       seedWeights.set(item.id, 1 / (idx + 1))
@@ -812,6 +742,38 @@ export function rankLexicalAndPprSearch(params: {
     for (const rec of expanded) {
       if (combined.length >= returnLimit) break
       if (!combinedIds.has(rec.id)) {
+        combinedIds.add(rec.id)
+        combined.push(rec)
+      }
+    }
+  }
+  const hasPriorityHub = hasPriorityConstraintHubQuery(query)
+  const hadLexicalHits = scoredRows.length > 0
+  const topLexicalRelevance = scoredRows[0]?.relevance ?? 0
+  if (associativeExpand !== undefined && (combined.length < limit || hasPriorityHub)) {
+    const assocHits = associativeExpand(query, [], visibleIds)
+    for (const hit of assocHits) {
+      if (combinedIds.has(hit.recordId)) continue
+      const rec = effectiveById.get(hit.recordId)
+      if (rec === undefined) continue
+      const isPriorityHit = hit.bridgeAnchors?.some(anchor => PRIORITY_CONSTRAINT_HUBS.has(anchor)) === true
+      if (hadLexicalHits) {
+        if ((hit.hop ?? 1) > 1 || !isAssociativeConstraintRecord(rec)) continue
+        if (hasPriorityHub) {
+          if (!isPriorityHit) continue
+        } else if (topLexicalRelevance >= 1.2 || hit.bridgeAnchors?.some(anchor => anchor.startsWith('hub:')) !== true) {
+          continue
+        }
+      }
+      const missingConstraintInTop = combined.length >= limit && limit >= 2
+        && combined.slice(0, limit).every(r => !isAssociativeConstraintRecord(r))
+      if (hasPriorityHub && isPriorityHit && missingConstraintInTop) {
+        combined.splice(limit - 1, 0, rec)
+        combinedIds.add(rec.id)
+        if (combined.length > returnLimit) combined.length = returnLimit
+        break
+      }
+      if (combined.length < returnLimit) {
         combinedIds.add(rec.id)
         combined.push(rec)
       }

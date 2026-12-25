@@ -1,14 +1,17 @@
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createLocalObservationBackend } from '../src/backend.ts'
-import type { CuaWorkerClient } from '../src/backend-cua-worker.ts'
+import { CuaWorkerClient } from '../src/backend-cua-worker.ts'
 import { ObservationCaptureStore } from '../src/capture-store.ts'
 import { ObservationConsentManager } from '../src/consent.ts'
 import { createCuaWorkerDispatcher } from '../src/cua-worker-entry.ts'
 import { InFlightControlRedirector } from '../src/in-flight-redirect.ts'
 import { SkydiveCapabilityService } from '../src/skydive-capability.ts'
-import { FastInputDispatcher } from '../src/skydive-fast-input.ts'
+import { FastInputDispatcher, type FastPathUnavailableReason } from '../src/skydive-fast-input.ts'
 import { SkydiveInputVerificationService } from '../src/skydive-input-verify.ts'
 import { normalizeTargetName, runSkydiveNamedTarget, type SkydiveNamedTargetDeps } from '../src/skydive-open-target.ts'
 import type { SkydiveThreePlaneRuntime } from '../src/skydive-three-plane.ts'
@@ -18,9 +21,29 @@ import { ObservationGuardStore } from '../src/tools-verify.ts'
 import type { ObservationAtomicAction, ObservedWindow, UiElementNode } from '../src/types.ts'
 import { isGlobalShellHotkey } from '../src/win32-focus.ts'
 
-afterEach(() => {
+const cleanups: Array<() => Promise<void>> = []
+
+afterEach(async () => {
   vi.useRealTimers()
+  for (const dispose of cleanups.splice(0).reverse()) await dispose()
 })
+
+function wrapThreePlane(
+  capabilities: SkydiveCapabilityService,
+  verification: SkydiveInputVerificationService,
+  fastInput: FastInputDispatcher,
+): SkydiveThreePlaneRuntime {
+  return {
+    capabilities,
+    verification,
+    fastInput,
+    attachUiRemote: () => {},
+    invalidateSession: (sessionId) => { capabilities.invalidate(sessionId) },
+    invalidateAll: () => { capabilities.invalidateAll(); fastInput.dispose() },
+    clearSession: (sessionId) => { capabilities.invalidate(sessionId); verification.clearSession(sessionId) },
+    dispose: () => { fastInput.dispose(); verification.dispose(); capabilities.dispose() },
+  }
+}
 
 function makeNode(overrides: Partial<UiElementNode> & { readonly id: string; readonly name: string }): UiElementNode {
   const bounds = overrides.bounds ?? { x: 100, y: 200, w: 80, h: 40 }
@@ -42,11 +65,12 @@ function makeFixture(options: {
   readonly capMissing?: boolean
   readonly dispatchResults?: ReadonlyArray<
     | { readonly status: 'input_ack' }
-    | { readonly status: 'fast_path_unavailable'; readonly reason: string }
+    | { readonly status: 'fast_path_unavailable'; readonly reason: FastPathUnavailableReason }
     | { readonly status: 'failed'; readonly reason: string; readonly preInputFailed?: true }
   >
 } = {}) {
   const actions: ObservationAtomicAction[] = []
+  const envelopes: Array<{ readonly action: ObservationAtomicAction; readonly targetWindowHandle?: unknown }> = []
   const bringToFrontCalls: Array<{ readonly pid: number; readonly windowId: string }> = []
   let winIdx = 0
   let treeIdx = 0
@@ -54,17 +78,105 @@ function makeFixture(options: {
   const ctrl = new AbortController()
   const traceEvents: unknown[] = []
   const trace = new SkydiveTraceWriter({ onDebug: (ev) => { traceEvents.push(ev) } })
-  const fakeCap = {
-    leaseId: 'lease-1',
-    targetLabel: 'screen',
-    targetKey: 'screen',
-    target: { pid: 0 },
-    perceptionGeneration: 1,
-    securityGeneration: 1,
-    expiresAt: options.capExpiresAt ?? Date.now() + 30_000,
+  const backend = {
+    listWindows: vi.fn(async () => {
+      const seq = options.windowsSequence ?? [[]]
+      const cur = seq[Math.min(winIdx, seq.length - 1)] ?? []
+      winIdx += 1
+      return [...cur]
+    }),
+    inspectScreen: vi.fn(async (): Promise<{
+      target: string
+      uiTree: {
+        windowTitle: string
+        processName: string
+        pid: number
+        windowId?: string
+        coordinateSpace: 'screen'
+        truncated: boolean
+        visitedCount: number
+        elapsedMs: number
+        elements: readonly UiElementNode[]
+      }
+    }> => {
+      const seq = options.treeSequence ?? [[]]
+      const elements = seq[Math.min(treeIdx, seq.length - 1)] ?? []
+      treeIdx += 1
+      return {
+        target: 'screen',
+        uiTree: {
+          windowTitle: 'Desktop',
+          processName: 'explorer.exe',
+          pid: 1,
+          windowId: '10',
+          coordinateSpace: 'screen' as const,
+          truncated: false,
+          visitedCount: elements.length,
+          elapsedMs: 5,
+          elements,
+        },
+      }
+    }),
+    bringToFront: vi.fn(async (win: { readonly pid: number; readonly windowId: string }) => {
+      bringToFrontCalls.push(win)
+      return options.bringToFrontOk ?? true
+    }),
+    performExtendedAction: Object.assign(vi.fn(async () => ({ performed: 'click' })), { verifiedPointer: true }),
   }
-  const dispatchFast = vi.fn(async (env: { readonly action: ObservationAtomicAction }) => {
+
+  const baseNow = Date.now()
+  const ctx = new Context()
+  const states = new ObservationStateRegistry(ctx)
+  const captureStore = new ObservationCaptureStore()
+  const guardStore = new ObservationGuardStore()
+  const consent = new ObservationConsentManager(ctx, { canControl: () => true })
+  const redirector = new InFlightControlRedirector()
+  consent.grantTarget(SessionId('s1'), 'control', 'screen')
+  const capabilities = new SkydiveCapabilityService({
+    consent,
+    states,
+    getCaptureStore: () => captureStore,
+    getGuardStore: () => guardStore,
+    resolveBackend: () => backend,
+    getTakeoverLease: () => ({ leaseId: 'lease-1', armed: true, required: true, listenersConnected: true }),
+    isHeld: () => false,
+    isUnavailable: () => false,
+    skipSecurityUiCoverage: true,
+    now: () => baseNow,
+    ttlMs: options.capExpiresAt !== undefined ? options.capExpiresAt - baseNow : 30_000,
+    signal: ctrl.signal,
+  })
+  const mintedCap = capabilities.prepare(SessionId('s1'), { targetLabel: 'screen', targetOverride: { pid: 0 } })!
+  const verification = new SkydiveInputVerificationService({
+    ctx,
+    resolveBackend: () => backend,
+    getCaptureStore: () => captureStore,
+    getGuardStore: () => guardStore,
+  })
+  const fastInput = new FastInputDispatcher({
+    capabilities,
+    verification,
+    consent,
+    redirector,
+    getCaptureStore: () => captureStore,
+    getGuardStore: () => guardStore,
+    resolveBackend: () => backend,
+    isHeld: () => false,
+    isUnavailable: () => false,
+  })
+  cleanups.push(async () => {
+    fastInput.dispose()
+    verification.dispose()
+    capabilities.dispose()
+    redirector.dispose()
+    consent.dispose()
+    await states.dispose()
+    await ctx.fiber.dispose()
+  })
+
+  const dispatchFast = vi.spyOn(fastInput, 'dispatchFast').mockImplementation(async (env) => {
     actions.push(env.action)
+    envelopes.push(env)
     const scripted = options.dispatchResults?.[dispatchIdx]
     dispatchIdx += 1
     if (scripted?.status === 'fast_path_unavailable') {
@@ -93,53 +205,20 @@ function makeFixture(options: {
       performed: env.action.kind,
       deliveredAt: 10,
       verified: false,
-      timings: { fast_dispatch_received_at: 1, native_dispatch_start_at: 2, native_input_ack_at: 10 },
+      timings: {
+        fast_dispatch_received_at: 1,
+        capability_check_start_at: 1,
+        capability_check_end_at: 2,
+        native_dispatch_start_at: 2,
+        native_input_ack_at: 10,
+      },
     }
   })
-  const getCap = vi.fn(() => (options.capMissing ? undefined : fakeCap))
-  const prepareCap = vi.fn(() => (options.capMissing ? undefined : fakeCap))
-  const preparePointVerified = vi.fn(async () => ({ ok: true as const, capability: fakeCap }))
-  const threePlane = {
-    capabilities: {
-      get: getCap,
-      prepare: prepareCap,
-      preparePointVerified,
-    },
-    fastInput: { dispatchFast },
-  } as unknown as SkydiveThreePlaneRuntime
-
-  const backend = {
-    listWindows: vi.fn(async () => {
-      const seq = options.windowsSequence ?? [[]]
-      const cur = seq[Math.min(winIdx, seq.length - 1)] ?? []
-      winIdx += 1
-      return [...cur]
-    }),
-    inspectScreen: vi.fn(async () => {
-      const seq = options.treeSequence ?? [[]]
-      const elements = seq[Math.min(treeIdx, seq.length - 1)] ?? []
-      treeIdx += 1
-      return {
-        target: 'screen',
-        uiTree: {
-          windowTitle: 'Desktop',
-          processName: 'explorer.exe',
-          pid: 1,
-          windowId: '10',
-          coordinateSpace: 'screen' as const,
-          truncated: false,
-          visitedCount: elements.length,
-          elapsedMs: 5,
-          elements,
-        },
-      }
-    }),
-    bringToFront: vi.fn(async (win: { readonly pid: number; readonly windowId: string }) => {
-      bringToFrontCalls.push(win)
-      return options.bringToFrontOk ?? true
-    }),
-    performExtendedAction: Object.assign(vi.fn(async () => ({ performed: 'click' })), { verifiedPointer: true }),
-  }
+  const getCap = vi.spyOn(capabilities, 'get').mockImplementation(() => (options.capMissing ? undefined : mintedCap))
+  const prepareCap = vi.spyOn(capabilities, 'prepare').mockImplementation(() => (options.capMissing ? undefined : mintedCap))
+  const preparePointVerified = vi.spyOn(capabilities, 'preparePointVerified')
+    .mockImplementation(async () => ({ ok: true as const, capability: mintedCap }))
+  const threePlane = wrapThreePlane(capabilities, verification, fastInput)
 
   const deps: SkydiveNamedTargetDeps = {
     threePlane,
@@ -153,7 +232,7 @@ function makeFixture(options: {
     getCaptureStore: () => undefined,
     isPaused: () => (typeof options.isPaused === 'function' ? options.isPaused() : options.isPaused === true),
   }
-  return { deps, actions, bringToFrontCalls, dispatchFast, backend, getCap, prepareCap, preparePointVerified }
+  return { deps, actions, envelopes, bringToFrontCalls, dispatchFast, backend, getCap, prepareCap, preparePointVerified }
 }
 
 describe('skydive-open-target', () => {
@@ -173,21 +252,21 @@ describe('skydive-open-target', () => {
   })
 
   it('clicks a strictly unique current-screen element at its physical center', async () => {
-    const btn = makeNode({ id: 'e3', name: '确认', bounds: { x: 400, y: 300, w: 100, h: 40 } })
+    const btn = makeNode({ id: 'e3', name: '搜索', bounds: { x: 400, y: 300, w: 100, h: 40 } })
     const fx = makeFixture({ treeSequence: [[btn]] })
 
-    const res = await runSkydiveNamedTarget(fx.deps, SessionId('s1'), { kind: 'click', name: '确认' })
+    const res = await runSkydiveNamedTarget(fx.deps, SessionId('s1'), { kind: 'click', name: '搜索' })
 
     expect(res).toMatchObject({ handled: true })
     expect(fx.actions).toEqual([{ kind: 'click', target: 'screen', x: 450, y: 320, button: 'left', coordinateSpace: 'screen' }])
   })
 
   it('returns target_ambiguous with zero dispatches when multiple elements match', async () => {
-    const b1 = makeNode({ id: 'e1', name: '确认' })
-    const b2 = makeNode({ id: 'e2', name: '确认', bounds: { x: 300, y: 200, w: 80, h: 40 } })
+    const b1 = makeNode({ id: 'e1', name: '搜索' })
+    const b2 = makeNode({ id: 'e2', name: '搜索', bounds: { x: 300, y: 200, w: 80, h: 40 } })
     const fx = makeFixture({ treeSequence: [[b1, b2]] })
 
-    const res = await runSkydiveNamedTarget(fx.deps, SessionId('s1'), { kind: 'click', name: '确认' })
+    const res = await runSkydiveNamedTarget(fx.deps, SessionId('s1'), { kind: 'click', name: '搜索' })
 
     expect(res).toEqual({ handled: false, reason: 'target_ambiguous' })
     expect(fx.actions).toHaveLength(0)
@@ -227,7 +306,7 @@ describe('skydive-open-target', () => {
     const other: ObservedWindow = { id: 200, processName: 'Antigravity.exe', title: 'Workspace', windowId: '600', isForeground: true }
     const startMenu: ObservedWindow = { id: 210, processName: 'SearchHost.exe', title: 'Search', windowId: '610', isForeground: true }
     const fx = makeFixture({
-      windowsSequence: [[other], [other], [startMenu], [startMenu], [other]],
+      windowsSequence: [[other], [other], [startMenu], [startMenu], [startMenu], [other]],
       treeSequence: [[], []],
     })
 
@@ -245,11 +324,11 @@ describe('skydive-open-target', () => {
   })
 
   it('never matches password or disabled elements', async () => {
-    const pwd = makeNode({ id: 'e1', name: '确认', isPassword: true })
-    const dis = makeNode({ id: 'e2', name: '确认', enabled: false })
+    const pwd = makeNode({ id: 'e1', name: '搜索', isPassword: true })
+    const dis = makeNode({ id: 'e2', name: '搜索', enabled: false })
     const fx = makeFixture({ treeSequence: [[pwd, dis]] })
 
-    const res = await runSkydiveNamedTarget(fx.deps, SessionId('s1'), { kind: 'click', name: '确认' })
+    const res = await runSkydiveNamedTarget(fx.deps, SessionId('s1'), { kind: 'click', name: '搜索' })
 
     expect(res).toEqual({ handled: false, reason: 'target_not_found' })
     expect(fx.actions).toHaveLength(0)
@@ -281,33 +360,33 @@ describe('skydive-open-target', () => {
     let treeSeq: ReadonlyArray<ReadonlyArray<{
       elementIndex: string
       role: string
+      depth: number
       label: string
       frame: { x: number; y: number; width: number; height: number }
       enabled: boolean
     }>> = [
-      [{ elementIndex: '0', role: 'Button', label: '确认', frame: { x: 100, y: 120, width: 80, height: 36 }, enabled: true }],
+      [{ elementIndex: '0', role: 'Button', depth: 1, label: '搜索', frame: { x: 100, y: 120, width: 80, height: 36 }, enabled: true }],
     ]
-    const fakeWorker = {
-      listWindows: vi.fn(async () => {
-        const cur = winSeq[Math.min(winIdx, winSeq.length - 1)] ?? []
-        winIdx += 1
-        return { windows: cur.map(w => ({ ...w, bounds: { x: 0, y: 0, width: 1280, height: 720 }, isOnScreen: true })) }
-      }),
-      getWindowState: vi.fn(async () => {
-        const cur = treeSeq[Math.min(treeIdx, treeSeq.length - 1)] ?? []
-        treeIdx += 1
-        return {
-          pid: 200, windowId: '600', appName: 'Antigravity', windowTitle: 'Workspace',
-          truncated: false, elementsComplete: true, elements: [...cur],
-          windowBounds: { x: 0, y: 0, width: 1280, height: 720 }, images: [],
-        }
-      }),
-      act: vi.fn(async (params: Readonly<Record<string, unknown>>) => {
-        actCalls.push(params)
-        return { performed: String(params.kind), fastKeyboard: true, fastMouse: true }
-      }),
-      dispose: vi.fn(() => {}),
-    } as unknown as CuaWorkerClient
+    const fakeWorker = new CuaWorkerClient({ idleTimeoutMs: 0 })
+    vi.spyOn(fakeWorker, 'listWindows').mockImplementation(async () => {
+      const cur = winSeq[Math.min(winIdx, winSeq.length - 1)] ?? []
+      winIdx += 1
+      return { windows: cur.map(w => ({ ...w, bounds: { x: 0, y: 0, width: 1280, height: 720 }, isOnScreen: true })) }
+    })
+    vi.spyOn(fakeWorker, 'getWindowState').mockImplementation(async () => {
+      const cur = treeSeq[Math.min(treeIdx, treeSeq.length - 1)] ?? []
+      treeIdx += 1
+      return {
+        pid: 200, windowId: '600', appName: 'Antigravity', windowTitle: 'Workspace',
+        truncated: false, elementsComplete: true, elements: [...cur],
+        windowBounds: { x: 0, y: 0, width: 1280, height: 720 }, images: [],
+      }
+    })
+    vi.spyOn(fakeWorker, 'act').mockImplementation(async (params) => {
+      actCalls.push(params)
+      return { performed: String(params.kind), fastKeyboard: true, fastMouse: true }
+    })
+    vi.spyOn(fakeWorker, 'dispose').mockImplementation(() => {})
 
     const backend = createLocalObservationBackend({ platform: 'win32', enableControl: true, workerClient: fakeWorker })
     const capabilities = new SkydiveCapabilityService({
@@ -334,7 +413,7 @@ describe('skydive-open-target', () => {
       platform: 'win32',
     })
     const deps: SkydiveNamedTargetDeps = {
-      threePlane: { capabilities, verification, fastInput } as unknown as SkydiveThreePlaneRuntime,
+      threePlane: wrapThreePlane(capabilities, verification, fastInput),
       consent,
       resolveBackend: () => backend,
       trace: new SkydiveTraceWriter({}),
@@ -343,12 +422,12 @@ describe('skydive-open-target', () => {
     vi.useFakeTimers()
     try {
       // 1. click -> real precondition check + worker act
-      expect(await runSkydiveNamedTarget(deps, sid, { kind: 'click', name: '确认' })).toEqual({ handled: true, fastKeyboard: true })
+      expect(await runSkydiveNamedTarget(deps, sid, { kind: 'click', name: '搜索' })).toEqual({ handled: true, fastKeyboard: true })
       // 2. O3 Win+D -> O4 hotkey(['Win']) -> type_text -> press_key('Enter')
       winIdx = 0
       treeIdx = 0
       winSeq = [
-        [antigravity], [antigravity], [antigravity], [antigravity], [searchHost], [searchHost], [chromeWin],
+        [antigravity], [antigravity], [antigravity], [antigravity], [searchHost], [searchHost], [searchHost], [chromeWin],
       ]
       treeSeq = [[], []]
       const o4Promise = runSkydiveNamedTarget(deps, sid, { kind: 'open', name: 'chrome' })
@@ -357,10 +436,10 @@ describe('skydive-open-target', () => {
       // 3. O3 Win+D -> double_click desktop icon
       winIdx = 0
       treeIdx = 0
-      winSeq = [[antigravity], [antigravity], [antigravity], [antigravity], [chromeWin]]
+      winSeq = [[antigravity], [antigravity], [antigravity], [antigravity], [antigravity], [chromeWin]]
       treeSeq = [
         [],
-        [{ elementIndex: '0', role: 'ListItem', label: 'Google Chrome', frame: { x: 20, y: 400, width: 72, height: 80 }, enabled: true }],
+        [{ elementIndex: '0', role: 'ListItem', depth: 1, label: 'Google Chrome', frame: { x: 20, y: 400, width: 72, height: 80 }, enabled: true }],
       ]
       const o3Promise = runSkydiveNamedTarget(deps, sid, { kind: 'open', name: 'chrome' })
       await vi.runAllTimersAsync()
@@ -368,6 +447,9 @@ describe('skydive-open-target', () => {
       expect(actCalls.map(c => c.kind)).toEqual([
         'click', 'hotkey', 'hotkey', 'type_text', 'press_key', 'hotkey', 'double_click',
       ])
+      // Click and double_click bind targetWindowHandle (pid + windowId) through FastInputDispatcher into worker.act.
+      expect(actCalls[0]).toMatchObject({ kind: 'click', pid: 200, windowId: '600' })
+      expect(actCalls[6]).toMatchObject({ kind: 'double_click', pid: 200, windowId: '600' })
       expect(actCalls[1]?.keys).toEqual(['Win', 'd'])
       expect(actCalls[2]?.keys).toEqual(['Win'])
       expect(actCalls[3]?.text).toBe('chrome')
@@ -405,9 +487,9 @@ describe('skydive-open-target', () => {
   })
 
   it('passes pointer coordinates to preparePointVerified on cold start and refreshes expiring capabilities', async () => {
-    const btn = makeNode({ id: 'e3', name: '确认', bounds: { x: 400, y: 300, w: 100, h: 40 } })
+    const btn = makeNode({ id: 'e3', name: '搜索', bounds: { x: 400, y: 300, w: 100, h: 40 } })
     const fxCold = makeFixture({ treeSequence: [[btn]], capMissing: true })
-    await runSkydiveNamedTarget(fxCold.deps, SessionId('s1'), { kind: 'click', name: '确认' })
+    await runSkydiveNamedTarget(fxCold.deps, SessionId('s1'), { kind: 'click', name: '搜索' })
     expect(fxCold.preparePointVerified).toHaveBeenCalledWith(
       SessionId('s1'),
       { targetLabel: 'screen', actionKind: 'click', point: { x: 450, y: 320 } },
@@ -415,7 +497,7 @@ describe('skydive-open-target', () => {
     )
 
     const fxExp = makeFixture({ treeSequence: [[btn]], capExpiresAt: Date.now() + 500 })
-    expect(await runSkydiveNamedTarget(fxExp.deps, SessionId('s1'), { kind: 'click', name: '确认' })).toMatchObject({ handled: true })
+    expect(await runSkydiveNamedTarget(fxExp.deps, SessionId('s1'), { kind: 'click', name: '搜索' })).toMatchObject({ handled: true })
     expect(fxExp.prepareCap).toHaveBeenCalledWith(SessionId('s1'), { targetLabel: 'screen' })
   })
 
@@ -491,7 +573,7 @@ describe('skydive-open-target', () => {
     ])
 
     const fxLostFocus = makeFixture({
-      windowsSequence: [[other], [other], [startMenu], [other]],
+      windowsSequence: [[other], [other], [startMenu], [startMenu], [other]],
       treeSequence: [[], []],
     })
     const p2 = runSkydiveNamedTarget(fxLostFocus.deps, SessionId('s1'), { kind: 'open', name: 'chrome' })
@@ -513,7 +595,7 @@ describe('skydive-open-target', () => {
     }
 
     const fxOk = makeFixture({
-      windowsSequence: [[chromeSettings], [chromeSettings], [startMenu], [startMenu], [settingsFrame]],
+      windowsSequence: [[chromeSettings], [chromeSettings], [startMenu], [startMenu], [startMenu], [settingsFrame]],
       treeSequence: [[], []],
     })
     const pOk = runSkydiveNamedTarget(fxOk.deps, SessionId('s1'), { kind: 'open', name: '设置' })
@@ -522,7 +604,7 @@ describe('skydive-open-target', () => {
     expect(fxOk.actions).toHaveLength(4)
 
     const fxMissing = makeFixture({
-      windowsSequence: [[chromeSettings], [chromeSettings], [startMenu], [startMenu], [chromeSettings]],
+      windowsSequence: [[chromeSettings], [chromeSettings], [startMenu], [startMenu], [startMenu], [chromeSettings]],
       treeSequence: [[], []],
     })
     const pMiss = runSkydiveNamedTarget(fxMissing.deps, SessionId('s1'), { kind: 'open', name: '设置' })
@@ -540,7 +622,7 @@ describe('skydive-open-target', () => {
       const startMenu: ObservedWindow = { id: 210, processName: 'SearchHost.exe', title: 'Search', windowId: '61', isForeground: true }
       const settingsApp: ObservedWindow = { id: 600, processName: 'SystemSettings.exe', title: 'Settings', windowId: '70', isForeground: true }
       const fx = makeFixture({
-        windowsSequence: [[avenloHost], [untitledExplorer], [startMenu], [startMenu], [settingsApp]],
+        windowsSequence: [[avenloHost], [untitledExplorer], [startMenu], [startMenu], [startMenu], [settingsApp]],
         treeSequence: [[], []],
       })
       const promise = runSkydiveNamedTarget(fx.deps, SessionId('s1'), { kind: 'open', name: 'settings' })
@@ -554,11 +636,11 @@ describe('skydive-open-target', () => {
   })
 
   it('restricts O2 matching to interactive roles and preserves +/# in normalizeTargetName', async () => {
-    const staticText = makeNode({ id: 'e1', role: 'Text', name: '确认' })
-    const groupNode = makeNode({ id: 'e2', role: 'Group', name: '确认' })
+    const staticText = makeNode({ id: 'e1', role: 'Text', name: '搜索' })
+    const groupNode = makeNode({ id: 'e2', role: 'Group', name: '搜索' })
     const fx = makeFixture({ treeSequence: [[staticText, groupNode]] })
 
-    expect(await runSkydiveNamedTarget(fx.deps, SessionId('s1'), { kind: 'click', name: '确认' }))
+    expect(await runSkydiveNamedTarget(fx.deps, SessionId('s1'), { kind: 'click', name: '搜索' }))
       .toEqual({ handled: false, reason: 'target_not_found' })
     expect(fx.actions).toHaveLength(0)
 
@@ -570,16 +652,16 @@ describe('skydive-open-target', () => {
   })
 
   it('awaits waitTakeoverReady before dispatchFast on cold start and delegates cleanly on timeout', async () => {
-    const btn = makeNode({ id: 'e3', name: '确认', bounds: { x: 400, y: 300, w: 100, h: 40 } })
+    const btn = makeNode({ id: 'e3', name: '搜索', bounds: { x: 400, y: 300, w: 100, h: 40 } })
     const fxOk = makeFixture({ treeSequence: [[btn]] })
     const waitOk = vi.fn(async () => true)
-    const okRes = await runSkydiveNamedTarget({ ...fxOk.deps, waitTakeoverReady: waitOk }, SessionId('s1'), { kind: 'click', name: '确认' })
+    const okRes = await runSkydiveNamedTarget({ ...fxOk.deps, waitTakeoverReady: waitOk }, SessionId('s1'), { kind: 'click', name: '搜索' })
     expect(okRes).toMatchObject({ handled: true })
     expect(waitOk).toHaveBeenCalledTimes(1)
 
     const fxFail = makeFixture({ treeSequence: [[btn]] })
     const waitFail = vi.fn(async () => false)
-    const failRes = await runSkydiveNamedTarget({ ...fxFail.deps, waitTakeoverReady: waitFail }, SessionId('s1'), { kind: 'click', name: '确认' })
+    const failRes = await runSkydiveNamedTarget({ ...fxFail.deps, waitTakeoverReady: waitFail }, SessionId('s1'), { kind: 'click', name: '搜索' })
     expect(failRes).toEqual({ handled: false, reason: 'lease_not_armed' })
     expect(fxFail.actions).toHaveLength(0)
   })
@@ -661,12 +743,300 @@ describe('skydive-open-target', () => {
     expect(fxSettings.bringToFrontCalls).toEqual([{ pid: 29812, windowId: '330776' }])
 
     // Pre-input failure on the first action rolls back mutatedOs so voice can delegate instead of deadlocking.
-    const btn = makeNode({ id: 'e9', name: '确定' })
+    const btn = makeNode({ id: 'e9', name: '搜索' })
     const fxPreFail = makeFixture({
       treeSequence: [[btn]],
       dispatchResults: [{ status: 'failed', reason: 'focus_lost: {}', preInputFailed: true }],
     })
-    expect(await runSkydiveNamedTarget(fxPreFail.deps, SessionId('s1'), { kind: 'click', name: '确定' }))
+    expect(await runSkydiveNamedTarget(fxPreFail.deps, SessionId('s1'), { kind: 'click', name: '搜索' }))
       .toEqual({ handled: false, reason: 'requires_control_review' })
+  })
+
+  it('blocks destructive/confirming targets at execution boundary even with punctuation, +/#, combining marks, or zero-width obfuscation', async () => {
+    for (const label of [
+      '发送', '发~送', '发·送', '发\u200b送', '发+送', '发#送', '删★除', '确+认', '确认', '确定', '允许',
+      '关闭', '退出', 'Delete', 'Destroy', 'Close', 'Quit', 'Exit', 's+end', 'd#elete', 's\u034fend', 'd\u0336elete',
+      'Checkout', 'Log Off', 'Power Off', 'Empty Trash', 'Authorize', 'Grant', 'Discard', 'Revoke',
+    ]) {
+      const btn = makeNode({ id: 'e-danger', name: label })
+      const fx = makeFixture({ treeSequence: [[btn]] })
+      expect(await runSkydiveNamedTarget(fx.deps, SessionId('s1'), { kind: 'click', name: label }))
+        .toEqual({ handled: false, reason: 'requires_control_review' })
+      expect(await runSkydiveNamedTarget(fx.deps, SessionId('s1'), { kind: 'open', name: label }))
+        .toEqual({ handled: false, reason: 'requires_control_review' })
+      expect(fx.actions).toEqual([])
+    }
+
+    // Contract: voice and observation destructive guard regex + probe stripping must never drift apart.
+    const here = dirname(fileURLToPath(import.meta.url))
+    const obsSrc = readFileSync(resolve(here, '../src/skydive-open-target.ts'), 'utf8')
+    const voiceSrc = readFileSync(resolve(here, '../../voice/src/skydive-reflex.ts'), 'utf8')
+    const extractRegExpBody = (src: string, constName: string): string => {
+      const match = src.match(new RegExp(`const ${constName} = new RegExp\\(([\\s\\S]*?)\\)`))
+      expect(match?.[1], constName).toBeDefined()
+      return match![1]!.replace(/\s+/g, ' ').trim()
+    }
+    expect(extractRegExpBody(voiceSrc, 'DESTRUCTIVE_NORMALIZED_RE'))
+      .toBe(extractRegExpBody(obsSrc, 'DESTRUCTIVE_QUICK_TARGET_RE'))
+    expect(voiceSrc).toContain('.replace(/[\\p{Cf}\\p{Mn}\\s\\p{P}\\p{S}]/gu, \'\')')
+    expect(obsSrc).toContain('.replace(/[\\p{Cf}\\p{Mn}\\s\\p{P}\\p{S}]/gu, \'\')')
+  })
+
+  it('keeps click strictly scoped to visible screen controls without falling back to opening system apps by alias', async () => {
+    const fx = makeFixture({ treeSequence: [[]] })
+    expect(await runSkydiveNamedTarget(fx.deps, SessionId('s1'), { kind: 'click', name: '设置' }))
+      .toEqual({ handled: false, reason: 'target_not_found' })
+    expect(fx.actions).toEqual([])
+  })
+
+  it('awaits waitTakeoverReady before O1 bringToFront switches foreground window', async () => {
+    vi.useFakeTimers()
+    const bgWin: ObservedWindow = { id: 100, processName: 'notepad.exe', title: '记事本', windowId: '9001', isForeground: false }
+    const fgWin: ObservedWindow = { ...bgWin, isForeground: true }
+    const fxBlocked = makeFixture({ windowsSequence: [[bgWin]], bringToFrontOk: true })
+    const waitFail = vi.fn(async () => false)
+    expect(await runSkydiveNamedTarget({ ...fxBlocked.deps, waitTakeoverReady: waitFail }, SessionId('s1'), { kind: 'open', name: '记事本' }))
+      .toEqual({ handled: false, reason: 'lease_not_armed' })
+    expect(waitFail).toHaveBeenCalledTimes(1)
+    expect(fxBlocked.bringToFrontCalls).toEqual([])
+
+    const fxReady = makeFixture({ windowsSequence: [[bgWin], [fgWin]], bringToFrontOk: true })
+    const waitOk = vi.fn(async () => true)
+    const p = runSkydiveNamedTarget({ ...fxReady.deps, waitTakeoverReady: waitOk }, SessionId('s1'), { kind: 'open', name: '记事本' })
+    await vi.runAllTimersAsync()
+    expect(await p).toEqual({ handled: true })
+    expect(waitOk).toHaveBeenCalledTimes(1)
+    expect(fxReady.bringToFrontCalls).toEqual([{ pid: 100, windowId: '9001' }])
+  })
+
+  it('aborts mid-flight when callerSignal aborts and skips O1 takeover wait when backend lacks bringToFront', async () => {
+    const bgWin: ObservedWindow = { id: 100, processName: 'notepad.exe', title: '记事本', windowId: '9001', isForeground: false }
+    const fxAbort = makeFixture({ windowsSequence: [[bgWin]], bringToFrontOk: true })
+    const callerCtrl = new AbortController()
+    const waitGate = Promise.withResolvers<boolean>()
+    const pAbort = runSkydiveNamedTarget(
+      {
+        ...fxAbort.deps,
+        waitTakeoverReady: (_sid, sig) => {
+          sig.addEventListener('abort', () => { waitGate.resolve(false) }, { once: true })
+          return waitGate.promise
+        },
+      },
+      SessionId('s1'),
+      { kind: 'open', name: '记事本' },
+      callerCtrl.signal,
+    )
+    await Promise.resolve()
+    callerCtrl.abort()
+    expect(await pAbort).toEqual({ handled: false, reason: 'control_stopped' })
+    expect(fxAbort.bringToFrontCalls).toEqual([])
+    expect(fxAbort.actions).toEqual([])
+
+    // Backend without bringToFront must not await waitTakeoverReady or set mutatedOs, falling through cleanly.
+    const customWin: ObservedWindow = { id: 200, processName: 'custom.exe', title: '自定义工具', windowId: '9002', isForeground: false }
+    const fxNoBring = makeFixture({ windowsSequence: [[customWin]], treeSequence: [[]] })
+    const baseBackend = fxNoBring.deps.resolveBackend()
+    const { bringToFront: _omitted, ...backendWithoutBring } = baseBackend as typeof baseBackend & { bringToFront?: unknown }
+    const waitNever = vi.fn(async () => true)
+    const noBringRes = await runSkydiveNamedTarget(
+      { ...fxNoBring.deps, resolveBackend: () => backendWithoutBring, waitTakeoverReady: waitNever },
+      SessionId('s1'),
+      { kind: 'open', name: '自定义工具' },
+    )
+    expect(noBringRes).toEqual({ handled: false, reason: 'target_not_found' })
+    expect(waitNever).not.toHaveBeenCalled()
+  })
+
+  it('returns target_ambiguous on tied multi-window matches and binds O1 verifyForeground to the selected windowId', async () => {
+    vi.useFakeTimers()
+    // 1. Two background browser windows with tied score -> strict target_ambiguous (0 bringToFront, 0 OS actions).
+    const profileA: ObservedWindow = { id: 100, processName: 'chrome.exe', title: 'Work - Google Chrome', windowId: '501', isForeground: false }
+    const profileB: ObservedWindow = { id: 100, processName: 'chrome.exe', title: 'Personal - Google Chrome', windowId: '502', isForeground: false }
+    const fxAmbigBrowser = makeFixture({ windowsSequence: [[profileA, profileB]], bringToFrontOk: true })
+    expect(await runSkydiveNamedTarget(fxAmbigBrowser.deps, SessionId('s1'), { kind: 'open', name: '谷歌浏览器' }))
+      .toEqual({ handled: false, reason: 'target_ambiguous' })
+    expect(fxAmbigBrowser.bringToFrontCalls).toEqual([])
+    expect(fxAmbigBrowser.actions).toEqual([])
+
+    // 2. Two background chat windows with tied score -> strict target_ambiguous.
+    const chatA: ObservedWindow = { id: 200, processName: 'qq.exe', title: 'Alice', windowId: '601', isForeground: false }
+    const chatB: ObservedWindow = { id: 200, processName: 'qq.exe', title: 'Bob', windowId: '602', isForeground: false }
+    const fxAmbigChat = makeFixture({ windowsSequence: [[chatA, chatB]], bringToFrontOk: true })
+    expect(await runSkydiveNamedTarget(fxAmbigChat.deps, SessionId('s1'), { kind: 'open', name: 'QQ' }))
+      .toEqual({ handled: false, reason: 'target_ambiguous' })
+    expect(fxAmbigChat.bringToFrontCalls).toEqual([])
+
+    // 3. Unique highest-scored window binds verifyForeground to candidate.windowId (never accepts another window of same process
+    //    and never silently switches to another window on attempt === 1).
+    const mainWin: ObservedWindow = { id: 300, processName: 'Weixin.exe', title: '微信', windowId: '133140', isForeground: false }
+    const helperWin: ObservedWindow = { id: 300, processName: 'Weixin.exe', title: '图片和视频', windowId: '1704306', isForeground: false }
+    const wrongFg: ObservedWindow = { ...helperWin, isForeground: true }
+    const fxWrongFg = makeFixture({
+      windowsSequence: [[helperWin, mainWin], [wrongFg, mainWin], [wrongFg, mainWin]],
+      bringToFrontOk: true,
+    })
+    const pWrong = runSkydiveNamedTarget(fxWrongFg.deps, SessionId('s1'), { kind: 'open', name: '微信' })
+    await vi.runAllTimersAsync()
+    expect(await pWrong).toEqual({ handled: false, reason: 'unconfirmed_input' })
+    // Both attempts targeted ONLY the uniquely selected main windowId (never blindly switched to helperWin).
+    expect(fxWrongFg.bringToFrontCalls).toEqual([
+      { pid: 300, windowId: '133140' },
+      { pid: 300, windowId: '133140' },
+    ])
+  })
+
+  it('eliminates UIA named-click TOCTOU: waits takeover before UIA fetch, binds targetWindowHandle, and rejects moved/vanished targets', async () => {
+    // 1. Call order: waitTakeoverReady finishes BEFORE inspectScreen fetches UIA, and envelope carries targetWindowHandle.
+    const order: string[] = []
+    const btn = makeNode({ id: 'e3', name: '搜索', automationId: 'search-btn', bounds: { x: 400, y: 300, w: 100, h: 40 } })
+    const fxOrder = makeFixture({ treeSequence: [[btn]] })
+    const origInspect = fxOrder.backend.inspectScreen
+    fxOrder.backend.inspectScreen = vi.fn(async () => {
+      order.push('inspectScreen')
+      return origInspect()
+    })
+    const waitTakeoverReady = vi.fn(async () => {
+      order.push('waitTakeoverReady')
+      return true
+    })
+    const okRes = await runSkydiveNamedTarget({ ...fxOrder.deps, waitTakeoverReady }, SessionId('s1'), { kind: 'click', name: '搜索' })
+    expect(okRes).toMatchObject({ handled: true })
+    expect(order[0]).toBe('waitTakeoverReady')
+    expect(order[1]).toBe('inspectScreen')
+    expect(fxOrder.envelopes[0]?.targetWindowHandle).toMatchObject({
+      windowId: '10',
+      pid: 1,
+      processName: 'explorer.exe',
+      lastTitle: 'Desktop',
+      isForeground: true,
+    })
+
+    // 2. Post-prepare TOCTOU: element shifted significantly during async prepare -> target_moved with zero OS actions.
+    const btnMoved = makeNode({ id: 'e3', name: '搜索', automationId: 'search-btn', bounds: { x: 520, y: 300, w: 100, h: 40 } })
+    const fxMoved = makeFixture({ treeSequence: [[btn], [btnMoved]], capMissing: true })
+    expect(await runSkydiveNamedTarget(fxMoved.deps, SessionId('s1'), { kind: 'click', name: '搜索' }))
+      .toEqual({ handled: false, reason: 'target_moved' })
+    expect(fxMoved.actions).toEqual([])
+
+    // 3. Post-prepare TOCTOU: element disappeared during async prepare -> target_not_found with zero OS actions.
+    const fxVanished = makeFixture({ treeSequence: [[btn], []], capMissing: true })
+    expect(await runSkydiveNamedTarget(fxVanished.deps, SessionId('s1'), { kind: 'click', name: '搜索' }))
+      .toEqual({ handled: false, reason: 'target_not_found' })
+    expect(fxVanished.actions).toEqual([])
+
+    // 4. Post-prepare TOCTOU: element automationId swapped at same position -> target_moved with zero OS actions.
+    const btnSwapped = makeNode({ id: 'e3', name: '搜索', automationId: 'different-btn', bounds: { x: 400, y: 300, w: 100, h: 40 } })
+    const fxSwapped = makeFixture({ treeSequence: [[btn], [btnSwapped]], capMissing: true })
+    expect(await runSkydiveNamedTarget(fxSwapped.deps, SessionId('s1'), { kind: 'click', name: '搜索' }))
+      .toEqual({ handled: false, reason: 'target_moved' })
+    expect(fxSwapped.actions).toEqual([])
+
+    // 5. O2 open-flow TOCTOU: element shifted during cold-start waitTakeoverReady -> target_moved with zero OS actions.
+    const fxO2Moved = makeFixture({ windowsSequence: [[]], treeSequence: [[btn], [btnMoved]] })
+    expect(await runSkydiveNamedTarget(
+      { ...fxO2Moved.deps, waitTakeoverReady: async () => true },
+      SessionId('s1'),
+      { kind: 'open', name: '搜索' },
+    )).toEqual({ handled: false, reason: 'target_moved' })
+    expect(fxO2Moved.actions).toEqual([])
+  })
+
+  it('always runs verifyElementUnchanged on warm cache and blocks shifted, identity-swapped, or relabeled elements before clicking', async () => {
+    const btn = makeNode({ id: 'e3', name: '搜索', automationId: 'search-btn', bounds: { x: 400, y: 300, w: 100, h: 40 } })
+    const btnShifted = makeNode({ id: 'e3', name: '搜索', automationId: 'search-btn', bounds: { x: 520, y: 300, w: 100, h: 40 } })
+    const btnMutatedId = makeNode({ id: 'e3', name: '搜索', automationId: 'other-btn', bounds: { x: 400, y: 300, w: 100, h: 40 } })
+    const btnRelabeled = makeNode({ id: 'e3', name: '发送', automationId: 'search-btn', bounds: { x: 400, y: 300, w: 100, h: 40 } })
+
+    // 1. Warm cache (capMissing: false, no waitTakeoverReady): shifted bounds MUST be blocked with zero OS actions.
+    const fxWarmShifted = makeFixture({ treeSequence: [[btn], [btnShifted]] })
+    expect(await runSkydiveNamedTarget(fxWarmShifted.deps, SessionId('s1'), { kind: 'click', name: '搜索' }))
+      .toEqual({ handled: false, reason: 'target_moved' })
+    expect(fxWarmShifted.preparePointVerified).not.toHaveBeenCalled()
+    expect(fxWarmShifted.backend.inspectScreen).toHaveBeenCalledTimes(2)
+    expect(fxWarmShifted.actions).toEqual([])
+
+    // 2. Warm cache: mutated automationId at identical coordinates MUST be blocked with zero OS actions.
+    const fxWarmMutated = makeFixture({ treeSequence: [[btn], [btnMutatedId]] })
+    expect(await runSkydiveNamedTarget(fxWarmMutated.deps, SessionId('s1'), { kind: 'click', name: '搜索' }))
+      .toEqual({ handled: false, reason: 'target_moved' })
+    expect(fxWarmMutated.preparePointVerified).not.toHaveBeenCalled()
+    expect(fxWarmMutated.actions).toEqual([])
+
+    // 3. Warm cache: relabeled element (now a different/destructive label) MUST be blocked with zero OS actions.
+    const fxWarmRelabeled = makeFixture({ treeSequence: [[btn], [btnRelabeled]] })
+    expect(await runSkydiveNamedTarget(fxWarmRelabeled.deps, SessionId('s1'), { kind: 'click', name: '搜索' }))
+      .toEqual({ handled: false, reason: 'target_not_found' })
+    expect(fxWarmRelabeled.preparePointVerified).not.toHaveBeenCalled()
+    expect(fxWarmRelabeled.actions).toEqual([])
+  })
+
+  it('fails closed when fresh UIA tree omits windowId or pid, and runs startStillForeground on warm cache before O4 type_text', async () => {
+    const btn = makeNode({ id: 'e3', name: '搜索', automationId: 'search-btn', bounds: { x: 400, y: 300, w: 100, h: 40 } })
+
+    // 1. freshTree omits windowId while originalTree had windowId -> target_moved (0 OS actions).
+    const fxMissingWindowId = makeFixture({ treeSequence: [[btn], [btn]] })
+    let inspectCalls1 = 0
+    fxMissingWindowId.backend.inspectScreen = vi.fn(async () => {
+      inspectCalls1 += 1
+      return {
+        target: 'screen',
+        uiTree: {
+          windowTitle: 'Desktop',
+          processName: 'explorer.exe',
+          pid: 1,
+          ...(inspectCalls1 === 1 ? { windowId: '10' } : {}),
+          coordinateSpace: 'screen' as const,
+          truncated: false,
+          visitedCount: 1,
+          elapsedMs: 5,
+          elements: [btn],
+        },
+      }
+    })
+    expect(await runSkydiveNamedTarget(fxMissingWindowId.deps, SessionId('s1'), { kind: 'click', name: '搜索' }))
+      .toEqual({ handled: false, reason: 'target_moved' })
+    expect(fxMissingWindowId.actions).toEqual([])
+
+    // 2. freshTree reports pid 0 while originalTree had pid > 0 -> target_moved (0 OS actions).
+    const fxMissingPid = makeFixture({ treeSequence: [[btn], [btn]] })
+    let inspectCalls2 = 0
+    fxMissingPid.backend.inspectScreen = vi.fn(async () => {
+      inspectCalls2 += 1
+      return {
+        target: 'screen',
+        uiTree: {
+          windowTitle: 'Desktop',
+          processName: 'explorer.exe',
+          pid: inspectCalls2 === 1 ? 1 : 0,
+          windowId: '10',
+          coordinateSpace: 'screen' as const,
+          truncated: false,
+          visitedCount: 1,
+          elapsedMs: 5,
+          elements: [btn],
+        },
+      }
+    })
+    expect(await runSkydiveNamedTarget(fxMissingPid.deps, SessionId('s1'), { kind: 'click', name: '搜索' }))
+      .toEqual({ handled: false, reason: 'target_moved' })
+    expect(fxMissingPid.actions).toEqual([])
+
+    // 3. O4 Start search on warm cache (capMissing: false, no waitTakeoverReady):
+    //    if Start loses foreground right before type_text, startStillForeground MUST abort before typing.
+    vi.useFakeTimers()
+    const other: ObservedWindow = { id: 200, processName: 'Antigravity.exe', title: 'Workspace', windowId: '600', isForeground: true }
+    const startMenu: ObservedWindow = { id: 210, processName: 'SearchHost.exe', title: 'Search', windowId: '610', isForeground: true }
+    const fxLostBeforeType = makeFixture({
+      windowsSequence: [[other], [other], [startMenu], [other]],
+      treeSequence: [[], []],
+    })
+    const promise = runSkydiveNamedTarget(fxLostBeforeType.deps, SessionId('s1'), { kind: 'open', name: 'chrome' })
+    await vi.runAllTimersAsync()
+    expect(await promise).toEqual({ handled: false, reason: 'unconfirmed_input' })
+    expect(fxLostBeforeType.preparePointVerified).not.toHaveBeenCalled()
+    expect(fxLostBeforeType.actions).toEqual([
+      { kind: 'hotkey', target: 'screen', keys: ['Win', 'd'] },
+      { kind: 'hotkey', target: 'screen', keys: ['Win'] },
+    ])
   })
 })

@@ -208,14 +208,10 @@ export interface PetMotionHost<TShape extends PetMotionShape = PetMotionShape> {
   readonly positionAnchor?: (x: number, y: number) => void
   readonly syncInput: () => void
   readonly onDragActivated?: () => void
-  readonly onCloseMenu?: () => void
 }
 
 const SQUASH_ORIGINS: Readonly<Record<'floor' | 'ceiling' | 'left' | 'right', string>> = {
-  floor: '50% 100%',
-  ceiling: '50% 0%',
-  left: '0% 50%',
-  right: '100% 50%',
+  floor: '50% 100%', ceiling: '50% 0%', left: '0% 50%', right: '100% 50%',
 }
 
 const getMediaDurationMs = (video: HTMLVideoElement | null): number | undefined => (
@@ -235,7 +231,20 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
   let walkCancelCallback: (() => void) | undefined
   let lastDizzyBounceAt = Number.NEGATIVE_INFINITY
   let lastPublishedMotionKey: string | undefined
+  const inputSync = { perf: Number.NEGATIVE_INFINITY, frame: Number.NaN, x: Number.NaN, y: Number.NaN }
   const videoListCache = new WeakMap<object, readonly HTMLVideoElement[]>()
+
+  const resetMotionInputSync = (x: number, y: number): void => {
+    inputSync.perf = performance.now(); inputSync.frame = Number.NaN; inputSync.x = x; inputSync.y = y
+  }
+  const maybeSyncMotionInput = (x: number, y: number, frameTime: number): void => {
+    if (Number.isNaN(inputSync.frame)) inputSync.frame = frameTime
+    if (Number.isFinite(inputSync.x) && Math.hypot(x - inputSync.x, y - inputSync.y) < 8) return
+    const nowMs = performance.now()
+    if (Math.max(nowMs - inputSync.perf, frameTime - inputSync.frame) < 100) return
+    inputSync.perf = nowMs; inputSync.frame = frameTime; inputSync.x = x; inputSync.y = y
+    syncInput()
+  }
 
   const clearWalkReturn = (notifyCancel = false): void => {
     if (walkReturnTimer !== undefined) {
@@ -265,7 +274,9 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
         : motion.kind
     if (motionKey !== lastPublishedMotionKey) {
       lastPublishedMotionKey = motionKey
-      container.dataset.petMotion = motion?.kind ?? 'idle'
+      container.dataset.petMotion = motion === undefined || (motion.kind === 'drag' && !motion.dragging)
+        ? 'idle'
+        : motion.kind
       syncLivingRigState()
     }
     const at = performance.now()
@@ -435,6 +446,7 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
     let cachedSpace = space
     let deferredWallReaction: PetAffectReaction | undefined
     shape.motion = motion
+    resetMotionInputSync(motion.x, motion.y)
     publishMotion()
     console.log(`[avenlo-pet] flight start x=${Math.round(x)} y=${Math.round(y)} vx=${Math.round(vx)} vy=${Math.round(vy)} lock=${lockScreen}`)
     const step = (frameTime: number): void => {
@@ -475,6 +487,7 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
       const shake = frameTime < motion.shakeUntil ? 3 : 0
       moveWindow(shape, motion.x - motion.body.offsetX + (Math.random() - 0.5) * shake,
         motion.y - motion.body.offsetY + (Math.random() - 0.5) * shake, motion.width, motion.height, true)
+      maybeSyncMotionInput(motion.x, motion.y, frameTime)
       publishMotion()
       const screenBounds = currentSpace.bounds[result.screen] ?? currentSpace.bounds[0]
       const grounded = screenBounds !== undefined && result.y >= screenBounds.maxY - 1
@@ -502,6 +515,7 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
       if (result.atRest || frameTime - motion.started > 15000) {
         stopMotion(shape)
         moveWindow(shape, motion.x - motion.body.offsetX, motion.y - motion.body.offsetY, motion.width, motion.height)
+        syncInput()
         console.log(`[avenlo-pet] flight rest x=${Math.round(motion.x)} y=${Math.round(motion.y)}`)
         resumeAfterMotion(shape, deferredWallReaction)
         return
@@ -521,8 +535,9 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
     let fallbackFront: HTMLVideoElement | null = null, fallbackAnySrc: HTMLVideoElement | null = null, first: HTMLVideoElement | null = null
     for (const element of videos) {
       first ??= element
-      const hasSrc = element.currentSrc !== '', isFront = element.classList.contains('is-front')
-      if (!isFront && hasSrc) return element
+      const hasSrc = element.currentSrc !== '' || (element.getAttribute('src') ?? '') !== ''
+      const isFront = element.classList.contains('is-front')
+      if (isFront && hasSrc) return element
       if (fallbackAnySrc === null && hasSrc) fallbackAnySrc = element
       if (fallbackFront === null && isFront) fallbackFront = element
     }
@@ -550,6 +565,7 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
       nominal: nominal * 1000, width: normalWindow.width, height: normalWindow.height,
     }
     shape.motion = motion
+    resetMotionInputSync(motion.fromX, motion.fromY)
     publishMotion()
     console.log(`[avenlo-pet] move start from=${Math.round(motion.fromX)} to=${Math.round(motion.toX)}`)
     const step = (frameTime: number): void => {
@@ -565,11 +581,14 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
       const progress = timedOut ? 1
         : elapsed < motion.lead ? 0
           : elapsed < motion.lead + travel ? (elapsed - motion.lead) / travel : 1
-      moveWindow(shape, motion.fromX + (motion.toX - motion.fromX) * progress, motion.fromY, motion.width, motion.height, true)
+      const moveX = motion.fromX + (motion.toX - motion.fromX) * progress
+      moveWindow(shape, moveX, motion.fromY, motion.width, motion.height, true)
+      maybeSyncMotionInput(moveX, motion.fromY, frameTime)
       publishMotion()
       if (timedOut || progress >= 1 || elapsed > duration + 50) {
         stopMotion(shape)
         moveWindow(shape, motion.toX, motion.fromY, motion.width, motion.height)
+        syncInput()
         console.log(`[avenlo-pet] move end x=${Math.round(motion.toX)}`)
         resumeAfterMotion(shape)
         return
@@ -610,6 +629,7 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
         taskId: target.taskId, priority: target.priority, clipCommandId,
       })
       shape.motion = motion
+      resetMotionInputSync(fromX, fromY)
       publishMotion()
 
       const finishSegment = (): void => {
@@ -619,6 +639,7 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
         clearClipAmbient(shape, motion.clipCommandId)
         publishMotion()
         moveWindow(shape, toX, toY, motion.width, motion.height, false)
+        syncInput()
         if (!returning) {
           target.onArrive?.()
           if (target.returnAfterMs !== undefined && target.returnAfterMs > 0 && !shape.disposed && shape === getCurrent()) {
@@ -668,7 +689,10 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
           }
         }
         maxProgress = Math.max(maxProgress, progress)
-        moveWindow(shape, fromX + (toX - fromX) * progress, fromY + (toY - fromY) * progress, motion.width, motion.height, true)
+        const walkX = fromX + (toX - fromX) * progress
+        const walkY = fromY + (toY - fromY) * progress
+        moveWindow(shape, walkX, walkY, motion.width, motion.height, true)
+        maybeSyncMotionInput(walkX, walkY, frameTime)
         publishMotion()
         if (timedOut || progress >= 1) { finishSegment(); return }
         shape.motionFrame = view.requestAnimationFrame(step)

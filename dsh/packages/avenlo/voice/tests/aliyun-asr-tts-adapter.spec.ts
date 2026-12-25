@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest'
 import { AliyunSessionVoiceProvider } from '../src/provider/aliyun-asr-tts.js'
+import type { VoiceProviderEvents } from '../src/provider/types.js'
 import type { AsrOptions } from '../src/aliyun/asr.js'
 import type { TtsOptions } from '../src/aliyun/tts.js'
 type MockAsrInstance = {
@@ -151,7 +152,7 @@ it('does not fabricate onSpeechStopped from final ASR callback completion', asyn
 it('reconnects mid-call ASR drops with 250/1000/3000ms backoff, logs stage=asr_reconnected, and fails after 3 attempts', async () => {
   vi.useFakeTimers()
   const logs: string[] = []
-  vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+  vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
     logs.push(args.map(item => String(item)).join(' '))
   })
   try {
@@ -394,5 +395,158 @@ it('does not throw when old TTS close times out during active cancelSpeech and b
   } finally {
     vi.restoreAllMocks()
     vi.useRealTimers()
+  }
+})
+
+it('emits onSpeechStopped for an open ASR segment on unexpected reconnect without discarding buffered audio, and skips when finalized', async () => {
+  vi.useFakeTimers()
+  try {
+    const asrInstances: MockAsrInstance[] = []
+    factories.asr.mockImplementation((options: AsrOptions) => {
+      const handle = { options, appendPcm: vi.fn(), close: vi.fn().mockResolvedValue(undefined) }
+      asrInstances.push(handle)
+      return handle
+    })
+    const onEvent = vi.fn()
+    const onSpeechStopped = vi.fn()
+    const onFinalTranscript = vi.fn()
+    const onClose = vi.fn()
+    const provider = new AliyunSessionVoiceProvider({
+      resolveConfig: () => ({ baseUrl: 'https://dashscope.aliyuncs.com', apiKey: 'test' }),
+      resolveVoice: () => 'voice',
+    })
+    const session = await provider.start(
+      { sessionId: 's', realtimeSessionId: 'call-orphan-seg', voice: '', instructions: '', signal: new AbortController().signal },
+      { onEvent, onClose, onSpeechStopped, onFinalTranscript },
+    )
+    const connecting = session.connect()
+    asrInstances[0]?.options.onReady?.()
+    await connecting
+
+    // 1. Speech starts, then ASR unexpectedly disconnects before onFinal -> retires and closes orphaned segment.
+    asrInstances[0]?.options.onSpeechStart?.('seg-orphan-1')
+    expect(onEvent).toHaveBeenCalledWith({ type: 'user.speech.started', itemId: 'seg-orphan-1' })
+    asrInstances[0]?.options.onError(new Error('unexpected drop'))
+    expect(onSpeechStopped).toHaveBeenCalledExactlyOnceWith('seg-orphan-1')
+    expect(onClose).not.toHaveBeenCalled()
+
+    // Buffered audio during reconnect is preserved and flushed to the new ASR socket.
+    const bufferedChunk = Buffer.from([10, 20, 30, 40])
+    await session.sendAudio(bufferedChunk)
+    await vi.advanceTimersByTimeAsync(250)
+    expect(asrInstances).toHaveLength(2)
+    asrInstances[1]?.options.onReady?.()
+    expect(asrInstances[1]?.appendPcm).toHaveBeenCalledWith(bufferedChunk)
+
+    // 2. Finalized segment followed by unexpected disconnect must NOT fabricate onSpeechStopped.
+    onSpeechStopped.mockClear()
+    asrInstances[1]?.options.onSpeechStart?.('seg-done-2')
+    asrInstances[1]?.options.onFinal('已经说完了', 'seg-done-2')
+    expect(onFinalTranscript).toHaveBeenCalledWith('seg-done-2', '已经说完了')
+    asrInstances[1]?.options.onError(new Error('drop after final'))
+    expect(onSpeechStopped).not.toHaveBeenCalled()
+
+    await session.close()
+  } finally {
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+  }
+})
+
+it('closes recognition handle and rejects with abort error when AbortSignal fires during recognition.start()', async () => {
+  const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  try {
+    // 1. Abort fires while recognition.start() is pending -> resolves with a live recognition session that MUST be closed.
+    let resolveRecognition!: (session: {
+      kind: 'aliyun'
+      callId: string
+      transport: 'aliyun-websocket'
+      connect: () => Promise<void>
+      send: () => Promise<void>
+      sendAudio: () => Promise<void>
+      cancelSpeech: () => Promise<void>
+      close: () => Promise<void>
+    }) => void
+    const recognitionClose = vi.fn().mockResolvedValue(undefined)
+    const onEvent = vi.fn()
+    const onClose = vi.fn()
+    let capturedEvents: VoiceProviderEvents | undefined
+
+    const provider = new AliyunSessionVoiceProvider({
+      resolveConfig: () => ({ baseUrl: 'https://dashscope.aliyuncs.com', apiKey: 'test' }),
+      resolveVoice: () => 'voice',
+      recognition: {
+        kind: 'aliyun',
+        status: async () => ({ kind: 'aliyun', ready: true, hasKey: true, voices: [], model: 'test' }),
+        start: (_input, ev) => {
+          capturedEvents = ev
+          return new Promise((resolve) => { resolveRecognition = resolve })
+        },
+      },
+    })
+
+    const controller = new AbortController()
+    const starting = provider.start(
+      { sessionId: 's', realtimeSessionId: 'r-abort-rec', voice: '', instructions: '', signal: controller.signal },
+      { onEvent, onClose },
+    )
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Abort in flight before recognition.start resolves.
+    controller.abort(new Error('caller hung up during recognition start'))
+    resolveRecognition({
+      kind: 'aliyun',
+      callId: 'r-abort-rec',
+      transport: 'aliyun-websocket',
+      connect: vi.fn().mockResolvedValue(undefined),
+      send: vi.fn().mockResolvedValue(undefined),
+      sendAudio: vi.fn().mockResolvedValue(undefined),
+      cancelSpeech: vi.fn().mockResolvedValue(undefined),
+      close: async () => {
+        // Late events emitted during close must be suppressed.
+        capturedEvents?.onEvent({ type: 'error', message: 'late teardown error' })
+        capturedEvents?.onClose('late close')
+        await recognitionClose()
+      },
+    })
+
+    await expect(starting).rejects.toThrow('caller hung up during recognition start')
+    expect(recognitionClose).toHaveBeenCalledTimes(1)
+    expect(onEvent).not.toHaveBeenCalled()
+    expect(onClose).not.toHaveBeenCalled()
+
+    // 2. Even if recognition.close() rejects during startup abort cleanup, abort error still surfaces cleanly.
+    const failingClose = vi.fn().mockRejectedValue(new Error('close failed'))
+    const provider2 = new AliyunSessionVoiceProvider({
+      resolveConfig: () => ({ baseUrl: 'https://dashscope.aliyuncs.com', apiKey: 'test' }),
+      resolveVoice: () => 'voice',
+      recognition: {
+        kind: 'aliyun',
+        status: async () => ({ kind: 'aliyun', ready: true, hasKey: true, voices: [], model: 'test' }),
+        start: async () => ({
+          kind: 'aliyun',
+          callId: 'r-abort-rec-2',
+          transport: 'aliyun-websocket',
+          connect: vi.fn().mockResolvedValue(undefined),
+          send: vi.fn().mockResolvedValue(undefined),
+          sendAudio: vi.fn().mockResolvedValue(undefined),
+          cancelSpeech: vi.fn().mockResolvedValue(undefined),
+          close: failingClose,
+        }),
+      },
+    })
+    const controller2 = new AbortController()
+    const starting2 = provider2.startWithResolved(
+      { config: { baseUrl: 'https://dashscope.aliyuncs.com', apiKey: 'test' }, voice: 'voice' },
+      { sessionId: 's', realtimeSessionId: 'r-abort-rec-2', voice: '', instructions: '', signal: controller2.signal },
+      { onEvent: vi.fn(), onClose: vi.fn() },
+    )
+    controller2.abort()
+    await expect(starting2).rejects.toMatchObject({ name: 'AbortError' })
+    expect(failingClose).toHaveBeenCalledTimes(1)
+    expect(warnSpy).toHaveBeenCalled()
+  } finally {
+    vi.restoreAllMocks()
   }
 })

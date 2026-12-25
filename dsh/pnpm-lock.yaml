@@ -3335,6 +3335,9 @@ importers:
       '@deepseek-ai/dsh-avenlo-practice':
         specifier: workspace:*
         version: link:../../avenlo/practice
+      '@deepseek-ai/dsh-avenlo-qq':
+        specifier: workspace:*
+        version: link:../../avenlo/qq
       '@deepseek-ai/dsh-avenlo-voice':
         specifier: workspace:*
         version: link:../../avenlo/voice

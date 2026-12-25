@@ -206,7 +206,7 @@ export interface PetPhysics {
 }
 /** 用户偏好的 4 档桌宠相处氛围预设。 */
 export type PetVibePreset = 'focus-silent' | 'quiet-companion' | 'normal-buddy' | 'chatty-clingy'
-/** 主动开聊与频控配置（仅存于 pet.json，绝不污染 persona.json）。 */
+/** 主动开聊与频控配置（仅存于 `avenlo-core.sqlite` 的 `pet_state` 表，绝不污染 companion 人格状态）。 */
 export interface PetProactiveChatConfig {
   enabled: boolean
   vibePreset: PetVibePreset

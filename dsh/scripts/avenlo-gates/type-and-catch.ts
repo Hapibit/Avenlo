@@ -750,9 +750,9 @@ function readStdoutCallTarget(callee: ts.Expression, isStdioWorkerProtocolEntry:
 
 /**
  * Reject `console.(log|debug|info|dir|table)` (including `globalThis.console.*` / `console['log']`)
- * and `process.stdout.write(...)` in non-voice Avenlo host source files (`packages/avenlo/<pkg>/src/**`,
- * excluding browser `src/client/**` and voice trace telemetry) so host JSON-RPC / stdio channels
- * stay uncorrupted (`/correct`: Encode Lessons in Structure).
+ * and `process.stdout.write(...)` in Avenlo host source files (`packages/avenlo/<pkg>/src/**`,
+ * excluding browser `src/client/**`) so host JSON-RPC / stdio channels stay uncorrupted
+ * (`/correct`: Encode Lessons in Structure).
  */
 export function findConsoleStdoutViolationsFromAst(
   norm: string,
@@ -760,7 +760,6 @@ export function findConsoleStdoutViolationsFromAst(
 ): AvenloInvariantViolation[] {
   if (
     !norm.startsWith('packages/avenlo/')
-    || norm.startsWith('packages/avenlo/voice/')
     || norm.includes('/src/client/')
     || norm.includes('/tests/')
   ) {

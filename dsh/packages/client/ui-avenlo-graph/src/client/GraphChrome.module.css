@@ -125,7 +125,7 @@
 
 @container (min-width: 501px) and (max-width: 620px) {
   .selectionBar { padding: 3px; gap: 1px; }
-  .selectionCount { min-width: 30px; padding: 0 4px; font-size: 11px; }
+  .selectionCount { min-width: 30px; padding: 0 4px; font-size: 12px; }
   .divider { margin: 0 2px; }
   .action { width: 24px; height: 26px; }
   .askAction { width: auto; gap: 3px; padding: 0 5px; font-size: 12px; }
@@ -135,7 +135,7 @@
 @container (max-width: 500px) {
   .selectionBar { bottom: 48px; padding: 3px; gap: 1px; }
   .zoomBar { bottom: 8px; left: 8px; padding: 2px; }
-  .selectionCount { min-width: 28px; padding: 0 4px; font-size: 11px; }
+  .selectionCount { min-width: 28px; padding: 0 4px; font-size: 12px; }
   .divider { margin: 0 2px; }
   .action { width: 24px; height: 26px; }
   .askAction { width: 24px; gap: 0; padding: 0; }

@@ -6,6 +6,7 @@ import { userInfo } from 'node:os'
 import { promisify } from 'node:util'
 import type { MessageBoxOptions, MessageBoxReturnValue } from 'electron'
 import type { DesktopMessages } from './locale.ts'
+import { isPlainRecord } from './record-guard.ts'
 import type { UpdateDialogOptions } from './update-dialog.ts'
 
 interface CommandState {
@@ -47,12 +48,8 @@ class CommandWorkerError extends Error {
   constructor(readonly code: string, message: string) { super(message) }
 }
 
-function object(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
 function parseState(value: unknown, platform: NodeJS.Platform): CommandState {
-  if (!object(value) || typeof value.fingerprint !== 'string' || !/^[a-f0-9]{64}$/u.test(value.fingerprint)
+  if (!isPlainRecord(value) || typeof value.fingerprint !== 'string' || !/^[a-f0-9]{64}$/u.test(value.fingerprint)
     || typeof value.managed !== 'boolean' || typeof value.available !== 'boolean') throw new Error('Invalid command-manager response.')
   const destination = platform === 'win32' && typeof value.directory === 'string'
     ? join(value.directory, 'dsh.cmd') : value.destination
@@ -151,14 +148,14 @@ export class DesktopCommandManager {
           { timeout: 30000, maxBuffer: 65536, windowsHide: true, env })).stdout
       }
     } catch (error) {
-      if (elevated && object(error) && typeof error.stderr === 'string' && /\(-128\)\s*$/u.test(error.stderr)) {
+      if (elevated && isPlainRecord(error) && typeof error.stderr === 'string' && /\(-128\)\s*$/u.test(error.stderr)) {
         throw new CommandWorkerError('ECANCELED', 'Command authorization was cancelled.')
       }
-      if (object(error) && typeof error.stdout === 'string' && error.stdout.trim().startsWith('{')) stdout = error.stdout
+      if (isPlainRecord(error) && typeof error.stdout === 'string' && error.stdout.trim().startsWith('{')) stdout = error.stdout
       else throw new CommandWorkerError('EIO', 'Command-manager process failed.')
     }
     const response: unknown = JSON.parse(stdout.trim())
-    if (!object(response) || typeof response.ok !== 'boolean') throw new Error('Invalid command-manager response.')
+    if (!isPlainRecord(response) || typeof response.ok !== 'boolean') throw new Error('Invalid command-manager response.')
     if (!response.ok) {
       const code = typeof response.code === 'string' ? response.code : 'EIO'
       if (!elevated && process.platform === 'darwin' && operation !== 'inspect' && ['EACCES', 'EPERM'].includes(code)) {

@@ -8,7 +8,6 @@ import { ObservationCaptureStore, readEncodedImageDimensions } from '../src/capt
 import {
   attachFrameOcr,
   commitAtomicFrame,
-  getFreshStandardFrame,
   hasConsistentFrame,
   patchFrameSha256,
 } from '../src/frame-snapshot.ts'
@@ -60,7 +59,6 @@ describe('Atomic frame snapshots & live Win32/PP-OCRv5 smoke', () => {
     expect(shot1280.geometry).toEqual(geo1280)
     expect(store.getGeometry(sid, 'screen')).toEqual(geo1280)
     expect(hasConsistentFrame(store, sid, 'screen', ref1280.attachmentId)).toBe(true)
-    expect(getFreshStandardFrame(store, sid, 'screen')?.image.attachmentId).toBe(ref1280.attachmentId)
 
     const geo896 = makeGeo(896, 504)
     const ref896 = {
@@ -82,7 +80,6 @@ describe('Atomic frame snapshots & live Win32/PP-OCRv5 smoke', () => {
     expect(store.getLastScreenshot(sid)?.geometry).toEqual(geo896)
     expect(hasConsistentFrame(store, sid, 'screen', ref1280.attachmentId)).toBe(false)
     expect(hasConsistentFrame(store, sid, 'screen', ref896.attachmentId)).toBe(true)
-    expect(getFreshStandardFrame(store, sid, 'screen')?.image.attachmentId).toBe(ref896.attachmentId)
 
     expect(attachFrameOcr(store, sid, shot1280, {
       fullText: 'stale',

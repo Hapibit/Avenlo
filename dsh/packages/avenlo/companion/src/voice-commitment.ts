@@ -1,7 +1,7 @@
 /** 语音通话口头承诺的 `(callId, normalizedText)` 全状态幂等去重、八步统一意图判定与因果结算水位线防复活。 */
 
 import type { PromiseItem } from './life.ts'
-import { pickDefined } from './shared.ts'
+import { isGlobalOwnerCrossSurfacePromise, pickDefined } from './shared.ts'
 
 /** 语音承诺近期已结算防复活时间窗口（10 分钟，覆盖通话中刚完成但挂断摘要稍晚抵达的竞态）。 */
 export const RECENT_VOICE_RESOLUTION_WINDOW_MS = 10 * 60_000
@@ -604,7 +604,11 @@ export function shouldSuppressVoiceCommitment(
     if (
       item.status === 'pending'
       && normalizeCommitmentKey(item.text) === normIncoming
-      && (item.conversation === incoming.conversation || incomingCallId !== undefined)
+      && (
+        item.conversation === incoming.conversation
+        || (incoming.conversation === '' && isGlobalOwnerCrossSurfacePromise(item))
+        || incomingCallId !== undefined
+      )
     ) {
       return true
     }

@@ -46,14 +46,7 @@ kind: "package-reference"
 - `UiTreeSnapshot`（`src/types.ts`，`op: 'uia'`）限定在单个已授权窗口内采集有界 UI Automation 控件树（物理 `'screen'` 坐标下的 `UiElementNode[]`，具备深度、访问节点数、元素数与超时硬顶，输出 120 字符以内的 `automationId` 与白名单 `patterns`，名称/值经敏感凭据脱敏，密码框标记 `isPassword: true` 且绝不读取 `value`、并被 `invoke_element` 跳过）。
 - `performAction` 在全局 `enableControl` 生效时执行 Win32 坐标/UIA `invoke_element` 控制（并对返回回执中的敏感凭据字段脱敏）或委托外部后端（普通聊天同时要求二级授权，Skydive 实时控屏在内核状态守卫下直执），否则抛出结构化的 `ACTION_DRIVER_UNAVAILABLE` 错误。
 
------
-
-<a id="model-experience"></a>
-## 模型体验
-
-### 观察投影与工具
-
-#### 模型看到什么
+### Skydive 实时控制平面与采屏规则
 
 桌面端在任务开始时登记接管监听。主机收到当前任务的监听确认后才能派发输入。中断请求在 WebSocket 与 HTTP 之间复用同一请求编号，回执单独报告修饰键释放状态。动作进展按会话、轮次、步骤、源事件序号和调用编号配对。方向键、滚轮、`Esc` 与唯一精确匹配的「打开/点击 X」命名目标可走本地快速通道；回车和空格需要常规控件风险检查。语音共享要求具体窗口的观察授权，所有整屏范围都不能进入语音通道。会话模型获准读取的工具截图仍按 DSH 附件策略处理。
 
@@ -69,9 +62,18 @@ Windows 上的 Skydive 共用系统鼠标。每次前台鼠标操作后，工作
 
 Skydive 在模型规划时可以提前启动 Windows 工作进程，预热不采屏、不发送键鼠输入。对已授权的指定窗口，缺少局部采样时可通过原窗口与进程标识获取小幅灰度图复核，禁止回退到整屏。首次复核未见变化时，可在原有稳定等待时间内再观察一次，不重复输入。输入送达、画面变化和任务成功分别判断。
 
-根逻辑模型在官方 `runtime-context` 用户消息的 `<current_plugin_state>` 中读取当前 `avenlo-observation` JSON 条目，其中固定携带认知边界说明（`epistemicNote`），提醒可见界面本身不自动证明用户情绪、卡住或程序正确。`avenlo_observe_windows` 与 `avenlo_observe_screen` 声明 `planAccess: 'read'`，而 `avenlo_observe_act` 不声明 `planAccess`，在计划模式（Plan Mode）下保持阻断。
-
 连续画面优先使用已授权的具体窗口。窗口取帧回退到常规截图时使用标准长边上限 1568 像素，显式高清和局部放大仍可按需使用。只有同一会话、同一目标的新截图与上一张逐字节相同时，才能复用同一提供方的成功 OCR 结果及相同画质下的动作截图附件。每次仍重新检查权限、窗口和坐标。
+
+-----
+
+<a id="model-experience"></a>
+## 模型体验
+
+### 观察投影与工具
+
+#### 模型看到什么
+
+根逻辑模型在官方 `runtime-context` 用户消息的 `<current_plugin_state>` 中读取当前 `avenlo-observation` JSON 条目，其中固定携带认知边界说明（`epistemicNote`），提醒可见界面本身不自动证明用户情绪、卡住或程序正确。`avenlo_observe_windows` 与 `avenlo_observe_screen` 声明 `planAccess: 'read'`，而 `avenlo_observe_act` 不声明 `planAccess`，在计划模式（Plan Mode）下保持阻断。在开启桌面控制且会话模型支持看图时，Skydive 实时语音交接还会附带一张最新授权的主屏截图与最多 40 个非密码可交互 UIA 元素的图像空间中心点，实测物理光标坐标不会写入模型回执。
 
 #### Token 影响
 

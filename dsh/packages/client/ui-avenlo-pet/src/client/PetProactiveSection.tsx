@@ -1,10 +1,11 @@
 /** Proactive chat, companion vibe presets, voice broadcast, automatic whisper, and hotkey controls. */
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Button, Checkbox, Input, isImeComposing, pickDefined } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 import type { PetOrganizeUserRules, PetProfile, PetView } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { NS, PetKey } from './locales.ts'
 import { usePetDraft } from './PetAppearanceSection.tsx'
+import { formatPetFailureDetail } from './pet-error.ts'
 import { PetOrganizerLedgerSection } from './PetOrganizerLedgerSection.tsx'
 import { PetOrganizerRulesSection } from './PetOrganizerRulesSection.tsx'
 import { PetSelectMenu } from './PetSelectMenu.tsx'
@@ -237,7 +238,16 @@ export function PetProactiveSection({
   const [minDraft, setMinDraft] = usePetDraft<string | null>(petId, null)
   const [maxDraft, setMaxDraft] = usePetDraft<string | null>(petId, null)
   const [warehouseDraft, setWarehouseDraft] = usePetDraft<string | null>(petId, null)
+  const shouldForceIntervalOpen = currentIntervalEdit !== null || !validAutomaticInterval
+  const prevForceIntervalOpenRef = useRef(shouldForceIntervalOpen)
+  const [intervalOpen, setIntervalOpen] = useState(shouldForceIntervalOpen)
   const warehouseComposingRef = useRef(false)
+  useEffect(() => {
+    if (shouldForceIntervalOpen && !prevForceIntervalOpenRef.current) {
+      setIntervalOpen(true)
+    }
+    prevForceIntervalOpenRef.current = shouldForceIntervalOpen
+  }, [shouldForceIntervalOpen])
   useEffect(() => {
     if (currentIntervalEdit === null) {
       if (minDraft !== null) setMinDraft(null)
@@ -355,6 +365,9 @@ export function PetProactiveSection({
     ),
   ]
 
+  const visibleFailureDetail = failureDetail !== null && feedback !== null
+    ? formatPetFailureDetail(failureDetail, t(feedback))
+    : null
   return <>
     <div className={css.settingItem}>
       <div className={css.settingRow}>
@@ -434,7 +447,7 @@ export function PetProactiveSection({
         </div>
         {feedbackScope === 'proactive' && feedback !== null && (
           <p role={failed ? 'alert' : 'status'} className={css.feedback} data-tone={failed ? 'error' : undefined}>
-            {t(feedback)}{failureDetail !== null && <span data-pet-failure-detail=""> {failureDetail}</span>}
+            {t(feedback)}{visibleFailureDetail !== null && <span data-pet-failure-detail=""> {visibleFailureDetail}</span>}
           </p>
         )}
       </div>
@@ -477,10 +490,14 @@ export function PetProactiveSection({
         {!validAutomaticInterval && <small role="alert" className={css.hint}>{t('whisperIntervalInvalid')}</small>}
         {feedbackScope === 'whisper' && feedback !== null && (
           <p role={failed ? 'alert' : 'status'} className={css.feedback} data-tone={failed ? 'error' : undefined}>
-            {t(feedback)}{failureDetail !== null && <span data-pet-failure-detail=""> {failureDetail}</span>}
+            {t(feedback)}{visibleFailureDetail !== null && <span data-pet-failure-detail=""> {visibleFailureDetail}</span>}
           </p>
         )}
-        <details className={css.detailsCard} open={currentIntervalEdit !== null || !validAutomaticInterval}>
+        <details
+          className={css.detailsCard}
+          open={intervalOpen}
+          onToggle={(event) => { setIntervalOpen(event.currentTarget.open) }}
+        >
           <summary>{t('whisperIntervalAdvanced')}</summary>
           <div className={css.detailsBody}>
             <small className={css.hint}>{t('whisperScheduleHint')}</small>
@@ -637,7 +654,7 @@ export function PetProactiveSection({
             savedRules={currentDesktop?.organizeRules}
             warehouseDir={warehouseDraft ?? savedWarehouseDir}
             t={t}
-            failureDetail={feedbackScope === 'proactive' && failed ? failureDetail : null}
+            failureDetail={feedbackScope === 'proactive' && failed && visibleFailureDetail !== null ? visibleFailureDetail : null}
             onSaveRules={rules => saveProactivePreferenceAsync({
               desktopInteraction: { ...currentDesktop, organizeRules: rules },
             }, { organizeRules: rules }, undefined, 'organizerRulesSaved')}

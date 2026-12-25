@@ -84,10 +84,6 @@ function createFakeWorkerFactory(options: { readonly autoCloseOnKill?: boolean; 
         emitter.off(event, listener)
         return worker
       },
-      removeListener(event, listener) {
-        emitter.removeListener(event, listener)
-        return worker
-      },
       send(message, callback) {
         if (closed) {
           callback?.(new Error('IPC channel closed'))
@@ -707,6 +703,175 @@ describe('QueryEmbeddingCache and knowledge store query caching', () => {
       await engine.close?.()
       vi.unstubAllEnvs()
       await rm(temp, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps error listener attached through SIGKILL in handleWorkerError until close fires so secondary errors never crash Host', async () => {
+    const emitter = new EventEmitter()
+    let killCount = 0
+    const fakeProc: LocalPdfOcrWorkerProcess = {
+      on(event, listener) { emitter.on(event, listener); return fakeProc },
+      once(event, listener) { emitter.once(event, listener); return fakeProc },
+      off(event, listener) { emitter.off(event, listener); return fakeProc },
+      send(_message, callback) { callback?.(null); return true },
+      kill() {
+        killCount += 1
+        // Emit a synchronous secondary error DURING kill('SIGKILL') — would throw uncaught if error listener was detached early!
+        emitter.emit('error', new Error('EPIPE during SIGKILL'))
+        return true
+      },
+      unref() {},
+      ref() {},
+    }
+
+    const host = new PersistentLocalPdfOcrHost({
+      idleTimeoutMs: 60_000,
+      requestTimeoutMs: 5_000,
+      spawnWorker: () => fakeProc,
+    })
+
+    try {
+      const pending = host.recognize(configA, pdfBytes, [1])
+      await Promise.resolve()
+
+      // Primary worker error triggers handleWorkerError -> kill('SIGKILL') -> synchronous secondary 'error'
+      expect(() => { emitter.emit('error', new Error('primary IPC error')) }).not.toThrow()
+      expect(killCount).toBe(1)
+      await expect(pending).rejects.toThrow('Local PDF OCR failed.')
+
+      // Subsequent async error BEFORE 'close' MUST ALSO be swallowed cleanly without uncaught EventEmitter throw
+      expect(emitter.listenerCount('error')).toBe(1)
+      expect(() => { emitter.emit('error', new Error('late async teardown error')) }).not.toThrow()
+      expect(killCount).toBe(1)
+
+      // Once 'close' fires, the error listener is detached cleanly (0 leak)
+      emitter.emit('close', null, 'SIGKILL')
+      expect(emitter.listenerCount('error')).toBe(0)
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('waits for OS close in dispose() after handleWorkerError (with immediate ESRCH exit and bounded 2s fallback)', async () => {
+    // 1. dispose() must NOT resolve before OS 'close' fires after handleWorkerError
+    const factory = createFakeWorkerFactory({ autoCloseOnKill: false })
+    const host = new PersistentLocalPdfOcrHost({
+      idleTimeoutMs: 60_000,
+      requestTimeoutMs: 5_000,
+      spawnWorker: factory.spawnWorker,
+    })
+    const pending = host.recognize(configA, pdfBytes, [1])
+    await vi.waitFor(() => { expect(factory.workers).toHaveLength(1) })
+    const worker = factory.workers[0]!
+    worker.emitError(new Error('IPC broken pipe'))
+    await expect(pending).rejects.toThrow('Local PDF OCR failed.')
+    expect(worker.killSignals).toEqual(['SIGKILL'])
+
+    let disposed = false
+    const disposePromise = host.dispose().then(() => { disposed = true })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(disposed).toBe(false)
+
+    worker.emitClose(null)
+    await disposePromise
+    expect(disposed).toBe(true)
+
+    // 2. When kill() throws ESRCH (process already gone), dispose() resolves immediately without waiting for close
+    const esrchEmitter = new EventEmitter()
+    const esrchProc: LocalPdfOcrWorkerProcess = {
+      on(event, listener) { esrchEmitter.on(event, listener); return esrchProc },
+      once(event, listener) { esrchEmitter.once(event, listener); return esrchProc },
+      off(event, listener) { esrchEmitter.off(event, listener); return esrchProc },
+      send(_msg, cb) { cb?.(null); return true },
+      kill() { throw Object.assign(new Error('No such process'), { code: 'ESRCH' }) },
+      unref() {},
+      ref() {},
+    }
+    const esrchHost = new PersistentLocalPdfOcrHost({ spawnWorker: () => esrchProc })
+    const esrchJob = esrchHost.recognize(configA, pdfBytes, [1])
+    await Promise.resolve()
+    esrchEmitter.emit('error', new Error('spawn failed'))
+    await expect(esrchJob).rejects.toThrow('Local PDF OCR failed.')
+    await expect(esrchHost.dispose()).resolves.toBeUndefined()
+
+    // 3. Bounded 2000ms fallback resolves dispose() cleanly if OS 'close' never arrives
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const stuckFactory = createFakeWorkerFactory({ autoCloseOnKill: false })
+      const stuckHost = new PersistentLocalPdfOcrHost({ spawnWorker: stuckFactory.spawnWorker })
+      const stuckJob = stuckHost.recognize(configA, pdfBytes, [1])
+      await vi.waitFor(() => { expect(stuckFactory.workers).toHaveLength(1) })
+      stuckFactory.workers[0]!.emitError(new Error('hung child'))
+      await expect(stuckJob).rejects.toThrow('Local PDF OCR failed.')
+
+      let stuckDisposed = false
+      const stuckDispose = stuckHost.dispose().then(() => { stuckDisposed = true })
+      await vi.advanceTimersByTimeAsync(1_500)
+      expect(stuckDisposed).toBe(false)
+      await vi.advanceTimersByTimeAsync(500)
+      await stuckDispose
+      expect(stuckDisposed).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('re-refs armed errorCloseFallbackTimer inside dispose() while keeping it unref() outside dispose()', async () => {
+    const capturedFallbackTimers: ReturnType<typeof setTimeout>[] = []
+    const realSetTimeout = globalThis.setTimeout
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+      handler: (...args: unknown[]) => void,
+      timeout?: number,
+      ...args: unknown[]
+    ) => {
+      const handle = realSetTimeout(handler, timeout, ...args)
+      if (timeout === 2_000) capturedFallbackTimers.push(handle)
+      return handle
+    }) as typeof setTimeout)
+
+    try {
+      // 1. Error before dispose(): timer starts unref()'d so idle workers don't pin normal exit, then dispose() calls .ref()!
+      const factory = createFakeWorkerFactory({ autoCloseOnKill: false })
+      const host = new PersistentLocalPdfOcrHost({
+        idleTimeoutMs: 60_000,
+        requestTimeoutMs: 5_000,
+        spawnWorker: factory.spawnWorker,
+      })
+      const job = host.recognize(configA, pdfBytes, [1])
+      await vi.waitFor(() => { expect(factory.workers).toHaveLength(1) })
+      const worker = factory.workers[0]!
+      worker.emitError(new Error('hung child before dispose'))
+      await expect(job).rejects.toThrow('Local PDF OCR failed.')
+
+      expect(capturedFallbackTimers).toHaveLength(1)
+      const preDisposeTimer = capturedFallbackTimers[0]!
+      expect(preDisposeTimer.hasRef()).toBe(false)
+
+      const disposePromise = host.dispose()
+      expect(preDisposeTimer.hasRef()).toBe(true)
+      worker.emitClose(null)
+      await disposePromise
+
+      // 2. Error triggered while dispose() is already active stays ref()'d immediately
+      const factory2 = createFakeWorkerFactory({ autoCloseOnKill: false })
+      const host2 = new PersistentLocalPdfOcrHost({
+        idleTimeoutMs: 60_000,
+        requestTimeoutMs: 5_000,
+        spawnWorker: factory2.spawnWorker,
+      })
+      const job2 = host2.recognize(configA, pdfBytes, [1])
+      await vi.waitFor(() => { expect(factory2.workers).toHaveLength(1) })
+      const worker2 = factory2.workers[0]!
+      const disposePromise2 = host2.dispose()
+      worker2.emitError(new Error('error during dispose'))
+      await expect(job2).rejects.toThrow('Local PDF OCR host disposed.')
+      expect(capturedFallbackTimers).toHaveLength(2)
+      expect(capturedFallbackTimers[1]!.hasRef()).toBe(true)
+      worker2.emitClose(null)
+      await disposePromise2
+    } finally {
+      setTimeoutSpy.mockRestore()
     }
   })
 })

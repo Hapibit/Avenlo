@@ -33,6 +33,27 @@ export interface VoiceProviderStart {
   signal: AbortSignal
 }
 
+/**
+ * One Omni Realtime model tool call (non-Skydive `voice_end_call` or legacy Omni Realtime Skydive;
+ * single-model Skydive uses `qwen3.8-omni-flash` HTTP tools instead).
+ */
+export interface SkydiveToolCallRequest {
+  readonly callId: string
+  readonly name: string
+  readonly args: string
+  readonly speechItemId?: string
+  readonly responseId?: string
+  readonly signal?: AbortSignal
+}
+
+/** Result returned to the Omni Realtime provider after handling a non-Skydive or legacy Skydive tool call. */
+export interface SkydiveToolCallResult {
+  readonly output: string
+  readonly continue: boolean
+  /** Optional promise that keeps the tool-call `AbortController` alive after `function_call_output` is emitted. */
+  readonly holdSignalUntil?: Promise<unknown>
+}
+
 export interface VoiceProviderEvents {
   onEvent(event: LiveServerEvent): void
   onClose(reason: string): void
@@ -49,6 +70,11 @@ export interface VoiceProviderEvents {
   onInputInvalidated?(itemId?: string): void
   /** Realtime voice model requested ending the active call after a brief spoken farewell. */
   onEndCallRequested?(callId: string, reason?: string): void
+  /**
+   * Omni Realtime model invoked `voice_end_call` or a legacy Skydive desktop/delegation tool
+   * (single-model Skydive uses `qwen3.8-omni-flash` instead).
+   */
+  onSkydiveToolCall?(call: SkydiveToolCallRequest): Promise<SkydiveToolCallResult>
 }
 
 export interface VoiceProviderSession {

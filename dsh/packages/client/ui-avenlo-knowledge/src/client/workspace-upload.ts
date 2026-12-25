@@ -2,6 +2,7 @@
 import type { WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { KnowledgeUploadReceipt } from '@deepseek-ai/dsh-avenlo-knowledge/types'
 import type { FileUploadProgress, FileUploadService } from '@deepseek-ai/dsh-client-file-upload/client'
+import { isPlainRecord } from '@deepseek-ai/dsh-client-ui-primitives'
 
 type UploadFileStatus = NonNullable<KnowledgeUploadReceipt['file']>['status']
 type RagflowReceiptState = NonNullable<KnowledgeUploadReceipt['ragflow']>['state']
@@ -21,10 +22,6 @@ export type UploadWorkspaceFile = (
   libraryId?: string,
 ) => Promise<WorkspaceUploadResult>
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
 function isFileStatus(value: unknown): value is UploadFileStatus {
   return value === 'indexed' || value === 'ocr_required' || value === 'unsupported' || value === 'oversize' || value === 'error'
     || value === 'pending' || value === 'processing' || value === 'cancelled'
@@ -36,26 +33,26 @@ function isRagflowReceiptState(value: unknown): value is RagflowReceiptState {
 
 function parseReceipt(body: string, expectedSize: number): WorkspaceUploadResult {
   const reply: unknown = JSON.parse(body)
-  if (isRecord(reply)) {
-    if (reply.ok === false && isRecord(reply.error) && typeof reply.error.code === 'string') {
+  if (isPlainRecord(reply)) {
+    if (reply.ok === false && isPlainRecord(reply.error) && typeof reply.error.code === 'string') {
       return { kind: 'rejected', code: reply.error.code }
     }
-    if (reply.ok === true && isRecord(reply.value)) {
+    if (reply.ok === true && isPlainRecord(reply.value)) {
       const { path, size, file, bailianEmbeddingFailed, ragflow } = reply.value
       if (typeof path === 'string' && path !== '' && size === expectedSize && size > 0) {
         if (ragflow !== undefined) {
-          if (!isRecord(ragflow) || !isRagflowReceiptState(ragflow.state)) {
+          if (!isPlainRecord(ragflow) || !isRagflowReceiptState(ragflow.state)) {
             throw new Error('Invalid RAGFlow upload state')
           }
           const ragflowState = ragflow.state
           if (file === null) return { kind: 'saved', path, fileStatus: null, ragflowState }
-          if (isRecord(file) && (file.path === path || file.path === path.split('/').at(-1)) && isFileStatus(file.status)) {
+          if (isPlainRecord(file) && (file.path === path || file.path === path.split('/').at(-1)) && isFileStatus(file.status)) {
             return { kind: 'saved', path, fileStatus: file.status, ragflowState }
           }
           throw new Error('Invalid workspace knowledge upload response')
         }
         if (file === null) return { kind: 'saved', path, fileStatus: null }
-        if (isRecord(file) && file.path === path && isFileStatus(file.status)) {
+        if (isPlainRecord(file) && file.path === path && isFileStatus(file.status)) {
           return {
             kind: 'saved', path, fileStatus: file.status,
             ...(Array.isArray(file.blankPages) && file.blankPages.length > 0 ? { partialOcr: true } : {}),

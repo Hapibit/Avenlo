@@ -19,12 +19,9 @@ import {
   setBoundedMapEntry,
 } from '../host-utils.js'
 import { aliyunWorkspaceHeaders, resolveAliyunConfig, type AliyunConfig } from './config.js'
-import { ALIYUN_TTS_SYSTEM_VOICES, QWEN_OMNI_DEFAULT_VOICE } from './voices-catalog.js'
 import {
-  ALIYUN_VOICE_END_CALL_TOOL,
   aliyunRealtimeUrl,
   aliyunWebRtcRealtimeUrl,
-  buildAliyunFunctionCallOutput,
   buildAliyunInputAudioAppend,
   buildAliyunResponseCancel,
   buildAliyunResponseCreate,
@@ -33,14 +30,22 @@ import {
 } from './protocol.js'
 import { AliyunWebRtcSession, validateOfferSdp } from './webrtc.js'
 import {
+  AliyunToolCallTracker,
+  requestAliyunToolContinuationCreate,
+  resolveAliyunResponseSpeechItemId,
+  type AliyunToolCallHost,
+} from './skydive-tool-calls.js'
+import {
   abortError,
+  AliyunInputAudioClearBarrier,
+  AliyunReconnectAudioBuffer,
   AliyunReconnectScheduler,
   asError,
-  functionCallText,
   isBenignCancelError,
   isBusyResponseError,
   openAliyunRealtimeSocket,
-  rawDataToString,
+  parseAliyunWireEvent,
+  resolveEffectiveAliyunVoice,
   safeWireTag,
   stringField,
   transcriptFromResponse,
@@ -162,19 +167,19 @@ class AliyunVoiceSession implements VoiceProviderSession {
   #nextFrameAt = 0
   #encoding = false
   #audioTurn = 0
-  #pendingAudioClears = 0
-  #clearDeadline: ReturnType<typeof setTimeout> | undefined
+  readonly #clearBarrier = new AliyunInputAudioClearBarrier()
   #hasInputAudio = false
   #closed = false
   #closeNotified = false
   #lastSocketError: string | undefined
   #currentInstructions: string
   readonly #reconnect = new AliyunReconnectScheduler()
-  readonly #reconnectAudioQueue: Buffer[] = []
-  #reconnectAudioBytes = 0
+  readonly #reconnectAudio = new AliyunReconnectAudioBuffer()
   readonly #responses = new AliyunResponseTracker()
+  #pendingSpeakableWarnOnly = false
   #speechSeq = 0
   #speechItemId: string | undefined
+  #latestVerifiedTranscript: string | undefined
   #speechAsrCompleted = false
   #speechResponseEnded = false
   readonly #pendingSpeechItems = new Set<string>()
@@ -182,8 +187,7 @@ class AliyunVoiceSession implements VoiceProviderSession {
   readonly #responseSpeechItems = new Map<string, { readonly itemId: string; readonly speechSeq: number }>()
   readonly #clientResponseIds = new Set<string>()
   #asrPreview = ''
-  readonly #pendingFunctionCalls = new Map<string, string[]>()
-  readonly #acknowledgedCalls = new Set<string>()
+  readonly #toolCalls = new AliyunToolCallTracker()
   readonly #t0 = Date.now()
   #completedResponses = new Set<string>()
   #assistantTurns = new Set<string>()
@@ -231,11 +235,13 @@ class AliyunVoiceSession implements VoiceProviderSession {
           return
         }
         if (this.#responses.isServerBusy() || this.#responses.hasPendingSpeakable()) {
+          this.#pendingSpeakableWarnOnly = false
           this.#responses.resetBusyAttempts()
           await this.#send(buildAliyunTextMessage(text))
           if (!this.#isClosed()) this.#scheduleSpeakableRetry()
           return
         }
+        this.#pendingSpeakableWarnOnly = false
         this.#responses.clearPendingSpeakable()
         this.#responses.resetBusyAttempts()
         await this.#dispatchCreateSlot(false, [buildAliyunTextMessage(text), buildAliyunResponseCreate()], (error) => { throw error })
@@ -261,7 +267,7 @@ class AliyunVoiceSession implements VoiceProviderSession {
   async sendAudio(pcm16: Buffer): Promise<void> {
     if (this.#reconnect.phase !== 'idle') {
       if (pcm16.length > 0 && !this.#closed && !this.input.skydive) {
-        this.#enqueueReconnectAudio(pcm16)
+        this.#reconnectAudio.enqueue(pcm16)
       }
       return
     }
@@ -270,7 +276,7 @@ class AliyunVoiceSession implements VoiceProviderSession {
     await this.#send(buildAliyunInputAudioAppend(pcm16.toString('base64')))
     // Video follows audio, at most once per second. Never stall the microphone on image encoding.
     const read = this.input.readScreenFrame
-    if (turn !== this.#audioTurn || this.#pendingAudioClears || !read || this.transcriptionOnly || !pcm16.length
+    if (turn !== this.#audioTurn || this.#clearBarrier.active || !read || this.transcriptionOnly || !pcm16.length
       || this.#encoding || this.#isClosed() || Date.now() < this.#nextFrameAt) return
     const socket = this.#socket
     if (socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount > SCREEN_SEND_BACKLOG_BYTES) return
@@ -293,27 +299,21 @@ class AliyunVoiceSession implements VoiceProviderSession {
     if (!this.input.skydive || this.#isClosed()) return
     this.#audioTurn++
     this.#resetSpeechAttribution(true)
-    this.#clearReconnectAudioQueue()
+    this.#reconnectAudio.clear()
     if (!this.#hasInputAudio || this.#reconnect.phase !== 'idle') return
     this.#hasInputAudio = false
-    this.#pendingAudioClears++
-    await this.#send({ type: 'input_audio_buffer.clear' })
-    if (this.#pendingAudioClears && !this.#clearDeadline && !this.#isClosed()) {
-      this.#clearDeadline = setTimeout(() => {
-        if (this.#pendingAudioClears && !this.#isClosed()) this.#resetInputBarrier()
-      }, 1_200)
-      this.#clearDeadline.unref()
+    this.#clearBarrier.begin(() => !this.#isClosed())
+    try {
+      await this.#send({ type: 'input_audio_buffer.clear' })
+    } catch (error) {
+      this.#clearBarrier.rollback()
+      throw error
     }
+    this.#clearBarrier.rearmIfActive(() => !this.#isClosed())
   }
 
   resumeInputAudio(): void {
-    this.#resetInputBarrier()
-  }
-
-  #resetInputBarrier(): void {
-    clearTimeout(this.#clearDeadline)
-    this.#clearDeadline = undefined
-    this.#pendingAudioClears = 0
+    this.#clearBarrier.reset()
   }
 
   async cancelSpeech(): Promise<void> {
@@ -323,12 +323,16 @@ class AliyunVoiceSession implements VoiceProviderSession {
       this.#speechResponseEnded = true
     }
     if (this.#reconnect.phase !== 'idle') {
-      this.#responses.cancelInFlightResponses(true)
+      const { cancelledIds } = this.#responses.cancelInFlightResponsesDetailed(true)
+      this.#toolCalls.abortInFlightTools(cancelledIds, true)
       return
     }
     const hasResponseToCancel = this.#responses.hasActiveResponseToCancel()
-    const cancelledId = this.#responses.cancelInFlightResponses(true)
-    if (hasResponseToCancel) await this.#send(buildAliyunResponseCancel(cancelledId))
+    const { primaryId: cancelledId, cancelledIds } = this.#responses.cancelInFlightResponsesDetailed(true)
+    this.#toolCalls.abortInFlightTools(cancelledIds, true)
+    if (hasResponseToCancel) {
+      await this.#send(buildAliyunResponseCancel(cancelledId))
+    }
   }
 
   close(): Promise<void> {
@@ -341,13 +345,13 @@ class AliyunVoiceSession implements VoiceProviderSession {
 
   async #close(): Promise<void> {
     this.#closed = true
-    this.#resetInputBarrier()
+    this.#clearBarrier.reset()
     this.#closeNotified = true
     this.#reconnect.clear()
-    this.#clearReconnectAudioQueue()
+    this.#reconnectAudio.clear()
     this.#responses.close()
-    this.#pendingFunctionCalls.clear()
-    this.#acknowledgedCalls.clear()
+    this.#pendingSpeakableWarnOnly = false
+    this.#toolCalls.clear()
     this.#completedResponses.clear()
     this.#resetSpeechAttribution(true)
     this.#clientResponseIds.clear()
@@ -380,8 +384,8 @@ class AliyunVoiceSession implements VoiceProviderSession {
       onClosed: (socket, code, unsettledBeforeClose) => {
         if (this.#socket !== socket) return
         this.#socket = undefined
-        this.#resetInputBarrier()
-        if (this.input.skydive) { this.#clearReconnectAudioQueue(); if (!this.#closed) this.events.onInputInvalidated?.() }
+        this.#clearBarrier.reset()
+        if (this.input.skydive) { this.#reconnectAudio.clear(); if (!this.#closed) this.events.onInputInvalidated?.() }
         this.#reconnect.lastCloseCode = code
         if (this.#closed || this.input.signal.aborted) {
           this.input.signal.removeEventListener('abort', this.#onAbort)
@@ -439,10 +443,15 @@ class AliyunVoiceSession implements VoiceProviderSession {
     }))
   }
 
+  #retireCompletedSpeech(itemId: string): void {
+    addBoundedSetEntry(this.#completedSpeechItems, itemId, MAX_DEDUP_SET_SIZE)
+    this.#speechItemId = undefined
+  }
+
   #resetSpeechAttribution(clearMaps: boolean): void {
     this.#asrPreview = ''
     this.#speechSeq += 1
-    this.#speechItemId = undefined
+    this.#speechItemId = undefined; this.#latestVerifiedTranscript = undefined
     this.#speechAsrCompleted = false
     this.#speechResponseEnded = false
     if (!clearMaps) return
@@ -452,12 +461,14 @@ class AliyunVoiceSession implements VoiceProviderSession {
   }
 
   #resetSocketTransientState(): void {
-    this.#resetInputBarrier()
+    this.#clearBarrier.reset()
     this.#hasInputAudio = false
     this.#responses.resetSocketTransientState()
-    this.#pendingFunctionCalls.clear()
+    this.#pendingSpeakableWarnOnly = false
+    this.#toolCalls.clear(true)
     this.#resetSpeechAttribution(true)
     this.#clientResponseIds.clear()
+    this.#completedResponses.clear()
   }
 
   #finishWithClose(reason: string): void {
@@ -470,25 +481,12 @@ class AliyunVoiceSession implements VoiceProviderSession {
 
   #handleWire(data: RawData): void {
     if (this.#closed) return
-    let payload: unknown
-    try {
-      payload = JSON.parse(rawDataToString(data))
-    } catch {
-      return
-    }
-    const rec = asPlainRecord(payload)
-    if (rec === undefined || typeof rec.type !== 'string') return
-    this.#handleEvent(rec.type, rec)
+    const event = parseAliyunWireEvent(data)
+    if (event !== undefined) this.#handleEvent(event.type, event.payload)
   }
 
   #handleEvent(type: string, payload: UnknownRecord): void {
-    if (this.input.skydive && this.#pendingAudioClears > 0) {
-      if (type === 'input_audio_buffer.cleared') {
-        if (--this.#pendingAudioClears === 0) this.#resetInputBarrier()
-        return
-      }
-      if (type.startsWith('input_audio_buffer.speech_') || type.startsWith('conversation.item.input_audio_transcription.')) return
-    }
+    if (this.input.skydive && this.#clearBarrier.shouldDropEvent(type)) return
     if (this.transcriptionOnly && type.startsWith('response.')) {
       // DashScope VAD may automatically start a response even on a text-only session.
       if (type === 'response.created') this.#sendCancelBestEffort()
@@ -564,30 +562,36 @@ class AliyunVoiceSession implements VoiceProviderSession {
             this.#speechAsrCompleted = true
           }
           this.events.onFinalTranscript?.(itemId, transcript ?? '')
-          if (itemId === this.#speechItemId && this.#speechResponseEnded) {
-            addBoundedSetEntry(this.#completedSpeechItems, itemId, MAX_DEDUP_SET_SIZE)
-            this.#speechItemId = undefined
-          }
+          if (itemId === this.#speechItemId && this.#speechResponseEnded) this.#retireCompletedSpeech(itemId)
           return
         }
         if (this.transcriptionOnly && !itemId) return
         if (transcript !== undefined && transcript.length > 0) {
+          if (itemId === undefined || this.#speechItemId === undefined || itemId === this.#speechItemId) {
+            this.#latestVerifiedTranscript = transcript
+            if (itemId !== undefined && itemId === this.#speechItemId) {
+              this.#speechAsrCompleted = true
+              if (this.#speechResponseEnded) this.#retireCompletedSpeech(itemId)
+            }
+          }
           this.events.onEvent({ type: 'input_transcript.added', item: { text: transcript } })
-          this.events.onFinalTranscript?.(itemId ?? randomUUID(), transcript)
+          this.events.onFinalTranscript?.(itemId ?? this.#speechItemId ?? randomUUID(), transcript)
         }
         return
       }
       case 'input_audio_buffer.speech_started': {
-        console.log(`[avenlo-voice] +${Date.now() - this.#t0}ms speech_started`)
+        console.warn(`[avenlo-voice] +${Date.now() - this.#t0}ms speech_started`)
         const startedId = stringField(payload, 'item_id')
         this.#speechSeq += 1
-        this.#speechItemId = startedId
+        this.#speechItemId = startedId; this.#latestVerifiedTranscript = undefined
         this.#speechAsrCompleted = false
         this.#speechResponseEnded = false
         if (startedId) { this.#completedSpeechItems.delete(startedId); addBoundedSetEntry(this.#pendingSpeechItems, startedId, 4) }
         this.#asrPreview = ''
         const hadActive = this.#responses.hasActiveResponseToCancel()
-        const cancelledId = this.#responses.cancelInFlightResponses(true)
+        const { primaryId: cancelledId } = this.#responses.cancelInFlightResponsesDetailed(true, {
+          audioBargeInOnly: this.input.skydive === true,
+        })
         if (hadActive) this.#sendCancelBestEffort(cancelledId)
         this.events.onEvent({ type: 'user.speech.started', ...(startedId === undefined ? {} : { itemId: startedId }) })
         return
@@ -597,12 +601,10 @@ class AliyunVoiceSession implements VoiceProviderSession {
         if (itemId !== undefined && this.#completedSpeechItems.has(itemId)) return
         if (itemId !== undefined && this.#speechItemId !== undefined
           && itemId !== this.#speechItemId && !this.#pendingSpeechItems.has(itemId)) return
-        if (this.input.skydive) {
-          this.#speechItemId ??= itemId
-          if (itemId) addBoundedSetEntry(this.#pendingSpeechItems, itemId, 4)
-        }
+        this.#speechItemId ??= itemId
+        if (this.input.skydive && itemId) addBoundedSetEntry(this.#pendingSpeechItems, itemId, 4)
         this.#audioTurn++
-        console.log(`[avenlo-voice] +${Date.now() - this.#t0}ms speech_stopped`)
+        console.warn(`[avenlo-voice] +${Date.now() - this.#t0}ms speech_stopped`)
         this.#responses.allowUnsolicitedCreates()
         this.events.onSpeechStopped?.(itemId)
         return
@@ -659,8 +661,19 @@ class AliyunVoiceSession implements VoiceProviderSession {
         this.events.onAudio?.(Buffer.from(delta, 'base64'), stringField(payload, 'response_id'))
         return
       }
+      case 'response.output_item.added':
+        this.#toolCalls.recordOutputItemAdded(
+          payload,
+          () => this.#responses.currentVisibleResponseId(),
+          p => this.#responses.isCancelledPayload(p),
+          this.#speechSeq,
+        )
+        return
+      case 'response.output_item.done':
+        this.#toolCalls.handleOutputItemDone(payload, this.#toolCallHost())
+        return
       case 'response.function_call_arguments.done':
-        this.#handleFunctionCall(payload)
+        this.#toolCalls.handleFunctionCall(payload, this.#toolCallHost())
         return
       case 'response.done':
         this.#handleResponseDone(payload)
@@ -678,7 +691,7 @@ class AliyunVoiceSession implements VoiceProviderSession {
         }
         const message = wireErrorMessage(payload)
         if (isBenignCancelError(providerCode, message)) {
-          console.log(`[avenlo-voice] aliyun benign cancel error ${tags}`)
+          console.warn(`[avenlo-voice] aliyun benign cancel error ${tags}`)
           if (this.#responses.handleBenignCancelError()) this.#flushPendingSpeakable()
           return
         }
@@ -689,7 +702,7 @@ class AliyunVoiceSession implements VoiceProviderSession {
           return
         }
         if (/unknown function call id|function call.*not found/i.test(message)) {
-          this.#pendingFunctionCalls.clear()
+          this.#toolCalls.clearPendingFunctionCalls()
           return
         }
         const failure = aliyunProviderFailure(providerCode, undefined, 'Aliyun realtime voice service returned an error.')
@@ -713,30 +726,13 @@ class AliyunVoiceSession implements VoiceProviderSession {
     const settle = this.#settleConnect
     this.#settleConnect = undefined
     settle?.()
-    if (wasStarted && this.#reconnectAudioQueue.length > 0) {
+    if (wasStarted && this.#reconnectAudio.length > 0) {
       void this.#flushReconnectAudio()
     }
   }
 
-  #enqueueReconnectAudio(pcm16: Buffer): void {
-    const MAX_RECONNECT_AUDIO_BYTES = 96_000
-    const copy = Buffer.from(pcm16)
-    this.#reconnectAudioQueue.push(copy)
-    this.#reconnectAudioBytes += copy.length
-    while (this.#reconnectAudioBytes > MAX_RECONNECT_AUDIO_BYTES && this.#reconnectAudioQueue.length > 1) {
-      const dropped = this.#reconnectAudioQueue.shift()
-      if (dropped !== undefined) this.#reconnectAudioBytes -= dropped.length
-    }
-  }
-
-  #clearReconnectAudioQueue(): void {
-    this.#reconnectAudioQueue.length = 0
-    this.#reconnectAudioBytes = 0
-  }
-
   async #flushReconnectAudio(): Promise<void> {
-    const queued = this.#reconnectAudioQueue.splice(0)
-    this.#reconnectAudioBytes = 0
+    const queued = this.#reconnectAudio.drain()
     if (this.input.skydive) return
     for (const chunk of queued) {
       if (this.#closed || this.#reconnect.phase !== 'idle') return
@@ -749,16 +745,7 @@ class AliyunVoiceSession implements VoiceProviderSession {
   }
 
   #effectiveVoice(): string {
-    const configured = this.config.voiceId?.trim()
-    if (configured) return configured
-    const requested = this.input.voice.trim()
-    if (
-      !this.transcriptionOnly
-      && ((ALIYUN_TTS_SYSTEM_VOICES as readonly string[]).includes(requested) || requested.startsWith('cosyvoice-'))
-    ) {
-      return QWEN_OMNI_DEFAULT_VOICE
-    }
-    return requested
+    return resolveEffectiveAliyunVoice(this.config.voiceId, this.input.voice, this.transcriptionOnly)
   }
 
   #isClosed(): boolean {
@@ -795,8 +782,11 @@ class AliyunVoiceSession implements VoiceProviderSession {
 
   #flushPendingSpeakable(): void {
     if (this.#isClosed() || !this.#responses.consumePendingSpeakable()) return
+    const warnOnly = this.#pendingSpeakableWarnOnly
+    this.#pendingSpeakableWarnOnly = false
     void this.#dispatchCreateSlot(true, [buildAliyunResponseCreate()], (error) => {
-      if (!this.#isClosed()) this.events.onEvent({ type: 'error', message: briefErrorMessage(error) })
+      if (warnOnly) console.warn(`[avenlo-voice] ws response.create failed: ${asError(error).message}`)
+      else if (!this.#isClosed()) this.events.onEvent({ type: 'error', message: briefErrorMessage(error) })
     })
   }
 
@@ -814,50 +804,34 @@ class AliyunVoiceSession implements VoiceProviderSession {
     return true
   }
 
-  #handleFunctionCall(payload: UnknownRecord): void {
-    if (this.#responses.isCancelledPayload(payload)) return
-    const callId = stringField(payload, 'call_id')
-    if (callId === undefined || callId.length === 0) return
-    if (stringField(payload, 'name') === ALIYUN_VOICE_END_CALL_TOOL) {
-      if (this.#acknowledgedCalls.has(callId)) return
-      addBoundedSetEntry(this.#acknowledgedCalls, callId, MAX_DEDUP_SET_SIZE)
-      this.events.onEndCallRequested?.(callId, functionCallText(payload.arguments) || 'user_requested')
-      this.#send(buildAliyunFunctionCallOutput(callId, '{"status":"hanging_up"}')).catch((error: unknown) => {
-        console.warn(`[avenlo-voice] end-call function_call_output failed: ${asError(error).message}`)
-      })
-      return
-    }
-    // Skydive accepts the provider's final speech item only. Never schedule the model's paraphrase.
-    if (!this.input.skydive) {
-      this.events.onEvent({
-        type: 'delegation.created',
-        item: { type: 'delegation', target: 'client', id: callId, content: [{ type: 'input_text', text: functionCallText(payload.arguments) }] },
-      })
-    }
-    // The function-call item is committed with its response; acknowledge only
-    // after response.done, otherwise the server rejects an unknown call id.
-    const responseId = stringField(payload, 'response_id') ?? this.#responses.currentVisibleResponseId()
-    if (responseId === undefined) return
-    const pending = this.#pendingFunctionCalls.get(responseId) ?? []
-    if (pending.includes(callId) || this.#acknowledgedCalls.has(callId)) return
-    pending.push(callId)
-    setBoundedMapEntry(this.#pendingFunctionCalls, responseId, pending, MAX_TRACKED_MAP_SIZE)
-  }
-
-  /** Acknowledge tool calls once their response is committed; cancelled turns drop them. */
-  #flushFunctionCalls(responseId: string | undefined, response: UnknownRecord | undefined, wasCancelled: boolean): void {
-    const status = response === undefined ? undefined : stringField(response, 'status')
-    const cancelled = wasCancelled || status === 'cancelled' || status === 'failed' || status === 'incomplete'
-    const ids = responseId === undefined ? [] : this.#pendingFunctionCalls.get(responseId) ?? []
-    if (responseId !== undefined) this.#pendingFunctionCalls.delete(responseId)
-    if (cancelled) return
-    for (const callId of ids) {
-      if (this.#acknowledgedCalls.has(callId)) continue
-      addBoundedSetEntry(this.#acknowledgedCalls, callId, MAX_DEDUP_SET_SIZE)
-      const output = this.input.skydive ? '{"status":"proposal_only","action_dispatched":false}' : undefined
-      this.#send(buildAliyunFunctionCallOutput(callId, output)).catch((error: unknown) => {
-        console.warn(`[avenlo-voice] function_call_output failed: ${asError(error).message}`)
-      })
+  #toolCallHost(): AliyunToolCallHost {
+    return {
+      skydive: this.input.skydive === true,
+      warnLabel: 'ws',
+      events: this.events,
+      speechSeq: this.#speechSeq,
+      currentVisibleResponseId: () => this.#responses.currentVisibleResponseId(),
+      isCancelledPayload: payload => this.#responses.isCancelledPayload(payload),
+      resolveSpeechItemId: responseId => resolveAliyunResponseSpeechItemId({
+        responseId,
+        clientResponseIds: this.#clientResponseIds,
+        toolCalls: this.#toolCalls,
+        responseSpeechItems: this.#responseSpeechItems,
+        currentSpeechItemId: this.#speechItemId,
+        speechSeq: this.#speechSeq,
+      }),
+      latestVerifiedUserTranscript: () => this.#latestVerifiedTranscript,
+      send: msg => this.#send(msg),
+      requestResponseCreate: () => {
+        requestAliyunToolContinuationCreate({
+          isClosed: () => this.#isClosed(),
+          responses: this.#responses,
+          markWarnOnlyPending: () => { this.#pendingSpeakableWarnOnly = true },
+          scheduleRetry: () => { this.#scheduleSpeakableRetry() },
+          dispatchCreate: (onError) => { void this.#dispatchCreateSlot(false, [buildAliyunResponseCreate()], onError) },
+          warnLabel: 'ws',
+        })
+      },
     }
   }
 
@@ -865,25 +839,33 @@ class AliyunVoiceSession implements VoiceProviderSession {
     const response = asPlainRecord(payload.response)
     const responseId = response === undefined ? undefined : stringField(response, 'id')
     const status = response === undefined ? undefined : stringField(response, 'status')
-    const { wasCancelled, shouldFlushPending } = this.#responses.handleResponseDone(responseId, status)
-    this.#flushFunctionCalls(responseId, response, wasCancelled)
+    const { wasCancelled, shouldFlushPending, audioBargeInOnly } = this.#responses.handleResponseDone(responseId, status)
+    this.#toolCalls.flushFunctionCalls(
+      responseId,
+      response,
+      wasCancelled,
+      this.input.skydive === true,
+      msg => this.#send(msg),
+      'ws',
+      !audioBargeInOnly,
+    )
     const metrics = usageFromResponse(response)
     if (metrics.length > 0) {
       this.events.onEvent({ type: 'session.usage.updated', metrics })
     }
     const isClientResponse = responseId !== undefined && this.#clientResponseIds.delete(responseId)
     const boundSpeech = responseId !== undefined ? this.#responseSpeechItems.get(responseId) : undefined
-    if (responseId !== undefined) this.#responseSpeechItems.delete(responseId)
+    if (responseId !== undefined) {
+      this.#responseSpeechItems.delete(responseId)
+      this.#toolCalls.markResponseFinished(responseId)
+    }
     const attributedItemId = isClientResponse
       ? undefined
       : (boundSpeech !== undefined ? boundSpeech.itemId : (wasCancelled ? undefined : this.#speechItemId))
     if (!isClientResponse && attributedItemId !== undefined && attributedItemId === this.#speechItemId
       && (boundSpeech === undefined || boundSpeech.speechSeq === this.#speechSeq)) {
       this.#speechResponseEnded = true
-      if (this.#speechAsrCompleted) {
-        addBoundedSetEntry(this.#completedSpeechItems, attributedItemId, MAX_DEDUP_SET_SIZE)
-        this.#speechItemId = undefined
-      }
+      if (this.#speechAsrCompleted) this.#retireCompletedSpeech(attributedItemId)
     }
     if (shouldFlushPending) this.#flushPendingSpeakable()
     if (responseId === undefined) return

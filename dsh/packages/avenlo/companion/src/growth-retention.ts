@@ -31,6 +31,29 @@ export function checkRetentionConsent(texts: readonly string[]): void {
   }
 }
 
+const HARD_USER_FACT_RE = new RegExp(
+  [
+    '(?:用户|本人|该用户|对方|主人|(?<!其)他(?:们)?|她(?:们)?|你(?:们)?)(?:的)?',
+    '(?:(?:今天|目前|现在|当前|最近|这几天|这两天|已经|正在|仍然|刚刚|不|没|没有|更|通常|平时|一直|很|非常))*',
+    '(?:生病|失业|患|确诊|病史|过敏|收入|住在|姓名|账号|账户)',
+    '|(?:用户|本人|该用户|对方|主人|(?<!其)他(?:们)?|她(?:们)?|你(?:们)?)[^，,；;。！!？?]{0,16}(?:过敏|确诊|患病|病史|\\d{1,3}\\s*岁|住在)',
+    '|我(?:(?:今天|目前|现在|当前|最近|这几天|这两天|已经|正在|仍然|刚刚))*(?:生病|失业|患|确诊|病史|过敏|收入|住在|账号|账户)',
+  ].join(''),
+  'u',
+)
+const USER_PREFERENCE_RE = new RegExp(
+  [
+    '(?:用户|本人|该用户|对方|主人|(?<!其)他(?:们)?|她(?:们)?|你(?:们)?)(?:的)?',
+    '(?:(?:今天|目前|现在|当前|最近|这几天|这两天|已经|正在|仍然|刚刚|不|没|没有|更|通常|平时|一直|很|非常))*',
+    '(?:喜欢|偏好)',
+  ].join(''),
+  'u',
+)
+const COMPANION_STANCE_RE = new RegExp(
+  '(?:回复|回应|回答|沟通|交流|讲解|解释|表达|说话|总结|先给|先说|先问|再展开|保持|放慢|加快|调整|控制|改用|采用|切换|配合|安抚|提醒|拆解|分步|语气|节奏|篇幅)',
+  'u',
+)
+
 /** 模型工具与人类界面共用的模拟成长保留检查，不裁定模型事件来源。
  * @param texts - 真实来源原话；人类直接编辑时为本次输入。
  * @param candidate - 拟保留的模拟特征正文。
@@ -39,7 +62,12 @@ export function checkRetentionConsent(texts: readonly string[]): void {
 export function checkGrowthRetention(texts: readonly string[], candidate: string): void {
   checkRetentionConsent(texts)
   checkNoCredentialRetention([candidate, ...texts])
-  if (/(?:用户|本人|该用户|对方|主人|(?<!其)他(?:们)?|她(?:们)?|你(?:们)?)(?:的)?(?:(?:今天|目前|现在|当前|最近|这几天|这两天|已经|正在|仍然|刚刚|不|没|没有|更|通常|平时|一直|很|非常))*(?:生病|失业|患|确诊|病史|收入|住在|姓名|喜欢|偏好|账号|账户)|我(?:(?:今天|目前|现在|当前|最近|这几天|这两天|已经|正在|仍然|刚刚))*(?:生病|失业|患|确诊|病史|收入|住在|账号|账户)/u.test(candidate)) throw new Error('companion: 用户事实应由记忆功能管理，不能伪装成模拟成长。')
+  if (HARD_USER_FACT_RE.test(candidate)) {
+    throw new Error('companion: 用户事实应由记忆功能管理，不能伪装成模拟成长。')
+  }
+  if (USER_PREFERENCE_RE.test(candidate) && !COMPANION_STANCE_RE.test(candidate)) {
+    throw new Error('companion: 用户事实应由记忆功能管理，不能伪装成模拟成长。')
+  }
 }
 
 /**

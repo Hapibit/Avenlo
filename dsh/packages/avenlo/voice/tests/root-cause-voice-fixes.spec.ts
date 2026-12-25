@@ -1,5 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { Context } from '@deepseek-ai/cordis'
+import { createAssistantMessage } from '@deepseek-ai/dsh-llm'
+import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AliyunVoiceProvider } from '../src/aliyun/client.js'
 import { AliyunWebRtcSession } from '../src/aliyun/webrtc.js'
@@ -93,8 +95,7 @@ describe('Root-cause Voice & WebRTC fixes (kept invariants)', () => {
     bridge.emitClientJson({ type: 'webrtc-event', payload: { type: 'session.updated' } })
 
     const beforeCancels = findSentPayloads(bridge, 'response.cancel').length
-    bridge.emitClientJson({ type: 'webrtc-event', payload: { type: 'input_audio_buffer.speech_started', item_id: 'u-rtp' } })
-    bridge.emitClientJson({ type: 'webrtc-event', payload: { type: 'input_audio_buffer.speech_stopped', item_id: 'u-rtp' } })
+    // Unsolicited assistant output before any user speech_stopped must be cancelled immediately.
     bridge.emitClientJson({ type: 'webrtc-event', payload: { type: 'response.created', response: { id: 'resp-unsolicited' } } })
     bridge.emitClientJson({
       type: 'webrtc-event',
@@ -111,7 +112,167 @@ describe('Root-cause Voice & WebRTC fixes (kept invariants)', () => {
       type: 'webrtc-event',
       payload: { type: 'conversation.item.input_audio_transcription.completed', item_id: 'u-unmute', transcript: '点一下左下角按钮' },
     })
+    bridge.emitClientJson({ type: 'webrtc-event', payload: { type: 'response.created', response: { id: 'resp-unmute' } } })
+    bridge.emitClientJson({
+      type: 'webrtc-event',
+      payload: { type: 'response.function_call_arguments.done', response_id: 'resp-unmute', call_id: 'fc-unmute', name: 'voice_delegate_task', arguments: '{"text":"点按钮"}' },
+    })
     await vi.waitFor(() => { expect(built.followup).toHaveBeenCalledTimes(1) })
+
+    // Delegation concludes right before a late cough final arrives: explicit delegation grant must NOT be revoked/cancelled.
+    const delMsg = built.followup.mock.calls[0]?.[0]
+    if (!delMsg) throw new Error('expected delegation followup message')
+    built.ctx.emit('agent/inbox/claimed', { agent: built.agent, message: delMsg, turn: 1 })
+    built.ctx.emit('session/event', built.session, {
+      type: 'assistant/message',
+      seq: SessionSeq(1),
+      time: 1,
+      surfaceOp: 'append',
+      data: {
+        turn: 1,
+        step: 1,
+        stream: [],
+        message: createAssistantMessage({
+          content: [{ type: 'text', text: '左下角按钮已点击完成。' }],
+          source: { provider: 'mock', model: 'mock' },
+        }),
+      },
+    })
+    built.ctx.emit('session/event', built.session, {
+      type: 'turn/end',
+      seq: SessionSeq(2),
+      time: 2,
+      data: { turn: 1, reason: { kind: 'completed' } },
+    })
+    await new Promise(resolve => setTimeout(resolve, 15))
+    const cancelsBeforeDelCough = findSentPayloads(bridge, 'response.cancel').length
+    bridge.emitClientJson({
+      type: 'webrtc-event',
+      payload: { type: 'conversation.item.input_audio_transcription.completed', item_id: 'u-del-cough', transcript: '嗯' },
+    })
+    await new Promise(resolve => setTimeout(resolve, 15))
+    expect(findSentPayloads(bridge, 'response.cancel').length).toBe(cancelsBeforeDelCough)
+
+    // Noise speech_started -> speech_stopped -> noise/empty final MUST revoke speculative Omni grant and cancel unsolicited WebRTC RTP.
+    const cancelsBeforeNoise = findSentPayloads(bridge, 'response.cancel').length
+    bridge.emitClientJson({ type: 'webrtc-event', payload: { type: 'input_audio_buffer.speech_started', item_id: 'u-cough' } })
+    bridge.emitClientJson({ type: 'webrtc-event', payload: { type: 'input_audio_buffer.speech_stopped', item_id: 'u-cough' } })
+    bridge.emitClientJson({
+      type: 'webrtc-event',
+      payload: { type: 'conversation.item.input_audio_transcription.completed', item_id: 'u-cough', transcript: '嗯' },
+    })
+    bridge.emitClientJson({ type: 'webrtc-event', payload: { type: 'response.created', response: { id: 'resp-noise' } } })
+    bridge.emitClientJson({
+      type: 'webrtc-event',
+      payload: { type: 'response.audio_transcript.delta', response_id: 'resp-noise', delta: '请问有什么需要？' },
+    })
+    await vi.waitFor(() => {
+      expect(findSentPayloads(bridge, 'response.cancel').length).toBeGreaterThan(cancelsBeforeNoise)
+    })
+
+    // Noise final arriving while hangup is pending must NOT cancel farewell playback.
+    bridge.emitClientJson({ type: 'webrtc-event', payload: { type: 'input_audio_buffer.speech_started', item_id: 'u-bye' } })
+    bridge.emitClientJson({ type: 'webrtc-event', payload: { type: 'input_audio_buffer.speech_stopped', item_id: 'u-bye' } })
+    bridge.emitClientJson({
+      type: 'webrtc-event',
+      payload: { type: 'conversation.item.input_audio_transcription.completed', item_id: 'u-bye', transcript: '好了，拜拜' },
+    })
+    bridge.emitClientJson({ type: 'webrtc-event', payload: { type: 'response.created', response: { id: 'resp-end-bye' } } })
+    bridge.emitClientJson({
+      type: 'webrtc-event',
+      payload: {
+        type: 'response.function_call_arguments.done',
+        response_id: 'resp-end-bye',
+        call_id: 'fc-end-bye',
+        name: 'voice_end_call',
+        arguments: '{"reason":"user_said_bye"}',
+      },
+    })
+    await vi.waitFor(() => {
+      expect(bridge.sent.some(
+        entry => entry.type === 'webrtc-send'
+          && (entry.payload as Record<string, unknown>)?.type === 'conversation.item.create'
+          && ((entry.payload as Record<string, unknown>)?.item as Record<string, unknown>)?.call_id === 'fc-end-bye'
+          && ((entry.payload as Record<string, unknown>)?.item as Record<string, unknown>)?.output === '{"status":"hanging_up"}',
+      )).toBe(true)
+    })
+    bridge.emitClientJson({ type: 'webrtc-event', payload: { type: 'input_audio_buffer.speech_started', item_id: 'u-late-cough' } })
+    bridge.emitClientJson({ type: 'webrtc-event', payload: { type: 'input_audio_buffer.speech_stopped', item_id: 'u-late-cough' } })
+    const cancelsBeforeHangupNoise = findSentPayloads(bridge, 'response.cancel').length
+    bridge.emitClientJson({
+      type: 'webrtc-event',
+      payload: { type: 'conversation.item.input_audio_transcription.completed', item_id: 'u-late-cough', transcript: '嗯' },
+    })
+    await new Promise(resolve => setTimeout(resolve, 15))
+    expect(findSentPayloads(bridge, 'response.cancel').length).toBe(cancelsBeforeHangupNoise)
+  })
+
+  it('queues WebRTC tool-continuation response.create while busy and degrades outbound failure to warn-only without fatal error', async () => {
+    const errors: string[] = []
+    const session = new AliyunWebRtcSession(
+      { apiKey: 'sk-test', baseUrl: 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime', model: 'qwen3-omni-flash-realtime' },
+      'https://dashscope.aliyuncs.com/api/v1/realtime',
+      SAMPLE_OFFER,
+      {
+        realtimeSessionId: 'call-rtc-cont',
+        sessionId: 'sess-rtc-cont',
+        voice: 'Cherry',
+        instructions: 'Skydive',
+        skydive: true,
+        signal: new AbortController().signal,
+      },
+      {
+        onEvent: (ev) => { if (ev.type === 'error') errors.push(ev.message) },
+        onClose: () => {},
+        onSkydiveToolCall: async () => ({ output: '{"status":"rejected","reason":"unsafe_or_invalid"}', continue: true }),
+      },
+      { fetchImpl: fakeSdpFetch },
+    )
+    await session.connect()
+    cleanups.push(() => session.close())
+    const sent: Record<string, unknown>[] = []
+    let failOutputOnce = false
+    session.attachWebRtcSender((payload) => {
+      if (failOutputOnce && payload.type === 'conversation.item.create') {
+        failOutputOnce = false
+        throw new Error('transient_dc_stall')
+      }
+      sent.push(payload)
+    })
+    session.handleWebRtcOpen()
+
+    // 1. Busy response: tool continuation queues response.create and flushes on response.done (never premature).
+    session.handleWebRtcEvent({ type: 'input_audio_buffer.speech_started', item_id: 'u-rtc-1' })
+    session.handleWebRtcEvent({ type: 'input_audio_buffer.speech_stopped', item_id: 'u-rtc-1' })
+    session.handleWebRtcEvent({ type: 'response.created', response: { id: 'resp-rtc-1' } })
+    const createsBefore = sent.filter(p => p.type === 'response.create').length
+    session.handleWebRtcEvent({
+      type: 'response.function_call_arguments.done',
+      response_id: 'resp-rtc-1',
+      call_id: 'fc-rtc-1',
+      name: 'desktop_quick_action',
+      arguments: '{"action":"click","name":"发送"}',
+    })
+    await vi.waitFor(() => {
+      expect(sent.some(p => p.type === 'conversation.item.create' && (p.item as Record<string, unknown>)?.call_id === 'fc-rtc-1')).toBe(true)
+    })
+    expect(sent.filter(p => p.type === 'response.create').length).toBe(createsBefore)
+    session.handleWebRtcEvent({ type: 'response.done', response: { id: 'resp-rtc-1', status: 'completed' } })
+    expect(sent.filter(p => p.type === 'response.create').length).toBe(createsBefore + 1)
+
+    // 2. Transient outbound failure leaving pending queue must warn-only on requestResponseCreate (0 fatal errors).
+    session.handleWebRtcEvent({ type: 'response.done', response: { id: 'resp-rtc-cont', status: 'completed' } })
+    session.handleWebRtcEvent({ type: 'input_audio_buffer.speech_started', item_id: 'u-rtc-2' })
+    session.handleWebRtcEvent({ type: 'input_audio_buffer.speech_stopped', item_id: 'u-rtc-2' })
+    failOutputOnce = true
+    session.handleWebRtcEvent({
+      type: 'response.function_call_arguments.done',
+      call_id: 'fc-rtc-2',
+      name: 'desktop_quick_action',
+      arguments: '{"action":"click","name":"发送"}',
+    })
+    await new Promise(resolve => setTimeout(resolve, 25))
+    expect(errors).toEqual([])
   })
 
   it('preserves outbound FIFO/rollback and resolves voice_end_call when .done omits tool name', async () => {
@@ -153,6 +314,35 @@ describe('Root-cause Voice & WebRTC fixes (kept invariants)', () => {
     await session.send({ type: 'session.context.append', channel: 'speakable', content: [{ type: 'input_text', text: 'next-ack' }] })
     expect(sent.filter(p => p.type === 'response.create').length).toBe(beforeCreates + 1)
 
+    // Without verified hangup ASR, voice_end_call MUST be rejected with no_hangup_intent and continue=true.
+    session.handleWebRtcEvent({ type: 'response.created', response: { id: 'resp-end-unverified' } })
+    session.handleWebRtcEvent({
+      type: 'response.output_item.added',
+      response_id: 'resp-end-unverified',
+      item: { id: 'out-end-bad', type: 'function_call', call_id: 'call-end-bad', name: 'voice_end_call' },
+    })
+    session.handleWebRtcEvent({
+      type: 'response.function_call_arguments.done',
+      response_id: 'resp-end-unverified',
+      item_id: 'out-end-bad',
+      call_id: 'call-end-bad',
+      arguments: JSON.stringify({ reason: 'hallucinated' }),
+    })
+    expect(endCalls).toEqual([])
+    const badRejectFrame = sent.find(
+      p => p.type === 'conversation.item.create' && (p.item as { call_id?: string } | undefined)?.call_id === 'call-end-bad',
+    )
+    expect(JSON.parse((badRejectFrame?.item as { output?: string } | undefined)?.output ?? '{}')).toMatchObject({
+      status: 'rejected',
+      reason: 'no_hangup_intent',
+    })
+
+    // With verified explicit hangup ASR, .done omitting tool name resolves voice_end_call from output_item.added.
+    session.handleWebRtcEvent({
+      type: 'conversation.item.input_audio_transcription.completed',
+      item_id: 'u-end-bye',
+      transcript: '好了，拜拜，挂了吧',
+    })
     session.handleWebRtcEvent({ type: 'response.created', response: { id: 'resp-end' } })
     session.handleWebRtcEvent({
       type: 'response.output_item.added',
@@ -166,7 +356,7 @@ describe('Root-cause Voice & WebRTC fixes (kept invariants)', () => {
       call_id: 'call-end',
       arguments: JSON.stringify({ reason: 'user_said_bye' }),
     })
-    expect(endCalls).toEqual([{ callId: 'call-end', reason: JSON.stringify({ reason: 'user_said_bye' }) }])
+    expect(endCalls).toEqual([{ callId: 'call-end', reason: 'user_said_bye' }])
   })
 
   it('keeps "喂" greeting consistency and omits skydive_fast_action in both audio-only and screen-shared prompts', () => {

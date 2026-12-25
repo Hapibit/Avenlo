@@ -6,6 +6,7 @@
  * @module @deepseek-ai/dsh-avenlo-voice/src/local-voice-discovery
  */
 
+import { LOOPBACK_HOSTS } from './aliyun/protocol.js'
 import {
   asPlainRecord,
   handleStreamCleanupError,
@@ -204,7 +205,6 @@ const MAX_REASON_LENGTH = 200
 const MAX_MODEL_ID_LENGTH = 128
 const MAX_MODELS_PER_SERVER = 256
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u
-const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['localhost', '127.0.0.1', '[::1]'])
 const CANONICAL_LOOPBACK_AUTHORITY_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/u
 const INVALID_TARGET_ERROR = 'voice: 本地语音探测地址必须是无凭据、查询参数和片段的本机环回 HTTP(S) 地址（localhost / 127.0.0.1 / [::1]）。'
 

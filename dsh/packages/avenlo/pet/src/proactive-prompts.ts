@@ -238,6 +238,48 @@ function readSurfacedAt(
 }
 
 /**
+ * Normalize a memory digest hook label to a bounded single-line snippet (up to 36 code points)
+ * and resolve its stable cooldown key (`rawId` when non-empty, otherwise `legacy:<bounded>`).
+ * @param rawId - Optional persisted digest item identifier.
+ * @param rawText - Raw digest item text.
+ * @returns Normalized `{ id, text }` pair (with `text` empty when `rawText` is blank).
+ */
+export function normalizeDigestHookKey(
+  rawId: string | undefined,
+  rawText: string,
+): PickedDigestHook {
+  const bounded = Array.from(collapseWhitespace(rawText)).slice(0, 36).join('')
+  const id = typeof rawId === 'string' && rawId.trim().length > 0 ? rawId.trim() : `legacy:${bounded}`
+  return { id, text: bounded }
+}
+
+function isDigestKeyCooling(
+  key: string,
+  surfacedAtById: Readonly<Record<string, number>> | ReadonlyMap<string, number> | undefined,
+  nowMs: number,
+): boolean {
+  const surfacedAt = readSurfacedAt(surfacedAtById, key)
+  return surfacedAt !== undefined && Number.isFinite(surfacedAt) && nowMs - surfacedAt < DIGEST_HOOK_COOLDOWN_MS
+}
+
+/**
+ * Determine whether a memory digest entry is currently inside its 7-day cooldown window.
+ * @param rawId - Optional persisted digest item identifier.
+ * @param rawText - Raw digest item text used to derive the fallback `legacy:` key when `rawId` is absent.
+ * @param surfacedAtById - Optional map or record of `digestId -> lastSurfacedEpochMs`.
+ * @param nowMs - Evaluation timestamp in Unix milliseconds.
+ * @returns `true` when the normalized digest key was surfaced within `DIGEST_HOOK_COOLDOWN_MS`.
+ */
+export function isDigestHookCooling(
+  rawId: string | undefined,
+  rawText: string,
+  surfacedAtById: Readonly<Record<string, number>> | ReadonlyMap<string, number> | undefined,
+  nowMs = Date.now(),
+): boolean {
+  return isDigestKeyCooling(normalizeDigestHookKey(rawId, rawText).id, surfacedAtById, nowMs)
+}
+
+/**
  * Pick the highest-priority memory digest hook that is not currently inside its 7-day cooldown window.
  * @param digest - Optional memory digest snapshot.
  * @param surfacedAtById - Optional map or record of `digestId -> lastSurfacedEpochMs`.
@@ -250,17 +292,14 @@ export function pickDigestHook(
   nowMs = Date.now(),
 ): PickedDigestHook | undefined {
   if (digest === undefined) return undefined
-  const candidates: { readonly id: string; readonly text: string }[] = []
+  const candidates: PickedDigestHook[] = []
   const seenTexts = new Set<string>()
   const pushCandidate = (rawId: string | undefined, rawText: string | undefined): void => {
     if (typeof rawText !== 'string') return
-    const cleaned = collapseWhitespace(rawText)
-    if (!cleaned) return
-    const bounded = Array.from(cleaned).slice(0, 36).join('')
-    if (!bounded || seenTexts.has(bounded)) return
-    seenTexts.add(bounded)
-    const id = typeof rawId === 'string' && rawId.trim().length > 0 ? rawId.trim() : `legacy:${bounded}`
-    candidates.push({ id, text: bounded })
+    const normalized = normalizeDigestHookKey(rawId, rawText)
+    if (!normalized.text || seenTexts.has(normalized.text)) return
+    seenTexts.add(normalized.text)
+    candidates.push(normalized)
   }
 
   if (digest.items !== undefined && digest.items.length > 0) {
@@ -275,8 +314,7 @@ export function pickDigestHook(
   }
 
   for (const candidate of candidates) {
-    const surfacedAt = readSurfacedAt(surfacedAtById, candidate.id)
-    if (surfacedAt !== undefined && Number.isFinite(surfacedAt) && nowMs - surfacedAt < DIGEST_HOOK_COOLDOWN_MS) {
+    if (isDigestKeyCooling(candidate.id, surfacedAtById, nowMs)) {
       continue
     }
     return candidate

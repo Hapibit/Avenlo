@@ -892,6 +892,14 @@ inspect( sessionId: SessionId, signal?: AbortSignal, ): Promise<SessionInspectio
 @Remote async initializeDefaultModel(): Promise<void>
 
 /**
+ * Persist the default model selection used by subsequently created Sessions.
+ * Rejects blank or unavailable provider/model pairs before updating the default.
+ * @param selection - requested provider route id and model id.
+ * @returns after persisting the validated default model selection.
+ */
+@Remote('setDefaultModel') async setDefaultModel(selection: Pick<ModelSelection, 'provider' | 'model'>): Promise<void>
+
+/**
  * Describe every currently routable model for Host-generation selectors.
  * @returns provider-grouped models, the deployment default, and isolated provider failures.
  */
@@ -1005,7 +1013,7 @@ workspaceDesktop(): { name: string; available: boolean; fileManager: 'finder' | 
 @Remote({ mode: 'stream' }) async *control(signal: AbortSignal): AsyncIterable<SessionControlFrame>
 ```
 
-Types: [SessionId](core.md) · [SessionInspection](persistence.md) · [SessionSearchRequest](session-query.md)
+Types: [ModelSelection](core.md) · [SessionId](core.md) · [SessionInspection](persistence.md) · [SessionSearchRequest](session-query.md)
 
 Source: [`packages/api/session-controller/src/index.ts`](../../packages/api/session-controller/src/index.ts)
 

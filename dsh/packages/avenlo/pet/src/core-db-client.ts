@@ -267,12 +267,12 @@ function openFreshHandle(
   let db: DatabaseSync | undefined
   try {
     if (mode === 'readonly') {
-      db = new DatabaseSync(filePath, { readOnly: true })
+      db = new DatabaseSync(filePath, { readOnly: true, timeout: 5000 })
       db.exec('PRAGMA busy_timeout = 5000;')
       db.exec('PRAGMA temp_store = MEMORY;')
     } else {
       mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 })
-      db = new DatabaseSync(filePath)
+      db = new DatabaseSync(filePath, { timeout: 5000 })
       applyWritablePragmas(db)
       db.exec(PET_CORE_SCHEMA_SQL)
     }
@@ -415,9 +415,9 @@ export function runSerializedForPetDb<T>(
 export class PetCoreDb implements AvenloCoreDbPort {
   readonly dbPath: string
   private readonly pathKey: string
-  private readonly port: AvenloCoreDbPort | undefined
+  private port: AvenloCoreDbPort | undefined
   private readonly idleCloseMs: number
-  private readonly ownedListeners = new Set<() => void>()
+  private readonly activeListeners = new Map<AvenloCoreDomainListener, () => void>()
   private schemaEnsuredOnPort = false
   private portTxDepth = 0
   private closed = false
@@ -444,12 +444,41 @@ export class PetCoreDb implements AvenloCoreDbPort {
   /** 是否委托外部注入的宿主 `avenloCoreDb` 服务。 */
   isSharedPort(): boolean { return this.port !== undefined }
 
+  /** 动态绑定后挂载的宿主 `avenloCoreDb`（校验路径一致、释放临时独立句柄并迁移监听）。 */
+  attachExternalPort(port: AvenloCoreDbPort): boolean {
+    if (this.closed || this.portTxDepth > 0 || canonicalDbKey(port.dbPath) !== this.pathKey) return false
+    if (this.port === port) return true
+    const existing = petDbPool.get(this.pathKey)
+    if (existing !== undefined && existing.txDepth > 0) return false
+    if (existing !== undefined) disposeHandle(existing)
+    for (const [listener, oldUnsub] of [...this.activeListeners]) {
+      oldUnsub()
+      this.activeListeners.set(listener, port.subscribeDomainChanged(listener))
+    }
+    this.port = port
+    this.schemaEnsuredOnPort = false
+    return true
+  }
+
+  /** 解绑先前挂载的宿主 `avenloCoreDb`（保留监听集合并回迁至本地路径总线）。 */
+  detachExternalPort(port: AvenloCoreDbPort): void {
+    if (this.port !== port) return
+    this.port = undefined
+    this.schemaEnsuredOnPort = false
+    for (const [listener, oldUnsub] of [...this.activeListeners]) {
+      oldUnsub()
+      if (!this.closed) this.activeListeners.set(listener, this.subscribeLocalPathListener(listener))
+    }
+    if (this.closed) this.activeListeners.clear()
+  }
+
   isClosed(): boolean { return this.closed }
 
   /** 纯只读查询（库缺失时零落盘返回 `fallback`）。 */
   withRead<T>(fn: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T, fallback: T): T {
+    if (this.closed) return fallback
     if (this.port !== undefined) return this.port.withRead(fn, fallback)
-    if (this.closed || !existsSync(this.dbPath)) return fallback
+    if (!existsSync(this.dbPath)) return fallback
     let handle: PooledDbHandle | undefined
     try {
       handle = acquirePooledHandle(this.dbPath, 'readonly', this.idleCloseMs)
@@ -470,21 +499,22 @@ export class PetCoreDb implements AvenloCoreDbPort {
 
   /** 在单个 `BEGIN IMMEDIATE` 事务内原子执行回调（嵌套自动降级为 `SAVEPOINT`）。 */
   withImmediateTx<T>(fn: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T): T {
+    if (this.closed) throw new Error('pet-core-db: database client is closed')
     if (this.port !== undefined) {
+      const activePort = this.port
       const needsSchema = !this.schemaEnsuredOnPort
       this.portTxDepth += 1
       try {
-        const result = this.port.withImmediateTx((db, prepare) => {
+        const result = activePort.withImmediateTx((db, prepare) => {
           if (needsSchema) db.exec(PET_CORE_SCHEMA_SQL)
           return fn(db, prepare)
         })
-        if (needsSchema && this.portTxDepth === 1) this.schemaEnsuredOnPort = true
+        if (needsSchema && this.portTxDepth === 1 && this.port === activePort) this.schemaEnsuredOnPort = true
         return result
       } finally {
         this.portTxDepth = Math.max(0, this.portTxDepth - 1)
       }
     }
-    if (this.closed) throw new Error('pet-core-db: database client is closed')
     let openError: unknown
     const handle = acquirePooledHandle(this.dbPath, 'write-create', this.idleCloseMs, (err) => { openError = err })
     if (handle === undefined) {
@@ -523,6 +553,7 @@ export class PetCoreDb implements AvenloCoreDbPort {
 
   /** 读取 SQLite 跨连接递增的 `PRAGMA data_version`。 */
   getSqliteDataVersion(): number {
+    if (this.closed) return 0
     if (this.port !== undefined) return this.port.getSqliteDataVersion()
     return this.withRead((_db, prepare) => {
       const row = prepare('PRAGMA data_version').get() as { data_version?: number } | undefined
@@ -532,6 +563,7 @@ export class PetCoreDb implements AvenloCoreDbPort {
 
   /** 广播领域状态变更事件（同时同步给同路径池化实例与宿主 `avenloCoreDb`）。 */
   notifyDomainChanged(domain: AvenloCoreDomain, detail?: Record<string, unknown>): void {
+    if (this.closed) return
     const event: AvenloCoreDomainEvent = detail === undefined ? { domain } : { domain, detail }
     if (this.port !== undefined) {
       this.port.notifyDomainChanged(domain, detail)
@@ -540,35 +572,45 @@ export class PetCoreDb implements AvenloCoreDbPort {
     emitPathDomainChanged(this.pathKey, event)
   }
 
-  /** 订阅同库跨领域变更事件，返回退订函数。 */
-  subscribeDomainChanged(listener: AvenloCoreDomainListener): () => void {
-    if (this.port !== undefined) {
-      const unsub = this.port.subscribeDomainChanged(listener)
-      this.ownedListeners.add(unsub)
-      return () => { this.ownedListeners.delete(unsub); unsub() }
-    }
+  private subscribeLocalPathListener(listener: AvenloCoreDomainListener): () => void {
     let set = sharedPathListeners.get(this.pathKey)
     if (set === undefined) {
       set = new Set()
       sharedPathListeners.set(this.pathKey, set)
     }
     set.add(listener)
-    const unsub = (): void => {
+    return (): void => {
       const current = sharedPathListeners.get(this.pathKey)
       if (current === undefined) return
       current.delete(listener)
       if (current.size === 0) sharedPathListeners.delete(this.pathKey)
     }
-    this.ownedListeners.add(unsub)
-    return () => { this.ownedListeners.delete(unsub); unsub() }
+  }
+
+  /** 订阅同库跨领域变更事件，返回退订函数。 */
+  subscribeDomainChanged(listener: AvenloCoreDomainListener): () => void {
+    if (this.closed) return () => {}
+    const prev = this.activeListeners.get(listener)
+    if (prev !== undefined) prev()
+    const unsub = this.port !== undefined
+      ? this.port.subscribeDomainChanged(listener)
+      : this.subscribeLocalPathListener(listener)
+    this.activeListeners.set(listener, unsub)
+    return () => {
+      const current = this.activeListeners.get(listener)
+      if (current !== undefined) {
+        this.activeListeners.delete(listener)
+        current()
+      }
+    }
   }
 
   /** 仅当独立打开连接时关闭池化句柄；外部注入的共享 `avenloCoreDb` 由宿主拥有者负责关闭。 */
   close(): void {
-    for (const unsub of [...this.ownedListeners]) unsub()
-    this.ownedListeners.clear()
-    if (this.port !== undefined) return
     this.closed = true
+    for (const unsub of [...this.activeListeners.values()]) unsub()
+    this.activeListeners.clear()
+    if (this.port !== undefined) return
     closePetCoreDb(this.dbPath)
   }
 }

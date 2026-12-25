@@ -6,13 +6,13 @@
  * @module @deepseek-ai/dsh-avenlo-observation/src/open-url-launcher
  */
 import { execFile } from 'node:child_process'
+import { isIP } from 'node:net'
 import { loadWin32KoffiModule } from './cua-driver-loader.ts'
 import { ObservationError } from './types.ts'
 import type { ObservationActionScalar } from './types.ts'
 
 const MAX_URL_LENGTH = 2_048
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u
-const PRIVATE_IPV4_RE = /^(?:127\.|10\.|169\.254\.|192\.168\.|0\.|172\.(?:1[6-9]|2\d|3[01])\.)/u
 const SW_SHOWNORMAL = 1
 
 /** Optional dependency overrides for deterministic unit testing of {@link openHttpsUrlInDefaultBrowser}. */
@@ -23,14 +23,117 @@ export interface OpenHttpsUrlOptions {
 
 let cachedShellExecuteW: ((href: string) => boolean) | null | undefined
 
+function isPrivateIpv4Nums(a: number, b: number): boolean {
+  return (
+    a === 0 || a === 10 || a === 127 || a >= 224
+    || (a === 100 && b >= 64 && b <= 127)
+    || (a === 169 && b === 254)
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168)
+    || (a === 198 && (b === 18 || b === 19))
+  )
+}
+
+function isEmbeddedIpv4WordPrivate(hiWord: number, loWord: number): boolean {
+  return isPrivateIpv4Nums((hiWord >>> 8) & 0xff, hiWord & 0xff) || (hiWord === 0 && loWord <= 1)
+}
+
+function parseIpv4Octets(ip: string): [number, number, number, number] | null {
+  if (isIP(ip) !== 4) return null
+  const parts = ip.split('.').map(Number)
+  if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return null
+  return [parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0, parts[3] ?? 0]
+}
+
+function parseIpv6Side(part: string, allowTrailingIpv4: boolean): number[] | null {
+  if (!part) return []
+  const tokens = part.split(':')
+  const words: number[] = []
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i] ?? ''
+    if (tok.includes('.')) {
+      if (!allowTrailingIpv4 || i !== tokens.length - 1) return null
+      const v4 = parseIpv4Octets(tok)
+      if (!v4) return null
+      words.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3])
+      continue
+    }
+    if (!/^[0-9a-f]{1,4}$/iu.test(tok)) return null
+    words.push(Number.parseInt(tok, 16))
+  }
+  return words
+}
+
+function parseIpv6Hextets(ip: string): readonly number[] | null {
+  const halves = ip.split('::')
+  if (halves.length > 2) return null
+  if (halves.length === 1) {
+    const words = parseIpv6Side(halves[0] ?? '', true)
+    return words && words.length === 8 ? words : null
+  }
+  const left = parseIpv6Side(halves[0] ?? '', false)
+  const right = parseIpv6Side(halves[1] ?? '', true)
+  if (!left || !right || left.length + right.length >= 8) return null
+  const zeros = Array.from<number>({ length: 8 - left.length - right.length }).fill(0)
+  return [...left, ...zeros, ...right]
+}
+
+function isDisallowedIpv6(ip: string): boolean {
+  const h = parseIpv6Hextets(ip)
+  if (!h) return true
+  const [h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0] = h
+  const prefix96Zero = h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0
+  // ::/128, ::1/128, and all IPv4-compatible addresses in ::/96 (including ::127.0.0.1).
+  if (prefix96Zero && h5 === 0) return true
+  // ::ffff:0:0/96 IPv4-mapped addresses.
+  if (prefix96Zero && h5 === 0xffff) return isEmbeddedIpv4WordPrivate(h6, h7)
+  // ::ffff:0:0:0/96 IPv4-translated addresses (RFC 2765).
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0xffff && h5 === 0) {
+    return isEmbeddedIpv4WordPrivate(h6, h7)
+  }
+  // 64:ff9b::/96 well-known NAT64 and 64:ff9b:1::/48 local-use NAT64.
+  if (h0 === 0x0064 && h1 === 0xff9b) {
+    if (h2 === 0x0001) return true
+    if (h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) return true
+  }
+  // 100::/64 discard-only prefix.
+  if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) return true
+  // 2001::/32 Teredo, 2001:10::/28 ORCHID, 2001:20::/28 ORCHIDv2, 2001:db8::/32 documentation.
+  if (h0 === 0x2001) {
+    if (h1 === 0x0000 || h1 === 0x0db8) return true
+    if ((h1 & 0xfff0) === 0x0010 || (h1 & 0xfff0) === 0x0020) return true
+  }
+  // 2002::/16 6to4 prefix.
+  if (h0 === 0x2002) return true
+  // fc00::/7 ULA, fe80::/10 link-local, fec0::/10 site-local, ff00::/8 multicast.
+  return (h0 & 0xfe00) === 0xfc00
+    || (h0 & 0xffc0) === 0xfe80
+    || (h0 & 0xffc0) === 0xfec0
+    || (h0 & 0xff00) === 0xff00
+}
+
 function isDisallowedHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase().replace(/^\[|\]$/gu, '')
-  if (lower.length === 0) return true
-  if (lower === 'localhost' || lower === '::1' || lower === '::' || lower.endsWith('.local') || lower.endsWith('.internal')) {
+  const trimmed = hostname.trim().toLowerCase()
+  const bracketed = trimmed.startsWith('[') && trimmed.endsWith(']')
+  const unbracketed = bracketed ? trimmed.slice(1, -1) : trimmed
+  const withoutZone = unbracketed.split('%')[0] ?? ''
+  const bare = withoutZone.replace(/\.+$/u, '')
+  if (bare.length === 0) return true
+  if (
+    bare === 'localhost'
+    || bare.endsWith('.localhost')
+    || bare.endsWith('.local')
+    || bare.endsWith('.internal')
+  ) {
     return true
   }
-  if (PRIVATE_IPV4_RE.test(lower)) return true
-  if (/^(?:fc|fd|fe80:)/iu.test(lower)) return true
+  const ipKind = isIP(bare)
+  if (ipKind === 4) {
+    const v4 = parseIpv4Octets(bare)
+    return !v4 || isPrivateIpv4Nums(v4[0], v4[1])
+  }
+  if (ipKind === 6) return isDisallowedIpv6(bare)
+  if (bracketed || bare.includes(':')) return true
   return false
 }
 

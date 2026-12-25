@@ -14,6 +14,7 @@ import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { SessionId, type SessionEvent, type SessionSeq } from '@deepseek-ai/dsh-session'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import { AvenloCoreDbService, openCoreDb } from './core-db.ts'
+import { attachMemoryDomainSync, recallOwnerGlobalMemories, type MemoryDomainChangeKind } from './owner-global-recall.ts'
 import { MemoryStore } from './store.ts'
 import { detectScopedHitContradictions } from './store-health.ts'
 import { MemoryHost } from './approval.ts'
@@ -29,7 +30,7 @@ import {
 } from './retrieval-harness.ts'
 import { isStudyMemoryText, isUserCorrectionOrDissatisfaction } from './confirmation-policy.ts'
 import { experienceCandidates } from './experience.ts'
-import { isOwnerSource, isSkydiveContinuation } from './sources.ts'
+import { isOwnerSource, isSkydiveContinuation, isSkydiveCueSession } from './sources.ts'
 import { resolveWorkspaceAnchors } from './memory-cards.ts'
 import {
   applyCommittedRootDelta,
@@ -38,6 +39,7 @@ import {
   collectInvalidatedDeliveredCoreIds,
   extractRecallTexts,
   isAgentInReadOnlyPlanMode,
+  matchDeliveredCoreRecords,
   normalizePetDigestCacheKey,
   PendingToolCueTracker,
   renderVoiceAndRecentForSession,
@@ -45,6 +47,7 @@ import {
   resolvePreStepWorkspaceName,
   schedulePreStepUsagePromotion,
   seedForkSubagentPrivacy,
+  settleTurnEndFeedbackAndPromotion,
   shouldRunPreStepRecall,
   type PendingRootDelta,
   type RecallMessageLike,
@@ -69,7 +72,8 @@ import {
   MEMORY_BAILIAN_MODELS, MEMORY_BAILIAN_REGIONS, MEMORY_EMBEDDING_MODES, MEMORY_RECALL_STRATEGIES,
   type MemoryBailianEmbeddingSettings, type MemoryConsolidateService, type MemoryDigestService, type MemoryEmbeddingMode,
   type MemoryId, type MemoryLimits, type MemoryLocalEmbeddingSettings, type MemoryPetDigestItem,
-  type MemoryPetDigestOptions, type MemoryRecallStrategy, type MemoryRecord, type MemoryRemoteEmbeddingSettings, type SessionMemoryLens,
+  type MemoryPetDigestOptions, type MemoryRecallStrategy, type MemoryRecord,
+  type MemoryRemoteEmbeddingSettings, type MemoryScope, type SessionMemoryLens,
 } from './types.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -86,6 +90,7 @@ declare module '@deepseek-ai/cordis' {
       renderForSession(sessionId: string): string
       getSessionLens(sessionId: string): SessionMemoryLens
       hasLiveMemory(memoryId: string): boolean
+      isTombstoned?(text: string, scope?: MemoryScope, options?: { readonly sessionId?: string; readonly workspaceId?: string }): boolean
       classifyMemoryIds(ids: readonly string[]): {
         readonly liveIds: ReadonlySet<string>
         readonly missingIds: ReadonlySet<string>
@@ -184,17 +189,11 @@ export { applyConflictResolutionInDocument, planConsolidationCandidateGate, requ
 export { analyzeCausalBeliefRipple, type CausalRippleAlert, type CausalRippleClassification, type CausalRippleNodeAssessment, type CausalRippleReport, type CausalRippleSuggestedAction, type RippleRepairProposal } from './causal-belief-ripple.ts'
 export { detectProspectiveIntent, formatProspectiveReminderBlock, matchProspectiveTriggers, normalizeCommitmentKey, ProspectiveMemoryStore, type CreateProspectiveTriggerInput, type DetectedProspectiveIntent, type ProspectiveCadence, type ProspectiveMatchContext, type ProspectiveStatus, type ProspectiveTrigger, type ProspectiveTriggerMatch, type ProspectiveTriggerType } from './prospective-memory.ts'
 export { MemoryV3Companion, type PreStepV3Enrichment } from './v3-companion.ts'
-export {
-  BudgetLedger, budgetDynamicPreStepBlocks, configureBackgroundBudgetLedger, configureTurnDynamicTokenBudget,
-  DEFAULT_BACKGROUND_BUDGET_WINDOW, estimateMemoryTokenCount, getOrCreateStoreBudgetLedger,
-  reserveBackgroundExtraCall, resolveDailyBackgroundBudgetWindow,
-} from './budget-ledger.ts'
+export { BudgetLedger, budgetDynamicPreStepBlocks, configureBackgroundBudgetLedger, configureTurnDynamicTokenBudget, DEFAULT_BACKGROUND_BUDGET_WINDOW, estimateMemoryTokenCount, getOrCreateStoreBudgetLedger, reserveBackgroundExtraCall, resolveDailyBackgroundBudgetWindow } from './budget-ledger.ts'
 export { decodeStrictBatchDecisions, isVerbatimQuoteInSources, validateToolQuotedEvidence } from './decision-decoder.ts'
 export { advanceWriteGateSnapshotRev, captureStoreWriteGateSnapshot, captureWriteGateSnapshot, commitWithWriteGate, isWriteGateStaleOutcome, validateWriteGateSnapshot, WriteGateStaleError } from './write-gate.ts'
 export type { DreamHygieneDraftSink, RunDreamHygieneStagingParams } from './dream-hygiene.ts'
-export {
-  computeAdoptedMemoryIds, computeBayesianReliabilityMultiplier, inferRecallQueryDomain, resolveHarnessKnobsForDomain,
-} from './retrieval-harness.ts'
+export { computeAdoptedMemoryIds, computeBayesianReliabilityMultiplier, inferRecallQueryDomain, resolveHarnessKnobsForDomain } from './retrieval-harness.ts'
 
 const embeddingScopeFields = {
   authorizeGlobal: z.boolean().default(false),
@@ -219,10 +218,15 @@ const recallStrategySchema = z.union([...MEMORY_RECALL_STRATEGIES]).volatile()
 
 /** Avenlo 记忆插件部署配置：支持下调近期投影硬顶，以及热切换的本地/百炼/通用远端混合检索与模型优先召回策略。 */
 export interface Config extends MemoryLimits {
+  /** 记忆检索模式（缺省默认 `'lexical'`；支持运行期热切换）。 */
   readonly embeddingMode?: ReturnType<typeof embeddingModeSchema> | MemoryEmbeddingMode
+  /** 本机环回嵌入配置（仅限 `127.0.0.1` / `localhost` / `[::1]`，禁内嵌凭据）。 */
   readonly localEmbedding?: ReturnType<typeof localEmbeddingSchema> | Partial<MemoryLocalEmbeddingSettings>
+  /** 阿里云百炼云端嵌入配置及三域显式授权范围。 */
   readonly bailianEmbedding?: ReturnType<typeof bailianEmbeddingSchema> | Partial<MemoryBailianEmbeddingSettings>
+  /** 通用 OpenAI 兼容远端嵌入配置及三域显式授权范围。 */
   readonly remoteEmbedding?: ReturnType<typeof remoteEmbeddingSchema> | Partial<MemoryRemoteEmbeddingSettings>
+  /** 模型优先召回策略（`model-first` / `embedding-only` / `lexical`；缺省 `'lexical'` 保持离线单测零外网）。 */
   readonly recallStrategy?: ReturnType<typeof recallStrategySchema> | MemoryRecallStrategy
 }
 /** Avenlo 记忆插件配置 Schema。 */
@@ -517,8 +521,49 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   const coreDbPath = dshHomePath('avenlo', 'avenlo-core.sqlite')
   const coreDb = openCoreDb(coreDbPath)
   lifecycle.coreDb = coreDb
-  ctx.provide('avenloCoreDb', coreDb)
 
+  const handleMemoryChanged = (detail: { readonly kind: MemoryDomainChangeKind; readonly affectedIds?: readonly MemoryId[] }) => {
+    if (lifetime.signal.aborted) return
+    const affectedSet = new Set<MemoryId>(detail.affectedIds ?? [])
+    for (const proj of subagentProjections.values()) {
+      for (const id of proj.projectedIds) {
+        if (!affectedSet.has(id) && store.get(id) !== undefined) continue
+        proj.projectedIds.delete(id); proj.invalidatedIds.add(id)
+        if (detail.kind === 'forget') proj.revokedByForget.add(id)
+      }
+    }
+    for (const rootProj of rootCoreProjections.values()) {
+      for (const id of rootProj.deliveredCoreIds) {
+        if (!affectedSet.has(id) && store.get(id) !== undefined) continue
+        const isUndoRestore = (detail.kind === 'undo' || detail.kind === 'revert') && store.findActiveReplacement(id) !== undefined
+        if (affectedSet.has(id) || isUndoRestore || !rootProj.invalidatedKinds.has(id)) {
+          rootProj.invalidatedKinds.set(id, detail.kind)
+        }
+      }
+    }
+    if (affectedSet.size > 0 && (detail.kind === 'correct' || detail.kind === 'forget')) {
+      const matchedRecalled = new Set<MemoryId>()
+      for (const hitSet of recentSearchHitsBySession.values()) {
+        for (const id of affectedSet) if (hitSet.delete(id)) matchedRecalled.add(id)
+      }
+      for (const helpfulSet of turnHelpfulCandidates.values()) {
+        for (const id of affectedSet) helpfulSet.delete(id)
+      }
+      if (matchedRecalled.size > 0) {
+        const feedbackKind = detail.kind === 'forget' ? 'noise_dismissed' : 'correction_after_recall'
+        store.recordRetrievalFeedback({ kind: feedbackKind, recordIds: [...matchedRecalled] })
+      }
+    }
+    refreshDigest()
+    if (detail.kind === 'correct') scheduleModelIndexWarmup()
+    ctx.emit('avenlo/memory-changed', detail)
+  }
+  const handleMemoryUpdated = (detail: { readonly kind: 'remember' | 'approve' | 'preference' }) => {
+    if (lifetime.signal.aborted) return
+    refreshDigest()
+    if (detail.kind === 'remember' || detail.kind === 'approve') { scheduleVectorWarmup(); scheduleModelIndexWarmup() }
+    ctx.emit('avenlo/memory-updated', detail)
+  }
   const store = await MemoryStore.open(
     coreDbPath, config,
     (sessionId) => {
@@ -535,57 +580,16 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       }
       return memoryView(ctx, sessionId)
     },
-    (detail) => {
-      if (lifetime.signal.aborted) return
-      const affectedSet = new Set<MemoryId>(detail.affectedIds ?? [])
-      for (const proj of subagentProjections.values()) {
-        for (const id of proj.projectedIds) {
-          if (!affectedSet.has(id) && store.get(id) !== undefined) continue
-          proj.projectedIds.delete(id); proj.invalidatedIds.add(id)
-          if (detail.kind === 'forget') proj.revokedByForget.add(id)
-        }
-      }
-      for (const rootProj of rootCoreProjections.values()) {
-        for (const id of rootProj.deliveredCoreIds) {
-          if (!affectedSet.has(id) && store.get(id) !== undefined) continue
-          const isUndoRestore = (detail.kind === 'undo' || detail.kind === 'revert') && store.findActiveReplacement(id) !== undefined
-          if (affectedSet.has(id) || isUndoRestore || !rootProj.invalidatedKinds.has(id)) {
-            rootProj.invalidatedKinds.set(id, detail.kind)
-          }
-        }
-      }
-      if (affectedSet.size > 0 && (detail.kind === 'correct' || detail.kind === 'forget')) {
-        const matchedRecalled = new Set<MemoryId>()
-        for (const hitSet of recentSearchHitsBySession.values()) {
-          for (const id of affectedSet) if (hitSet.delete(id)) matchedRecalled.add(id)
-        }
-        for (const helpfulSet of turnHelpfulCandidates.values()) {
-          for (const id of affectedSet) helpfulSet.delete(id)
-        }
-        if (matchedRecalled.size > 0) {
-          store.recordRetrievalFeedback({
-            kind: detail.kind === 'forget' ? 'noise_dismissed' : 'correction_after_recall',
-            recordIds: [...matchedRecalled],
-          })
-        }
-      }
-      refreshDigest()
-      if (detail.kind === 'correct') scheduleModelIndexWarmup()
-      ctx.emit('avenlo/memory-changed', detail)
-    },
-    (detail) => {
-      if (lifetime.signal.aborted) return
-      refreshDigest()
-      if (detail.kind === 'remember' || detail.kind === 'approve') { scheduleVectorWarmup(); scheduleModelIndexWarmup() }
-      ctx.emit('avenlo/memory-updated', detail)
-    },
-    resolveEmbedding,
+    handleMemoryChanged, handleMemoryUpdated, resolveEmbedding,
     () => { if (!lifetime.signal.aborted) refreshDigest() },
     { coreDb, cardsExportDir: dshHomePath('avenlo', 'memory') },
-  )
+  ).catch((error: unknown) => { ctx.logger.error('avenlo-memory: startup failed (%s): %s', coreDbPath, error); throw error })
   lifecycle.store = store
+  ctx.provide('avenloCoreDb', coreDb)
   const unsubDigestRevisions = store.subscribeRevisions(() => { if (!lifetime.signal.aborted) refreshDigest() })
   lifetime.signal.addEventListener('abort', unsubDigestRevisions, { once: true })
+  attachMemoryDomainSync({ coreDb, store, signal: lifetime.signal, instanceId: store.instanceId,
+    onSynced: refreshDigest, onMemoryChanged: handleMemoryChanged, onMemoryUpdated: handleMemoryUpdated })
   lifetime.signal.throwIfAborted()
   store.setRecallStrategyResolver(getRecallStrategy)
   store.setDebugLogger((message, ...args) => { ctx.logger.debug(message, ...args) })
@@ -668,6 +672,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       }
     },
     hasLiveMemory: (memoryId: string): boolean => !lifetime.signal.aborted && store.hasLiveMemory(memoryId),
+    isTombstoned: (text, scope, options) => !lifetime.signal.aborted && store.v3.isTombstoned(text, scope, options),
     classifyMemoryIds: (ids: readonly string[]) => {
       const liveIds = new Set<string>(), missingIds = new Set<string>()
       if (lifetime.signal.aborted) return { liveIds, missingIds }
@@ -707,16 +712,15 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   ctx.provide('avenloMemoryDigest', {
     getPetDigest: (now = Date.now(), options?: MemoryPetDigestOptions) => {
       if (lifetime.signal.aborted) return []
+      store.syncIfStaleOnDiskSyncReadOnly()
       const safeNow = Number.isFinite(now) ? now : Date.now()
       const cacheKey = normalizePetDigestCacheKey(options)
       const storeRevision = store.getPetDigestRevision()
       let entry = cachedDigests.get(cacheKey)
       if (entry === undefined || entry.storeRevision !== storeRevision || safeNow >= entry.nextStaleAt || safeNow < entry.builtAt) {
         entry = { builtAt: safeNow, storeRevision, ...store.getPetDigestSnapshot(safeNow, options) }
-        touchLruMap(cachedDigests, cacheKey, entry, MAX_PET_DIGEST_CACHE_KEYS)
-      } else {
-        touchLruMap(cachedDigests, cacheKey, entry, MAX_PET_DIGEST_CACHE_KEYS)
       }
+      touchLruMap(cachedDigests, cacheKey, entry, MAX_PET_DIGEST_CACHE_KEYS)
       return entry.items
     },
     subscribe: (listener) => {
@@ -724,6 +728,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       digestSubscribers.add(listener)
       return () => { digestSubscribers.delete(listener) }
     },
+    recallOwnerGlobal: (query, limit, options) => (lifetime.signal.aborted ? [] : recallOwnerGlobalMemories(store, query, limit, options)),
   })
   ctx.provide('avenloMemoryConsolidate', {
     hasUnconsolidatedCues: (sessionId?: string) => (lifetime.signal.aborted ? false : store.getCueStatus(sessionId).count > 0),
@@ -744,7 +749,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       }))
     },
     recordEphemeralCue: async (payload) => {
-      if (isLifetimeDisposed()) return undefined
+      if (isLifetimeDisposed() || (typeof payload.sessionId === 'string' && isSkydiveCueSession(payload.sessionId))) return undefined
       const added = await trackInFlight(store.recordEphemeralCue(payload, lifetime.signal))
       if (added !== undefined && !isLifetimeDisposed()) refreshDigest()
       return added
@@ -959,15 +964,12 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     } = deltaState
 
     let studyDue = '', v3Block = '', topRecalledScore: number | undefined
-    let v3HitIds: readonly MemoryId[] = [], recallExecuted = false
-    let rawRecalledBlock = ''
+    let recallExecuted = false, rawRecalledBlock = ''
     let rawRecalledIds: readonly MemoryId[] = []
-    let budgeted = budgetDynamicPreStepBlocks<MemoryId>({ coreUpdateBlock, recalledBlock: '' })
-    let recalledBudgetDroppedAll = false
+    const combinedSignal = AbortSignal.any([signal, lifetime.signal])
     if (shouldRunPreStepRecall(currentLens, latestUserText)) {
       const recallQuery = priorUserTexts.length > 0 && latestUserText.length < 180
         ? `${latestUserText} ${priorUserTexts.reverse().join(' ')}`.slice(0, 400) : latestUserText
-      const combinedSignal = AbortSignal.any([signal, lifetime.signal])
       const recentRecalled = await extractRecentlyRecalledTexts(agent, messages, combinedSignal)
       const recallLimit = store.getHarnessKnobs(inferRecallQueryDomain(recallQuery)).recommendedLimit
       const nonTruncatedDelivered = new Set<MemoryId>()
@@ -982,15 +984,39 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       recallExecuted = true
       rawRecalledBlock = recalledOutcome.text
       rawRecalledIds = recalledOutcome.ids
-      budgeted = budgetDynamicPreStepBlocks({
-        coreUpdateBlock,
-        recalledBlock: rawRecalledBlock,
-        recalledIds: rawRecalledIds,
+      topRecalledScore = rawRecalledIds.length > 0 ? recalledOutcome.topScore : undefined
+      studyDue = (isStudyMemoryText(latestUserText) || /复习|复测|抽查|学习进度|薄弱|错题|测验|背诵/u.test(latestUserText))
+        ? store.renderDueStudyContext(view, 3) : ''
+
+      const directHits = rawRecalledIds.map(id => store.get(id, view)).filter((rec): rec is MemoryRecord => rec !== undefined)
+      const gateHits = directHits.length > 0
+        ? directHits
+        : matchDeliveredCoreRecords(store, effectiveDeliveredIds, view, latestUserText, 4)
+      const hitContradictions = gateHits.length >= 2 ? detectScopedHitContradictions(gateHits) : []
+      const workspaceName = resolvePreStepWorkspaceName(store, view)
+      const turnId = resolvePreStepTurnId(latestUserMsgId, turnAdoptionSignals.get(agent.session.id)?.turn)
+      const minHitScore = topRecalledScore === undefined ? undefined : 0.05
+      const v3Enrichment = await store.v3.buildPreStepEnrichment({
+        userText: latestUserText, hits: gateHits, contradictions: hitContradictions,
+        readOnly: isAgentInReadOnlyPlanMode(ctx, agent), sessionId: String(agent.session.id), view,
+        ...pickDefined({ topHitScore: topRecalledScore, minHitScore, turnId, workspaceName }),
+        ...(view.workspaceId !== undefined ? { workspaceId: String(view.workspaceId), scope: { kind: 'workspace' as const, workspaceId: view.workspaceId } } : { scope: { kind: 'session' as const, sessionId: agent.session.id } }),
       })
+      v3Block = v3Enrichment.block
+      if (v3Enrichment.epistemic.status === 'LOW_EVIDENCE_ABSTAIN' || v3Enrichment.epistemic.status === 'FORGOTTEN_TOMBSTONE') {
+        rawRecalledBlock = ''
+        rawRecalledIds = []
+      }
+    }
+    const budgeted = budgetDynamicPreStepBlocks<MemoryId>({
+      coreUpdateBlock,
+      recalledBlock: rawRecalledBlock,
+      recalledIds: rawRecalledIds,
+      studyDueBlock: studyDue,
+      v3Block,
+    })
+    if (recallExecuted) {
       const actualKeptIds = budgeted.recalledBlock.length === 0 ? [] : budgeted.keptRecalledIds
-      recalledBudgetDroppedAll = recalledOutcome.ids.length > 0 && actualKeptIds.length === 0
-      v3HitIds = actualKeptIds
-      topRecalledScore = actualKeptIds.length > 0 ? recalledOutcome.topScore : undefined
       if (budgeted.recalledBlock.length === 0) {
         lastZeroHitPreRecall.set(agent.session.id, { query: latestUserText, at: Date.now() })
       } else {
@@ -1007,35 +1033,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           })
         }
       }
-      studyDue = (isStudyMemoryText(latestUserText) || /复习|复测|抽查|学习进度|薄弱|错题|测验|背诵/u.test(latestUserText))
-        ? store.renderDueStudyContext(view, 3) : ''
     }
-    if (shouldRunPreStepRecall(currentLens, latestUserText)) {
-      const directHits = v3HitIds.map(id => store.get(id, view)).filter((rec): rec is MemoryRecord => rec !== undefined)
-      const gateHits = directHits.length > 0
-        ? directHits
-        : (recalledBudgetDroppedAll || (recallExecuted && effectiveDeliveredIds.size === 0)
-          ? []
-          : store.search(latestUserText, undefined, 4, view))
-      const hitContradictions = gateHits.length >= 2 ? detectScopedHitContradictions(gateHits) : []
-      const workspaceName = resolvePreStepWorkspaceName(store, view)
-      const turnId = resolvePreStepTurnId(latestUserMsgId, turnAdoptionSignals.get(agent.session.id)?.turn)
-      const minHitScore = topRecalledScore === undefined ? undefined : 0.05
-      const v3Enrichment = await store.v3.buildPreStepEnrichment({
-        userText: latestUserText, hits: gateHits, contradictions: hitContradictions,
-        readOnly: isAgentInReadOnlyPlanMode(ctx, agent), sessionId: String(agent.session.id), view,
-        ...pickDefined({ topHitScore: topRecalledScore, minHitScore, turnId, workspaceName }),
-        ...(view.workspaceId !== undefined ? { workspaceId: String(view.workspaceId), scope: { kind: 'workspace' as const, workspaceId: view.workspaceId } } : { scope: { kind: 'session' as const, sessionId: agent.session.id } }),
-      })
-      v3Block = v3Enrichment.block
-    }
-    budgeted = budgetDynamicPreStepBlocks({
-      coreUpdateBlock,
-      recalledBlock: rawRecalledBlock,
-      recalledIds: rawRecalledIds,
-      studyDueBlock: studyDue,
-      v3Block,
-    })
 
     const injectedText = [
       policyBlock,
@@ -1276,7 +1274,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       let userText: string | undefined, ownerInputText: string | undefined
       const msgId = readMessageId(event.data.id)
       if (incomingSourceKind === 'user'
-        && !('principal' in event.data.source && event.data.source.principal !== undefined)) {
+        && !('principal' in event.data.source && event.data.source.principal !== undefined)
+        && !('origin' in event.data.source && event.data.source.origin === 'avenlo-qq-owner')) {
         const joined = joinNonCompanionText(event.data.content)
         if (joined !== undefined) {
           userText = joined
@@ -1309,7 +1308,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           )
         }
       }
-      if (userText !== undefined && userText.length > 0) {
+      if (userText !== undefined && userText.length > 0 && !isSkydiveCueSession(session.id)) {
         const viewWs = memoryView(ctx, session.id).workspaceId
         void trackInFlight(store.recordUserCue(session.id, event.seq, userText).then((added) => {
           if (added !== undefined && !lifetime.signal.aborted) refreshDigest()
@@ -1368,20 +1367,20 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       injectedIds, pinnedIds, adoptedIds, unadoptedIds,
     })
     if (candidateRecords.length > 0) {
-      const emitFeedback = (kind: RetrievalFeedbackKind, ids: readonly MemoryId[]): void => {
-        if (ids.length > 0) {
-          store.recordRetrievalFeedback({ kind, ...pickDefined({ domain: singleDomain }), recordIds: ids.slice(0, 5) }, { readOnly })
-        }
+      const emitFeedback = (kind: RetrievalFeedbackKind, ids: readonly MemoryId[], allowShortTermPromotion = true): void => {
+        settleTurnEndFeedbackAndPromotion({
+          ctx, store, kind, ids, domain: singleDomain, readOnly, allowShortTermPromotion, signal: lifetime.signal, trackInFlight,
+        })
       }
       if (causalDecision.kind === 'causal_verified_pass') {
-        emitFeedback('causal_verified_pass', causalDecision.positiveIds); emitFeedback('hit_unadopted', causalDecision.unadoptedIds)
+        emitFeedback('causal_verified_pass', causalDecision.positiveIds, true); emitFeedback('hit_unadopted', causalDecision.unadoptedIds, false)
       } else if (causalDecision.kind === 'causal_regression') {
-        emitFeedback('causal_regression', causalDecision.penalizedIds)
+        emitFeedback('causal_regression', causalDecision.penalizedIds, false)
       } else if (causalDecision.kind === 'fallback_surface') {
         if (!isSubstantiveTurn) {
-          if (!hasTurnToolError && causalDecision.helpfulIds.length > 0) emitFeedback('hit_helpful', injectedIds)
+          if (!hasTurnToolError && causalDecision.helpfulIds.length > 0) emitFeedback('hit_helpful', injectedIds, false)
         } else {
-          emitFeedback('hit_helpful', causalDecision.helpfulIds); emitFeedback('hit_unadopted', causalDecision.unadoptedIds)
+          emitFeedback('hit_helpful', causalDecision.helpfulIds, true); emitFeedback('hit_unadopted', causalDecision.unadoptedIds, false)
         }
       }
     }
@@ -1525,7 +1524,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       if (EXTERNAL_TAINT_TOOL_RE.test(event.data.name)) taintedSessions.add(session.id)
       const isOwnSeq = (seq: SessionSeq) => findLiveRoot(ctx, session.id)?.session.isOwnSeq(seq) === true
       const settledCue = pendingToolCues.observeToolEvent(session.id, event, isOwnSeq)
-      if (settledCue !== undefined) {
+      if (settledCue !== undefined && !isSkydiveCueSession(session.id)) {
         void trackInFlight(store.recordToolCue(session.id, settledCue.seq, settledCue.name, settledCue.args).catch(report))
       }
     } else if (event.type === 'tool/result') {
@@ -1533,7 +1532,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       if (pendingMutatingToolCalls.delete(`${session.id}:${event.data.message.toolCallId}`)) invalidateLivenessForSession(session.id)
       const isOwnSeq = (seq: SessionSeq) => findLiveRoot(ctx, session.id)?.session.isOwnSeq(seq) === true
       const settledCue = pendingToolCues.observeToolEvent(session.id, event, isOwnSeq)
-      if (settledCue !== undefined) {
+      if (settledCue !== undefined && !isSkydiveCueSession(session.id)) {
         void trackInFlight(store.recordToolCue(session.id, settledCue.seq, settledCue.name, settledCue.args).catch(report))
       }
     } else if (event.type === 'turn/start') {

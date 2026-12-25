@@ -14,7 +14,12 @@ import {
   type PendingDistillContext,
 } from './distill-context.ts'
 import type { EdgeRoutingMode } from './edge-path.ts'
-import { formatSourceRef, fromGraph, isMaterialNode, type GraphSourceRef } from './graph.ts'
+import {
+  applyCollapsedFrameEdges,
+  applyCollapsedFrameNodes,
+  computeCollapsedFrameStructure,
+} from './frames.ts'
+import { formatSourceRef, fromGraph, isFrameNode, isMaterialNode, type GraphSourceRef } from './graph.ts'
 import {
   buildGraphExportArtifact,
   downloadGraphPng,
@@ -47,6 +52,13 @@ import { draftInSession, sendToSession } from './session-send.ts'
 import type { GraphSessionStore } from './session-store.ts'
 
 const isAborted = (signal: AbortSignal): boolean => signal.aborted
+
+const isPracticeUnavailableError = (error: unknown): boolean => (
+  error instanceof Error
+  && typeof error.cause === 'object'
+  && error.cause !== null
+  && Reflect.get(error.cause, 'code') === 'PRACTICE_UNAVAILABLE'
+)
 
 /** Parameters required by {@link useGraphSessionActions}. */
 export interface UseGraphSessionActionsParams {
@@ -81,8 +93,6 @@ export interface GraphSessionActionsController {
   readonly applyPendingDistillMerge: () => Promise<void>
   readonly copyForAi: () => Promise<void>
   readonly handleExportAction: (action: GraphExportAction) => Promise<void>
-  readonly handleExportSvg: () => void
-  readonly handleExportPng: () => Promise<void>
 }
 
 /**
@@ -502,17 +512,28 @@ export function useGraphSessionActions(params: UseGraphSessionActionsParams): Gr
       const state = snapshotSelectionState(current)
       const graphName = current.documentMeta.name?.trim() || current.fileName
       const draft = buildPracticeDraft(t, graphName, scope)
+      if (selection?.protectPractice === undefined) {
+        store.setStatus({ key: 'practiceUnavailable' })
+        return
+      }
       try {
-        if (selection !== undefined) {
-          await selectionResult(selection.update(sessionId, state, signal))
-          if (isAborted(signal)) return
+        const targetGlobs = scope.protectedGlobs.length > 0 ? scope.protectedGlobs : ['**']
+        const protectReply = await selection.protectPractice(sessionId, targetGlobs, scope.allowGlobs, signal)
+        if (isAborted(signal)) return
+        if (protectReply === undefined) {
+          store.setStatus({ key: 'practiceUnavailable' })
+          return
         }
-        if (selection?.protectPractice !== undefined) {
-          const targetGlobs = scope.protectedGlobs.length > 0 ? scope.protectedGlobs : ['**']
-          const protectReply = await selection.protectPractice(sessionId, targetGlobs, scope.allowGlobs, signal)
-          if (isAborted(signal)) return
-          unwrapDynamicReply(protectReply)
+        unwrapDynamicReply(protectReply)
+      } catch (error: unknown) {
+        if (!isAborted(signal)) {
+          store.setStatus({ key: isPracticeUnavailableError(error) ? 'practiceUnavailable' : 'practiceFailed' })
         }
+        return
+      }
+      try {
+        await selectionResult(selection.update(sessionId, state, signal))
+        if (isAborted(signal)) return
         const mode = await draftInSession(sessionId, draft)
         store.setStatus({ key: mode === 'drafted' ? 'practiceDrafted' : 'sentToSession' })
         emitGraphExploredSignal({
@@ -604,10 +625,11 @@ export function useGraphSessionActions(params: UseGraphSessionActionsParams): Gr
   }, [store])
 
   const handleExportAction = useCallback(async (action: GraphExportAction): Promise<void> => {
-    const doc = buildGraphExportDocument(store.getState(), displayTitle)
-    if (doc.nodes.length === 0) return
+    const currentState = store.getState()
+    if (currentState.nodes.length === 0) return
     try {
       if (action.kind === 'copy') {
+        const doc = buildGraphExportDocument(currentState, displayTitle)
         const artifact = buildGraphExportArtifact(doc, action.format)
         const clipboard = typeof navigator === 'undefined'
           ? undefined
@@ -620,31 +642,38 @@ export function useGraphSessionActions(params: UseGraphSessionActionsParams): Gr
         showBriefExportStatus(action.format === 'markdown' ? 'exportedMarkdownCopied' : 'exportedMermaidCopied')
         return
       }
-      const theme: GraphExportSvgTheme = typeof document !== 'undefined' && document.body.hasAttribute('data-ds-dark-theme')
+      if (action.format === 'markdown') {
+        const doc = buildGraphExportDocument(currentState, displayTitle)
+        const artifact = buildGraphExportArtifact(doc, 'markdown')
+        triggerBlobDownload(new Blob([artifact.content], { type: artifact.mimeType }), artifact.filename)
+        showBriefExportStatus('exportedMarkdown')
+        return
+      }
+      const theme: GraphExportSvgTheme = typeof document !== 'undefined' && (
+        document.body.hasAttribute('data-ds-dark-theme')
+        || document.documentElement.hasAttribute('data-ds-dark-theme')
+      )
         ? 'dark'
         : 'light'
-      const artifact = action.format === 'svg'
-        ? buildGraphExportArtifact(doc, 'svg', { theme })
-        : buildGraphExportArtifact(doc, 'markdown')
-      triggerBlobDownload(new Blob([artifact.content], { type: artifact.mimeType }), artifact.filename)
-      showBriefExportStatus(action.format === 'svg' ? 'exportedSvg' : 'exportedMarkdown')
+      const hasCollapsed = currentState.nodes.some(node => isFrameNode(node) && node.data.collapsed === true)
+      const collapsed = hasCollapsed ? computeCollapsedFrameStructure(currentState.nodes) : undefined
+      const exportNodes = collapsed !== undefined && collapsed.hasCollapsed
+        ? applyCollapsedFrameNodes(currentState.nodes, collapsed)
+        : currentState.nodes
+      const exportEdges = collapsed !== undefined && collapsed.hasCollapsed
+        ? applyCollapsedFrameEdges(currentState.edges, collapsed.hiddenNodeIds)
+        : currentState.edges
+      if (action.format === 'svg') {
+        downloadGraphSvg(exportNodes, exportEdges, { title: displayTitle, routingMode, theme })
+        showBriefExportStatus('exportedSvg')
+        return
+      }
+      await downloadGraphPng(exportNodes, exportEdges, { title: displayTitle, routingMode, theme })
+      showBriefExportStatus('exportedPng')
     } catch {
       store.setStatus({ key: action.kind === 'copy' ? 'exportCopyFailed' : 'exportGraphFailed' })
     }
-  }, [displayTitle, showBriefExportStatus, store])
-
-  const handleExportSvg = useCallback(() => {
-    try {
-      const currentState = store.getState()
-      downloadGraphSvg(currentState.nodes, currentState.edges, {
-        title: displayTitle,
-        routingMode,
-      })
-      store.setStatus({ key: 'exportedSvg' })
-    } catch {
-      store.setStatus({ key: 'exportFailed' })
-    }
-  }, [displayTitle, routingMode, store])
+  }, [displayTitle, routingMode, showBriefExportStatus, store])
 
   const askAboutSource = useCallback(async (nodeId: string, source: GraphSourceRef) => {
     const currentState = store.getState()
@@ -672,19 +701,6 @@ export function useGraphSessionActions(params: UseGraphSessionActionsParams): Gr
     }
   }, [sessionId, store, t])
 
-  const handleExportPng = useCallback(async () => {
-    try {
-      const currentState = store.getState()
-      await downloadGraphPng(currentState.nodes, currentState.edges, {
-        title: displayTitle,
-        routingMode,
-      })
-      store.setStatus({ key: 'exportedPng' })
-    } catch {
-      store.setStatus({ key: 'exportFailed' })
-    }
-  }, [displayTitle, routingMode, store])
-
   return {
     pendingDistill,
     dismissPendingDistill,
@@ -698,7 +714,5 @@ export function useGraphSessionActions(params: UseGraphSessionActionsParams): Gr
     applyPendingDistillMerge,
     copyForAi,
     handleExportAction,
-    handleExportSvg,
-    handleExportPng,
   }
 }

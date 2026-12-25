@@ -21,8 +21,6 @@ import {
 
 /** 调用方显式提供的服务配置；不复用或探测聊天凭据。 */
 export interface EmbeddingConfig { baseUrl: string; model: string; apiKey?: string; dimensions?: number }
-/** 原件详细结果契约；缺服务/失败不能伪装成语义检索成功。 */
-export type EmbeddingResult = { vector: number[] | null; reason: string | null }
 /** 单批嵌入请求详细结果契约；整批原子校验维度与有限数。 */
 export type BatchEmbeddingResult = { vectors: number[][] | null; reason: string | null }
 /** 单次向兼容 `/embeddings` 端点发送的最大输入条数。 */
@@ -611,7 +609,7 @@ function isFiniteVector(value: unknown): value is readonly number[] {
 
 async function requestEmbeddingsRaw(
   config: EmbeddingConfig,
-  input: string | readonly string[],
+  input: readonly string[],
   expectedCount: number,
   tag: string,
   signal?: AbortSignal,
@@ -635,7 +633,7 @@ async function requestEmbeddingsRaw(
       },
       body: JSON.stringify({
         model: config.model,
-        input: typeof input === 'string' ? input : [...input],
+        input: [...input],
         ...pickDefined({ dimensions: config.dimensions }),
       }),
       signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
@@ -703,22 +701,6 @@ async function requestEmbeddingsRaw(
     vectors.push([...candidate])
   }
   return { vectors, reason: null }
-}
-
-/**
- * 复用Mneme的OpenAI兼容嵌入适配；仅在明确调用时发出一次请求。
- * @param config - 指定的地址/模型及可选认证；不得来自模型工具参数。
- * @param text - 本次获准发送的正文，最多8000字符，超限拒绝而不截断。
- * @param signal - 调用方取消；取消向上传播，不变成关键词降级。
- * @returns 有限数向量或不含正文/凭据的失败类别；未配置时不请求。
- */
-export async function embedTextDetailed(config: EmbeddingConfig, text: string, signal?: AbortSignal): Promise<EmbeddingResult> {
-  signal?.throwIfAborted()
-  if (!text.trim()) return { vector: null, reason: 'empty-text' }
-  if (text.length > 8000) return { vector: null, reason: 'input-too-long' }
-  const res = await requestEmbeddingsRaw(config, text, 1, 'embedText', signal)
-  const first = res.vectors?.[0]
-  return first !== undefined ? { vector: first, reason: null } : { vector: null, reason: res.reason }
 }
 
 /**

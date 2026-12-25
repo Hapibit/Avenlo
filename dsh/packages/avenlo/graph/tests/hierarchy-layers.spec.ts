@@ -1,18 +1,19 @@
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentRegistry } from '@deepseek-ai/dsh-agent'
+import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import type { DomainHandle, DomainOptions, PluginStateApi } from '@deepseek-ai/dsh-plugin-state'
 import SystemPrompt, { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { PeerId, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { parseGraphJson } from '../src/graph-file.ts'
 import * as avenloGraph from '../src/index.ts'
 import { applyGraphPatch } from '../src/patch.ts'
-import type {} from '../src/remote.ts'
+import { GraphUiRemote, moveGraphFileAtomic } from '../src/remote.ts'
 import { GraphSelectionRegistry, normalizeGraphSelection } from '../src/selection.ts'
 import { captureGraphWorkspace, hashBytes } from '../src/tools.ts'
 
@@ -613,6 +614,242 @@ describe('Multi-layer hierarchical graph schema, remote RPCs, and atomic child w
       expect(afterReads.readMisses).toBe(1)
       expect(afterReads.readHits).toBe(1)
     } finally {
+      await fixture.ctx.fiber.dispose()
+    }
+  })
+
+  it('uses atomic rename with rollback on write/EBUSY/EXDEV failures and surfaces failed linked-graph reference rewrites', async () => {
+    // 1. Same-volume atomic rename: EBUSY on rename fails without touching target
+    const writeSpy = vi.fn(async () => {})
+    const unlinkSpy = vi.fn(async () => {})
+    const ebusyErr = Object.assign(new Error('EBUSY locked'), { code: 'EBUSY' })
+    await expect(
+      moveGraphFileAtomic('/ws/a.graph.json', '/ws/b.graph.json', '{}', new AbortController().signal, {
+        rename: async () => { throw ebusyErr },
+        writeFileAtomic: writeSpy,
+        unlink: unlinkSpy,
+      }),
+    ).rejects.toThrow('EBUSY')
+    expect(writeSpy).not.toHaveBeenCalled()
+    expect(unlinkSpy).not.toHaveBeenCalled()
+
+    // 2. Same-volume atomic rename: writeFileAtomic failure rolls back rename(target -> current)
+    const renameCalls: Array<readonly [string, string]> = []
+    await expect(
+      moveGraphFileAtomic('/ws/a.graph.json', '/ws/b.graph.json', '{}', new AbortController().signal, {
+        rename: async (from, to) => { renameCalls.push([from, to]) },
+        writeFileAtomic: async () => { throw new Error('ENOSPC') },
+        unlink: unlinkSpy,
+      }),
+    ).rejects.toThrow('ENOSPC')
+    expect(renameCalls).toEqual([
+      ['/ws/a.graph.json', '/ws/b.graph.json'],
+      ['/ws/b.graph.json', '/ws/a.graph.json'],
+    ])
+
+    // 3. Cross-device EXDEV fallback: rolls back unlink(targetAbs) when unlink(currentAbs) throws EBUSY
+    const exdevErr = Object.assign(new Error('EXDEV'), { code: 'EXDEV' })
+    const unlinked: string[] = []
+    await expect(
+      moveGraphFileAtomic('/ws/a.graph.json', '/ws/b.graph.json', '{}', new AbortController().signal, {
+        rename: async () => { throw exdevErr },
+        writeFileAtomic: async () => {},
+        unlink: async (target) => {
+          unlinked.push(target)
+          if (target === '/ws/a.graph.json') throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' })
+        },
+      }),
+    ).rejects.toThrow('EBUSY')
+    expect(unlinked).toEqual(['/ws/a.graph.json', '/ws/b.graph.json'])
+
+    // 4. Cross-device EXDEV fallback: checks abort before unlink(currentAbs) and rolls back targetAbs
+    const abortCtrl = new AbortController()
+    const abortUnlinked: string[] = []
+    await expect(
+      moveGraphFileAtomic('/ws/a.graph.json', '/ws/b.graph.json', '{}', abortCtrl.signal, {
+        rename: async () => { throw exdevErr },
+        writeFileAtomic: async () => { abortCtrl.abort(new DOMException('aborted', 'AbortError')) },
+        unlink: async (target) => { abortUnlinked.push(target) },
+      }),
+    ).rejects.toThrow(/aborted/iu)
+    expect(abortUnlinked).toEqual(['/ws/b.graph.json'])
+
+    // 5. renameGraph surfaces failed linked-graph reference rewrites instead of swallowing them
+    const rootId = 'rename-ref-failure-root' as SessionId
+    const fixture = createHostFixture(cwd, rootId)
+    const lifetime = new AbortController()
+    const registry = new GraphSelectionRegistry(fixture.pluginState)
+    const warnSpy = vi.fn()
+    const failingChildRel = '.avenlo/graphs/child-locked.graph.json'
+    const healthyChildRel = '.avenlo/graphs/child-ok.graph.json'
+    const parentRel = '.avenlo/graphs/parent.graph.json'
+    const renamedParentRel = '.avenlo/graphs/parent-v2.graph.json'
+    const failingChildAbsSuffix = 'child-locked.graph.json'
+
+    const injectedRemote = new GraphUiRemote(fixture.ctx, registry, lifetime.signal, {
+      rename,
+      unlink,
+      writeFileAtomic: async (filename, content, options) => {
+        if (filename.endsWith(failingChildAbsSuffix)) {
+          throw Object.assign(new Error('EPERM linked write blocked'), { code: 'EPERM' })
+        }
+        await writeFileAtomic(filename, content, options)
+      },
+    })
+
+    try {
+      await mkdir(join(cwd, '.avenlo/graphs'), { recursive: true })
+      await writeFile(
+        join(cwd, parentRel),
+        `${JSON.stringify({
+          format: 'avenlo-graph',
+          version: 1,
+          name: 'Parent',
+          nodes: [
+            { id: 'n1', label: 'N1', x: 0, y: 0, childGraph: healthyChildRel },
+            { id: 'n2', label: 'N2', x: 300, y: 0, childGraph: failingChildRel },
+          ],
+          edges: [],
+        }, null, 2)}\n`,
+        'utf8',
+      )
+      for (const [rel, name] of [[healthyChildRel, 'Healthy'], [failingChildRel, 'Locked']] as const) {
+        await writeFile(
+          join(cwd, rel),
+          `${JSON.stringify({
+            format: 'avenlo-graph',
+            version: 1,
+            name,
+            parentGraph: parentRel,
+            parentNodeId: 'n1',
+            nodes: [],
+            edges: [],
+          }, null, 2)}\n`,
+          'utf8',
+        )
+      }
+
+      const signal = new AbortController().signal
+      const invocation: RemoteInvocation = {
+        request: { namespace: 'avenloGraph', method: 'renameGraph', args: {} },
+        service: 'avenloGraphUi',
+        peer: { id: 'owner-peer' as PeerId, ctx: fixture.ctx, principal: { kind: 'owner' }, interactions: 'none', signal, dispose: async () => {} },
+        signal,
+        uplink: <In>(): AsyncIterable<In> => ({
+          [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
+        }),
+      }
+      const ownerInjected = fixture.ctx.extend({ invocation })
+      const loggerProxy = Object.assign(() => ({ warn: warnSpy, debug: () => {} }), { warn: warnSpy, debug: () => {} })
+      Object.defineProperty(ownerInjected, 'logger', { value: loggerProxy, configurable: true })
+      Object.defineProperty(injectedRemote, 'ctx', { value: ownerInjected, configurable: true })
+
+      const workspace = await captureGraphWorkspace(cwd)
+      await expect(
+        injectedRemote.renameGraph(rootId, parentRel, 'Parent V2', renamedParentRel, undefined, workspace.id, signal),
+      ).rejects.toThrow(failingChildRel)
+
+      // Healthy linked sibling STILL got updated while the failed path was reported & warned
+      const healthyAfter = JSON.parse(await readFile(join(cwd, healthyChildRel), 'utf8')) as { parentGraph?: string }
+      expect(healthyAfter.parentGraph).toBe(renamedParentRel)
+      expect(warnSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      lifetime.abort()
+      await fixture.ctx.fiber.dispose()
+    }
+  })
+
+  it('rebinds active edit ticket immediately after primary rename even when rewriteRenamedGraphReferences aborts', async () => {
+    const rootId = 'rename-ticket-abort-root' as SessionId
+    const fixture = createHostFixture(cwd, rootId)
+    const lifetime = new AbortController()
+    const registry = new GraphSelectionRegistry(fixture.pluginState)
+    const parentRel = '.avenlo/graphs/ticket-parent.graph.json'
+    const renamedParentRel = '.avenlo/graphs/ticket-parent-v2.graph.json'
+    const childRel = '.avenlo/graphs/ticket-child.graph.json'
+    const renameAbort = new AbortController()
+
+    const injectedRemote = new GraphUiRemote(fixture.ctx, registry, lifetime.signal, {
+      rename,
+      unlink,
+      writeFileAtomic: async (filename, content, options) => {
+        if (filename.endsWith('ticket-child.graph.json')) {
+          const abortReason = new DOMException('aborted during linked rewrite', 'AbortError')
+          renameAbort.abort(abortReason)
+          throw abortReason
+        }
+        await writeFileAtomic(filename, content, options)
+      },
+    })
+
+    try {
+      await mkdir(join(cwd, '.avenlo/graphs'), { recursive: true })
+      const parentContent = `${JSON.stringify({
+        format: 'avenlo-graph',
+        version: 1,
+        name: 'Ticket Parent',
+        nodes: [{ id: 'n1', label: 'Child Link', x: 0, y: 0, childGraph: childRel }],
+        edges: [],
+      }, null, 2)}\n`
+      await writeFile(join(cwd, parentRel), parentContent, 'utf8')
+      await writeFile(
+        join(cwd, childRel),
+        `${JSON.stringify({
+          format: 'avenlo-graph',
+          version: 1,
+          name: 'Ticket Child',
+          parentGraph: parentRel,
+          parentNodeId: 'n1',
+          nodes: [],
+          edges: [],
+        }, null, 2)}\n`,
+        'utf8',
+      )
+
+      const sig = new AbortController().signal
+      const invocation: RemoteInvocation = {
+        request: { namespace: 'avenloGraph', method: 'renameGraph', args: {} },
+        service: 'avenloGraphUi',
+        peer: { id: 'owner-peer' as PeerId, ctx: fixture.ctx, principal: { kind: 'owner' }, interactions: 'none', signal: sig, dispose: async () => {} },
+        signal: sig,
+        uplink: <In>(): AsyncIterable<In> => ({
+          [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
+        }),
+      }
+      const ownerCtx = fixture.ctx.extend({ invocation })
+      Object.defineProperty(injectedRemote, 'ctx', { value: ownerCtx, configurable: true })
+
+      const workspace = await captureGraphWorkspace(cwd)
+      const oldSha = hashBytes(Buffer.from(parentContent, 'utf8'))
+      const ticketId = await injectedRemote.prepareEdit(rootId, parentRel, workspace.id, oldSha, sig)
+
+      await expect(
+        injectedRemote.renameGraph(rootId, parentRel, 'Ticket Parent V2', renamedParentRel, oldSha, workspace.id, renameAbort.signal),
+      ).rejects.toMatchObject({ name: 'AbortError' })
+
+      const renamedBytes = await readFile(join(cwd, renamedParentRel))
+      const expectedNextSha = hashBytes(renamedBytes)
+
+      fixture.setTurnEvents([
+        { type: 'turn/start', data: { turn: 1 } },
+        {
+          type: 'user/message',
+          data: {
+            id: 'msg-1',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: `请继续修改 [[avenlo-graph-edit:${ticketId}]]` }],
+          },
+        },
+      ])
+
+      const rebound = await injectedRemote.currentPreparedEdit(fixture.agent, sig)
+      expect(rebound).toMatchObject({
+        path: renamedParentRel,
+        workspaceId: workspace.id,
+        sha256: expectedNextSha,
+      })
+    } finally {
+      lifetime.abort()
       await fixture.ctx.fiber.dispose()
     }
   })

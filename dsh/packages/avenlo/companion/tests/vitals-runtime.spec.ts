@@ -161,10 +161,16 @@ it.each(['ate', 'drank', 'slept'] as const)('executes root %s and projects the s
   expect(h.ctx.tools.get('avenlo_companion_get', h.a)?.planAccess).toBe('read')
   expect((await h.call({}, h.a, 'avenlo_companion_get')).isError).toBe(false)
   await h.send(h.a, '普通任务')
-  const expectedProjectedVitals = companion.quantizeCompanionSnapshotForPluginState(h.current()).vitals
-  expect(projected(h.adapter.requests.at(-1)!).vitals).toEqual(expectedProjectedVitals)
+  const expectedProjectedVitals = companion.quantizeCompanionSnapshotForPluginState(h.current()).vitals!
+  const projectedA = projected(h.adapter.requests.at(-1)!).vitals!
+  expect(projectedA).toMatchObject({
+    label: expectedProjectedVitals.label,
+    hints: expectedProjectedVitals.hints,
+    simulated: true,
+  })
+  expect('current' in projectedA).toBe(false)
   await h.send(h.b, '另一会话任务')
-  expect(projected(h.adapter.requests.at(-1)!).vitals).toEqual(expectedProjectedVitals)
+  expect(projected(h.adapter.requests.at(-1)!).vitals).toEqual(projectedA)
   expect(JSON.stringify(h.adapter.requests.at(-1)!.messages.filter(message => message.role === 'system'))).not.toContain('vitals')
 })
 

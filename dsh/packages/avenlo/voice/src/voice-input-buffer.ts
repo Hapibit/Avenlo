@@ -6,7 +6,7 @@ export const VOICE_CONTINUATION_MAX_MS = 6_000
 
 /** 静默期窗口内待合并提交的语音识别与委托输入。 */
 export interface PendingVoiceInput {
-  final?: { id: string; latestId?: string; text: string; observedAt: number }
+  final?: { id: string; latestId?: string; mergedIds?: string[]; text: string; observedAt: number }
   delegation?: { id: string; text: string; segmentId?: string }
 }
 
@@ -75,6 +75,16 @@ export class VoiceInputBuffer {
     return this.closedSegments.has(id)
   }
 
+  /** 若 `itemId` 属于当前待合并提交的定稿语音组，则返回该合并组的最新主段标识。 */
+  resolvePendingMergedId(itemId: string): string | undefined {
+    const final = this.pending?.final
+    if (final === undefined) return undefined
+    if (final.id === itemId || final.latestId === itemId || final.mergedIds?.includes(itemId)) {
+      return final.latestId ?? final.id
+    }
+    return undefined
+  }
+
   /** 取消尚未提交的委托与合句，保留 VAD 段号，避免迟到事件再次触发操作。 */
   discardPending(): void {
     this.cancelTimer()
@@ -119,7 +129,7 @@ export class VoiceInputBuffer {
           turnContinuationMs: this.options.turnContinuationMs,
         })
         if (remaining > 0) {
-          console.log(`[avenlo-voice] +${Date.now() - this.options.t0}ms active speech extends continuation by ${remaining}ms`)
+          console.warn(`[avenlo-voice] +${Date.now() - this.options.t0}ms active speech extends continuation by ${remaining}ms`)
           this.scheduleCommitTimer(remaining)
           return
         }

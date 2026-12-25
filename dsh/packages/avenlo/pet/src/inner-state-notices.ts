@@ -8,7 +8,9 @@ import {
   drainOwnedAmbientCandidates,
   enqueueDeferredAmbient,
   isDeepFlowPulse,
+  isRetryableProactiveFailure,
   parseQueuedBubbleMetadata,
+  requeuePreservingMetadata,
   type AmbientAttentionGate,
   type AmbientCandidate,
   type AmbientCandidateInput,
@@ -20,6 +22,7 @@ import {
   type ReplannedAmbientQueueResult,
 } from './ambient-replan-dispatcher.ts'
 import type { PetBubbleAction } from './desktop.ts'
+import type { PetProactiveDeliveryInput, PetProactiveDeliveryOutcome } from './proactive-delivery-bridge.ts'
 import type { CompanionVoiceTier } from './proactive-prompts.ts'
 import { EventDrivenWakeupController } from './proactive-replan-bridge.ts'
 import { buildQuickChatBubbleActions, localDayKey, lruSet, pickDefined } from './shared.ts'
@@ -192,6 +195,8 @@ export interface InnerStateNoticeSchedulerOptions {
       actionHint?: import('./types.ts').PetNoticeActionHint
     },
   ) => boolean
+  /** Optional cross-device delivery bridge routing notices through `avenloAttentionArbiter` (`desktop_pet` vs `qq_owner_dm`). */
+  deliverNotice?: (input: PetProactiveDeliveryInput) => Promise<PetProactiveDeliveryOutcome>
   /** Callback immediately clearing any active silent notice bubbles on silence/panic. */
   clearNotices: () => void
 }
@@ -299,10 +304,12 @@ export class InnerStateNoticeScheduler {
   private readonly readCompanionState: () => InnerStateSnapshot | undefined
   private readonly readDesktopPulse: () => AmbientPulseContextSlice | undefined
   private readonly pushNotice: InnerStateNoticeSchedulerOptions['pushNotice']
+  private readonly deliverNotice: InnerStateNoticeSchedulerOptions['deliverNotice']
   private readonly clearNotices: () => void
 
   private panicSilent = false
   private disposed = false
+  private pendingDelivery: Promise<void> | undefined
   private lastHungerAt = Number.NEGATIVE_INFINITY
   private lastThirstAt = Number.NEGATIVE_INFINITY
   private lastSleepinessAt = Number.NEGATIVE_INFINITY
@@ -328,6 +335,7 @@ export class InnerStateNoticeScheduler {
     this.readCompanionState = options.readCompanionState
     this.readDesktopPulse = options.readDesktopPulse ?? (() => undefined)
     this.pushNotice = options.pushNotice
+    this.deliverNotice = options.deliverNotice
     this.clearNotices = options.clearNotices
 
     const wakeupIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS
@@ -396,13 +404,19 @@ export class InnerStateNoticeScheduler {
     return true
   }
 
-  private recordCategoryEmitted(category: 'diary' | 'sleepiness' | 'thirst' | 'hunger', nowMs: number): void {
+  private recordCategoryEmitted(
+    category: 'diary' | 'sleepiness' | 'thirst' | 'hunger',
+    nowMs: number,
+    skipGateRecord = false,
+  ): void {
     if (category === 'sleepiness') this.lastSleepinessAt = nowMs
     else if (category === 'thirst') this.lastThirstAt = nowMs
     else if (category === 'hunger') this.lastHungerAt = nowMs
-    const gate = this.resolveAttentionGate()
-    if (gate !== undefined) {
-      gate.recordAmbientEmitted(category, nowMs)
+    if (!skipGateRecord) {
+      const gate = this.resolveAttentionGate()
+      if (gate !== undefined) {
+        gate.recordAmbientEmitted(category, nowMs)
+      }
     }
     this.budget.recordEmit(nowMs)
   }
@@ -555,9 +569,19 @@ export class InnerStateNoticeScheduler {
         const hint = meta.actionHint === 'celebrate' || meta.actionHint === 'thirsty' || meta.actionHint === 'hungry'
           ? meta.actionHint
           : 'sleepy'
-        return this.emitCategoryNotice(category, `${prefix}-${randomUUID()}`, targetSid, candidate.text,
+        const dedupeKey = candidate.dedupeKey || candidate.id
+        return this.emitCategoryNotice(
+          category, `${prefix}-${randomUUID()}`, targetSid, candidate.text,
           meta.actions ?? [], hint, nowMs,
-          resolvedMode === 'peripheral-glow' || isGlow ? 'normal' : 'interactive')
+          resolvedMode === 'peripheral-glow' || isGlow ? 'normal' : 'interactive',
+          (reason) => {
+            this.recentlyReplannedKeys.delete(dedupeKey)
+            const blocked = this.disposed || this.panicSilent || this.isPanicSilent() || this.isSilent() || this.hasActiveCall()
+            if (!blocked && isRetryableProactiveFailure(reason) && candidate.expiresAt > this.now()) {
+              requeuePreservingMetadata(gate, candidate)
+            }
+          },
+        )
       },
     })
     return outcome.delivered > 0
@@ -572,7 +596,54 @@ export class InnerStateNoticeScheduler {
     actionHint: 'celebrate' | 'sleepy' | 'thirsty' | 'hungry',
     nowMs: number,
     priority: 'normal' | 'interactive' = 'interactive',
+    onAsyncFailed?: (reason?: string) => void,
   ): boolean {
+    const commitDelivered = (viaArbiter: boolean): void => {
+      if (category === 'diary') this.pendingDiary = undefined
+      lruSet(this.recentlyReplannedKeys, `inner-state:${category}:${targetSession ?? 'global'}`, nowMs, 32)
+      this.recordCategoryEmitted(category, nowMs, viaArbiter)
+    }
+    if (this.deliverNotice !== undefined) {
+      if (this.pendingDelivery !== undefined) return false
+      const handleFailed = (reason?: string): void => {
+        if (this.disposed) return
+        if (onAsyncFailed !== undefined) {
+          onAsyncFailed(reason)
+          return
+        }
+        const blocked = this.panicSilent || this.isPanicSilent() || this.isSilent() || this.hasActiveCall()
+        if (blocked || !isRetryableProactiveFailure(reason)) return
+        const retryNow = this.now()
+        if (category === 'diary' && this.pendingDiary !== undefined) {
+          this.enqueueDeferredCategory('diary', targetSession, text, actions, 'celebrate', DIARY_QUEUE_TTL_MS, retryNow)
+          this.wakeup.requestEarlier(retryNow + this.settleDelayMs)
+        } else if (category !== 'diary') {
+          this.enqueueDeferredCategory(
+            category, targetSession, text, actions, actionHint, Math.min(this.kindCooldownMs, 30 * 60_000), retryNow,
+          )
+        }
+      }
+      const task = this.deliverNotice({
+        source: 'inner-state',
+        category,
+        sessionId: targetSession,
+        text,
+        ttlMs: this.noticeTtlMs,
+        options: { noticeId, actions, priority, actionHint },
+        nowMs,
+      }).then((outcome) => {
+        if (this.disposed) return
+        if (outcome.delivered) commitDelivered(outcome.viaArbiter)
+        else handleFailed(outcome.reason)
+      }).catch((error: unknown) => {
+        console.warn('pet: inner-state proactive delivery failed:', error instanceof Error ? error.message : String(error))
+        handleFailed('arbiter_dispatch_error')
+      }).finally(() => {
+        if (this.pendingDelivery === task) this.pendingDelivery = undefined
+      })
+      this.pendingDelivery = task
+      return true
+    }
     if (!this.pushNotice(targetSession, text, this.noticeTtlMs, {
       noticeId,
       actions,
@@ -581,10 +652,13 @@ export class InnerStateNoticeScheduler {
     })) {
       return false
     }
-    if (category === 'diary') this.pendingDiary = undefined
-    lruSet(this.recentlyReplannedKeys, `inner-state:${category}:${targetSession ?? 'global'}`, nowMs, 32)
-    this.recordCategoryEmitted(category, nowMs)
+    commitDelivered(false)
     return true
+  }
+
+  /** Wait for any in-flight cross-device proactive delivery to settle (for deterministic tests). */
+  flushPendingDelivery(): Promise<void> {
+    return this.pendingDelivery ?? Promise.resolve()
   }
 
   /**

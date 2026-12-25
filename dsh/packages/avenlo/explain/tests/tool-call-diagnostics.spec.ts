@@ -595,7 +595,7 @@ describe('live ToolRuntime diagnostics, select: batching, preflight checks, and 
         description: 'Benchmark task tool with strict parameters.',
         parameters: {
           action: { type: 'string', required: true, enum: ['add', 'edit', 'remove', 'list'] },
-          path: { type: 'string', required: true, examples: ['docs/guide.md'] },
+          path: { type: 'string', required: true, examples: ['notes/guide.md'] },
           limit: { type: 'integer', examples: [10] },
           include_archived: { type: 'boolean' },
           tags: { type: 'array', items: { type: 'string' } },
@@ -641,7 +641,7 @@ describe('live ToolRuntime diagnostics, select: batching, preflight checks, and 
         { id: 'stringified-array', badArgs: { action: 'list', path: 'a.md', tags: '["x","y"]' }, expectedHint: 'pass a JSON array directly', repairedArgs: { action: 'list', path: 'a.md', tags: ['x', 'y'] } },
         { id: 'null-optional', badArgs: { action: 'list', path: 'a.md', expected_hash: null }, expectedHint: 'omit optional field instead of passing null', repairedArgs: { action: 'list', path: 'a.md' } },
         { id: 'object-for-string', badArgs: { action: 'list', path: { file: 'a.md' } }, expectedHint: 'expects a string', repairedArgs: { action: 'list', path: 'a.md' } },
-        { id: 'missing-required-skeleton', badArgs: { action: 'list' }, expectedHint: 'path: string (e.g. "docs/guide.md")', repairedArgs: { action: 'list', path: 'a.md' } },
+        { id: 'missing-required-skeleton', badArgs: { action: 'list' }, expectedHint: 'path: string (e.g. "notes/guide.md")', repairedArgs: { action: 'list', path: 'a.md' } },
       ]
 
       let diagnosedCount = 0
@@ -929,6 +929,70 @@ describe('live ToolRuntime diagnostics, select: batching, preflight checks, and 
       expect(deferral.getToolCallStats!(agent).byErrorKind.malformed_json).toBe(2)
     } finally {
       await ctx.fiber.dispose()
+    }
+  })
+
+  it('enriches and classifies canonical "invalid arguments:" plain Errors from tools without HarnessError dependency', async () => {
+    for (const enabled of [true, false] as const) {
+      const ctx = new Context()
+      await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+      ctx.llm.registerAdapter(['mock'], new MockAdapter())
+      const loop = await mountAgentLoopTestHarness(ctx)
+      await ctx.plugin(AvenloToolDeferralService, { enabled, eagerTools: ['avenlo_qq_send_probe'] })
+      try {
+        const agent = await loop.create(SessionId(`diag-canonical-invalid-${String(enabled)}`), { provider: 'mock', model: 'mock' })
+        const deferral = ctx.get('avenloToolDeferral')!
+        ctx.tools.register(defineTool({
+          name: 'avenlo_qq_send_probe',
+          description: 'Probe tool mimicking avenlo_qq_send throwing plain Error("invalid arguments: ...")',
+          parameters: {
+            user_id: { type: 'string', description: 'Recipient QQ user ID' },
+            group_id: { type: 'string', description: 'Recipient QQ group ID' },
+            text: { type: 'string', required: true, description: 'Message body' },
+          },
+          output: okOutput,
+          execute(args) {
+            if (args.user_id === undefined && args.group_id === undefined) {
+              throw new Error('invalid arguments: either user_id or group_id is required')
+            }
+            if (args.text === 'boom-domain') {
+              throw new Error('upstream gateway connection reset')
+            }
+            return Promise.resolve({ ok: true })
+          },
+        }))
+
+        const invalidRes = await ctx.tools.execute({
+          name: 'avenlo_qq_send_probe',
+          callId: ToolCallId(`qq-invalid-${String(enabled)}`),
+          arguments: { userId: '12345', text: 'hi' },
+          agent,
+          signal: new AbortController().signal,
+        })
+        expect(invalidRes.isError).toBe(true)
+        expect(invalidRes.isError && invalidRes.error.info?.code).toBeUndefined()
+        const invalidText = invalidRes.content.map(b => (b.type === 'text' ? b.text : '')).join('\n')
+        expect(invalidText).toContain('invalid arguments: either user_id or group_id is required')
+        expect(invalidText).toContain('Unrecognized parameter "userId" -> use "user_id"')
+        expect(invalidText).toContain('Expected schema:')
+
+        const domainRes = await ctx.tools.execute({
+          name: 'avenlo_qq_send_probe',
+          callId: ToolCallId(`qq-domain-${String(enabled)}`),
+          arguments: { user_id: '12345', text: 'boom-domain' },
+          agent,
+          signal: new AbortController().signal,
+        })
+        expect(domainRes.isError).toBe(true)
+        const domainText = domainRes.content.map(b => (b.type === 'text' ? b.text : '')).join('\n')
+        expect(domainText).not.toContain('Expected schema:')
+
+        const stats = deferral.getToolCallStats!(agent)
+        expect(stats.byErrorKind.invalid_args).toBe(1)
+        expect(stats.byErrorKind.domain_error).toBe(1)
+      } finally {
+        await ctx.fiber.dispose()
+      }
     }
   })
 })

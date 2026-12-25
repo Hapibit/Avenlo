@@ -195,6 +195,53 @@ function peekSandboxPolicyService(ctx: Context): SandboxPolicyServiceLike | unde
   return candidate as SandboxPolicyServiceLike
 }
 
+/**
+ * Probe whether a mounted `ctx.sandbox` provides `enforcement === 'full'` for strict read-only
+ * process execution (preventing broken `avenlo_readonly_ptc` registration on Windows `windows-acl`
+ * or partial Landlock hosts). Returns `true` when no `sandbox` service is mounted so isolated
+ * unit tests using a mock `ptcRuntime` continue to rely on `supportsStrictReadOnlyProcess`.
+ * @param scope - Cordis context to inspect for an optional `sandbox` service.
+ * @param signal - Optional lifetime abort signal cancelling any confinement probe.
+ * @returns `true` when full read-only confinement is available or no `sandbox` service is mounted.
+ */
+export async function supportsFullReadonlySandbox(
+  scope: Context,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const candidate = getOptionalService(scope, 'sandbox')
+  if (typeof candidate !== 'object' || candidate === null) return true
+  const record = candidate as Record<string, unknown>
+  if (typeof record['status'] === 'function') {
+    const status: unknown = (record['status'] as () => unknown).call(candidate)
+    if (typeof status !== 'object' || status === null) return false
+    return (status as Record<string, unknown>)['enforcement'] === 'full'
+  }
+  if (typeof record['confine'] === 'function') {
+    try {
+      const confine = record['confine'] as (
+        argv: readonly string[],
+        policy: { readonly mode: 'read-only'; readonly workspaceRoot: string },
+        probeSignal?: AbortSignal,
+      ) => Promise<unknown>
+      const confined = await confine.call(
+        candidate,
+        [process.execPath, '-e', ''],
+        { mode: 'read-only', workspaceRoot: process.cwd() },
+        signal,
+      )
+      if (typeof confined !== 'object' || confined === null) return false
+      return (confined as Record<string, unknown>)['enforcement'] === 'full'
+    } catch (error: unknown) {
+      if (signal?.aborted) return false
+      console.warn(
+        `explain: skipping ${READONLY_PTC_TOOL_NAME} because read-only sandbox probe failed (${error instanceof Error ? error.message : String(error)})`,
+      )
+      return false
+    }
+  }
+  return true
+}
+
 interface DeferredReadonlyToolEntryLike {
   readonly name: string
   readonly definition: ToolDefinition
@@ -590,11 +637,11 @@ export function registerReadonlyPtcTool(
           } finally {
             releaseSubCallSlot()
           }
-          for (const deferred of subResult.additionalContexts ?? []) {
-            exec.deferContext(deferred)
-          }
           if (runOver()) {
             throw new Error(`avenlo_readonly_ptc 已结束，已丢弃 ${toolName} 的结果。`)
+          }
+          for (const deferred of subResult.additionalContexts ?? []) {
+            exec.deferContext(deferred)
           }
           if (subResult.isError) {
             const errCode = subResult.error.info?.code

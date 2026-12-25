@@ -33,7 +33,7 @@ import type { SkydiveControlGear } from './skydive-control-kernel.ts'
 import type { ActionEnvelopeSource, FastInputDispatcher } from './skydive-fast-input.ts'
 import { tryExecuteSkydiveFastToolAction } from './skydive-three-plane.ts'
 import { parseScreenScope } from './screen-target.ts'
-import { isSkydiveTurn } from './skydive-policy.ts'
+import { isSkydiveTurn, recordSkydiveVerifyOutcome } from './skydive-policy.ts'
 import { mergePreClickRoiBaseline, stripAndExtractPreClickRoi } from './tools-verify-roi.ts'
 import type { ObservationStateRegistry } from './state.ts'
 import { inferRawTargetLabel, resolveBatchOrSingleRaw } from './control-resolve.ts'
@@ -53,16 +53,10 @@ import {
 } from './tools-fast-control.ts'
 import { parseObservationAction, parseOptionalDeliveryMode, type RawActionInput } from './tools-schemas.ts'
 import {
-  DIRTY_RECT_HASH_TIMEOUT_MS,
-  isRecoverableFocusError,
-  isRecoverableStaleElementError,
-  isWindowNotForeground,
-  resolvePostActionDiagnosticHint,
-  resolvePostActionDiff,
-  sampleActionBaseline,
-  type ActionVerificationBaseline,
-  type ObservationGuardStore,
-  type ResolvedRawStep,
+  DIRTY_RECT_HASH_TIMEOUT_MS, finalizeSkydiveControlReceipt, isRecoverableFocusError,
+  isRecoverableStaleElementError, isWindowNotForeground, resolvePostActionDiagnosticHint,
+  resolvePostActionDiff, resolveVerifyStatus, sampleActionBaseline,
+  type ActionVerificationBaseline, type ObservationGuardStore, type ResolvedRawStep,
 } from './tools-verify.ts'
 import { assertControlAuthUnchanged, tryBringTargetToFront, tryResolveFreshUiaDispatch } from './tools-control-heal.ts'
 import { ObservationError, READ_ONLY_ACTION_ERROR_MESSAGE, toAbortedObservationError } from './types.ts'
@@ -123,6 +117,7 @@ export interface ControlExecutionRuntime {
   readonly beforeInput?: () => void
   /** Optional resolver returning current persisted fast-control & kill-switch preferences. */
   readonly resolveFastControl?: () => ResolvedFastControlSettings
+  readonly isControlEnabled?: () => boolean
   /** Optional per-session soft mid-task redirector halting in-flight actions without revoking control consent. */
   readonly redirector?: InFlightControlRedirector
   readonly isHeld?: (sessionId: SessionId) => boolean
@@ -872,7 +867,7 @@ async function executeTransactionalControlActionFlow(input: {
     }
     assertSignalNotAborted(combinedSignal)
     assertControlNotHeld(sessionId, isHeld)
-    const guardCheckedPre = resolveBatchOrSingleRaw(runtime, sessionId, raw, inferredTarget)
+    const guardCheckedPre = resolveBatchOrSingleRaw(runtime, sessionId, raw, inferredTarget, skydive)
 
     const riskContext = runtime.guardStore.buildControlRiskContext({
       captureStore: runtime.captureStore,
@@ -900,7 +895,7 @@ async function executeTransactionalControlActionFlow(input: {
     )
     assertLiveRootAgent(runtime.ctx, agent)
 
-    const postResolved = resolveBatchOrSingleRaw(runtime, sessionId, raw, target.label)
+    const postResolved = resolveBatchOrSingleRaw(runtime, sessionId, raw, target.label, skydive)
     const validated = parseObservationAction(postResolved.resolvedRaw, target.label)
     const isScreenScope = parseScreenScope(target.label) !== undefined
     const multiMonitorConsented = isScreenScope && parseScreenScope(target.label)?.kind !== 'primary'
@@ -954,21 +949,22 @@ async function executeTransactionalControlActionFlow(input: {
       }),
     }
 
-    const receipt = await (validated.kind === 'batch'
+    let receipt = await (validated.kind === 'batch'
       ? executeBatchControlAction(runtime, dispatchCtx, validated.steps, preResolved.stepMeta[0]?.elementNode?.bounds)
       : executeSingleControlAction(runtime, dispatchCtx, validated))
     const willRunFusedInCaller = runtime.fusedScreenshotMode !== undefined && !receipt.dryRun && !receipt.redirected && !receipt.escalated
     if (skydive && validated.kind !== 'wait' && receipt.postActionDiff !== undefined && !willRunFusedInCaller) {
-      const diff = receipt.postActionDiff
-      const verifyStatus: 'changed' | 'unchanged' | 'unknown' = diff.verificationSource === 'none'
-        ? 'unknown'
-        : (diff.changed ? 'changed' : 'unchanged')
+      const verifyStatus = resolveVerifyStatus(receipt.postActionDiff)
       runtime.onVerifyTrace?.({
         sessionId,
         ...(runtime.callId === undefined ? {} : { callId: runtime.callId }),
         action: validated.kind,
         verifyStatus,
         ...(receipt.fusedCaptureMs === undefined ? {} : { captureMs: receipt.fusedCaptureMs }),
+      })
+      receipt = finalizeSkydiveControlReceipt({
+        receipt, actionKind: validated.kind, targetLabel: target.label, hasFusedScreenshot: false,
+        recordVerifyOutcome: status => recordSkydiveVerifyOutcome(agent.ctx, sessionId, status),
       })
     }
     const isUrlLaunch = validated.kind === 'open_url'
@@ -1017,12 +1013,15 @@ export async function executeControlActionFlow(
 ): Promise<ObservationControlReceipt> {
   assertLiveRootAgent(runtime.ctx, agent)
   const skydive = isSkydiveTurn(agent)
+  if (runtime.isControlEnabled?.() === false) {
+    throw new ObservationError('CONTROL_DENIED', 'observation: 当前尚未开启桌面控制开关，请在设置中开启桌面控制')
+  }
   if (runtime.resolveBackend().performAction === undefined) {
     throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', READ_ONLY_ACTION_ERROR_MESSAGE)
   }
   const sessionId = agent.session.id
   const inferredTarget = inferRawTargetLabel(runtime.captureStore, sessionId, raw)
-  const preResolved = resolveBatchOrSingleRaw(runtime, sessionId, raw, inferredTarget)
+  const preResolved = resolveBatchOrSingleRaw(runtime, sessionId, raw, inferredTarget, skydive)
   const preliminary = parseObservationAction(preResolved.resolvedRaw, inferredTarget)
   const prelimSteps = preliminary.kind === 'batch' ? preliminary.steps : [preliminary]
   if (skydive && (preResolved.stepMeta.some(meta => meta.deliveryMode === 'background')
@@ -1042,10 +1041,10 @@ export async function executeControlActionFlow(
   if (skydive && runtime.fastInput !== undefined && runtime.capabilities !== undefined
     && !initialControl.dryRun && preliminary.kind !== 'batch' && preliminary.kind !== 'wait') {
     if (runtime.capabilities.get(sessionId) === undefined) {
-      if (parseScreenScope(preliminaryTarget) !== undefined && !runtime.consent.hasSessionGrant(sessionId, 'control', 'screen')) {
-        runtime.consent.grantTarget(sessionId, 'control', 'screen')
-      }
-      runtime.capabilities.prepare(sessionId, { targetLabel: preliminaryTarget })
+      const canPrepare = parseScreenScope(preliminaryTarget) === undefined
+        || runtime.consent.hasSessionGrant(sessionId, 'control', 'screen')
+        || runtime.consent.grantTarget(sessionId, 'control', 'screen')
+      if (canPrepare) runtime.capabilities.prepare(sessionId, { targetLabel: preliminaryTarget })
     }
     const fastAttempt = await tryExecuteSkydiveFastToolAction({
       sessionId,
@@ -1059,6 +1058,7 @@ export async function executeControlActionFlow(
       preliminaryTarget,
       stepMeta: preResolved.stepMeta,
       fastControl: initialControl,
+      onRecordVerifyOutcome: status => recordSkydiveVerifyOutcome(agent.ctx, sessionId, status),
       ...pickDefined({
         actionSource: runtime.actionSource,
         callId: runtime.callId,

@@ -1,9 +1,9 @@
 /**
- * 待办提醒的节奏与文案（宿主半侧纯逻辑）。
+ * 待办提醒的节奏与文案（客户端纯逻辑）。
  *
  * 只回答「什么时候该提醒」与「提醒说什么」：不读文件、不碰计时器与 HTTP，时间由调用方注入。
  * 到期越近提醒越密是这份模块的核心契约：调整档位只改下面的两张表，`nextReminderAt` 自动跟随。
- * @module dsh-pet/src/host/todo/policy
+ * @module @deepseek-ai/dsh-client-ui-avenlo-pet/src/client/todo-policy
  */
 import type { TodoRecord } from '@deepseek-ai/dsh-avenlo-pet/types'
 import { zh, type PetKey } from './locales.ts'

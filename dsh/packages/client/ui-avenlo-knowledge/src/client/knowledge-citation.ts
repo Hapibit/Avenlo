@@ -1,4 +1,5 @@
 /** Validate verified Host citations and fetch immutable originals through the authenticated Host. */
+import { isPlainRecord } from '@deepseek-ai/dsh-client-ui-primitives'
 
 /** A PDF page verified by the workspace knowledge plugin. */
 export interface KnowledgeCitation {
@@ -30,10 +31,6 @@ export interface KnowledgePreviewCitationEntry {
 /** Host-generated RAGLite version identity. */
 export const KNOWLEDGE_REVISION_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null
-}
-
 /**
  * Read only structured metadata verified by the Host for the owning workspace (or standalone library in settings).
  * @param metadata - Recorded tool result metadata or settings search response.
@@ -46,10 +43,10 @@ export function verifiedPdfCitations(
   workspaceId: string,
   libraryId?: string,
 ): readonly KnowledgeCitation[] {
-  if (!isRecord(metadata) || !Array.isArray(metadata.avenloKnowledgeCitations)) return []
+  if (!isPlainRecord(metadata) || !Array.isArray(metadata.avenloKnowledgeCitations)) return []
   const citations = new Map<string, KnowledgeCitation>()
   for (const value of metadata.avenloKnowledgeCitations.slice(0, 20) as unknown[]) {
-    if (!isRecord(value)) continue
+    if (!isPlainRecord(value)) continue
     const { path, sha256, revisionId, page, format } = value
     const entryLibraryId = typeof value.libraryId === 'string' && KNOWLEDGE_REVISION_ID.test(value.libraryId)
       ? value.libraryId
@@ -86,10 +83,10 @@ export function verifiedPreviewCitations(
   workspaceId: string,
   libraryId?: string,
 ): readonly KnowledgePreviewCitationEntry[] {
-  if (!isRecord(metadata) || !Array.isArray(metadata.avenloKnowledgePreviewCitations)) return []
+  if (!isPlainRecord(metadata) || !Array.isArray(metadata.avenloKnowledgePreviewCitations)) return []
   const citations = new Map<string, KnowledgePreviewCitationEntry>()
   for (const value of metadata.avenloKnowledgePreviewCitations.slice(0, 20) as unknown[]) {
-    if (!isRecord(value)) continue
+    if (!isPlainRecord(value)) continue
     const { path, sha256, format, quote } = value
     const entryLibraryId = typeof value.libraryId === 'string' && KNOWLEDGE_REVISION_ID.test(value.libraryId)
       ? value.libraryId

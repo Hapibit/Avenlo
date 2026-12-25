@@ -5,7 +5,6 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-plugin-state'
 import type {} from '@deepseek-ai/dsh-tools'
-import type { AssembleContext, PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type { DomainHandle } from '@deepseek-ai/dsh-plugin-state'
 import { CompanionStore } from './store.ts'
@@ -13,21 +12,25 @@ import type { CompanionExtendedPetAction, CompanionVibePreset } from './store.ts
 import { PET_INTERACTION_SPECS } from './body-action-transition.ts'
 import { emitCompanionUpdated } from './events.ts'
 import {
-  renderExpressionContext,
   renderTutoringAffectDynamicContext,
   renderTutoringAffectGuide,
 } from './context.ts'
+import { createExpressionContextRenderer } from './index-expression-hook.ts'
 import {
   createSharedMemoryCountReader,
+  extractArbiterFocusFromPulse,
   hasActiveVoiceCall,
   isPersonalHistoryIsolatedLens,
+  maybeCaptureDesktopOwnerPromise,
+  PLUGIN_STATE_CURRENT_CONTEXT_NAME,
+  PLUGIN_STATE_CURRENT_CONTEXT_ORDER,
   quantizeCompanionSnapshotForPluginState,
+  readGlobalPluginStateText,
   readMemorySessionLens,
-  readSanitizedDesktopPulse,
   reconcileStartupMemoryEvidence,
+  recordOwnerChatPromiseThroughStore,
   redactIncognitoCompanionPluginStateText,
   zeroCompanionContinuousFloats,
-  type CompanionMemoryLens,
   type CompanionPluginStatePayload,
   type CompanionPublishOptions,
 } from './index-runtime-helpers.ts'
@@ -36,14 +39,14 @@ import {
   COMPANION_PERSONA_STATIC_SECTION_ORDER,
   CompanionContextCache,
   DEFAULT_AMBIENT_FREEZE_WINDOW_MS,
-  buildExpressionSemanticFingerprint,
   buildTutoringSemanticFingerprint,
   renderCompanionPersonaStaticSection,
-  summarizeBodyCue,
 } from './kv-cache-shield.ts'
 import { registerCompanionTools } from './tools.ts'
 import { CompanionUiRemote } from './remote.ts'
+export { TokenUsageUiRemote } from './token-usage-remote.ts'
 import { CompanionGenerationBridge } from './generation.ts'
+import { CrossSurfaceGrowthCoordinator } from './cross-surface-growth.ts'
 import { CompanionLifeScheduler } from './life-scheduler.ts'
 import { attachDesktopRhythmTracker, UserRhythmStore } from './user-rhythm-store.ts'
 import {
@@ -66,7 +69,8 @@ import type {
   CompanionService,
   CompanionVoiceCommitmentInput,
 } from './types.ts'
-import { findIdleRootAgent, isLiveRootAgent, isRecord, lruSet, pickDefined } from './shared.ts'
+import { findIdleRootAgent, isLiveRootAgent, pickDefined } from './shared.ts'
+import { installSuperAgentGovernance, type SessionKvCacheStats } from './super-agent-governance.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -74,11 +78,8 @@ declare module '@deepseek-ai/cordis' {
     avenloAttentionGate: AttentionGateService
     avenloCompanion: CompanionService & {
       recordPetInteraction(sessionId: SessionId | null, action: CompanionExtendedPetAction, signal: AbortSignal): Promise<boolean>
-      setVibePreset(
-        preset: CompanionVibePreset,
-        signal?: AbortSignal,
-        options?: { readonly preserveSilent?: boolean },
-      ): Promise<void>
+      setSilent?(silent: boolean, signal?: AbortSignal): Promise<{ silent: boolean }>
+      setVibePreset(preset: CompanionVibePreset, signal?: AbortSignal, options?: { readonly preserveSilent?: boolean }): Promise<void>
       /** 只读推演当前 5 阶段关系成长摘要与里程碑清单。 */
       relationshipSummary(now?: number): CompanionRelationshipSummary
       /** 只读读取 10 分钟内未过期的桌宠互动情绪余韵。 */
@@ -93,6 +94,8 @@ declare module '@deepseek-ai/cordis' {
         readonly hitRate: number
         readonly cachedSessions: number
       }
+      /** 只读读取指定会话真实 `cacheReadTokens` 加权 KV-Cache 命中率统计。 */
+      kvCacheStats(sessionId: string): SessionKvCacheStats
     }
   }
   interface Events {
@@ -133,6 +136,17 @@ declare module '@deepseek-ai/cordis' {
       readonly count: number
     }): void
     /**
+     * Broadcast once when a companion promise transitions from a non-done state to `done`.
+     * @param info - Fulfilled promise identifier, source, text, and settlement timestamp.
+     * @mode emit
+     */
+    'avenlo/promise-fulfilled'(info: {
+      readonly id: string
+      readonly source: string
+      readonly text: string
+      readonly settledAt: number
+    }): void
+    /**
      * Listen for committed objective memory invalidations/replacements from `avenlo-memory`
      * to automatically demote or flag dependent DualMem subjective insights & PersonaTree nodes.
      * @param detail - Memory invalidation kind and optional affected memory IDs.
@@ -151,6 +165,7 @@ export {
   readMemorySessionLens,
   redactIncognitoCompanionPluginStateText,
 } from './index-runtime-helpers.ts'
+export { extractExplicitOwnerPromise, inferPromiseDueAt } from './owner-promise-extract.ts'
 export {
   RECENT_VOICE_RESOLUTION_WINDOW_MS,
   extractVoiceCommitmentCoreStem,
@@ -171,7 +186,7 @@ export type {
   GrowthEvidenceStatus,
   CompanionSnapshot,
   CompanionService,
-  CompanionLimits,
+  CompanionLimits, CompanionOwnerChatPromiseInput, CompanionVoiceCommitmentInput,
   VitalsState,
   VitalsSnapshot,
   VitalsEvent,
@@ -186,8 +201,15 @@ export type {
   CompanionRelationshipStageId,
   CompanionRelationshipMilestone,
   CompanionRelationshipSummary,
+  CompanionHeroLatestDiary,
   CompanionLifeHeroSnapshot,
+  CompanionLifeSchedulerReason,
+  CompanionLifeSchedulerStatus,
   CompanionTeachingStyle,
+  CompanionUserRhythmSummary,
+  PersonalTodoCreateInput,
+  PersonalTodoPatch,
+  PersonalTodoRecord,
 } from './types.ts'
 export type { CompanionExtendedPetAction, CompanionVibePreset } from './store.ts'
 export type { ExpressionContextOptions, ExpressionSnapshotInput } from './context.ts'
@@ -263,6 +285,7 @@ export type {
   ReplannableAmbientCandidate,
   ReplannedAmbientQueueResult,
 } from './attention-gate-replanner.ts'
+export * from './super-agent-governance.ts'
 /** Companion部署可配置的状态和成长上限。 */
 export const Config: z<Config> = z.object({
   maxSnapshotBytes: z.number().step(1).min(512).max(16_384).default(16_384),
@@ -272,28 +295,28 @@ export const Config: z<Config> = z.object({
 export const name = 'avenlo-companion'
 export const inject = ['pluginState', 'systemPrompt']
 
-const PLUGIN_STATE_CURRENT_CONTEXT_NAME = 'plugin-state:current'
-const PLUGIN_STATE_CURRENT_CONTEXT_ORDER = 220
-const PLUGIN_STATE_SHADOW_SEED: PromptAssembly = {
-  sections: [],
-  contexts: [{ name: PLUGIN_STATE_CURRENT_CONTEXT_NAME, text: '' }],
-  tools: [],
-  variables: {},
-}
-Object.freeze(PLUGIN_STATE_SHADOW_SEED.contexts[0])
-Object.freeze(PLUGIN_STATE_SHADOW_SEED.contexts)
-Object.freeze(PLUGIN_STATE_SHADOW_SEED.sections)
-Object.freeze(PLUGIN_STATE_SHADOW_SEED.tools)
-Object.freeze(PLUGIN_STATE_SHADOW_SEED.variables)
-Object.freeze(PLUGIN_STATE_SHADOW_SEED)
-
 /** 打开唯一的人设拥有者，并为领取中的任务注册动态上下文。 */
 export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   const lifetime = new AbortController()
   ctx.effect(() => () => { lifetime.abort(new Error('avenlo-companion disposed')) })
+  const governance = installSuperAgentGovernance(ctx)
   const coreDbPath = dshHomePath('avenlo', 'avenlo-core.sqlite')
   const sharedCoreDb = readCoreDbPort(ctx)
   const store = await CompanionStore.open(coreDbPath, config, sharedCoreDb === undefined ? undefined : { coreDb: sharedCoreDb })
+  store.setPromiseFulfilledListener((info) => {
+    try {
+      ctx.emit('avenlo/promise-fulfilled', info)
+    } catch (emitError: unknown) {
+      ctx.logger.debug('companion: emit promise-fulfilled skipped: %s', emitError)
+    }
+  })
+  ctx.effect(() => () => { store.setPromiseFulfilledListener(undefined) })
+  ctx.inject(['avenloCoreDb'], (dbScope) => {
+    const port = readCoreDbPort(dbScope)
+    if (port !== undefined && store.coreDb().attachExternalPort(port)) {
+      dbScope.effect(() => () => { store.coreDb().detachExternalPort(port) })
+    }
+  })
   const rhythmStore = await UserRhythmStore.open(store.coreDb(), {
     onError: (error: unknown) => {
       ctx.logger.debug('companion: user rhythm persistence warning: %s', error)
@@ -316,19 +339,19 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       ctx.logger.warn('companion: attention arbiter wakeup task %s failed: %s', taskId, error)
     },
   })
+  const crossSurfaceGrowthRef: { current?: CrossSurfaceGrowthCoordinator } = {}
   const stopRhythmTracker = attachDesktopRhythmTracker(ctx, rhythmStore, () => store.silent(), lifetime.signal, (snap) => {
-    if (!isRecord(snap)) return
-    const desktopCategory = typeof snap['category'] === 'string' ? snap['category'] : null
-    const desktopPaused = snap['paused'] === true
-    const pauseReason = typeof snap['pauseReason'] === 'string' ? snap['pauseReason'] : null
-    const rawMin = snap['continuousMinutes']
-    const rawMs = snap['continuousCategoryMs']
-    const continuousMinutes = typeof rawMin === 'number' && Number.isFinite(rawMin)
-      ? Math.max(0, Math.floor(rawMin))
-      : typeof rawMs === 'number' && Number.isFinite(rawMs)
-        ? Math.max(0, Math.floor(rawMs / 60_000))
-        : 0
-    attentionArbiter.updateFocusSignal({ desktopCategory, desktopPaused, pauseReason, continuousMinutes })
+    const signal = extractArbiterFocusFromPulse(snap)
+    if (signal === undefined) return
+    const prevFocus = attentionArbiter.getFocusLevel()
+    const nextFocus = attentionArbiter.updateFocusSignal(signal)
+    if (
+      (prevFocus === 'L0_CODING_FLOW' || prevFocus === 'DND_OR_CALL')
+      && nextFocus !== 'L0_CODING_FLOW'
+      && nextFocus !== 'DND_OR_CALL'
+    ) {
+      void crossSurfaceGrowthRef.current?.syncQqTurnsAndMaybeAutoEvolve()
+    }
   })
   ctx.effect(() => async () => {
     stopRhythmTracker()
@@ -345,45 +368,29 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   })
   ctx.effect(() => () => { generation.dispose() })
   const publishTarget: { current?: () => void } = {}
-  const scheduler = new CompanionLifeScheduler(ctx, store, generation, lifetime.signal, () => {
+  const crossSurfaceGrowth = new CrossSurfaceGrowthCoordinator(ctx, store, lifetime.signal, () => {
     publishTarget.current?.()
   }, { arbiter: attentionArbiter })
-  ctx.effect(() => async () => { await scheduler.dispose() })
+  crossSurfaceGrowthRef.current = crossSurfaceGrowth
+  ctx.effect(() => () => { crossSurfaceGrowth.dispose() })
+  const scheduler = new CompanionLifeScheduler(ctx, store, generation, lifetime.signal, () => {
+    publishTarget.current?.()
+  }, { arbiter: attentionArbiter, onBackgroundGrowthSync: () => crossSurfaceGrowth.syncQqTurnsAndMaybeAutoEvolve() })
+  store.setLifeSchedulerStatusReader(nowMs => scheduler.status(nowMs))
+  ctx.effect(() => async () => { store.setLifeSchedulerStatusReader(undefined); await scheduler.dispose() })
   const contextCache = new CompanionContextCache()
-  const MAX_EXPRESSION_INPUT_CACHE_SESSIONS = 128
-  const expressionInputCache = new Map<SessionId, {
-    readonly persona: number
-    readonly mood: number
-    readonly life: number
-    readonly lens: CompanionMemoryLens
-    readonly sharedMemoryCount: number
-    readonly desktopPulseKey: string
-    readonly timeBucket: number
-    readonly recentPetMomentExpiresAt: number | undefined
-    readonly fingerprint: ReturnType<typeof buildExpressionSemanticFingerprint>
-    readonly render: () => ReturnType<typeof renderExpressionContext>
-  }>()
-  const evictExpressionSession = (sessionId: SessionId): void => {
-    contextCache.evictSession(sessionId)
-    expressionInputCache.delete(sessionId)
-  }
-  const clearExpressionSessions = (): void => {
-    contextCache.clear()
-    expressionInputCache.clear()
-  }
-  ctx.effect(() => () => { clearExpressionSessions() })
   const sharedMemoryReader = createSharedMemoryCountReader(ctx)
   ctx.effect(() => () => { sharedMemoryReader.dispose() })
+  const expressionRenderer = createExpressionContextRenderer({
+    ctx,
+    store,
+    contextCache,
+    readSharedMemoryCount: now => sharedMemoryReader.read(now),
+  })
+  const evictExpressionSession = (sessionId: SessionId): void => { expressionRenderer.evict(sessionId) }
+  const clearExpressionSessions = (): void => { expressionRenderer.clear() }
+  ctx.effect(() => () => { clearExpressionSessions() })
   const isLiveCompanionRoot = (agent: Agent | undefined): agent is Agent => isLiveRootAgent(ctx, agent)
-  const readGlobalPluginStateText = (context: AssembleContext): string => {
-    const { scope: _scope, ...globalContext } = context
-    const probeAgent = context.agent === undefined ? undefined : (Object.create(context.agent) as Agent)
-    const refreshed = ctx.systemPrompt.refreshContext(PLUGIN_STATE_SHADOW_SEED, {
-      ...globalContext,
-      ...(probeAgent === undefined ? {} : { agent: probeAgent }),
-    })
-    return refreshed.contexts.find(entry => entry.name === PLUGIN_STATE_CURRENT_CONTEXT_NAME)?.text ?? ''
-  }
   ctx.systemPrompt.section({
     name: COMPANION_PERSONA_STATIC_SECTION_NAME,
     order: COMPANION_PERSONA_STATIC_SECTION_ORDER,
@@ -429,100 +436,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     text: (context) => {
       const agent = context.agent
       if (!isLiveCompanionRoot(agent)) return ''
-      const now = Date.now()
-      const sessionId = agent.session.id
-      const lens = readMemorySessionLens(ctx, sessionId)
-      const isPersonalIsolated = isPersonalHistoryIsolatedLens(lens)
-      const revisions = store.contextRevisions(sessionId)
-      const sharedMemoryCount = isPersonalIsolated ? 0 : sharedMemoryReader.read(now)
-      const desktopPulse = readSanitizedDesktopPulse(ctx)
-      const desktopPulseKey = desktopPulse === undefined ? '' : `${desktopPulse.category}:${desktopPulse.continuousMinutes}`
-      const timeBucket = Math.floor(now / 15_000)
-      const cachedInputs = expressionInputCache.get(sessionId)
-      if (
-        cachedInputs !== undefined
-        && cachedInputs.persona === revisions.persona
-        && cachedInputs.mood === revisions.mood
-        && cachedInputs.life === revisions.life
-        && cachedInputs.lens === lens
-        && cachedInputs.sharedMemoryCount === sharedMemoryCount
-        && cachedInputs.desktopPulseKey === desktopPulseKey
-        && cachedInputs.timeBucket === timeBucket
-        && (cachedInputs.recentPetMomentExpiresAt === undefined || now < cachedInputs.recentPetMomentExpiresAt)
-      ) {
-        lruSet(expressionInputCache, sessionId, cachedInputs, MAX_EXPRESSION_INPUT_CACHE_SESSIONS)
-        return contextCache.getOrRenderExpression(
-          sessionId,
-          cachedInputs.fingerprint,
-          now,
-          cachedInputs.render,
-        ).text
-      }
-      const {
-        snapshot,
-        customSchedule,
-        body,
-        ambient,
-        relationship,
-        recentPetMoment,
-        subjectiveInsights,
-        moodLevel,
-        moodLabel,
-      } = store.expressionSnapshotInputs(sessionId, now, sharedMemoryCount)
-      const effectiveAmbient = isPersonalIsolated && ambient.duePromises.length > 0
-        ? { ...ambient, duePromises: [] }
-        : ambient
-      const effectiveRelationship = isPersonalIsolated ? undefined : relationship
-      const effectiveInsights = isPersonalIsolated ? [] : subjectiveInsights
-      const bodyCue = summarizeBodyCue(body)
-      const sharedOptional = pickDefined({
-        relationship: effectiveRelationship, recentPetMoment, desktopPulse,
-        subjectiveInsights: effectiveInsights.length > 0 ? effectiveInsights : undefined,
-      })
-      const fingerprint = buildExpressionSemanticFingerprint({
-        personaRevision: revisions.persona,
-        moodRevision: revisions.mood,
-        lifeRevision: revisions.life,
-        moodLevel,
-        moodLabel,
-        silent: snapshot.silent,
-        playfulness: snapshot.persona.style.playfulness,
-        proactivity: snapshot.proactivity,
-        styleLength: snapshot.persona.style.length,
-        cute: snapshot.persona.style.cute,
-        action: snapshot.persona.style.action,
-        customStyle: snapshot.persona.style.custom,
-        ...pickDefined({
-          userAddresses: snapshot.persona.style.userAddresses?.length ? snapshot.persona.style.userAddresses : undefined,
-          bodyCueKey: bodyCue?.key,
-        }),
-        customSchedule,
-        ambient: effectiveAmbient,
-        ...sharedOptional,
-        ambientBucketMinutes: contextCache.ambientBucketMinutes,
-      })
-      const render = () => renderExpressionContext(snapshot, {
-        ambient: effectiveAmbient, body, customSchedule, compactStaticProse: true,
-        ambientBucketMinutes: contextCache.ambientBucketMinutes, ...sharedOptional,
-      })
-      lruSet(expressionInputCache, sessionId, {
-        persona: revisions.persona,
-        mood: revisions.mood,
-        life: revisions.life,
-        lens,
-        sharedMemoryCount,
-        desktopPulseKey,
-        timeBucket,
-        recentPetMomentExpiresAt: recentPetMoment?.expiresAt,
-        fingerprint,
-        render,
-      }, MAX_EXPRESSION_INPUT_CACHE_SESSIONS)
-      return contextCache.getOrRenderExpression(
-        sessionId,
-        fingerprint,
-        now,
-        render,
-      ).text
+      return expressionRenderer.renderForSession(agent.session.id, Date.now())
     },
   })
   ctx.systemPrompt.context({
@@ -602,18 +516,37 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       publish()
     }
   }
+  const activeChatTurns = new Set<string>()
   ctx.effect(() => {
-    const offPanic = ctx.on('avenlo/panic-silent', (silent) => {
-      attentionArbiter.setPanicSilent(silent)
+    const offPanic = ctx.on('avenlo/panic-silent', (silent) => { attentionArbiter.setPanicSilent(silent) }, { global: true })
+    const offSilent = ctx.on('avenlo/silent-changed', (silent) => {
+      if (!silent) attentionArbiter.setPanicSilent(false)
+      else attentionArbiter.rescheduleWakeups()
     }, { global: true })
-    const offSilent = ctx.on('avenlo/silent-changed', () => {
-      attentionArbiter.rescheduleWakeups()
+    const offPromiseFulfilled = ctx.on('avenlo/promise-fulfilled', (info) => {
+      if (lifetime.signal.aborted) return
+      const text = info.text.trim()
+      if (text.length === 0) return
+      const chars = Array.from(text)
+      const clipped = chars.length > 60 ? `${chars.slice(0, 60).join('')}…` : text
+      void attentionArbiter.dispatchProactiveDelivery({
+        eventKey: `promise_fulfilled:${info.id}`,
+        category: 'promise_fulfilled',
+        text: `真棒，这个约定兑现啦：「${clipped}」`,
+        nowMs: info.settledAt,
+      }).catch((deliveryError: unknown) => {
+        ctx.logger.debug('companion: promise-fulfilled notice delivery skipped: %s', deliveryError)
+      })
     }, { global: true })
-    const offSessionEvent = ctx.on('session/event', (_session, event) => {
+    const offSessionEvent = ctx.on('session/event', (session, event) => {
       if (event.type === 'turn/start') {
+        activeChatTurns.add(session.id)
         attentionArbiter.updateFocusSignal({ activeChatTurn: true, lastChatActivityAt: event.time })
       } else if (event.type === 'turn/end') {
-        attentionArbiter.updateFocusSignal({ activeChatTurn: false, lastChatActivityAt: event.time })
+        activeChatTurns.delete(session.id)
+        attentionArbiter.updateFocusSignal({ activeChatTurn: activeChatTurns.size > 0, lastChatActivityAt: event.time })
+      } else if (event.type === 'user/message') {
+        maybeCaptureDesktopOwnerPromise({ ctx, store, session, event, signal: lifetime.signal, onRecorded: () => { publish(); emitCompanionUpdated(ctx, 'life') } })
       }
     }, { global: true })
     let lastDomainPersonaRev = store.contextRevisions().persona
@@ -654,9 +587,14 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     return () => {
       offPanic()
       offSilent()
+      offPromiseFulfilled()
       offSessionEvent()
       offDomain()
       offMemoryChanged()
+      if (activeChatTurns.size > 0) {
+        activeChatTurns.clear()
+        attentionArbiter.updateFocusSignal({ activeChatTurn: false })
+      }
     }
   })
   const triggerStartupReconcile = () => {
@@ -688,9 +626,9 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     snapshot: () => store.snapshot(),
     snapshotFor: (sessionId: string) => {
       const snap = store.snapshot(sessionId as SessionId)
-      return sessionId.trim().length > 0 && readMemorySessionLens(ctx, sessionId) === 'incognito'
-        ? { ...snap, growth: [] }
-        : snap
+      if (sessionId.trim().length === 0 || readMemorySessionLens(ctx, sessionId) !== 'incognito') return snap
+      const { userAddresses: _ua, ...styleWithoutAddresses } = snap.persona.style
+      return { ...snap, persona: { ...snap.persona, style: { ...styleWithoutAddresses, custom: '' } }, growth: [] }
     },
     silent: () => store.silent(),
     proactivity: () => store.proactivity(),
@@ -719,16 +657,24 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       publish()
       return result
     },
+    async setSilent(silent, signal) {
+      const combined = signal === undefined ? lifetime.signal : AbortSignal.any([lifetime.signal, signal])
+      combined.throwIfAborted()
+      const prevPreset = store.currentVibePreset()
+      const prevProactivity = store.proactivity()
+      await store.setSilent(silent, combined)
+      publish()
+      const committed = store.silent()
+      ctx.emit('avenlo/silent-changed', committed)
+      if (!committed) ctx.emit('avenlo/panic-silent', false)
+      if (!committed && (prevPreset === 'focus-silent' || (prevProactivity === 0 && store.proactivity() !== 0))) emitCompanionUpdated(ctx, 'vibe')
+      return { silent: committed }
+    },
     async setVibePreset(preset, signal, options) {
       const combined = signal === undefined ? lifetime.signal : AbortSignal.any([lifetime.signal, signal])
       combined.throwIfAborted()
-      const beforeSilent = store.silent()
       await store.setVibePreset(preset, combined, options)
       publish()
-      const afterSilent = store.silent()
-      if (afterSilent !== beforeSilent) {
-        ctx.emit('avenlo/silent-changed', afterSilent)
-      }
       emitCompanionUpdated(ctx, 'vibe')
     },
     async recordPetInteraction(sessionId, action, signal) {
@@ -769,7 +715,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     },
     async recordVoiceCommitment(input, signal) {
       const combined = signal === undefined ? lifetime.signal : AbortSignal.any([lifetime.signal, signal])
-      if (combined.aborted || store.silent()) return false
+      if (combined.aborted || store.silent() || store.proactivity() === 0) return false
+      if (input.sessionId && isPersonalHistoryIsolatedLens(readMemorySessionLens(ctx, input.sessionId))) return false
       try {
         const recorded = await store.recordVoiceCommitment(input, combined)
         if (recorded) {
@@ -783,19 +730,17 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         return false
       }
     },
+    recordOwnerChatPromise: (input, signal) => recordOwnerChatPromiseThroughStore({
+      ctx, store, lifetime: lifetime.signal, input, signal, onRecorded: () => { publish(); emitCompanionUpdated(ctx, 'life') },
+    }),
     personaTree: () => store.personaTree(),
     queryPersonaTree: (query: string, maxNodes?: number) => store.queryPersonaTree(query, maxNodes),
     contextCacheTelemetry: () => contextCache.telemetry(),
+    kvCacheStats: (sessionId: string) => governance.kvCache.getSessionCacheStats(sessionId),
   })
   publish(false)
   remote.current = new CompanionUiRemote(
-    ctx,
-    store,
-    lifetime.signal,
-    publish,
-    generation,
-    scheduler,
-    now => sharedMemoryReader.read(now),
+    ctx, store, lifetime.signal, publish, generation, scheduler, now => sharedMemoryReader.read(now), rhythmStore, crossSurfaceGrowth,
   )
   ctx.on('agent/request', async ({ agent, signal }, next) => {
     const result = await next()
@@ -838,7 +783,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           required: true,
           interpolate: false,
           text: (context) => {
-            const rawText = readGlobalPluginStateText(context)
+            const rawText = readGlobalPluginStateText(ctx, context)
             const sessionLens = readMemorySessionLens(ctx, agent.session.id)
             if (rawText.length === 0 || !isPersonalHistoryIsolatedLens(sessionLens)) {
               return rawText
@@ -862,6 +807,9 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     }
     scope.on('agent/created', async ({ agent }) => { await install(agent) })
     scope.on('agent/disposed', ({ agent }) => {
+      if (activeChatTurns.delete(agent.session.id)) {
+        attentionArbiter.updateFocusSignal({ activeChatTurn: activeChatTurns.size > 0 })
+      }
       const fiber = installed.get(agent)
       installed.delete(agent)
       postures.get(agent)?.clear()
@@ -878,6 +826,9 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       }
     })
     scope.on('session/disposed', (session) => {
+      if (activeChatTurns.delete(session.id)) {
+        attentionArbiter.updateFocusSignal({ activeChatTurn: activeChatTurns.size > 0 })
+      }
       evictExpressionSession(session.id)
     })
     scope.effect(() => async () => {

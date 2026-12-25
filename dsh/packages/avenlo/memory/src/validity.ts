@@ -59,7 +59,8 @@ function factHistory(document: Pick<MemoryDocument, 'records'>) {
         dependencies.add(parent.factId)
       }
       edges.set(row.factId, dependencies)
-      pending.push(...ancestors)
+      // `owner-move` 在迁移/复核时已将当时存活的有效外部父依赖显式物化至自身 derivedFrom，不再回溯已被修剪的归档历史父依赖。
+      if (row.approvedBy !== 'owner-move') pending.push(...ancestors)
     }
     // 合入的来源不必另有active行，但内部自环/互相派生仍然无效。
     const checked = new Set<MemoryId>(), visiting = new Set<MemoryId>()

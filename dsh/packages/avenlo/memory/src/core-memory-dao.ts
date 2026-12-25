@@ -34,7 +34,21 @@ export interface LoadedCoreMemoryState {
 export interface CoreMemoryWatermarks {
   readonly commitSeq: number
   readonly docRev: number
+  readonly tombstonesRev: number
+  readonly prospectiveRev: number
   readonly sqliteDataVersion: number
+  readonly localWriteSeq: number
+  readonly fastSkipped?: boolean
+}
+
+/** `readCoreMemoryWatermarks` 可选的已知水位线快跳提示。 */
+export interface KnownCoreMemoryWatermarks {
+  readonly commitSeq: number
+  readonly docRev: number
+  readonly tombstonesRev: number
+  readonly prospectiveRev: number
+  readonly sqliteDataVersion: number
+  readonly localWriteSeq: number
 }
 
 function scopeIdOf(record: Pick<MemoryRecord, 'scope'>): string | null {
@@ -44,8 +58,9 @@ function scopeIdOf(record: Pick<MemoryRecord, 'scope'>): string | null {
 }
 
 function recentScopeColumns(note: RecentNote): { readonly scopeKind: string; readonly scopeId: string | null } {
+  if (note.sharing !== 'shared') return { scopeKind: 'session', scopeId: String(note.source.sessionId) }
   if (note.workspaceId !== undefined) return { scopeKind: 'workspace', scopeId: note.workspaceId }
-  return { scopeKind: 'session', scopeId: String(note.source.sessionId) }
+  return { scopeKind: 'global', scopeId: null }
 }
 
 /** 在当前 SQLite 语句上下文读取 `memory_meta.doc_rev`（未初始化时为 `0`）。 */
@@ -56,6 +71,23 @@ export function readMemoryDocRevFromStmt(prepare: (sql: string) => StatementSync
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0
 }
 
+/** 在当前事务语句上下文读取 `memory_meta` 核心领域修订水位（`doc_rev` 与 `commit_seq`）。 */
+export function readMemoryCoreRevsFromStmt(
+  prepare: (sql: string) => StatementSync,
+): { readonly docRev: number; readonly commitSeq: number } {
+  const rows = prepare("SELECT key, value FROM memory_meta WHERE key IN ('doc_rev', 'commit_seq')")
+    .all() as { key?: string; value?: string }[]
+  let docRev = 0
+  let commitSeq = 0
+  for (const row of rows) {
+    const parsed = Number(row.value)
+    if (!Number.isSafeInteger(parsed) || parsed < 0) continue
+    if (row.key === 'doc_rev') docRev = parsed
+    else if (row.key === 'commit_seq') commitSeq = parsed
+  }
+  return { docRev, commitSeq }
+}
+
 /** 在当前 `BEGIN IMMEDIATE` 事务中原子递增 `memory_meta.doc_rev` 并返回最新修订号。 */
 export function bumpMemoryDocRevInTx(prepare: (sql: string) => StatementSync): number {
   const next = readMemoryDocRevFromStmt(prepare) + 1
@@ -63,17 +95,48 @@ export function bumpMemoryDocRevInTx(prepare: (sql: string) => StatementSync): n
   return next
 }
 
+function emptyCoreMemoryState(): LoadedCoreMemoryState {
+  return {
+    memories: emptyMemories(),
+    recent: emptyRecent(),
+    preferences: emptyPreferences(),
+    commitSeq: 0,
+    docRev: 0,
+  }
+}
+
+const REQUIRED_MEMORY_TABLES = [
+  'memories',
+  'memory_meta',
+  'memory_drafts',
+  'memory_approvals',
+  'memory_evolutions',
+  'memory_recent_notes',
+  'memory_preferences',
+  'memory_cues',
+  'memory_tombstones',
+  'memory_ripple_dismissals',
+  'memory_ops',
+] as const
+
+const REQUIRED_MEMORY_TABLES_SQL = REQUIRED_MEMORY_TABLES.map(name => `'${name}'`).join(', ')
+
 /** 在已有 SQLite 连接上读取全部 Memory 领域表并严格校验反序列化。 */
 export function loadCoreMemoryStateFromStmt(prepare: (sql: string) => StatementSync): LoadedCoreMemoryState {
-  const hasMemories = prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories'").get()
-  if (hasMemories === undefined) {
-    return {
-      memories: emptyMemories(),
-      recent: emptyRecent(),
-      preferences: emptyPreferences(),
-      commitSeq: 0,
-      docRev: 0,
-    }
+  const tableRows = prepare(
+    `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${REQUIRED_MEMORY_TABLES_SQL})`,
+  ).all() as { name?: string }[]
+  const tables = new Set(tableRows.map(row => row.name).filter((name): name is string => typeof name === 'string'))
+  if (tables.size === 0) return emptyCoreMemoryState()
+  const hasMemories = tables.has('memories')
+  if (tables.size === 1 && hasMemories) {
+    // Companion standalone client pre-creates an empty `memories` table for cascade triggers
+    // before Memory initializes its full schema.
+    if (prepare('SELECT 1 FROM memories LIMIT 1').get() === undefined) return emptyCoreMemoryState()
+    throw new Error('memory: core database contains memories rows without memory_meta table')
+  }
+  for (const required of REQUIRED_MEMORY_TABLES) {
+    if (!tables.has(required)) throw new Error(`memory: core database is missing ${required} table`)
   }
   const metaRows = prepare(
     "SELECT key, value FROM memory_meta WHERE key IN ('cautious', 'commit_seq', 'doc_rev')",
@@ -114,32 +177,47 @@ export function loadCoreMemoryStateFromStmt(prepare: (sql: string) => StatementS
   }
 }
 
+function isRecoverableReadonlyOpenError(error: unknown): boolean {
+  if (!(error instanceof Error) || error instanceof SyntaxError || error.message.startsWith('memory:')) return false
+  const errstr = (error as { errstr?: unknown }).errstr
+  const detail = typeof errstr === 'string' ? `${error.message} ${errstr}` : error.message
+  if (/not a database|malformed|corrupt|no such table/iu.test(detail)) return false
+  return /readonly|busy|locked|unable to open|wal|shm/iu.test(detail)
+}
+
 /**
  * 首次加载或全量同步 Memory 领域状态：
  * - 数据库文件尚未创建时零落盘返回空状态；
+ * - 命中脏 WAL / 短暂锁竞争导致只读打开失败时执行一次无建表 WAL 恢复后重试；
  * - 文件存在但损坏或校验失败时严格上抛（Fail-Closed，绝不当作空库覆盖）。
  */
-export function loadCoreMemoryState(coreDb: AvenloCoreDbService): LoadedCoreMemoryState {
-  if (!existsSync(coreDb.dbPath)) {
-    return {
-      memories: emptyMemories(),
-      recent: emptyRecent(),
-      preferences: emptyPreferences(),
-      commitSeq: 0,
-      docRev: 0,
-    }
-  }
+export function loadCoreMemoryState(
+  coreDb: AvenloCoreDbService,
+  options?: { readonly allowRecovery?: boolean },
+): LoadedCoreMemoryState {
+  if (!existsSync(coreDb.dbPath)) return emptyCoreMemoryState()
+  const allowRecovery = options?.allowRecovery ?? true
   let capturedError: unknown
   const loaded = coreDb.withDb(
     'readonly',
     (_db, prepare) => loadCoreMemoryStateFromStmt(prepare),
     (err) => { capturedError = err },
   )
+  if (loaded !== undefined && capturedError === undefined) return loaded
+  if (allowRecovery && loaded === undefined && isRecoverableReadonlyOpenError(capturedError) && coreDb.recoverWalForRead()) {
+    let retryError: unknown
+    const retried = coreDb.withDb(
+      'readonly',
+      (_db, prepare) => loadCoreMemoryStateFromStmt(prepare),
+      (err) => { retryError = err },
+    )
+    if (retried !== undefined && retryError === undefined) return retried
+    capturedError = retryError ?? capturedError
+  }
   if (capturedError !== undefined) {
     throw capturedError instanceof Error ? capturedError : new Error('memory: failed to load core memory state', { cause: capturedError })
   }
-  if (loaded === undefined) throw new Error(`memory: failed to open core database at ${coreDb.dbPath}`)
-  return loaded
+  throw new Error(`memory: failed to open core database at ${coreDb.dbPath}`)
 }
 
 /** 构造可安全变更的工作区内存副本，异常回滚时绝不污染已提交快照。 */
@@ -164,25 +242,58 @@ export function cloneWorkingPreferences(doc: MemoryPreferencesDocument): MemoryP
   return { version: 1, items: doc.items.map(item => ({ ...item })) }
 }
 
-/** 纯只读探测跨进程水位线（库缺失时零落盘返回全 0）。 */
-export function readCoreMemoryWatermarks(coreDb: AvenloCoreDbService): CoreMemoryWatermarks {
+/**
+ * 纯只读探测跨进程水位线（库缺失时零落盘返回全 0）。
+ * 当传入 `known` 且 `PRAGMA data_version` 与进程内 `localWriteSeq` 均未变化时直接 O(1) 快跳，免读 `memory_meta`。
+ */
+export function readCoreMemoryWatermarks(
+  coreDb: AvenloCoreDbService,
+  known?: KnownCoreMemoryWatermarks,
+): CoreMemoryWatermarks {
+  const fallback: CoreMemoryWatermarks = {
+    commitSeq: 0, docRev: 0, tombstonesRev: 0, prospectiveRev: 0, sqliteDataVersion: 0, localWriteSeq: coreDb.getLocalWriteSeq(),
+  }
   return coreDb.withRead((_db, prepare) => {
+    const localWriteSeq = coreDb.getLocalWriteSeq()
     const dvRow = prepare('PRAGMA data_version').get() as { data_version?: number } | undefined
     const sqliteDataVersion = typeof dvRow?.data_version === 'number' ? dvRow.data_version : 0
+    if (
+      known !== undefined
+      && sqliteDataVersion !== 0
+      && sqliteDataVersion === known.sqliteDataVersion
+      && localWriteSeq === known.localWriteSeq
+    ) {
+      return {
+        commitSeq: known.commitSeq,
+        docRev: known.docRev,
+        tombstonesRev: known.tombstonesRev,
+        prospectiveRev: known.prospectiveRev,
+        sqliteDataVersion,
+        localWriteSeq,
+        fastSkipped: true,
+      }
+    }
     const hasMeta = prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_meta'").get()
-    if (hasMeta === undefined) return { commitSeq: 0, docRev: 0, sqliteDataVersion }
-    const rows = prepare("SELECT key, value FROM memory_meta WHERE key IN ('commit_seq', 'doc_rev')")
-      .all() as { key?: string; value?: string }[]
+    if (hasMeta === undefined) {
+      return { commitSeq: 0, docRev: 0, tombstonesRev: 0, prospectiveRev: 0, sqliteDataVersion, localWriteSeq }
+    }
+    const rows = prepare(
+      "SELECT key, value FROM memory_meta WHERE key IN ('commit_seq', 'doc_rev', 'tombstones_rev', 'prospective_rev')",
+    ).all() as { key?: string; value?: string }[]
     let commitSeq = 0
     let docRev = 0
+    let tombstonesRev = 0
+    let prospectiveRev = 0
     for (const row of rows) {
       const n = Number(row.value)
       if (!Number.isSafeInteger(n) || n < 0) continue
       if (row.key === 'commit_seq') commitSeq = n
       else if (row.key === 'doc_rev') docRev = n
+      else if (row.key === 'tombstones_rev') tombstonesRev = n
+      else if (row.key === 'prospective_rev') prospectiveRev = n
     }
-    return { commitSeq, docRev, sqliteDataVersion }
-  }, { commitSeq: 0, docRev: 0, sqliteDataVersion: 0 })
+    return { commitSeq, docRev, tombstonesRev, prospectiveRev, sqliteDataVersion, localWriteSeq }
+  }, fallback)
 }
 
 /** 单行增量 UPSERT 记忆记录（精确触发 `AFTER UPDATE OF status ON memories` 物理级联触发器）。 */
@@ -246,10 +357,156 @@ function diffAndSyncKeyedTable<T extends { readonly id: string }>(params: {
   return writes
 }
 
+const RETIRED_MEMORY_STATUSES: ReadonlySet<MemoryRecord['status']> = new Set([
+  'deleted',
+  'invalidated',
+  'superseded',
+  'expired',
+])
+
+const QQ_SCOPED_CONTENT_MAX_UTF16 = 2_000
+
+function sliceUtf16Safe(text: string, maxUnits: number): string {
+  if (text.length <= maxUnits) return text
+  let end = maxUnits
+  if (end > 0) {
+    const last = text.charCodeAt(end - 1)
+    if (last >= 0xd800 && last <= 0xdbff) end -= 1
+  }
+  return text.slice(0, end)
+}
+
+function resolveEligibleQqReplacement(
+  retiredRow: MemoryRecord,
+  nextById: ReadonlyMap<MemoryId, MemoryRecord>,
+): MemoryRecord | undefined {
+  const initialTargetId = retiredRow.status === 'superseded'
+    ? retiredRow.supersededBy
+    : retiredRow.status === 'invalidated'
+      ? retiredRow.invalidatedBy
+      : undefined
+  if (initialTargetId === undefined || initialTargetId === retiredRow.id) return undefined
+  let current = nextById.get(initialTargetId)
+  if (current === undefined) return undefined
+  if (retiredRow.status === 'invalidated') {
+    const isDirectReplacement = current.replaces === retiredRow.id
+      || current.historyFrom?.includes(retiredRow.id) === true
+      || current.factId === retiredRow.factId
+    if (!isDirectReplacement) return undefined
+  }
+  const visited = new Set<MemoryId>([retiredRow.id])
+  while (current !== undefined && current.status === 'superseded' && current.supersededBy !== undefined) {
+    if (visited.has(current.id)) return undefined
+    visited.add(current.id)
+    current = nextById.get(current.supersededBy)
+  }
+  if (current === undefined || current.status !== 'active') return undefined
+  if (current.scope.kind !== 'global' || current.category === 'ai_background' || current.source.nature === 'fictional') {
+    return undefined
+  }
+  return current
+}
+
+/**
+ * 电脑侧遗忘、失效、更正或合并记忆落盘时，在同一 `BEGIN IMMEDIATE` 事务内联动清理或更新
+ * `qq_core_memory_bridge` / `qq_scoped_memories`（及可选 `qq_persona_evidence_links`），
+ * 彻底消除桌面已删/已改而 QQ 仍召回旧事实的幽灵回忆与分裂脑。
+ * 库中无 QQ 桥接表或本次事务无状态退役变化时零开销 no-op。
+ */
+export function syncQqBridgeForMemoryChangesInTx(
+  prepare: (sql: string) => StatementSync,
+  beforeRecords: readonly MemoryRecord[],
+  nextRecords: readonly MemoryRecord[],
+): { readonly deletedCount: number; readonly updatedCount: number } {
+  const beforeById = new Map<MemoryId, MemoryRecord>()
+  for (const row of beforeRecords) beforeById.set(row.id, row)
+  const nextById = new Map<MemoryId, MemoryRecord>()
+  for (const row of nextRecords) nextById.set(row.id, row)
+
+  const retiredRows: MemoryRecord[] = []
+  for (const row of nextRecords) {
+    if (!RETIRED_MEMORY_STATUSES.has(row.status)) continue
+    const prev = beforeById.get(row.id)
+    if (prev !== undefined && prev.status !== row.status) retiredRows.push(row)
+  }
+  const removedIds: MemoryId[] = []
+  for (const prev of beforeRecords) {
+    if (!nextById.has(prev.id)) removedIds.push(prev.id)
+  }
+  if (retiredRows.length === 0 && removedIds.length === 0) {
+    return { deletedCount: 0, updatedCount: 0 }
+  }
+
+  const qqTableRows = prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('qq_core_memory_bridge', 'qq_scoped_memories', 'qq_persona_evidence_links')",
+  ).all() as { name?: string }[]
+  const qqTables = new Set(qqTableRows.map(r => r.name).filter((n): n is string => typeof n === 'string'))
+  if (!qqTables.has('qq_core_memory_bridge') || !qqTables.has('qq_scoped_memories')) {
+    return { deletedCount: 0, updatedCount: 0 }
+  }
+
+  const selectBridge = prepare('SELECT qq_memory_id FROM qq_core_memory_bridge WHERE core_memory_id = ?')
+  const deleteBridge = prepare('DELETE FROM qq_core_memory_bridge WHERE qq_memory_id = ?')
+  const deleteScoped = prepare('DELETE FROM qq_scoped_memories WHERE id = ?')
+  const deleteEvidence = qqTables.has('qq_persona_evidence_links')
+    ? prepare('DELETE FROM qq_persona_evidence_links WHERE memory_id = ?')
+    : undefined
+  const updateScoped = prepare('UPDATE qq_scoped_memories SET content = ? WHERE id = ?')
+  const updateBridge = prepare('UPDATE qq_core_memory_bridge SET core_memory_id = ? WHERE qq_memory_id = ?')
+
+  let deletedCount = 0
+  let updatedCount = 0
+  const removeQqRow = (qqMemoryId: number): void => {
+    deleteEvidence?.run(qqMemoryId)
+    deleteScoped.run(qqMemoryId)
+    deleteBridge.run(qqMemoryId)
+    deletedCount += 1
+  }
+
+  for (const retired of retiredRows) {
+    const bridge = selectBridge.get(retired.id) as { qq_memory_id?: number } | undefined
+    if (bridge === undefined || typeof bridge.qq_memory_id !== 'number') continue
+    const qqMemoryId = bridge.qq_memory_id
+    const replacement = resolveEligibleQqReplacement(retired, nextById)
+    if (replacement === undefined) {
+      removeQqRow(qqMemoryId)
+      continue
+    }
+    const nextContent = sliceUtf16Safe(replacement.text.trim(), QQ_SCOPED_CONTENT_MAX_UTF16).trim()
+    if (nextContent.length === 0) {
+      removeQqRow(qqMemoryId)
+      continue
+    }
+    const existingReplacementBridge = selectBridge.get(replacement.id) as { qq_memory_id?: number } | undefined
+    if (existingReplacementBridge !== undefined && typeof existingReplacementBridge.qq_memory_id === 'number') {
+      if (existingReplacementBridge.qq_memory_id !== qqMemoryId) {
+        updateScoped.run(nextContent, existingReplacementBridge.qq_memory_id)
+        removeQqRow(qqMemoryId)
+      } else {
+        updateScoped.run(nextContent, qqMemoryId)
+      }
+      updatedCount += 1
+    } else {
+      updateScoped.run(nextContent, qqMemoryId)
+      updateBridge.run(replacement.id, qqMemoryId)
+      updatedCount += 1
+    }
+  }
+
+  for (const removedId of removedIds) {
+    const bridge = selectBridge.get(removedId) as { qq_memory_id?: number } | undefined
+    if (bridge !== undefined && typeof bridge.qq_memory_id === 'number') {
+      removeQqRow(bridge.qq_memory_id)
+    }
+  }
+
+  return { deletedCount, updatedCount }
+}
+
 /**
  * 在已有 `BEGIN IMMEDIATE` 事务内按行增量持久化 `MemoryDocument` 变更：
  * 仅对新增/变更/删除的 `memories`、`memory_drafts`、`memory_approvals`、`memory_evolutions` 行执行 SQL，
- * 并递增 `memory_meta.doc_rev`。
+ * 同步联动清理/更正 `qq_core_memory_bridge` / `qq_scoped_memories`，并递增 `memory_meta.doc_rev`。
  */
 export function commitMemoryDocumentDiffInTx(
   prepare: (sql: string) => StatementSync,
@@ -264,6 +521,7 @@ export function commitMemoryDocumentDiffInTx(
     upsert: (row) => { upsertMemoryRecordInTx(prepare, row) },
     remove: (id) => { deleteMemory.run(id) },
   })
+  syncQqBridgeForMemoryChangesInTx(prepare, before.records, next.records)
 
   const upsertDraft = prepare(`
     INSERT INTO memory_drafts (id, created_at, payload_json) VALUES (?, ?, ?)

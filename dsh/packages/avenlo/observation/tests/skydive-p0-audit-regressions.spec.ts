@@ -14,7 +14,6 @@ import { ObservationCaptureStore } from '../src/capture-store.ts'
 import { normalizeObservationTarget, ObservationConsentManager } from '../src/consent.ts'
 import { InFlightControlRedirector } from '../src/in-flight-redirect.ts'
 import * as observation from '../src/index.ts'
-import { getFreshStandardFrame } from '../src/frame-snapshot.ts'
 import { SkydiveCapabilityService } from '../src/skydive-capability.ts'
 import { FAST_PATH_HARD_DEADLINE_MS, FastInputDispatcher } from '../src/skydive-fast-input.ts'
 import { SkydiveInputVerificationService } from '../src/skydive-input-verify.ts'
@@ -245,33 +244,13 @@ describe('Skydive P0/P1 blind-audit TDD regressions', () => {
     }
   })
 
-  it('P1-9 & Streaming: resolves literal Space/aliases on Win32 fast keyboard, enables streaming planner on vision models, and reuses screen initial frame', async () => {
+  it('P1-9: resolves literal Space and aliases on Win32 fast keyboard', () => {
     // P1-9: literal Space and aliases MUST resolve on fast Win32 keyboard engine.
     expect(resolveWin32VirtualKey(' ')).toEqual({ vk: 0x20, extended: false })
     expect(resolveWin32VirtualKey('pgdn')).toEqual({ vk: 0x22, extended: true })
     expect(resolveWin32VirtualKey('pgup')).toEqual({ vk: 0x21, extended: true })
     expect(resolveWin32VirtualKey('bksp')).toEqual({ vk: 0x08, extended: false })
     expect(resolveWin32VirtualKey('{ENTER}')).toEqual({ vk: 0x0d, extended: false })
-
-    // Streaming: getFreshStandardFrame reuses screen-scoped initial frame even without pid/hwnd.
-    const captureStore = new ObservationCaptureStore()
-    const sid = SessionId('screen-reuse-stream')
-    const nowIso = new Date().toISOString()
-    captureStore.setTargetGeometry(sid, 'screen', {
-      outputWidth: 1280, outputHeight: 720, captureLeft: 0, captureTop: 0, cropWidth: 1920, cropHeight: 1080, capturedAt: nowIso,
-    })
-    captureStore.setLastScreenshot(sid, {
-      png: TINY_PNG,
-      targetKey: 'screen',
-      fused: {
-        owner: {},
-        mode: 'standard',
-        ref: { attachmentId: AttachmentId('att-screen-1'), mediaType: 'image/jpeg', bytes: 100, width: 1280, height: 720 },
-      },
-      expiresAt: Date.now() + 60_000,
-    })
-    const reused = getFreshStandardFrame(captureStore, sid, 'screen')
-    expect(reused?.image.attachmentId).toBe(AttachmentId('att-screen-1'))
   })
 
   it('P0-2 & P0-3: Turn-1 first click hits fast path after initial frame AND re-arms automatically for immediate follow-up type_text', async () => {

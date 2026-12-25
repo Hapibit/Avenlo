@@ -9,6 +9,15 @@ export function isSkydiveContinuation(source: { readonly kind: string }): boolea
   return source.kind === 'user' && 'skydiveContinuation' in source && source.skydiveContinuation === true
 }
 
+const SKYDIVE_SESSION_PREFIX = 'avenlo-skydive-'
+const SKYDIVE_VOICE_CUE_PREFIX = 'avenlo-pet:voice:avenlo-skydive-'
+
+/** 判断会话标识是否属于 Skydive 控屏会话或其语音线索桶（严禁写入 `memory_cues` 与晚间日记）。 */
+export function isSkydiveCueSession(sessionId: string): boolean {
+  const trimmed = sessionId.trim()
+  return trimmed.startsWith(SKYDIVE_SESSION_PREFIX) || trimmed.startsWith(SKYDIVE_VOICE_CUE_PREFIX)
+}
+
 /** 校验最终语音转写的完整字段集合。
  * @param source - 会话用户消息携带的来源字段。
  * @returns 是否匹配含通话令牌与转写标识的最终语音来源。
@@ -17,7 +26,8 @@ export function isVoiceFinalSource(source: OwnerSourceLike): boolean {
   if (source.kind !== 'user' || !('form' in source) || source.form !== 'voice-final') return false
   if (!('callToken' in source) || typeof source.callToken !== 'string' || source.callToken.length === 0) return false
   if (!('transcriptId' in source) || typeof source.transcriptId !== 'string' || source.transcriptId.length === 0) return false
-  return Object.keys(source).every(key => ['kind', 'form', 'callToken', 'transcriptId'].includes(key))
+  if ('skydive' in source && source.skydive !== undefined && typeof source.skydive !== 'boolean') return false
+  return Object.keys(source).every(key => ['kind', 'form', 'callToken', 'transcriptId', 'skydive'].includes(key))
 }
 
 /** 识别 Host 文本入口的请求关联和可选时区字段。

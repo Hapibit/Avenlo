@@ -5,8 +5,16 @@
   color: var(--dsw-alias-label-secondary);
 }
 
+.providerSwitch {
+  margin-top: 20px;
+}
+
 .editor {
   margin-top: 24px;
+}
+
+.providerSwitch + .editor {
+  margin-top: 20px;
 }
 
 @media (max-width: 560px) {

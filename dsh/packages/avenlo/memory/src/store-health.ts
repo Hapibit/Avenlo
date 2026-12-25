@@ -42,7 +42,7 @@ export function verifyMemoryLedger(dbPathOrDir: string, signal?: AbortSignal): P
   if (signal?.aborted) return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'))
   let document: MemoryDocument
   try {
-    document = loadCoreMemoryState(openCoreDb(dbPathOrDir)).memories
+    document = loadCoreMemoryState(openCoreDb(dbPathOrDir), { allowRecovery: false }).memories
   } catch (error) {
     const reason = error instanceof SyntaxError ? 'JSON 语法无效' : error instanceof Error ? error.message : String(error)
     return Promise.resolve({ ok: false, records: 0, drafts: 0, evolutions: 0, issues: [`记忆账本读取或解析失败：${reason}`] })

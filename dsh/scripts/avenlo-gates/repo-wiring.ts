@@ -52,6 +52,7 @@ const REQUIRED_WEB_APP_HOST_PACKAGES = [
   '@deepseek-ai/dsh-avenlo-observation',
   '@deepseek-ai/dsh-avenlo-explain',
   '@deepseek-ai/dsh-avenlo-practice',
+  '@deepseek-ai/dsh-avenlo-qq',
 ] as const
 
 const REQUIRED_WEB_APP_UI_PACKAGES = [

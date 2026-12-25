@@ -16,16 +16,14 @@ import {
   type LiveCallStart,
 } from './controller-call-helpers.js'
 import {
-  addToBoundedSet,
   createPendingProviderEvents,
   openVoiceDomain,
-  setInBoundedMap,
   type PendingProviderEventTarget,
   type VoiceDomainBinding,
 } from './controller-helpers.js'
 import type { LiveUiEvent } from './events.js'
 import { LiveVoiceError, voiceConnectionError } from './failure.js'
-import { pickDefined } from './host-utils.js'
+import { addBoundedSetEntry, pickDefined, setBoundedMapEntry } from './host-utils.js'
 import { renderLiveInstructions } from './prompts.js'
 import type { VoiceProvider, VoiceTransport } from './provider/types.js'
 import { createRealtimeFrameReader } from './realtime-frame.js'
@@ -119,20 +117,26 @@ export class LiveCallRegistryBase {
       input.signal?.throwIfAborted()
       const provider = prepared?.provider ?? this.aliyunProvider
       const sessionOwned = prepared?.sessionOwned ?? provider.sessionOwned === true
-      if (input.skydive && (provider.kind !== 'aliyun' || sessionOwned)) {
+      if (input.skydive && provider.kind !== 'aliyun') {
         throw voiceConnectionError('SKYDIVE_REALTIME_REQUIRED')
       }
       const eventBridge = createPendingProviderEvents()
       const usesWebRtc = input.transport === 'aliyun-webrtc'
-      const readScreenFrame = input.skydive && input.shareScreen && !usesWebRtc && this.opts.ctx
+      const readScreenFrame = input.skydive && input.shareScreen && !usesWebRtc && !sessionOwned && this.opts.ctx
         ? createRealtimeFrameReader(this.opts.ctx, input.sessionId, abort.signal, { allowScreenTarget: true }) : undefined
       const instructionOptions = input.skydive
         ? { skydive: true as const, ...(input.shareScreen && (usesWebRtc || readScreenFrame) ? { shareScreen: true } : {}) } : undefined
       const instructionsProvider = this.opts.instructions
+      let dialInstructionsBuilt = false
       const buildInstructions = instructionsProvider
-        ? () => (instructionOptions === undefined
-          ? instructionsProvider(input.sessionId)
-          : instructionsProvider(input.sessionId, instructionOptions))
+        ? () => {
+          const isRefresh = dialInstructionsBuilt
+          dialInstructionsBuilt = true
+          const opts = isRefresh ? { ...instructionOptions, refresh: true } : instructionOptions
+          return opts === undefined
+            ? instructionsProvider(input.sessionId)
+            : instructionsProvider(input.sessionId, opts)
+        }
         : () => (instructionOptions === undefined ? renderLiveInstructions() : renderLiveInstructions('', instructionOptions))
       const instructions = sessionOwned ? '' : await buildInstructions()
       input.signal?.throwIfAborted()
@@ -153,7 +157,7 @@ export class LiveCallRegistryBase {
       let voiceDomain: VoiceDomainBinding | undefined
       try {
         input.signal?.throwIfAborted()
-        if (input.skydive && providerSession.sessionOwned) throw voiceConnectionError('SKYDIVE_REALTIME_REQUIRED')
+        if (input.skydive && providerSession.kind !== 'aliyun') throw voiceConnectionError('SKYDIVE_REALTIME_REQUIRED')
         voiceDomain = await openVoiceDomain({ hostCtx: this.opts.ctx, pluginState: this.opts.pluginState, sessionId: input.sessionId })
       } catch (error) {
         await providerSession.close().catch((closeErr: unknown) => {
@@ -274,7 +278,7 @@ export class LiveCallRegistryBase {
     await session.close()
     if (this.calls.get(callToken) !== session) return
     this.calls.delete(callToken)
-    addToBoundedSet(this.confirmedStops, callToken, 128)
+    addBoundedSetEntry(this.confirmedStops, callToken, 128)
   }
 
   /**
@@ -321,8 +325,8 @@ export class LiveCallRegistryBase {
     if (!sessionId || !messageId || !trimmed) return
     const sessionMap = this.verifiedAsrBySession.get(sessionId) ?? new Map<string, { readonly text: string; readonly at: number }>()
     for (const [id, entry] of sessionMap) { if (now - entry.at > VERIFIED_ASR_TTL_MS) sessionMap.delete(id) }
-    setInBoundedMap(this.verifiedAsrBySession, sessionId, sessionMap, VERIFIED_ASR_MAX_SESSIONS)
-    setInBoundedMap(sessionMap, messageId, { text: trimmed, at: now }, VERIFIED_ASR_MAX_PER_SESSION)
+    setBoundedMapEntry(this.verifiedAsrBySession, sessionId, sessionMap, VERIFIED_ASR_MAX_SESSIONS)
+    setBoundedMapEntry(sessionMap, messageId, { text: trimmed, at: now }, VERIFIED_ASR_MAX_PER_SESSION)
   }
 
   private deleteVerifiedAsrMessage(sessionId: string, messageId: string): void {

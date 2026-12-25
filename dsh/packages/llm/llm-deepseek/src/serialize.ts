@@ -8,11 +8,26 @@ import type { DeepSeekFileId } from './file-id.ts'
 import { readReplay } from './replay.ts'
 import type { WireBlock, WireInput, WireMessage, WireRequest } from './wire-types.ts'
 
-/** Maximum raw image byte length cached in the WeakMap base64 encoder (20 MiB). */
+/** Maximum raw image byte length eligible for base64 memoization (20 MiB). */
 const MAX_CACHED_BASE64_IMAGE_BYTES = 20 * 1024 * 1024
 
-/** GC-safe per-Uint8Array base64 encoding cache for immutable inline request image bytes. */
-const base64ImageCache = new WeakMap<Uint8Array, string>()
+/** Maximum entry count retained in the keyed base64 image LRU cache. */
+export const MAX_BASE64_LRU_ENTRIES = 64
+
+/** Maximum total encoded base64 byte budget retained in the keyed LRU cache (48 MiB). */
+export const MAX_BASE64_LRU_BYTES = 48 * 1024 * 1024
+
+/** Bounded keyed LRU + GC-safe WeakMap cache for zero-copy base64 image encoding. */
+export interface Base64ImageCache {
+  /** Encode immutable image bytes, reusing keyed LRU or GC-safe WeakMap memoization. */
+  encode(data: Uint8Array, cacheKey?: string): string
+  /** Current number of keyed entries retained in the LRU cache. */
+  readonly size: number
+  /** Total encoded base64 byte count retained in the LRU cache. */
+  readonly totalBytes: number
+  /** Clear all keyed LRU entries and reset retained byte accounting. */
+  clear(): void
+}
 
 function unsupported(type: string): never {
   throw new LlmError(`DeepSeek Messages cannot represent ${type}`, 'UNSUPPORTED_CONTENT')
@@ -79,22 +94,85 @@ export function canonicalizeWireValue(value: unknown): unknown {
   return canonicalizeWireValueInner(value, new WeakSet())
 }
 
+function encodeZeroCopyBase64(data: Uint8Array): string {
+  return Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('base64')
+}
+
 /**
- * Encode immutable inline image bytes to RFC 4648 base64, memoizing the result
- * in a WeakMap keyed by the `Uint8Array` instance up to 20 MiB so repeated
- * multi-turn serialization avoids re-encoding and re-allocating.
+ * Create a bounded LRU + GC-safe `WeakMap` base64 image cache so fresh `Uint8Array` buffers read
+ * from disk across turns still hit when keyed by stable attachment variant identity.
+ * @param maxEntries - Maximum keyed entries retained in the LRU map.
+ * @param maxBytes - Maximum total encoded base64 byte count retained in the LRU map.
+ * @returns Isolated base64 image cache instance.
+ */
+export function createBase64ImageCache(
+  maxEntries: number = MAX_BASE64_LRU_ENTRIES,
+  maxBytes: number = MAX_BASE64_LRU_BYTES,
+): Base64ImageCache {
+  const weakCache = new WeakMap<Uint8Array, string>()
+  const lru = new Map<string, string>()
+  let totalBytes = 0
+
+  return {
+    get size(): number {
+      return lru.size
+    },
+    get totalBytes(): number {
+      return totalBytes
+    },
+    clear(): void {
+      lru.clear()
+      totalBytes = 0
+    },
+    encode(data: Uint8Array, cacheKey?: string): string {
+      if (data.byteLength > MAX_CACHED_BASE64_IMAGE_BYTES) {
+        return encodeZeroCopyBase64(data)
+      }
+      if (cacheKey !== undefined && cacheKey.length > 0) {
+        const hit = lru.get(cacheKey)
+        if (hit !== undefined) {
+          lru.delete(cacheKey)
+          lru.set(cacheKey, hit)
+          return hit
+        }
+        const encoded = weakCache.get(data) ?? encodeZeroCopyBase64(data)
+        weakCache.set(data, encoded)
+        if (maxEntries > 0 && encoded.length <= maxBytes) {
+          for (const [oldKey, oldValue] of lru) {
+            if (lru.size < maxEntries && totalBytes + encoded.length <= maxBytes) break
+            lru.delete(oldKey)
+            totalBytes -= oldValue.length
+          }
+          lru.set(cacheKey, encoded)
+          totalBytes += encoded.length
+        }
+        return encoded
+      }
+      const cached = weakCache.get(data)
+      if (cached !== undefined) return cached
+      const encoded = encodeZeroCopyBase64(data)
+      weakCache.set(data, encoded)
+      return encoded
+    },
+  }
+}
+
+const defaultBase64ImageCache = createBase64ImageCache()
+
+function requestImageCacheKey(attachment: ImageAttachmentRef, version: RequestImageAttachment): string {
+  return `${version.variantId}|${attachment.attachmentId}|${version.mediaType}|${version.width}x${version.height}|${version.data.byteLength}`
+}
+
+/**
+ * Encode immutable inline image bytes to RFC 4648 base64, memoizing across turns in a bounded
+ * keyed LRU cache (max 64 entries / 48 MiB encoded bytes) when `cacheKey` is supplied, or in a
+ * GC-safe `WeakMap` keyed by the `Uint8Array` instance otherwise, up to 20 MiB raw bytes.
  * @param data - Immutable encoded image bytes.
+ * @param cacheKey - Optional deterministic attachment-variant identity key for cross-turn LRU hits.
  * @returns Base64-encoded image string.
  */
-export function encodeImageBase64Cached(data: Uint8Array): string {
-  if (data.byteLength > MAX_CACHED_BASE64_IMAGE_BYTES) {
-    return Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('base64')
-  }
-  const cached = base64ImageCache.get(data)
-  if (cached !== undefined) return cached
-  const encoded = Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('base64')
-  base64ImageCache.set(data, encoded)
-  return encoded
+export function encodeImageBase64Cached(data: Uint8Array, cacheKey?: string): string {
+  return defaultBase64ImageCache.encode(data, cacheKey)
 }
 
 /** Historical arguments that Messages cannot represent use empty input; durable content stays unchanged. */
@@ -158,7 +236,14 @@ export function serialize(
     return [
       { type: 'text', text: requestImageHandleText(block.attachment, version, access(block.attachment)) },
       fileId === undefined
-        ? { type: 'image', source: { type: 'base64', media_type: version.mediaType, data: encodeImageBase64Cached(version.data) } }
+        ? {
+          type: 'image',
+          source: {
+            type: 'base64',
+            media_type: version.mediaType,
+            data: encodeImageBase64Cached(version.data, requestImageCacheKey(block.attachment, version)),
+          },
+        }
         : { type: 'image', source: { type: 'file', file_id: fileId } },
     ]
   })

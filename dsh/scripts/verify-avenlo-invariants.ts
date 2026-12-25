@@ -9,6 +9,7 @@
  * - `boundaries.ts`: alias-aware service guards, dominance-checked `planMode`, tool contracts
  * - `skydive-parity.ts`: frame atomicity, 5-file fast-action parity, destructive reflex key ban
  * - `repo-wiring.ts`: fail-closed upstream lock, YAML DeepSeek disabled locks, Freefall license
+ * - `portability-lock.ts`: fail-closed core/ui-primitives/tsdown/deep-src portability freezes
  *
  * @module scripts/verify-avenlo-invariants
  */
@@ -44,6 +45,18 @@ import {
   PROTECTED_PRESERVE_PREFIXES,
   PROTECTED_STRICT_PREFIXES,
 } from './avenlo-gates/corpus.ts'
+import {
+  findCoreAvenloCouplingViolations,
+  findDeepSrcImportViolations,
+  findPortabilityLockViolations,
+  findTsdownClientAvenloViolations,
+  findUiPrimitivesAvenloCouplingViolations,
+  PINNED_CORE_AVENLO_HIT_CEILINGS,
+  PINNED_CORE_AVENLO_LEGACY_PACKAGES,
+  PINNED_DEEP_SRC_IMPORT_CEILINGS,
+  PINNED_TSDOWN_CLIENT_AVENLO_INLINE_SAFE,
+  PINNED_UI_PRIMITIVES_AVENLO_COMMENT_CEILINGS,
+} from './avenlo-gates/portability-lock.ts'
 import {
   findRemoteAuthViolations,
   findRemoteAuthViolationsFromAst,
@@ -100,7 +113,9 @@ export {
   findCompanionBoundaryViolations,
   findConsoleStdoutViolations,
   findConsoleStdoutViolationsFromAst,
+  findCoreAvenloCouplingViolations,
   findCoreBaselineViolations,
+  findDeepSrcImportViolations,
   findEmptyCatchViolations,
   findEmptyCatchViolationsFromAst,
   findEslintDisableViolations,
@@ -111,6 +126,7 @@ export {
   findObservationFrameAtomicityViolations,
   findOuterMarkdownLinkViolations,
   findPluginStateViolations,
+  findPortabilityLockViolations,
   findPresetPromptSyncViolations,
   findPotetoBoundaryViolations,
   findPotetoBoundaryViolationsFromAst,
@@ -120,6 +136,8 @@ export {
   findSkydiveFastActionParityViolationsFromSources,
   findSkydiveReflexSafetyViolations,
   findToolContractViolations,
+  findTsdownClientAvenloViolations,
+  findUiPrimitivesAvenloCouplingViolations,
   findUnjustifiedOxlintDisableViolations,
   findUnjustifiedOxlintDisableViolationsFromAst,
   findUnknownCastViolations,
@@ -134,8 +152,13 @@ export {
   isScannedByVerifyInvariants,
   isStrictAvenloSource,
   loadFileSizeRatchet,
+  PINNED_CORE_AVENLO_HIT_CEILINGS,
+  PINNED_CORE_AVENLO_LEGACY_PACKAGES,
+  PINNED_DEEP_SRC_IMPORT_CEILINGS,
   PINNED_DSH_UPSTREAM_LOCK,
   PINNED_FREEFALL_LICENSE_SHA256,
+  PINNED_TSDOWN_CLIENT_AVENLO_INLINE_SAFE,
+  PINNED_UI_PRIMITIVES_AVENLO_COMMENT_CEILINGS,
   PROTECTED_EXACT_PATHS,
   PROTECTED_PRESERVE_PREFIXES,
   PROTECTED_STRICT_PREFIXES,
@@ -303,6 +326,7 @@ export function scanRepository(
   }
 
   violations.push(...findCoreBaselineViolations(dshRoot))
+  violations.push(...findPortabilityLockViolations(dshRoot))
   violations.push(...findBundleWiringViolations(dshRoot))
   violations.push(...findPresetPromptSyncViolations(dshRoot))
   violations.push(...findSkydiveFastActionParityViolations(

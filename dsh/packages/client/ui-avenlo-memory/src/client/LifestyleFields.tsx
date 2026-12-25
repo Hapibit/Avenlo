@@ -3,7 +3,7 @@ import type React from 'react'
 import { useEffect, useRef, useState } from 'react'
 import { Input } from '@deepseek-ai/dsh-client-ui-primitives'
 import { HomeField } from './HomeCard.tsx'
-import type { MeterTone } from './lifestyle-helpers.ts'
+import { physicalVitalTone, type MeterTone } from './lifestyle-helpers.ts'
 import css from './LifestylePanels.module.css'
 import homeCss from './MemoryEntry.module.css'
 
@@ -136,28 +136,33 @@ export function TextArea({ label, value, onChange, disabled, maxLength, rows = 3
  * @param props - 指标名称、0–100 数值、可选色调与可选告警读数标记。
  * @returns 包含标签、轨道及数字读数的指标条组件。
  */
-export function Meter({ label, value, tone = 'blue', alert = false, metricKey }: {
+export function Meter({ label, value, tone = 'blue', alert = false, metricKey, percent = false, vital }: {
   label: string
   value: number
   tone?: MeterTone | undefined
   alert?: boolean | undefined
   metricKey?: string | undefined
+  percent?: boolean
+  vital?: 'satiety' | 'hydration' | 'energy'
 }): React.JSX.Element {
-  const clampedValue = Math.round(Math.max(0, Math.min(100, value)))
-  const nonzero = clampedValue > 0
+  const clampedValue = Number.isFinite(value) ? Math.round(Math.max(0, Math.min(100, value))) : 0
+  const level = vital === undefined ? undefined : clampedValue <= 35 ? 'low' : clampedValue >= 70 ? 'high' : 'mid'
+  const displayedTone = vital === undefined ? tone : physicalVitalTone(clampedValue)
+  const warning = alert || (vital !== undefined && clampedValue < 30)
   return (
-    <div className={css.meter} data-tone={tone} data-metric={metricKey}>
+    <div className={css.meter} data-tone={displayedTone} data-metric={metricKey} data-vital={vital}
+      data-level={level} data-percent={percent || undefined}>
       <span className={css.meterLabel}>{label}</span>
       <span className={css.track}>
         <meter className={homeCss.srMeter} min={0} max={100} value={clampedValue} aria-label={label} aria-valuenow={clampedValue} />
         <span
           className={css.fill}
-          data-nonzero={nonzero ? 'true' : undefined}
+          data-nonzero={clampedValue > 0 ? 'true' : undefined}
           style={{ transform: `scaleX(${clampedValue / 100})` }}
           aria-hidden="true"
         />
       </span>
-      <span className={css.value} data-alert={alert ? 'true' : undefined}>{clampedValue}</span>
+      <span className={css.value} data-alert={warning || undefined}>{percent ? `${clampedValue}%` : clampedValue}</span>
     </div>
   )
 }

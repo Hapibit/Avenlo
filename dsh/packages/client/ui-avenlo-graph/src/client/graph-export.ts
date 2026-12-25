@@ -51,6 +51,8 @@ export interface GraphExportOptions {
   readonly title?: string | undefined
   /** Active canvas edge routing mode; defaults to `'orthogonal'`. */
   readonly routingMode?: EdgeRoutingMode | undefined
+  /** Optional SVG theme palette override; defaults to the active DOM theme. */
+  readonly theme?: GraphExportSvgTheme | undefined
 }
 
 /** Structured offline export payload keyed by {@link GraphExportFormat}. */
@@ -80,7 +82,7 @@ export type GraphExportArtifact =
 /** User-initiated export command dispatched by the workbench Export menu. */
 export type GraphExportAction =
   | { readonly kind: 'copy'; readonly format: 'markdown' | 'mermaid' }
-  | { readonly kind: 'download'; readonly format: 'markdown' | 'svg' }
+  | { readonly kind: 'download'; readonly format: 'markdown' | 'svg' | 'png' }
 
 interface Box {
   readonly x: number
@@ -868,24 +870,21 @@ function readThemeVar(style: CSSStyleDeclaration | undefined, name: string, fall
   return value !== undefined && value !== '' ? value : fallback
 }
 
-function readCanvasSvgPalette(): SvgPalette {
-  const docStyle = typeof document !== 'undefined' && typeof getComputedStyle === 'function'
-    ? getComputedStyle(document.documentElement)
-    : undefined
-  const base = SVG_PALETTES.light
+function readCanvasSvgPalette(explicitTheme?: GraphExportSvgTheme): SvgPalette {
+  const hasDoc = typeof document !== 'undefined'
+  const bodyDark = hasDoc && document.body.hasAttribute('data-ds-dark-theme')
+  const domDark = bodyDark || (hasDoc && document.documentElement.hasAttribute('data-ds-dark-theme'))
+  const isDark = explicitTheme === undefined ? domDark : explicitTheme === 'dark'
+  const themeEl = bodyDark ? document.body : (hasDoc ? document.documentElement : undefined)
+  const s = isDark === domDark && themeEl !== undefined && typeof getComputedStyle === 'function' ? getComputedStyle(themeEl) : undefined
+  const base = isDark ? SVG_PALETTES.dark : SVG_PALETTES.light
   return {
-    canvasBg: readThemeVar(docStyle, '--dsw-alias-bg-base', base.canvasBg),
-    cardBg: readThemeVar(docStyle, '--dsw-alias-bg-layer-1', base.cardBg),
-    cardBorder: readThemeVar(docStyle, '--dsw-alias-border-l3', base.cardBorder),
-    noteBg: readThemeVar(docStyle, '--dsw-alias-bg-layer-1', base.cardBg),
-    noteBorder: readThemeVar(docStyle, '--dsw-alias-state-warn-primary', base.noteBorder),
-    ink: readThemeVar(docStyle, '--dsw-alias-label-primary', base.ink),
-    muted: readThemeVar(docStyle, '--dsw-alias-label-secondary', base.muted),
-    edgeStroke: readThemeVar(docStyle, '--dsw-alias-state-business-primary', base.edgeStroke),
-    pillBg: readThemeVar(docStyle, '--dsw-alias-bg-layer-1', base.pillBg),
-    pillBorder: readThemeVar(docStyle, '--dsw-alias-border-l3', base.pillBorder),
-    frameFillOpacity: '0.06',
-    frameStrokeOpacity: '0.38',
+    canvasBg: readThemeVar(s, '--dsw-alias-bg-base', base.canvasBg), cardBg: readThemeVar(s, '--dsw-alias-bg-layer-1', base.cardBg),
+    cardBorder: readThemeVar(s, '--dsw-alias-border-l3', base.cardBorder), noteBg: readThemeVar(s, '--dsw-alias-bg-layer-1', base.noteBg),
+    noteBorder: readThemeVar(s, '--dsw-alias-state-warn-primary', base.noteBorder), ink: readThemeVar(s, '--dsw-alias-label-primary', base.ink),
+    muted: readThemeVar(s, '--dsw-alias-label-secondary', base.muted), edgeStroke: readThemeVar(s, '--dsw-alias-state-business-primary', base.edgeStroke),
+    pillBg: readThemeVar(s, '--dsw-alias-bg-layer-1', base.pillBg), pillBorder: readThemeVar(s, '--dsw-alias-border-l3', base.pillBorder),
+    frameFillOpacity: base.frameFillOpacity, frameStrokeOpacity: base.frameStrokeOpacity,
   }
 }
 
@@ -1234,7 +1233,7 @@ export function buildGraphSvgString(
 
   return renderSvgScene({
     title: normalizeInline(options?.title),
-    palette: readCanvasSvgPalette(),
+    palette: readCanvasSvgPalette(options?.theme),
     padding: DEFAULT_SVG_PADDING,
     minHeight: 240,
     boxes: [...boxById.values()],

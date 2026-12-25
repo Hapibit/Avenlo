@@ -72,7 +72,7 @@ import {
   RIM_TYPEMOUSE,
   type WmInputInterruptEvent,
 } from '../../../../apps/desktop/src/wm-input-lease.ts'
-import type { PetCoDriveHudEvent, PetR2ConfirmPayload } from '../../../../apps/desktop/src/pet-ipc.ts'
+import type { PetCoDriveHudEvent } from '../../../../apps/desktop/src/pet-ipc.ts'
 import type { BrowserWindowConstructorOptions, Rectangle } from 'electron'
 
 function crc32(bytes: Uint8Array): number {
@@ -1626,7 +1626,7 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
     expect(performance.now() - t0).toBeLessThan(10)
     // Human wm_input takeover MUST NOT blast blind mouse-up / modifier-up events into user's own input.
     expect(releaseSpy).toHaveBeenCalledTimes(0)
-    expect(interrupts[0]).toMatchObject({ sessionId: 'golden-s20', reason: 'wm_input', releasedModifiers: true })
+    expect(interrupts[0]).toMatchObject({ sessionId: 'golden-s20', reason: 'wm_input', releasedModifiers: false, localReleaseStatus: 'skipped' })
     expect(interrupts[0]!.elapsedMs).toBeLessThan(10)
 
     const releasePacket = buildModifierReleaseInputs(8)
@@ -2114,7 +2114,6 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
     }
 
     const fakeSockets: FakeMuxSocket[] = []
-    const petR2Cards: Array<PetR2ConfirmPayload | null> = []
     const petCoDrive: PetCoDriveHudEvent[] = []
     const spotlight = createGhostSpotlight({
       platform: 'linux',
@@ -2132,18 +2131,14 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
       pet: {
         isVisible: () => true,
         publishCoDrive: (ev) => { petCoDrive.push(ev); return true },
-        presentR2Confirm: (payload) => { petR2Cards.push(payload); return true },
       },
       createSocket: () => {
         const s = new FakeMuxSocket()
         fakeSockets.push(s)
         return s
       },
-      fetchFn: async (input, init) => {
+      fetchFn: async (_input, init) => {
         const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<string, unknown>
-        if (input.endsWith('/api/avenloObservation/getR2Preview')) {
-          return new Response(JSON.stringify({ type: 'server-response', rpcId: body.rpcId, result: { ok: true, value: preview } }))
-        }
         return new Response(JSON.stringify({ type: 'server-response', rpcId: body.rpcId, result: { ok: true, value: {} } }))
       },
     })
@@ -2156,10 +2151,7 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
       streamId: 'events',
       value: { type: 'waterfall', event: 'user-questions/request', eventId: 'ev-24', agentId: agent.session.id, request: { questions: [cliItem] } },
     }))
-    await vi.waitFor(() => {
-      expect(petR2Cards.at(-1)?.previewDataUrl).toBe(`data:image/png;base64,${previewPngBase64}`)
-    })
-    expect(petCoDrive.some(e => e.phase === 'escalate_prompt')).toBe(true)
+    expect(petCoDrive).toEqual([])
     expect(CODRIVE_PAUSED_HUD_TEXT).toBe('已暂停操作，鼠标交还给你')
     bridge.dispose()
 
@@ -2270,7 +2262,7 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
         { name: 'avenlo_observe_ptc', args: { code: 'return await gui.act({ target: "wps", action: "click", x: 10, y: 10 })' } },
         {
           name: 'avenlo_observe_save_skill',
-          args: { id: 's25-sk', name: 'S25', description: 'desc', steps: [{ stepIndex: 0, action: 'wait', riskTier: 'R0' }] },
+          args: { id: 's25-sk', name: 'S25', description: 'desc', steps: [{ action: 'wait', riskTier: 'R0' }] },
         },
         { name: 'avenlo_observe_replay_skill', args: { skill_id: 's25-sk' } },
         { name: 'avenlo_observe_l1', args: { connector: 'wincom', operation: 'write_range', params: { app: 'excel', range: 'A1', values: [[1]] } } },

@@ -797,7 +797,8 @@ export function createBrowserPetCarrier(): BrowserPetCarrier | undefined {
         return
       }
       case 'panic-hide':
-        setSlotPanicHidden(slot, cmd.hidden)
+        panicHidden = cmd.hidden
+        for (const activeSlot of slots.values()) setSlotPanicHidden(activeSlot, cmd.hidden)
         return
       case 'companion-state': {
         const prev = slot.companionState

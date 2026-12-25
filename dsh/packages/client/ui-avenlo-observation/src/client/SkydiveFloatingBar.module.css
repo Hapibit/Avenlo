@@ -48,6 +48,7 @@
     width: 48px;
     height: 48px;
     border-radius: 50%;
+    corner-shape: round;
     pointer-events: none;
     background: radial-gradient(circle at 50% 52%, color-mix(in srgb, var(--dsw-static-blue-950) 24%, transparent) 0%, transparent 72%);
     opacity: min(1, calc(var(--level, 0) * 5));
@@ -80,6 +81,7 @@
   padding: 0;
   border: 0;
   border-radius: 50%;
+  corner-shape: round;
   color: inherit;
   cursor: pointer;
   background: transparent;

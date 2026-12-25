@@ -16,7 +16,6 @@ import {
 import { FastInputDispatcher } from '../src/skydive-fast-input.ts'
 import { SkydiveInputVerificationService } from '../src/skydive-input-verify.ts'
 import {
-  isCrossDisplayViewportMismatch,
   resolveViewportProjectionBounds,
   viewportToProjectionBounds,
 } from '../src/skydive-viewport.ts'
@@ -163,8 +162,6 @@ describe('Phase B Skydive Observation Refactor (P0-MM-1, P0-SEC-1, P1-SNAP-1, P1
     expect(resolveViewportProjectionBounds(undefined, undefined, 'screen', mon2Viewport)).toEqual({ left: 1920, top: 0, width: 2560, height: 1440 })
     const sid = SessionId('phase-b-snap-1')
     const store = new ObservationCaptureStore()
-    store.setLastWindows(sid, [{ id: 1, processName: 'code.exe', title: 'IDE', isForeground: true, bounds: { x: 0, y: 0, width: 1920, height: 1080 } }])
-    expect(isCrossDisplayViewportMismatch(store, sid, mon2Viewport, undefined)).toBe(true)
     expect(buildDeepUiProfileKey('C:\\Program Files\\Code\\Code.exe', 'Chrome_WidgetWin_1', 'Code.exe')).toBe(
       buildDeepUiProfileKey('c:\\program files\\code\\code.exe', 'Chrome_WidgetWin_1', 'Code.exe'),
     )

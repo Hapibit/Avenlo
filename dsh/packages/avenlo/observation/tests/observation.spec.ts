@@ -451,7 +451,7 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
     expect(afterCompactionContext).toContain('<current_plugin_state>')
     expect(afterCompactionContext).toContain('"domain":"avenlo-observation"')
     expect(afterCompactionContext).toContain('Avenlo - Visual Studio Code')
-    expect(afterCompactionContext).toContain('png-attachment-1')
+    expect(afterCompactionContext).not.toContain('png-attachment-1')
     expect(afterCompactionContext).toContain(observation.EPISTEMIC_NOTE)
   })
 
@@ -1560,7 +1560,7 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
 
     const state = extractObservationPluginState(runtimeContextText(nextRequest))
     expect(state.entryBytes).toBeLessThanOrEqual(observation.OBSERVATION_MAX_BYTES)
-    expect(state.value.screenshotAttachmentId).toBe('png-attachment-2')
+    expect('screenshotAttachmentId' in state.value).toBe(false)
     expect('observedAt' in state.value).toBe(false)
     expect('image' in state.value).toBe(false)
     expect('screenshotPng' in state.value).toBe(false)

@@ -1,4 +1,5 @@
 /** Electron-native inactivity deadlines for updater checks, full downloads, and blockmap requests. */
+import type { EventEmitter } from 'node:events'
 import { ElectronHttpExecutor } from 'electron-updater/out/electronHttpExecutor.js'
 import type { ClientRequest, IncomingMessage } from 'electron'
 
@@ -19,6 +20,7 @@ export class DesktopUpdateHttpExecutor extends ElectronHttpExecutor {
     // The upstream socket timer is for Node HTTP; Electron ClientRequest has response/close events instead.
     super.addErrorAndTimeoutHandlers(request, reject, this.idleTimeoutMs)
     let response: IncomingMessage | undefined
+    let responseEmitter: EventEmitter | undefined
     let timer: ReturnType<typeof setTimeout>
     const stop = (): void => {
       clearTimeout(timer)
@@ -27,7 +29,9 @@ export class DesktopUpdateHttpExecutor extends ElectronHttpExecutor {
       request.off('error', stop)
       response?.off('data', refresh)
       response?.off('end', stop)
+      response?.off('aborted', stop)
       response?.off('error', stop)
+      responseEmitter?.off('close', stop)
     }
     const refresh = (): void => {
       clearTimeout(timer)
@@ -39,9 +43,12 @@ export class DesktopUpdateHttpExecutor extends ElectronHttpExecutor {
     }
     const onResponse = (incoming: IncomingMessage): void => {
       response = incoming
+      responseEmitter = incoming
       response.on('data', refresh)
       response.once('end', stop)
+      response.once('aborted', stop)
       response.once('error', stop)
+      responseEmitter.once('close', stop)
       refresh()
     }
     request.once('response', onResponse)

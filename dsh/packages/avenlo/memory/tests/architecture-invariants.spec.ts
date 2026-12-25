@@ -7,8 +7,9 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import { MemoryStore } from '../src/store.ts'
 import { closeRuntimeDb } from '../src/runtime-db.ts'
+import { closeCoreDb, openCoreDb } from '../src/core-db.ts'
 import { advanceFsrsState, classifyTransferability, computeFsrsRetrievability, computeStudyReviewUrgency, createInitialFsrsState, extractDeterministicSlotKey } from '../src/fsrs.ts'
-import { appendMemoryOpAndHead, computeVersionCausalClosure, readMemoryOpsSince } from '../src/ops-log.ts'
+import { appendMemoryOpInTx, computeVersionCausalClosure, readMemoryOpsSince } from '../src/ops-log.ts'
 import { resolveWorkspaceAnchors } from '../src/memory-cards.ts'
 import { inferMemoryMetadata } from '../src/confirmation-policy.ts'
 import { EXTERNAL_TAINT_TOOL_RE, SHELL_EXEC_TOOL_RE, isLiveNonSubagentRoot, isSubagentExternallyTainted, renderSubagentWorkspaceSnapshot, sanitizeEvidenceRefs } from '../src/subagent-bridge.ts'
@@ -31,6 +32,7 @@ afterEach(async () => {
     const dir = tempDirs.pop()
     if (dir !== undefined) {
       closeRuntimeDb(dir)
+      closeCoreDb(dir)
       await rm(dir, { recursive: true, force: true })
     }
   }
@@ -898,7 +900,7 @@ describe('Memory architecture invariants (Plan redline, FSRS-6, causal closure, 
 
     // 6. Ops journal lives in avenlo-core.sqlite memory_ops table (zero legacy .jsonl files created)
     const opsDir = await makeTempDir('avenlo-p1-ops-')
-    await appendMemoryOpAndHead(opsDir, {
+    openCoreDb(opsDir).withImmediateTx((db, prepare) => appendMemoryOpInTx(db, prepare, {
       commitSeq: 1,
       txId: 'tx_core_1',
       at: '2026-09-15T00:00:00.000Z',
@@ -908,8 +910,8 @@ describe('Memory architecture invariants (Plan redline, FSRS-6, causal closure, 
       replacesVersionIds: [],
       derivedFromVersionIds: [],
       summary: 'sep',
-    }, 'inst_test')
-    await appendMemoryOpAndHead(opsDir, {
+    }, 'inst_test'))
+    openCoreDb(opsDir).withImmediateTx((db, prepare) => appendMemoryOpInTx(db, prepare, {
       commitSeq: 2,
       txId: 'tx_core_2',
       at: '2026-10-05T00:00:00.000Z',
@@ -919,7 +921,7 @@ describe('Memory architecture invariants (Plan redline, FSRS-6, causal closure, 
       replacesVersionIds: [],
       derivedFromVersionIds: [],
       summary: 'oct',
-    }, 'inst_test')
+    }, 'inst_test'))
     expect(existsSync(join(opsDir, 'memory-ops-2026-10.jsonl'))).toBe(false)
     expect(existsSync(join(opsDir, 'commit-head.json'))).toBe(false)
     const ops = await readMemoryOpsSince(opsDir, 0)
@@ -983,12 +985,30 @@ describe('Memory architecture invariants (Plan redline, FSRS-6, causal closure, 
     expect(extractDeterministicSlotKey('E2E 端到端测试采用 Playwright', 'project')).toBe('project:test-runner:e2e')
     expect(extractDeterministicSlotKey('单测框架采用 Vitest', 'project')).toBe('project:test-runner:unit')
 
-    // 3. Multi-underscore MCP taint + word-boundary local exemption + shell exfil fence
+    // 3. Multi-underscore MCP taint + screen-observation tools + word-boundary local exemption + shell exfil fence
     expect(EXTERNAL_TAINT_TOOL_RE.test('mcp__chrome__navigate')).toBe(true)
     expect(EXTERNAL_TAINT_TOOL_RE.test('mcp_brave_search')).toBe(true)
+    expect(EXTERNAL_TAINT_TOOL_RE.test('avenlo_observe_screen')).toBe(true)
+    expect(EXTERNAL_TAINT_TOOL_RE.test('avenlo_observe_zoom')).toBe(true)
+    expect(EXTERNAL_TAINT_TOOL_RE.test('avenlo_observe_windows')).toBe(true)
+    expect(EXTERNAL_TAINT_TOOL_RE.test('avenlo_observe_gui_script')).toBe(true)
+    expect(EXTERNAL_TAINT_TOOL_RE.test('avenlo_observe_act')).toBe(true)
+    expect(EXTERNAL_TAINT_TOOL_RE.test('avenlo_observe_ptc')).toBe(true)
+    expect(EXTERNAL_TAINT_TOOL_RE.test('avenlo_observe_l1')).toBe(true)
+    expect(EXTERNAL_TAINT_TOOL_RE.test('avenlo_observe_replay_skill')).toBe(true)
+    expect(EXTERNAL_TAINT_TOOL_RE.test('avenlo_observe_clear')).toBe(false)
     expect(EXTERNAL_TAINT_TOOL_RE.test('webpack_build')).toBe(false)
     expect(EXTERNAL_TAINT_TOOL_RE.test('prefetch_index')).toBe(false)
     expect(EXTERNAL_TAINT_TOOL_RE.test('validate_email_schema')).toBe(false)
+    const screenObservedSubagent = {
+      id: 'sub-screen-1',
+      session: {
+        id: 'sub-screen-1',
+        header: { origin: 'subagent', parentSession: 'root-1' },
+        snapshotEvents: () => [{ type: 'tool/call', data: { name: 'avenlo_observe_screen' } }],
+      },
+    } as never
+    expect(isSubagentExternallyTainted(screenObservedSubagent)).toBe(true)
     expect(SHELL_EXEC_TOOL_RE.test('run_command')).toBe(true)
     expect(SHELL_EXEC_TOOL_RE.test('bash')).toBe(true)
     expect(SHELL_EXEC_TOOL_RE.test('read_file')).toBe(false)
@@ -1103,7 +1123,7 @@ describe('Memory architecture invariants (Plan redline, FSRS-6, causal closure, 
     // 8. ops-log handles invalid dates + crash-truncated trailing line cleanly
     const opsDir = await makeTempDir('avenlo-p1-ops-r1-')
     await writeFile(join(opsDir, 'memory-ops.jsonl'), '{"truncated":true', 'utf8')
-    await appendMemoryOpAndHead(opsDir, {
+    openCoreDb(opsDir).withImmediateTx((db, prepare) => appendMemoryOpInTx(db, prepare, {
       commitSeq: 1,
       txId: 'tx_bad_date',
       at: '2026-13-99T99:99:99Z',
@@ -1113,7 +1133,7 @@ describe('Memory architecture invariants (Plan redline, FSRS-6, causal closure, 
       replacesVersionIds: [],
       derivedFromVersionIds: [],
       summary: 'bad-date-fallback',
-    }, 'inst_r1')
+    }, 'inst_r1'))
     const recoveredOps = await readMemoryOpsSince(opsDir, Number.NaN)
     expect(recoveredOps.map(o => o.txId)).toEqual(['tx_bad_date'])
 
@@ -1471,4 +1491,102 @@ describe('Memory architecture invariants (Plan redline, FSRS-6, causal closure, 
       store.close()
     }
   }, 15_000)
+
+  it('keeps archived historical rows byte-for-byte immutable during moveOrPromote so MemoryEvolution.guards and undo stay intact', async () => {
+    const dir = await makeTempDir('avenlo-move-guards-')
+    const store = await MemoryStore.open(dir)
+    const wsId = WorkspaceId('ws-move-guards')
+    const sid = SessionId('s-move-guards')
+    const view: MemoryView = { sessionId: sid, workspaceId: wsId }
+
+    try {
+      const pGood = (await store.remember({
+        category: 'user_fact',
+        text: '长期有效基础规则：数据库变更必须提供幂等回滚脚本',
+        domain: 'project',
+        kind: 'convention',
+        scope: { kind: 'workspace', workspaceId: wsId },
+        source: { sessionId: sid, seqs: [1], detail: 'good', nature: 'reported' },
+      }, view)).record!
+      const pBad = (await store.remember({
+        category: 'user_fact',
+        text: '错误前提背景：假设灰度集群只有单节点部署',
+        domain: 'project',
+        kind: 'reference',
+        scope: { kind: 'workspace', workspaceId: wsId },
+        source: { sessionId: sid, seqs: [2], detail: 'bad', nature: 'reported' },
+      }, view)).record!
+
+      // v1 depends on both pGood and pBad; then v2 replaces v1 (creating evo1 with guard on archived v1)
+      const v1 = (await store.remember({
+        category: 'user_fact',
+        text: '灰度发布脚本初版：同时校验回滚脚本和单节点灰度限制',
+        domain: 'project',
+        kind: 'convention',
+        scope: { kind: 'workspace', workspaceId: wsId },
+        derivedFrom: [pGood.id, pBad.id],
+        source: { sessionId: sid, seqs: [3], detail: 'v1', nature: 'reported' },
+      }, view)).record!
+      const v2 = (await store.correct({
+        category: 'user_fact',
+        text: '灰度发布脚本修订版：继续遵循回滚脚本校验约定',
+        domain: 'project',
+        kind: 'convention',
+        scope: { kind: 'workspace', workspaceId: wsId },
+        replaces: v1.id,
+        source: { sessionId: sid, seqs: [4], detail: 'v2', nature: 'reported' },
+      }, view)).record!
+
+      // Roll back pBad -> v2 becomes needs_reverify while archived v1 keeps derivedFrom=[pGood, pBad]
+      await store.rollbackCausalClosure(pBad.id, view)
+      expect(store.getForgettable(v2.id, view)?.status).toBe('needs_reverify')
+
+      // Re-verify / move v2 -> creates v3 (owner-move) with surviving derivedFrom=[pGood.id] ONLY on live v3
+      const v3 = await store.moveOrPromote(v2.id, { topic: 'deploy-safety' }, view)
+      expect(v3.status).toBe('active')
+      expect(v3.derivedFrom).toEqual([pGood.id])
+      expect(store.get(v3.id, view)?.id).toBe(v3.id)
+
+      // Inspect persisted SQLite document: archived v1 & v2 MUST match their MemoryEvolution.guards byte-for-byte!
+      const coreDb = openCoreDb(dir)
+      const rows = coreDb.withRead((_db, prepare) =>
+        prepare('SELECT id, payload_json FROM memories').all() as { id: string; payload_json: string }[], [])
+      const evoRows = coreDb.withRead((_db, prepare) =>
+        prepare('SELECT id, payload_json FROM memory_evolutions').all() as { id: string; payload_json: string }[], [])
+      const rowMap = new Map(rows.map(r => [r.id, JSON.parse(r.payload_json) as { id: string; derivedFrom?: string[] }]))
+      const evos = evoRows.map(r => JSON.parse(r.payload_json) as {
+        id: string
+        kind: string
+        oldIds: string[]
+        newIds: string[]
+        guards: { id: string; derivedFrom?: string[] }[]
+      })
+
+      const archivedV1 = rowMap.get(v1.id)
+      expect(archivedV1?.derivedFrom).toEqual([pGood.id, pBad.id])
+
+      const evo1 = evos.find(e => e.oldIds.includes(v1.id) && e.newIds.includes(v2.id))
+      expect(evo1).toBeDefined()
+      expect(evo1?.guards.find(g => g.id === v1.id)?.derivedFrom).toEqual([pGood.id, pBad.id])
+
+      const evoMove = evos.find(e => e.oldIds.includes(v2.id) && e.newIds.includes(v3.id))
+      expect(evoMove).toBeDefined()
+      expect(evoMove?.guards.find(g => g.id === v2.id)?.derivedFrom).toEqual(rowMap.get(v2.id)?.derivedFrom)
+
+      // Undoing the reverify moveOrPromote (evoMove) passes guards without throwing "原条目已变化，不能撤销"
+      const undoneReverify = await store.undo(evoMove!.id, view)
+      expect(undoneReverify).toHaveLength(1)
+
+      // Also verify moveOrPromote on an active record followed by undo succeeds cleanly (validTo/supersededAt & guards intact!)
+      const activeParentMove = await store.moveOrPromote(pGood.id, { topic: 'db-migrations' }, view)
+      expect(store.get(activeParentMove.id, view)?.topic).toBe('db-migrations')
+      const moveEvos = store.evolutions(view).filter(e => e.newIds.includes(activeParentMove.id))
+      expect(moveEvos).toHaveLength(1)
+      const restored = await store.undo(moveEvos[0]!.id, view)
+      expect(restored).toHaveLength(1)
+      expect(store.get(restored[0]!.id, view)?.text).toBe(pGood.text)
+    } finally {
+      store.close()
+    }
+  })
 })

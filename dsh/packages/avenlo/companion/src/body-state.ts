@@ -4,8 +4,7 @@
  * Copyright (c) 2026 xingzhu, MIT. 状态输入和持久化由 Avenlo 提供。
  */
 import { cycleCalendar, cycleDay, cycleForecast, hormoneLevels, phaseOf } from './body.ts'
-import { calendarDate, initializationDay } from './life.ts'
-import { toReferenceCircadianHour } from './model.ts'
+import { follow, localDecimalHour, nightLevel, toReferenceCircadianHour } from './model.ts'
 import { pickDefined } from './shared.ts'
 import type { CyclePhase } from './body.ts'
 
@@ -133,8 +132,6 @@ export interface HomeBodyState { config: HomeBodyConfig; daily: DailyBody; physi
 
 const clamp = (value: number) => Math.max(0, Math.min(1, value))
 const percent = (value: number) => Math.round(clamp(value) * 100)
-const follow = (value: number, target: number, hours: number, tau: number) =>
-  value + (target - value) * (1 - 0.5 ** (hours / Math.max(0.05, tau)))
 const defaultSchedule: BodySchedule = { wakeHour: 9, sleepHour: 1 }
 
 /**
@@ -238,19 +235,19 @@ export function applyComfortConfigDelta(config: HomeBodyConfig, now?: number): H
   return applyBodyInteractionCount(config, 'soothe', now)
 }
 
-/** 首次缺失身体文件时的角色模拟设置，后续打开复用已保存的周期锚点。
+/** 首次缺失身体文件时的通用角色模拟设置；默认不伪造生理周期起点（`cycleStart: ''`），由用户按需显式开启。
  * @param now - 首次初始化的 Unix 毫秒时间。
- * @returns 将首次初始化的本地日设为周期第 12 天的身体状态。
+ * @returns 不含虚构周期起点的默认身体状态。
  */
 export function builtinBodyState(now: number): HomeBodyState {
-  const initial = initialBodyState(now), date = calendarDate(initializationDay(now))
-  date.setUTCDate(date.getUTCDate() - 11)
-  const start = date.toISOString().slice(0, 10)
-  calendarDate(start)
-  initial.config = { ...initial.config, cycleStart: start,
+  const initial = initialBodyState(now)
+  initial.config = {
+    ...initial.config,
+    cycleStart: '',
     ...pickDefined({ firstMetAt: now > 0 ? now : undefined }),
     note: '平时状态平稳，精神和身体感受随休息、活动与作息节律自然变化。',
-    alwaysPrompt: '这些数据描述当前角色的模拟身体状态。回应时自然参考当前精力、饥渴、困倦和周期感受，语气与行动服从逻辑模型的当前安排。' }
+    alwaysPrompt: '这些数据描述当前角色的模拟身体状态。回应时自然参考当前精力、饥渴、困倦和作息体感，语气与行动服从逻辑模型的当前安排。',
+  }
   return initial
 }
 
@@ -272,13 +269,6 @@ export function validateBodyInputs(
       typeof sleep !== 'number' || !Number.isFinite(sleep) || sleep < 0 || sleep > 24) throw new Error('companion: invalid body schedule')
 }
 
-function localDecimalHour(ms: number): number {
-  const date = new Date(ms)
-  return date.getHours() + date.getMinutes() / 60 + date.getSeconds() / 3600 + date.getMilliseconds() / 3_600_000
-}
-function nightLevel(hour: number): number {
-  return hour >= 21 || hour < 7 ? Math.min(1, 0.55 + (hour >= 21 ? hour - 21 : hour + 3) * 0.08) : 0
-}
 function noradrenalineBase(hour: number): number {
   return hour < 6 ? 0.22 : hour < 9 ? 0.45 : hour < 12 ? 0.72 : hour < 14 ? 0.55 : hour < 18 ? 0.70 : hour < 22 ? 0.60 : 0.35
 }

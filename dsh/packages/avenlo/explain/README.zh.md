@@ -62,6 +62,7 @@ kind: "package-reference"
 
 - **Strictly offline inline execution** — 外部 CDN 脚本、样式表与远程字体在工具校验与前端 CSP 双重拦截下均不可用；微件须在 128 KiB 上限内使用内联 HTML、CSS、SVG、Canvas 或 `data:` 资源。
 - **Root-Session scope and strict read-only PTC runtime requirement** — 委托子任务既不挂载 `avenlo_explain_widget` 也不挂载 `avenlo_readonly_ptc`，须将结论交回所属根会话统一展示；`avenlo_readonly_ptc` 另要求宿主挂载支持 `supportsStrictReadOnlyProcess === true` 的 `ctx.ptcRuntime`。
+- **No `avenlo_readonly_ptc` on partial OS sandboxes (including Windows)** — Windows ACL 后端（`windows-acl`）仅报告 `enforcement: 'partial'`，较旧的 Linux Landlock ABI 也可能报告 `'partial'`；除非宿主提供完整只读进程沙箱（如 macOS Seatbelt 或 Linux `bwrap`），否则 `avenlo_readonly_ptc` 会被有意跳过挂载，并通过 `ctx.logger.info` 输出一次性诊断日志。
 
 <a id="dev-note"></a>
 ### 开发备注

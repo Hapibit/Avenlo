@@ -33,7 +33,7 @@ import {
   type DesktopKillSwitchReason,
   type WmInputInterruptEvent,
 } from '../src/wm-input-lease.ts'
-import type { PetCoDriveHudEvent, PetR2ConfirmPayload } from '../src/pet-ipc.ts'
+import type { PetCoDriveHudEvent } from '../src/pet-ipc.ts'
 
 function makeRawMouseBuffer(hDevice: bigint, pointerSize: 4 | 8 = 8): Buffer {
   const hdrSize = pointerSize === 8 ? 24 : 16
@@ -325,7 +325,6 @@ describe('Ghost Spotlight Skydive protocol, pure-coordinate bullseye, dry-run & 
     // Bridge watchCoDrive frame with point-only payload keeps spotlight visible and updates Pet gaze.
     const fakeSockets: FakeMuxSocket[] = []
     const publishedCoDrive: PetCoDriveHudEvent[] = []
-    const presentedR2: Array<PetR2ConfirmPayload | null> = []
     const takeover: string[] = []
     const lease = createWmInputLease({
       onInterrupt: () => {},
@@ -348,10 +347,6 @@ describe('Ghost Spotlight Skydive protocol, pure-coordinate bullseye, dry-run & 
         isVisible: () => true,
         publishCoDrive: (ev) => {
           publishedCoDrive.push(ev)
-          return true
-        },
-        presentR2Confirm: (payload) => {
-          presentedR2.push(payload)
           return true
         },
       },
@@ -562,7 +557,6 @@ describe('Ghost Spotlight Skydive protocol, pure-coordinate bullseye, dry-run & 
           publishedCoDrive.push(ev)
           return true
         },
-        presentR2Confirm: () => true,
       },
       createSocket: () => {
         const s = new FakeMuxSocket()
@@ -659,7 +653,7 @@ describe('Ghost Spotlight Skydive protocol, pure-coordinate bullseye, dry-run & 
     const syncBridge = createObservationCoDriveBridge({
       spotlight: syncSpotlight,
       wmInputLease: syncLease,
-      pet: { isVisible: () => true, publishCoDrive: () => true, presentR2Confirm: () => true },
+      pet: { isVisible: () => true, publishCoDrive: () => true },
       createSocket: () => {
         const s = new FakeMuxSocket()
         syncSockets.push(s)
@@ -730,7 +724,7 @@ describe('Ghost Spotlight Skydive protocol, pure-coordinate bullseye, dry-run & 
     const bridge = createObservationCoDriveBridge({
       spotlight,
       wmInputLease: lease,
-      pet: { isVisible: () => true, publishCoDrive: () => true, presentR2Confirm: () => true },
+      pet: { isVisible: () => true, publishCoDrive: () => true },
       fetchFn: async () => new Response(null, { status: 503 }),
       createSocket: () => {
         const s = new FakeMuxSocket()
@@ -829,7 +823,7 @@ describe('Ghost Spotlight Skydive protocol, pure-coordinate bullseye, dry-run & 
     const bridge = createObservationCoDriveBridge({
       spotlight,
       wmInputLease: lease,
-      pet: { isVisible: () => true, publishCoDrive: () => true, presentR2Confirm: () => true },
+      pet: { isVisible: () => true, publishCoDrive: () => true },
       createSocket: () => {
         const s = new FakeMuxSocket()
         sockets.push(s)
@@ -986,7 +980,7 @@ describe('Ghost Spotlight Skydive protocol, pure-coordinate bullseye, dry-run & 
       spotlight,
       wmInputLease: lease,
       onTakeoverChange: (next) => { takeoverStates.push(next) },
-      pet: { isVisible: () => true, publishCoDrive: () => true, presentR2Confirm: () => true },
+      pet: { isVisible: () => true, publishCoDrive: () => true },
       createSocket: () => {
         const s = new FakeMuxSocket()
         sockets.push(s)
@@ -1067,7 +1061,7 @@ describe('Ghost Spotlight Skydive protocol, pure-coordinate bullseye, dry-run & 
     const bridge = createObservationCoDriveBridge({
       spotlight,
       wmInputLease: lease,
-      pet: { isVisible: () => true, publishCoDrive: () => true, presentR2Confirm: () => true },
+      pet: { isVisible: () => true, publishCoDrive: () => true },
       createSocket: () => {
         const s = new FakeMuxSocket()
         sockets.push(s)
@@ -1133,7 +1127,7 @@ describe('Ghost Spotlight Skydive protocol, pure-coordinate bullseye, dry-run & 
         spotlight,
         wmInputLease: lease,
         onControlStateChange: (s) => { states.push(s) },
-        pet: { isVisible: () => true, publishCoDrive: () => true, presentR2Confirm: () => true },
+        pet: { isVisible: () => true, publishCoDrive: () => true },
         createSocket: () => {
           const s = new FakeMuxSocket()
           sockets.push(s)
@@ -1161,5 +1155,128 @@ describe('Ghost Spotlight Skydive protocol, pure-coordinate bullseye, dry-run & 
       spotlight.dispose()
       lease.dispose()
     }
+  })
+
+  it('P1-2: resets stale executing controlState to idle on terminal panic/disabled/turn_end frames when controlState is omitted', () => {
+    for (const reason of ['panic', 'disabled', 'turn_end'] as const) {
+      const states: CoDriveControlState[] = []
+      const sockets: FakeMuxSocket[] = []
+      const spotlight = createGhostSpotlight({
+        platform: 'linux',
+        createWindow: opts => new FakeSpotlightWindow(opts),
+        screenApi: { screenToDipPoint: pt => pt },
+      })
+      const lease = createWmInputLease({
+        onInterrupt: () => {},
+        registerHook: () => () => {},
+      })
+      const bridge = createObservationCoDriveBridge({
+        spotlight,
+        wmInputLease: lease,
+        onControlStateChange: (s) => { states.push(s) },
+        pet: { isVisible: () => true, publishCoDrive: () => true },
+        createSocket: () => {
+          const s = new FakeMuxSocket()
+          sockets.push(s)
+          return s
+        },
+      })
+      try {
+        bridge.connect('http://127.0.0.1:41999', `sid=term-${reason}`)
+        const sock = sockets[0]!
+        sock.emit('open')
+        sock.emit('message', JSON.stringify({
+          type: 'item',
+          streamId: 'codrive',
+          value: { active: true, sessionId: `sess-${reason}`, phase: 'spotlight', controlState: 'executing', point: { x: 100, y: 100 } },
+        }))
+        expect(states).toEqual(['executing'])
+
+        // Terminal frame with omitted controlState must reset stale 'executing' to 'idle'.
+        sock.emit('message', JSON.stringify({
+          type: 'item',
+          streamId: 'codrive',
+          value: { active: false, sessionId: `sess-${reason}`, phase: 'paused', reason },
+        }))
+        expect(states, reason).toEqual(['executing', 'idle'])
+
+        // Terminal frame while already non-executing ('paused') must not emit a spurious 'idle'.
+        sock.emit('message', JSON.stringify({
+          type: 'item',
+          streamId: 'codrive',
+          value: { active: false, sessionId: `sess-${reason}`, phase: 'paused', controlState: 'paused' },
+        }))
+        sock.emit('message', JSON.stringify({
+          type: 'item',
+          streamId: 'codrive',
+          value: { active: false, sessionId: `sess-${reason}`, phase: 'paused', reason },
+        }))
+        expect(states, `${reason}-paused`).toEqual(['executing', 'idle', 'paused'])
+
+        // Explicit controlState on a terminal frame takes precedence over implicit 'idle'.
+        sock.emit('message', JSON.stringify({
+          type: 'item',
+          streamId: 'codrive',
+          value: { active: true, sessionId: `sess-${reason}`, phase: 'spotlight', controlState: 'executing', point: { x: 100, y: 100 } },
+        }))
+        sock.emit('message', JSON.stringify({
+          type: 'item',
+          streamId: 'codrive',
+          value: { active: false, sessionId: `sess-${reason}`, phase: 'paused', reason, controlState: 'revoked' },
+        }))
+        expect(states, `${reason}-explicit`).toEqual(['executing', 'idle', 'paused', 'executing', 'revoked'])
+      } finally {
+        bridge.dispose()
+        spotlight.dispose()
+        lease.dispose()
+      }
+    }
+  })
+
+  it('destroys and recreates spotlight window on render-process-gone/preload-error and skips pushes to destroyed webContents', async () => {
+    const created: Array<FakeSpotlightWindow & { webContents: FakeSpotlightWindow['webContents'] & { isDestroyed?: () => boolean } }> = []
+    let contentsDestroyed = false
+    const spotlight = createGhostSpotlight({
+      platform: 'linux',
+      createWindow: (opts) => {
+        const win = new FakeSpotlightWindow(opts) as FakeSpotlightWindow & {
+          webContents: FakeSpotlightWindow['webContents'] & { isDestroyed?: () => boolean }
+        }
+        win.webContents.isDestroyed = () => contentsDestroyed
+        created.push(win)
+        return win
+      },
+      screenApi: { screenToDipPoint: pt => pt },
+    })
+
+    expect(spotlight.show({ point: { x: 100, y: 100 }, phase: 'spotlight', mode: 'live' })).toBe(true)
+    await flushMicrotasks()
+    expect(created).toHaveLength(1)
+    expect(spotlight.hasWindow?.()).toBe(true)
+
+    // render-process-gone destroys the dead window and clears state so show() recreates a fresh one.
+    created[0]!.webContents.emit('render-process-gone', {}, { reason: 'crashed' })
+    expect(created[0]!.destroy).toHaveBeenCalledOnce()
+    expect(spotlight.hasWindow?.()).toBe(false)
+    expect(spotlight.isVisible()).toBe(false)
+
+    expect(spotlight.show({ point: { x: 140, y: 140 }, phase: 'spotlight', mode: 'live' })).toBe(true)
+    await flushMicrotasks()
+    expect(created).toHaveLength(2)
+
+    // preload-error also destroys and resets the window reference.
+    created[1]!.webContents.emit('preload-error', {}, '/preload.cjs', new Error('boom'))
+    expect(created[1]!.destroy).toHaveBeenCalledOnce()
+    expect(spotlight.hasWindow?.()).toBe(false)
+
+    // Destroyed webContents must not receive executeJavaScript/send calls even if window isn't destroyed yet.
+    expect(spotlight.show({ point: { x: 180, y: 180 }, phase: 'spotlight', mode: 'live' })).toBe(true)
+    await flushMicrotasks()
+    expect(created).toHaveLength(3)
+    created[2]!.webContents.executeJavaScript.mockClear()
+    contentsDestroyed = true
+    expect(spotlight.show({ point: { x: 220, y: 220 }, phase: 'spotlight', mode: 'live' })).toBe(true)
+    expect(created[2]!.webContents.executeJavaScript).not.toHaveBeenCalled()
+    spotlight.dispose()
   })
 })

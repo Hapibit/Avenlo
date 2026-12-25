@@ -46,6 +46,7 @@ export const DESKTOP_IPC = {
   displayMediaViewport: 'dsh-desktop:display-media-viewport',
   localeBootstrap: 'dsh-desktop:locale-bootstrap',
   localeChanged: 'dsh-desktop:locale-changed',
+  petLocaleSync: 'dsh-desktop:pet-locale-sync',
   updatesStatus: 'dsh-desktop:updates-status',
   updatesOpen: 'dsh-desktop:updates-open',
   updatesPresentation: 'dsh-desktop:updates-presentation',
@@ -115,6 +116,50 @@ export interface DshDesktopProductApi {
 /** Scheme of Desktop-owned application documents. */
 export const SCHEME = 'dsh-app'
 
+/** Trusted Desktop Pet document URL. */
+export const PET_DOCUMENT_URL = `${SCHEME}://pet/index.html`
+
+/** Supported display locale pushed from Electron main to Desktop Pet windows. */
+export type DesktopPetLocaleId = 'zh' | 'en'
+
+/** Locale sync payload routed from Electron main to Desktop Pet windows over `PET_IPC.message`. */
+export interface DesktopPetLocaleMessage {
+  readonly type: 'locale'
+  readonly locale: DesktopPetLocaleId
+}
+
+/** Push the active locale to a WebContents when it hosts the trusted Desktop Pet main frame. */
+export function syncPetWindowLocale(
+  contents: {
+    readonly mainFrame?: { readonly url?: string } | null
+    readonly getURL?: () => string
+    readonly isDestroyed?: () => boolean
+    readonly send: (channel: string, message: DesktopPetLocaleMessage) => void
+  },
+  channel: string,
+  locale: DesktopPetLocaleId,
+): boolean {
+  if (typeof contents.isDestroyed === 'function' && contents.isDestroyed()) return false
+  const url = contents.mainFrame?.url || (typeof contents.getURL === 'function' ? contents.getURL() : '')
+  if (url !== PET_DOCUMENT_URL) return false
+  contents.send(channel, { type: 'locale', locale })
+  return true
+}
+
+/** Broadcast the active locale to every open trusted Desktop Pet window. */
+export function syncPetWindowsLocale(
+  windows: readonly {
+    readonly isDestroyed: () => boolean
+    readonly webContents: Parameters<typeof syncPetWindowLocale>[0]
+  }[],
+  channel: string,
+  locale: DesktopPetLocaleId,
+): void {
+  for (const win of windows) {
+    if (!win.isDestroyed()) syncPetWindowLocale(win.webContents, channel, locale)
+  }
+}
+
 /**
  * Reject IPC outside the allowed Desktop document origins.
  * @param event - IPC caller whose frame URL supplies the origin.
@@ -132,4 +177,25 @@ export function assertDesktopSender(event: IpcMainInvokeEvent, hostnames: readon
   if (url.protocol !== `${SCHEME}:` || !hostnames.includes(url.hostname)) {
     throw new Error('dsh desktop: rejected IPC from an unowned renderer')
   }
+}
+
+/**
+ * Return the owning window when an IPC event originates from its live main frame.
+ * @param window - Candidate owning BrowserWindow.
+ * @param event - IPC event carrying sender and senderFrame.
+ * @returns The live owning window when matched, otherwise `undefined`.
+ */
+export function isOwnedMainFrame<
+  T extends {
+    readonly isDestroyed: () => boolean
+    readonly webContents: { readonly isDestroyed: () => boolean; readonly mainFrame: unknown }
+  },
+>(
+  window: T | undefined,
+  event: { readonly sender: unknown; readonly senderFrame: Electron.WebFrameMain | null },
+): T | undefined {
+  if (window === undefined || window.isDestroyed() || window.webContents.isDestroyed()
+    || event.senderFrame === null || event.sender !== window.webContents
+    || event.senderFrame !== window.webContents.mainFrame) return undefined
+  return window
 }

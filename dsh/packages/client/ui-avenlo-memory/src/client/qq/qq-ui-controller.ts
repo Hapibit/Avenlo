@@ -3,12 +3,18 @@ import type {
   QqCompanionUiOverview,
   QqCompanionUiRemote,
   QqDeliveryTarget,
+  QqGroupReplyMode,
+  QqOwnerAgentMode,
+  QqOwnerAgentTaskStatus,
   QqPeerProfile,
+  QqProactiveReachoutStatus,
   QqSettingsSaveRequest,
   QqStickerFilter,
   QqStickerRecord,
   QqSurfItem,
+  QqSurfTriggerResult,
   QqTtsBackend,
+  QqVoiceReplyMode,
 } from './qq-contract.ts'
 
 /** Masked secret placeholder displayed when a token or API key is stored on the Host. */
@@ -17,6 +23,50 @@ export const SECRET_MASK = '••••••••' as const
 export const SPEECH_RATE_MIN = 0.75 as const
 /** Maximum supported speech rate multiplier. */
 export const SPEECH_RATE_MAX = 1.5 as const
+/** Default frame count sampled per Bilibili video when watching with vision. */
+export const DEFAULT_SURF_FRAME_COUNT = 4 as const
+/** Minimum supported sampled video frame count (0 = title & summary only). */
+export const SURF_FRAME_COUNT_MIN = 0 as const
+/** Maximum supported sampled video frame count. */
+export const SURF_FRAME_COUNT_MAX = 8 as const
+/** Preset frame-count options presented in the video-watching selector. */
+export const SURF_FRAME_COUNT_OPTIONS: readonly number[] = [0, 2, 4, 6, 8]
+/** Default proactive reachout enablement (opt-in off). */
+export const DEFAULT_PROACTIVE_ENABLED = false as const
+/** Default minimum interval between proactive owner reachouts (minutes). */
+export const DEFAULT_PROACTIVE_MIN_INTERVAL = 90 as const
+export const PROACTIVE_MIN_INTERVAL_MIN = 15 as const
+export const PROACTIVE_MIN_INTERVAL_MAX = 720 as const
+/** Default quiet hours start/end (23:00–08:00). */
+export const DEFAULT_PROACTIVE_QUIET_START = 23 as const
+export const DEFAULT_PROACTIVE_QUIET_END = 8 as const
+export const PROACTIVE_QUIET_HOUR_MIN = 0 as const
+export const PROACTIVE_QUIET_HOUR_MAX = 23 as const
+/** Default tension threshold triggering proactive reachout (50–99). */
+export const DEFAULT_PROACTIVE_THRESHOLD = 85 as const
+export const PROACTIVE_THRESHOLD_MIN = 50 as const
+export const PROACTIVE_THRESHOLD_MAX = 99 as const
+/** Default longing growth rate per minute (0.2–2.5). */
+export const DEFAULT_PROACTIVE_RATE = 0.75 as const
+export const PROACTIVE_RATE_MIN = 0.2 as const
+export const PROACTIVE_RATE_MAX = 2.5 as const
+
+function clampInt(raw: number | undefined, min: number, max: number, fallback: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return fallback
+  return Math.min(max, Math.max(min, Math.round(raw)))
+}
+
+function clampRate(raw: number | undefined): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return DEFAULT_PROACTIVE_RATE
+  const clamped = Math.min(PROACTIVE_RATE_MAX, Math.max(PROACTIVE_RATE_MIN, raw))
+  return Math.round(clamped * 100) / 100
+}
+
+/** Normalize an optional surf frame count into the clamped integer range `0..8` (default `4`). */
+export function normalizeSurfFrameCount(raw: number | undefined): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return DEFAULT_SURF_FRAME_COUNT
+  return Math.min(SURF_FRAME_COUNT_MAX, Math.max(SURF_FRAME_COUNT_MIN, Math.round(raw)))
+}
 
 /** Default Edge neural TTS option used as fallback when no backend matches. */
 export const DEFAULT_TTS_BACKEND_OPTION = {
@@ -40,7 +90,7 @@ export const TTS_BACKEND_OPTIONS: ReadonlyArray<{
 /** Three-state settings lifecycle protecting unavailable hosts and unsaved local edits. */
 export type SettingsFormPhase = 'unavailable' | 'draft' | 'saved'
 /** Sub-tab identifier inside `QqCompanionPane`. */
-export type QqSubTab = 'gateway' | 'stickers' | 'ledger'
+export type QqSubTab = 'gateway' | 'chat' | 'stickers' | 'ledger'
 
 /** Editable settings draft maintained locally by `QqCompanionPane`. */
 export interface QqSettingsDraft {
@@ -56,6 +106,22 @@ export interface QqSettingsDraft {
   readonly ttsApiKeyInput: string
   readonly clearTtsApiKey: boolean
   readonly surfEnabled: boolean
+  readonly surfFrameCount: number
+  readonly autoReplyEnabled: boolean
+  readonly groupReplyMode: QqGroupReplyMode
+  readonly voiceReplyMode: QqVoiceReplyMode
+  readonly allowStrangerPrivate: boolean
+  readonly pokeBackEnabled: boolean
+  readonly biliShareToOwnerEnabled: boolean
+  readonly bubbleHumanizeEnabled: boolean
+  readonly proactiveReachoutEnabled: boolean
+  readonly proactiveMinIntervalMinutes: number
+  readonly proactiveQuietStartHour: number
+  readonly proactiveQuietEndHour: number
+  readonly proactiveThreshold: number
+  readonly proactiveRate: number
+  readonly ownerAgentMode: QqOwnerAgentMode
+  readonly ownerAgentSessionId: string | null
 }
 
 /** Reducer state driving `QqCompanionPane`. */
@@ -68,7 +134,7 @@ export interface QqUiState {
   readonly overview: QqCompanionUiOverview | null
   readonly baseline: QqSettingsDraft | null
   readonly draft: QqSettingsDraft | null
-  readonly fieldErrors: Record<string, QqFieldErrorKey | string>
+  readonly fieldErrors: Record<string, string>
   readonly conflictRevision: number | null
   readonly notice: QqNoticeState | null
   readonly auditionAudioBase64: string | null
@@ -86,9 +152,27 @@ export type QqUiAction =
     stickers: readonly QqStickerRecord[]
     surfItems: readonly QqSurfItem[]
     peerProfiles: readonly QqPeerProfile[]
+    loadWarning?: string | undefined
+    preserveOverview?: boolean | undefined
   }
   | { type: 'LOAD_UNAVAILABLE'; reason: string }
   | { type: 'RELOAD_HOST_BASELINE'; overview: QqCompanionUiOverview }
+  | { type: 'SYNC_HOST_OVERVIEW'; overview: QqCompanionUiOverview }
+  | {
+    type: 'SYNC_LEDGER'
+    surfItems: readonly QqSurfItem[]
+    peerProfiles: readonly QqPeerProfile[]
+    overview?: QqCompanionUiOverview | undefined
+  }
+  | { type: 'SYNC_OPTIMISTIC_SILENT'; muted: boolean }
+  | {
+    type: 'APPLY_SURF_RESULT'
+    result: QqSurfTriggerResult
+    requestedPlatform?: 'auto' | 'bilibili' | 'douyin' | undefined
+  }
+  | { type: 'QUICK_SURF_SAVE_SUCCESS'; overview: QqCompanionUiOverview }
+  | { type: 'SYNC_PROACTIVE_STATUS'; status: QqProactiveReachoutStatus }
+  | { type: 'SYNC_OWNER_AGENT_TASK'; task: QqOwnerAgentTaskStatus }
   | { type: 'SET_SUBTAB'; subTab: QqSubTab }
   | { type: 'PATCH_DRAFT'; patch: Partial<QqSettingsDraft> }
   | { type: 'DISCARD_DRAFT' }
@@ -96,13 +180,15 @@ export type QqUiAction =
   | { type: 'SAVE_SUCCESS'; overview: QqCompanionUiOverview }
   | { type: 'SAVE_CONFLICT'; currentRevision: number }
   | { type: 'SAVE_ERROR'; codeOrDetail: string; fieldErrors?: Record<string, string> | undefined }
-  | { type: 'PANIC_SUCCESS'; atMs: number }
+  | { type: 'PANIC_SUCCESS'; atMs: number; revision?: number | undefined }
+  | { type: 'SYNC_REVISION'; revision: number }
   | { type: 'AUDITION_READY'; audioBase64: string; durationMs: number }
   | { type: 'SET_STICKER_FILTER'; patch: Partial<QqStickerFilter> }
   | { type: 'SET_STICKERS'; stickers: readonly QqStickerRecord[] }
   | { type: 'UPSERT_STICKER'; sticker: QqStickerRecord }
   | { type: 'REMOVE_STICKER'; id: string }
   | { type: 'REMOVE_SCOPE'; scopeKey: string }
+  | { type: 'SET_NOTICE'; notice: QqNoticeState | null }
 
 /**
  * Check whether an input string represents a masked secret placeholder (`••••••••` or `****`).
@@ -130,6 +216,42 @@ export function draftFromOverview(ov: QqCompanionUiOverview): QqSettingsDraft {
     ttsApiKeyInput: ov.ttsConfig.hasApiKey ? SECRET_MASK : '',
     clearTtsApiKey: false,
     surfEnabled: ov.surfConfig.enabled,
+    surfFrameCount: normalizeSurfFrameCount(ov.surfConfig.frameCount),
+    autoReplyEnabled: ov.autoReplyEnabled ?? true,
+    groupReplyMode: ov.groupReplyMode ?? 'smart',
+    voiceReplyMode: ov.voiceReplyMode ?? 'balanced',
+    allowStrangerPrivate: ov.allowStrangerPrivate ?? true,
+    pokeBackEnabled: ov.pokeBackEnabled ?? true,
+    biliShareToOwnerEnabled: ov.biliShareToOwnerEnabled ?? true,
+    bubbleHumanizeEnabled: ov.bubbleHumanizeEnabled ?? true,
+    proactiveReachoutEnabled: ov.proactiveReachoutEnabled ?? ov.proactiveStatus?.enabled ?? DEFAULT_PROACTIVE_ENABLED,
+    proactiveMinIntervalMinutes: clampInt(
+      ov.proactiveMinIntervalMinutes ?? ov.proactiveStatus?.minIntervalMinutes,
+      PROACTIVE_MIN_INTERVAL_MIN,
+      PROACTIVE_MIN_INTERVAL_MAX,
+      DEFAULT_PROACTIVE_MIN_INTERVAL,
+    ),
+    proactiveQuietStartHour: clampInt(
+      ov.proactiveQuietStartHour ?? ov.proactiveStatus?.quietStartHour,
+      PROACTIVE_QUIET_HOUR_MIN,
+      PROACTIVE_QUIET_HOUR_MAX,
+      DEFAULT_PROACTIVE_QUIET_START,
+    ),
+    proactiveQuietEndHour: clampInt(
+      ov.proactiveQuietEndHour ?? ov.proactiveStatus?.quietEndHour,
+      PROACTIVE_QUIET_HOUR_MIN,
+      PROACTIVE_QUIET_HOUR_MAX,
+      DEFAULT_PROACTIVE_QUIET_END,
+    ),
+    proactiveThreshold: clampInt(
+      ov.proactiveThreshold ?? ov.proactiveStatus?.threshold,
+      PROACTIVE_THRESHOLD_MIN,
+      PROACTIVE_THRESHOLD_MAX,
+      DEFAULT_PROACTIVE_THRESHOLD,
+    ),
+    proactiveRate: clampRate(ov.proactiveRate ?? ov.proactiveStatus?.ratePerMin),
+    ownerAgentMode: ov.ownerAgentMode ?? 'off',
+    ownerAgentSessionId: ov.ownerAgentSessionId ?? null,
   }
 }
 
@@ -148,12 +270,44 @@ export function validateQqDraft(d: QqSettingsDraft): Record<string, QqFieldError
   }
   const checkQq = (v: string): boolean => {
     const s = v.trim()
-    return !s || isSecretMask(s) || s.includes('****') || /^\d{5,18}$/u.test(s)
+    return !s || isSecretMask(s) || s.includes('****') || /^(?:[1-9]\d{4,18}|[A-Za-z0-9_-]{6,64})$/u.test(s)
   }
   if (!checkQq(d.botQq)) errs.botQq = 'qq.err.bot_qq'
   if (!checkQq(d.ownerQq)) errs.ownerQq = 'qq.err.owner_qq'
+  const trimmedVoice = d.ttsVoiceId.trim()
+  if (!trimmedVoice || trimmedVoice.length > 64) errs.ttsVoiceId = 'qq.err.voice_id'
   if (!Number.isFinite(d.ttsSpeechRate) || d.ttsSpeechRate < SPEECH_RATE_MIN || d.ttsSpeechRate > SPEECH_RATE_MAX) {
     errs.ttsSpeechRate = 'qq.err.speech_rate'
+  }
+  if (!Number.isInteger(d.surfFrameCount) || d.surfFrameCount < SURF_FRAME_COUNT_MIN || d.surfFrameCount > SURF_FRAME_COUNT_MAX) {
+    errs.surfFrameCount = 'qq.err.surf_frame_count'
+  }
+  if (
+    !Number.isInteger(d.proactiveMinIntervalMinutes)
+    || d.proactiveMinIntervalMinutes < PROACTIVE_MIN_INTERVAL_MIN
+    || d.proactiveMinIntervalMinutes > PROACTIVE_MIN_INTERVAL_MAX
+  ) {
+    errs.proactiveMinIntervalMinutes = 'qq.err.proactive_min_interval'
+  }
+  if (
+    !Number.isInteger(d.proactiveQuietStartHour)
+    || d.proactiveQuietStartHour < PROACTIVE_QUIET_HOUR_MIN
+    || d.proactiveQuietStartHour > PROACTIVE_QUIET_HOUR_MAX
+    || !Number.isInteger(d.proactiveQuietEndHour)
+    || d.proactiveQuietEndHour < PROACTIVE_QUIET_HOUR_MIN
+    || d.proactiveQuietEndHour > PROACTIVE_QUIET_HOUR_MAX
+  ) {
+    errs.proactiveQuietHours = 'qq.err.proactive_quiet_hour'
+  }
+  if (
+    !Number.isInteger(d.proactiveThreshold)
+    || d.proactiveThreshold < PROACTIVE_THRESHOLD_MIN
+    || d.proactiveThreshold > PROACTIVE_THRESHOLD_MAX
+  ) {
+    errs.proactiveThreshold = 'qq.err.proactive_threshold'
+  }
+  if (!Number.isFinite(d.proactiveRate) || d.proactiveRate < PROACTIVE_RATE_MIN || d.proactiveRate > PROACTIVE_RATE_MAX) {
+    errs.proactiveRate = 'qq.err.proactive_rate'
   }
   return errs
 }
@@ -211,12 +365,28 @@ export function buildSaveRequest(
     ...(botQq !== undefined ? { botQq } : {}),
     ...(ownerQq !== undefined ? { ownerQq } : {}),
     ...(draft.clearOneBotToken ? { clearOneBotToken: true } : oneBotToken !== undefined ? { oneBotToken } : {}),
-    activeDeliveryTarget: draft.activeDeliveryTarget,
+    ...(draft.activeDeliveryTarget !== base.activeDeliveryTarget ? { activeDeliveryTarget: draft.activeDeliveryTarget } : {}),
     ttsBackend: draft.ttsBackend,
     ttsVoiceId: draft.ttsVoiceId.trim(),
     ttsSpeechRate: draft.ttsSpeechRate,
     ...(draft.clearTtsApiKey ? { clearTtsApiKey: true } : ttsApiKey !== undefined ? { ttsApiKey } : {}),
     surfEnabled: draft.surfEnabled,
+    surfFrameCount: draft.surfFrameCount,
+    autoReplyEnabled: draft.autoReplyEnabled,
+    groupReplyMode: draft.groupReplyMode,
+    voiceReplyMode: draft.voiceReplyMode,
+    allowStrangerPrivate: draft.allowStrangerPrivate,
+    pokeBackEnabled: draft.pokeBackEnabled,
+    biliShareToOwnerEnabled: draft.biliShareToOwnerEnabled,
+    bubbleHumanizeEnabled: draft.bubbleHumanizeEnabled,
+    proactiveReachoutEnabled: draft.proactiveReachoutEnabled,
+    proactiveMinIntervalMinutes: draft.proactiveMinIntervalMinutes,
+    proactiveQuietStartHour: draft.proactiveQuietStartHour,
+    proactiveQuietEndHour: draft.proactiveQuietEndHour,
+    proactiveThreshold: draft.proactiveThreshold,
+    proactiveRate: draft.proactiveRate,
+    ownerAgentMode: draft.ownerAgentMode,
+    ownerAgentSessionId: draft.ownerAgentSessionId,
   }
 }
 
@@ -245,6 +415,83 @@ export function createInitialQqUiState(): QqUiState {
   }
 }
 
+function reconcileHostDraft(
+  baseline: QqSettingsDraft | null,
+  draft: QqSettingsDraft | null,
+  form: QqSettingsDraft | null,
+  preserveDraft: boolean,
+): QqSettingsDraft | null {
+  if (!preserveDraft || !draft || !form) return form
+  if (baseline === null) return draft
+  const pick = <K extends keyof QqSettingsDraft>(key: K): QqSettingsDraft[K] => (
+    draft[key] !== baseline[key] ? draft[key] : form[key]
+  )
+  const clearOneBotToken = pick('clearOneBotToken')
+  const clearTtsApiKey = pick('clearTtsApiKey')
+  return {
+    wsUrl: pick('wsUrl'),
+    botQq: pick('botQq'),
+    ownerQq: pick('ownerQq'),
+    oneBotTokenInput: clearOneBotToken ? '' : pick('oneBotTokenInput'),
+    clearOneBotToken,
+    activeDeliveryTarget: pick('activeDeliveryTarget'),
+    ttsBackend: pick('ttsBackend'),
+    ttsVoiceId: pick('ttsVoiceId'),
+    ttsSpeechRate: pick('ttsSpeechRate'),
+    ttsApiKeyInput: clearTtsApiKey ? '' : pick('ttsApiKeyInput'),
+    clearTtsApiKey,
+    surfEnabled: pick('surfEnabled'),
+    surfFrameCount: pick('surfFrameCount'),
+    autoReplyEnabled: pick('autoReplyEnabled'),
+    groupReplyMode: pick('groupReplyMode'),
+    voiceReplyMode: pick('voiceReplyMode'),
+    allowStrangerPrivate: pick('allowStrangerPrivate'),
+    pokeBackEnabled: pick('pokeBackEnabled'),
+    biliShareToOwnerEnabled: pick('biliShareToOwnerEnabled'),
+    bubbleHumanizeEnabled: pick('bubbleHumanizeEnabled'),
+    proactiveReachoutEnabled: pick('proactiveReachoutEnabled'),
+    proactiveMinIntervalMinutes: pick('proactiveMinIntervalMinutes'),
+    proactiveQuietStartHour: pick('proactiveQuietStartHour'),
+    proactiveQuietEndHour: pick('proactiveQuietEndHour'),
+    proactiveThreshold: pick('proactiveThreshold'),
+    proactiveRate: pick('proactiveRate'),
+    ownerAgentMode: pick('ownerAgentMode'),
+    ownerAgentSessionId: pick('ownerAgentSessionId'),
+  }
+}
+
+function isStaleAvailableOverview(
+  current: QqCompanionUiOverview | null,
+  incoming: QqCompanionUiOverview,
+): boolean {
+  return (
+    current !== null
+    && current.availability === 'available'
+    && incoming.availability === 'available'
+    && incoming.revision < current.revision
+  )
+}
+
+/**
+ * Check whether a sticker record satisfies the active `QqStickerFilter`.
+ * @param sticker - Sticker record to test.
+ * @param filter - Active filter state.
+ * @returns `true` when `sticker` should be visible under `filter`.
+ */
+export function stickerMatchesFilter(sticker: QqStickerRecord, filter: QqStickerFilter): boolean {
+  const tag = filter.tag?.trim() ?? ''
+  if (tag && !sticker.tags.includes(tag)) return false
+  if (filter.onlyPinned && !sticker.pinManual) return false
+  if (filter.onlyNoRandom && !sticker.noRandom) return false
+  const query = filter.query?.trim().toLowerCase() ?? ''
+  if (query) {
+    const matchesCaption = sticker.caption.toLowerCase().includes(query)
+    const matchesTag = sticker.tags.some(item => item.toLowerCase().includes(query))
+    if (!matchesCaption && !matchesTag) return false
+  }
+  return true
+}
+
 /**
  * Pure state transition reducer for the QQ Companion workbench UI.
  * @param state - Previous `QqUiState`.
@@ -256,24 +503,203 @@ export function reduceQqUiState(state: QqUiState, action: QqUiAction): QqUiState
     case 'LOAD_UNAVAILABLE':
       return {
         ...state, loading: false, hostUnavailable: true, unavailableReason: action.reason,
-        overview: null, baseline: null, draft: null,
+        overview: null, baseline: null, draft: null, auditionAudioBase64: null,
       }
     case 'LOAD_SUCCESS': {
+      const nextNotice: QqNoticeState | null = action.loadWarning !== undefined
+        ? { kind: 'error', codeOrDetail: action.loadWarning }
+        : null
+      if (action.preserveOverview || isStaleAvailableOverview(state.overview, action.overview)) {
+        return {
+          ...state,
+          loading: false,
+          notice: nextNotice ?? state.notice,
+          stickers: action.stickers,
+          surfItems: action.surfItems,
+          peerProfiles: action.peerProfiles,
+        }
+      }
       const unavailable = action.overview.availability === 'unavailable'
       const form = unavailable ? null : draftFromOverview(action.overview)
+      const preserveDraft = !unavailable && isDraftDirty(state.baseline, state.draft)
+      const nextDraft = reconcileHostDraft(state.baseline, state.draft, form, preserveDraft)
       return {
-        ...state, loading: false, hostUnavailable: unavailable, unavailableReason: action.overview.unavailableReason ?? '',
-        overview: action.overview, baseline: form, draft: form, fieldErrors: {}, conflictRevision: null,
-        stickers: action.stickers, surfItems: action.surfItems, peerProfiles: action.peerProfiles,
+        ...state,
+        loading: false,
+        hostUnavailable: unavailable,
+        unavailableReason: action.overview.unavailableReason ?? '',
+        overview: action.overview,
+        baseline: form,
+        draft: nextDraft,
+        fieldErrors: preserveDraft && nextDraft !== null ? validateQqDraft(nextDraft) : {},
+        conflictRevision: preserveDraft && isDraftDirty(form, nextDraft) ? state.conflictRevision : null,
+        notice: nextNotice,
+        stickers: action.stickers,
+        surfItems: action.surfItems,
+        peerProfiles: action.peerProfiles,
       }
     }
     case 'RELOAD_HOST_BASELINE': {
-      const freshBase = draftFromOverview(action.overview)
+      if (isStaleAvailableOverview(state.overview, action.overview)) return state
+      const unavailable = action.overview.availability === 'unavailable'
+      const freshBase = unavailable ? null : draftFromOverview(action.overview)
+      const preserveDraft = !unavailable
+        && state.draft !== null
+        && (state.baseline === null || isDraftDirty(state.baseline, state.draft))
+      const nextDraft = reconcileHostDraft(state.baseline, state.draft, freshBase, preserveDraft)
       return {
-        ...state, overview: action.overview, baseline: freshBase, draft: state.draft ?? freshBase,
-        conflictRevision: null, notice: { kind: 'reloaded_baseline', revision: action.overview.revision },
+        ...state,
+        hostUnavailable: unavailable,
+        unavailableReason: action.overview.unavailableReason ?? '',
+        overview: action.overview,
+        baseline: freshBase,
+        draft: nextDraft,
+        fieldErrors: preserveDraft && nextDraft !== null ? validateQqDraft(nextDraft) : {},
+        conflictRevision: null,
+        notice: { kind: 'reloaded_baseline', revision: action.overview.revision },
       }
     }
+    case 'SYNC_HOST_OVERVIEW': {
+      if (isStaleAvailableOverview(state.overview, action.overview)) return state
+      const unavailable = action.overview.availability === 'unavailable'
+      const form = unavailable ? null : draftFromOverview(action.overview)
+      const preserveDraft = !unavailable && isDraftDirty(state.baseline, state.draft)
+      const nextDraft = reconcileHostDraft(state.baseline, state.draft, form, preserveDraft)
+      return {
+        ...state,
+        hostUnavailable: unavailable,
+        unavailableReason: action.overview.unavailableReason ?? '',
+        overview: action.overview,
+        baseline: form,
+        draft: nextDraft,
+        fieldErrors: preserveDraft && nextDraft !== null ? validateQqDraft(nextDraft) : {},
+        conflictRevision: preserveDraft && isDraftDirty(form, nextDraft) ? state.conflictRevision : null,
+      }
+    }
+    case 'SYNC_LEDGER': {
+      const nextBaseState = {
+        ...state,
+        surfItems: action.surfItems,
+        peerProfiles: action.peerProfiles,
+      }
+      if (!action.overview || isStaleAvailableOverview(state.overview, action.overview)) {
+        return nextBaseState
+      }
+      const unavailable = action.overview.availability === 'unavailable'
+      const form = unavailable ? null : draftFromOverview(action.overview)
+      const preserveDraft = !unavailable && isDraftDirty(state.baseline, state.draft)
+      const nextDraft = reconcileHostDraft(state.baseline, state.draft, form, preserveDraft)
+      return {
+        ...nextBaseState,
+        hostUnavailable: unavailable,
+        unavailableReason: action.overview.unavailableReason ?? '',
+        overview: action.overview,
+        baseline: form,
+        draft: nextDraft,
+        fieldErrors: preserveDraft && nextDraft !== null ? validateQqDraft(nextDraft) : {},
+        conflictRevision: preserveDraft && isDraftDirty(form, nextDraft) ? state.conflictRevision : null,
+      }
+    }
+    case 'SYNC_OPTIMISTIC_SILENT': {
+      if (!state.overview || state.overview.availability !== 'available') return state
+      if (state.overview.silentLatchActive === action.muted) return state
+      const nextTarget: QqDeliveryTarget = action.muted
+        ? 'silent'
+        : (state.overview.activeDeliveryTarget === 'silent' ? 'desktop_pet' : state.overview.activeDeliveryTarget)
+      const nextOv: QqCompanionUiOverview = {
+        ...state.overview,
+        silentLatchActive: action.muted,
+        activeDeliveryTarget: nextTarget,
+      }
+      const nextBase = state.baseline ? { ...state.baseline, activeDeliveryTarget: nextTarget } : null
+      const targetModified = state.baseline !== null
+        && state.draft !== null
+        && state.draft.activeDeliveryTarget !== state.baseline.activeDeliveryTarget
+      const nextDraft = state.draft
+        ? (targetModified ? state.draft : { ...state.draft, activeDeliveryTarget: nextTarget })
+        : null
+      return {
+        ...state,
+        overview: nextOv,
+        baseline: nextBase,
+        draft: nextDraft,
+      }
+    }
+    case 'APPLY_SURF_RESULT': {
+      const { result, requestedPlatform } = action
+      const entry = result.entry
+      const isNewEntry = entry !== undefined && !state.surfItems.some(item => item.id === entry.id)
+      const nextSurfItems = isNewEntry ? [entry, ...state.surfItems] : state.surfItems
+      const addedTokens = isNewEntry ? entry.tokensUsed : 0
+      const resolvedPlatform = entry?.platform
+        ?? (requestedPlatform === 'bilibili' || requestedPlatform === 'douyin' ? requestedPlatform : undefined)
+      const nextOverview = state.overview
+        ? {
+          ...state.overview,
+          surfConfig: {
+            ...state.overview.surfConfig,
+            biliPausedUntilMs: result.surfStatus.pausedUntilMs ?? state.overview.surfConfig.biliPausedUntilMs,
+            dailyTokensUsed: state.overview.surfConfig.dailyTokensUsed + addedTokens,
+          },
+          surfStatus: result.surfStatus,
+          counts: {
+            ...state.overview.counts,
+            surfLogsToday: state.overview.counts.surfLogsToday + (isNewEntry ? 1 : 0),
+          },
+        }
+        : null
+      return {
+        ...state,
+        overview: nextOverview,
+        surfItems: nextSurfItems,
+        notice: {
+          kind: 'surf_result',
+          surfed: result.surfed,
+          ...(entry ? { title: entry.title } : {}),
+          ...(resolvedPlatform ? { platform: resolvedPlatform } : {}),
+          reason: result.reason,
+        },
+      }
+    }
+    case 'QUICK_SURF_SAVE_SUCCESS': {
+      const form = draftFromOverview(action.overview)
+      const hadDirtyDraft = isDraftDirty(state.baseline, state.draft)
+      const mergedDraft = hadDirtyDraft && state.draft
+        ? {
+          ...(reconcileHostDraft(state.baseline, state.draft, form, true) ?? state.draft),
+          surfEnabled: form.surfEnabled,
+          surfFrameCount: form.surfFrameCount,
+        }
+        : form
+      return {
+        ...state,
+        saving: false,
+        overview: action.overview,
+        baseline: form,
+        draft: mergedDraft,
+        fieldErrors: hadDirtyDraft ? validateQqDraft(mergedDraft) : {},
+        conflictRevision: null,
+        notice: { kind: 'saved' },
+      }
+    }
+    case 'SYNC_PROACTIVE_STATUS':
+      if (!state.overview) return state
+      return {
+        ...state,
+        overview: {
+          ...state.overview,
+          proactiveStatus: action.status,
+        },
+      }
+    case 'SYNC_OWNER_AGENT_TASK':
+      if (!state.overview) return state
+      return {
+        ...state,
+        overview: {
+          ...state.overview,
+          ownerAgentTask: action.task,
+        },
+      }
     case 'SET_SUBTAB':
       return { ...state, subTab: action.subTab }
     case 'PATCH_DRAFT': {
@@ -282,7 +708,10 @@ export function reduceQqUiState(state: QqUiState, action: QqUiAction): QqUiState
       return { ...state, draft: next, fieldErrors: validateQqDraft(next), notice: null }
     }
     case 'DISCARD_DRAFT':
-      return { ...state, draft: state.baseline, fieldErrors: {}, conflictRevision: null, notice: null }
+      return {
+        ...state, draft: state.baseline, fieldErrors: {}, conflictRevision: null,
+        notice: null, auditionAudioBase64: null,
+      }
     case 'SAVE_START':
       return { ...state, saving: true, notice: null, conflictRevision: null }
     case 'SAVE_SUCCESS': {
@@ -305,7 +734,7 @@ export function reduceQqUiState(state: QqUiState, action: QqUiAction): QqUiState
           ...state.overview,
           silentLatchActive: true,
           activeDeliveryTarget: 'silent' as const,
-          revision: state.overview.revision + 1,
+          revision: action.revision ?? state.overview.revision,
         }
         : null
       return {
@@ -315,6 +744,9 @@ export function reduceQqUiState(state: QqUiState, action: QqUiAction): QqUiState
         notice: { kind: 'panic_locked' },
       }
     }
+    case 'SYNC_REVISION':
+      if (!state.overview || action.revision <= state.overview.revision) return state
+      return { ...state, overview: { ...state.overview, revision: action.revision } }
     case 'AUDITION_READY':
       return {
         ...state, auditionAudioBase64: action.audioBase64,
@@ -324,12 +756,71 @@ export function reduceQqUiState(state: QqUiState, action: QqUiAction): QqUiState
       return { ...state, stickerFilter: { ...state.stickerFilter, ...action.patch } }
     case 'SET_STICKERS':
       return { ...state, stickers: action.stickers }
-    case 'UPSERT_STICKER':
-      return { ...state, stickers: state.stickers.map(s => (s.id === action.sticker.id ? action.sticker : s)) }
-    case 'REMOVE_STICKER':
-      return { ...state, stickers: state.stickers.filter(s => s.id !== action.id) }
-    case 'REMOVE_SCOPE':
-      return { ...state, peerProfiles: state.peerProfiles.filter(p => p.scopeKey !== action.scopeKey) }
+    case 'UPSERT_STICKER': {
+      const existsInList = state.stickers.some(s => s.id === action.sticker.id)
+      if (existsInList) {
+        const matches = stickerMatchesFilter(action.sticker, state.stickerFilter)
+        return {
+          ...state,
+          stickers: matches
+            ? state.stickers.map(s => (s.id === action.sticker.id ? action.sticker : s))
+            : state.stickers.filter(s => s.id !== action.sticker.id),
+        }
+      }
+      const nextOverview = state.overview
+        ? {
+          ...state.overview,
+          counts: {
+            ...state.overview.counts,
+            stickersTotal: state.overview.counts.stickersTotal + 1,
+          },
+        }
+        : state.overview
+      const nextStickers = stickerMatchesFilter(action.sticker, state.stickerFilter)
+        ? [action.sticker, ...state.stickers]
+        : state.stickers
+      return {
+        ...state,
+        overview: nextOverview,
+        stickers: nextStickers,
+      }
+    }
+    case 'REMOVE_STICKER': {
+      const existed = state.stickers.some(s => s.id === action.id)
+      const nextOverview = existed && state.overview
+        ? {
+          ...state.overview,
+          counts: {
+            ...state.overview.counts,
+            stickersTotal: Math.max(0, state.overview.counts.stickersTotal - 1),
+          },
+        }
+        : state.overview
+      return {
+        ...state,
+        overview: nextOverview,
+        stickers: state.stickers.filter(s => s.id !== action.id),
+      }
+    }
+    case 'REMOVE_SCOPE': {
+      const existed = state.peerProfiles.some(p => p.scopeKey === action.scopeKey)
+      const nextOverview = existed && state.overview
+        ? {
+          ...state.overview,
+          counts: {
+            ...state.overview.counts,
+            peersTotal: Math.max(0, state.overview.counts.peersTotal - 1),
+          },
+        }
+        : state.overview
+      return {
+        ...state,
+        overview: nextOverview,
+        peerProfiles: state.peerProfiles.filter(p => p.scopeKey !== action.scopeKey),
+      }
+    }
+    case 'SET_NOTICE':
+      return { ...state, notice: action.notice }
   }
 }
 
@@ -343,11 +834,16 @@ export async function loadQqWorkspaceSnapshot(remote: QqCompanionUiRemote | unde
   const ov = await remote.getOverview()
   if (!ov.ok) return { type: 'LOAD_UNAVAILABLE', reason: ov.message }
   const [st, ledger] = await Promise.all([remote.listStickers(), remote.listSurfAndSocialLedger()])
+  const warnings: string[] = []
+  if (!st.ok) warnings.push(st.message || st.code)
+  if (!ledger.ok) warnings.push(ledger.message || ledger.code)
+  const loadWarning = warnings.length > 0 ? warnings.join(' · ') : undefined
   return {
     type: 'LOAD_SUCCESS',
     overview: ov.value,
     stickers: st.ok ? st.value : [],
     surfItems: ledger.ok ? ledger.value.surfItems : [],
     peerProfiles: ledger.ok ? ledger.value.peerProfiles : [],
+    ...(loadWarning !== undefined ? { loadWarning } : {}),
   }
 }

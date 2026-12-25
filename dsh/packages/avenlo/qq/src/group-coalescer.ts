@@ -1,5 +1,12 @@
 import type { AttentionFocusState, InboundQqMessage, QqGroupId } from './types.ts'
 
+const DEFAULT_AMBIENT_COOLDOWN_MS = 720_000
+const DEFAULT_AMBIENT_DAILY_CAP = 8
+const DEFAULT_MIN_AMBIENT_SCORE = 0.65
+const CONVERSATIONAL_CUE_RE = /[?？]|(?:怎么|啥|为什么|有人知道|觉得呢|推荐|救命|离谱|太难了|怎么办|有办法)/u
+const ORGANIC_TENSION_FLOOR_MS = 30 * 60_000
+const ORGANIC_TENSION_FULL_MS = 180 * 60_000
+
 /** `3.5s` quiet-pause / `8.0s` max-wait group batch coalescer with `@bot` fast-path flush. */
 export class GroupBatchCoalescer {
   readonly #minQuietMs: number
@@ -70,8 +77,75 @@ export class GroupBatchCoalescer {
   }
 }
 
-/** Zero-LLM local relevance filter gating ambient group chime-ins (12 min cooldown, 8/day cap, `>= 0.65` score).
- * @param input - Coalesced group messages, interest keywords, focus state, and rate counters.
+/** Compute smooth organic chime-in tension `[0..1]` from elapsed silence in a group (inspired by `organic.mjs`).
+ * @param msSinceLastGroupReply - Milliseconds elapsed since the bot last spoke in this group.
+ * @returns Normalized organic tension in `[0, 1]`.
+ */
+export function computeGroupOrganicTension(msSinceLastGroupReply: number): number {
+  if (!Number.isFinite(msSinceLastGroupReply) || msSinceLastGroupReply <= ORGANIC_TENSION_FLOOR_MS) return 0
+  if (msSinceLastGroupReply >= ORGANIC_TENSION_FULL_MS) return 1
+  return (msSinceLastGroupReply - ORGANIC_TENSION_FLOOR_MS) / (ORGANIC_TENSION_FULL_MS - ORGANIC_TENSION_FLOOR_MS)
+}
+
+function normalizeForSimilarity(text: string): string {
+  return text.normalize('NFKC').replace(/[\s\p{P}\p{S}]/gu, '').toLowerCase()
+}
+
+function charBigrams(s: string): Set<string> {
+  const out = new Set<string>()
+  for (let i = 0; i < s.length - 1; i += 1) out.add(s.slice(i, i + 2))
+  if (out.size === 0 && s.length > 0) out.add(s)
+  return out
+}
+
+/** Compute character 2-gram Jaccard similarity `[0..1]` to guard against robotic duplicate replies.
+ * @param a - Candidate reply text.
+ * @param b - Prior reply text.
+ * @returns Jaccard similarity in `[0, 1]`.
+ */
+export function replyTextSimilarity(a: string, b: string): number {
+  const x = normalizeForSimilarity(a)
+  const y = normalizeForSimilarity(b)
+  if (!x || !y) return 0
+  if (x === y) return 1
+  const setA = charBigrams(x)
+  const setB = charBigrams(y)
+  let overlap = 0
+  for (const gram of setA) {
+    if (setB.has(gram)) overlap += 1
+  }
+  const union = setA.size + setB.size - overlap
+  return union > 0 ? overlap / union : 0
+}
+
+/** Check whether a candidate group reply is near-identical to any recent assistant reply in that group.
+ * @param candidate - Newly generated reply text.
+ * @param recentReplies - Recent assistant reply strings in the same group.
+ * @param threshold - Similarity threshold above which the reply is treated as repetitive (default `0.72`).
+ * @returns `true` when `candidate` repeats a recent reply too closely.
+ */
+export function isNearDuplicateGroupReply(
+  candidate: string,
+  recentReplies: readonly string[],
+  threshold = 0.72,
+): boolean {
+  const norm = normalizeForSimilarity(candidate)
+  if (norm.length < 6) return false
+  for (const prev of recentReplies.slice(0, 6)) {
+    const prevNorm = normalizeForSimilarity(prev)
+    if (prevNorm.length < 6) continue
+    const sim = replyTextSimilarity(norm, prevNorm)
+    if (sim >= threshold) return true
+    if (norm.slice(0, 8) === prevNorm.slice(0, 8) && sim >= 0.45) return true
+  }
+  return false
+}
+
+/**
+ * Organic zero-LLM relevance filter gating ambient group chime-ins with strict anti-spam safety caps.
+ * Combines explicit mentions/name-calls, configured interests, dynamic recent group topic hints,
+ * conversational invitation cues, multi-speaker momentum, and smooth organic tension buildup.
+ * @param input - Coalesced group messages, interest/topic hints, focus state, and rate counters.
  * @returns Chime-in decision, relevance score, and reason.
  */
 export function evaluateAmbientGroupChimeIn(input: {
@@ -80,6 +154,12 @@ export function evaluateAmbientGroupChimeIn(input: {
   focusState: AttentionFocusState
   msSinceLastGroupReply: number
   dailyAmbientRepliesUsed: number
+  botNames?: readonly string[] | undefined
+  recentTopicHints?: readonly string[] | undefined
+  organicTension?: number | undefined
+  cooldownMs?: number | undefined
+  dailyCap?: number | undefined
+  minScore?: number | undefined
 }): { shouldReply: boolean; score: number; reason: string } {
   if (input.messages.some(m => m.isMentionBot || m.isReplyToBot)) {
     return { shouldReply: true, score: 1, reason: 'explicit_mention_or_reply' }
@@ -87,13 +167,44 @@ export function evaluateAmbientGroupChimeIn(input: {
   if (input.focusState === 'L0_CODING_FLOW' || input.focusState === 'DND_OR_CALL') {
     return { shouldReply: false, score: 0, reason: 'suppressed_by_focus_state' }
   }
-  if (input.dailyAmbientRepliesUsed >= 8) return { shouldReply: false, score: 0, reason: 'daily_ambient_cap_8_reached' }
-  if (input.msSinceLastGroupReply < 720_000) return { shouldReply: false, score: 0, reason: 'ambient_12min_cooldown' }
-  const combined = input.messages.map(m => m.text.toLowerCase()).join('\n')
-  const hits = input.interestKeywords.map(k => k.trim().toLowerCase()).filter(k => k !== '' && combined.includes(k)).length
-  const bonus = /[?？]|(?:怎么|啥|为什么|有人知道|觉得呢)/u.test(combined) ? 0.3 : 0
-  const score = Math.min(1, hits * 0.4 + bonus)
-  return score >= 0.65
-    ? { shouldReply: true, score, reason: 'topic_relevance_passed' }
+  const dailyCap = Math.max(1, Math.trunc(input.dailyCap ?? DEFAULT_AMBIENT_DAILY_CAP))
+  const cooldownMs = Math.max(0, Math.trunc(input.cooldownMs ?? DEFAULT_AMBIENT_COOLDOWN_MS))
+  if (input.dailyAmbientRepliesUsed >= dailyCap) {
+    return { shouldReply: false, score: 0, reason: 'daily_ambient_cap_8_reached' }
+  }
+  if (input.msSinceLastGroupReply < cooldownMs) {
+    return { shouldReply: false, score: 0, reason: 'ambient_12min_cooldown' }
+  }
+
+  const combined = input.messages.map(m => m.text.normalize('NFKC').toLowerCase()).join('\n')
+  const calledByName = (input.botNames ?? []).some((rawName) => {
+    const clean = rawName.trim().toLowerCase()
+    return clean.length >= 2 && combined.includes(clean)
+  })
+  if (calledByName) {
+    return { shouldReply: true, score: 0.95, reason: 'called_by_name' }
+  }
+
+  const interestHits = input.interestKeywords
+    .map(k => k.trim().toLowerCase())
+    .filter(k => k !== '' && combined.includes(k)).length
+  const topicHits = (input.recentTopicHints ?? [])
+    .map(k => k.trim().toLowerCase())
+    .filter(k => k.length >= 2 && combined.includes(k)).length
+  const conversationalBonus = CONVERSATIONAL_CUE_RE.test(combined) ? 0.3 : 0
+  const distinctSpeakers = new Set(input.messages.map(m => m.senderId)).size
+  const banterBonus = distinctSpeakers >= 2 || input.messages.length >= 3 ? 0.15 : 0
+  const rawTension = input.organicTension ?? computeGroupOrganicTension(input.msSinceLastGroupReply)
+  const tensionBonus = Math.max(0, Math.min(1, Number.isFinite(rawTension) ? rawTension : 0)) * 0.2
+  const topicScore = Math.min(0.45, topicHits * 0.25)
+  const interestScore = interestHits * 0.4
+  const hasConversationalAnchor = interestHits > 0 || topicHits > 0 || conversationalBonus > 0
+  const score = Math.min(
+    1,
+    interestScore + topicScore + conversationalBonus + banterBonus + (hasConversationalAnchor ? tensionBonus : 0),
+  )
+  const threshold = input.minScore ?? DEFAULT_MIN_AMBIENT_SCORE
+  return score >= threshold
+    ? { shouldReply: true, score, reason: topicHits > 0 && interestHits === 0 ? 'organic_topic_continuity' : 'topic_relevance_passed' }
     : { shouldReply: false, score, reason: 'below_0.65_relevance_threshold' }
 }

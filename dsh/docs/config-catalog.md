@@ -227,7 +227,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-api-session-controller`
 
 - `inject`: `agentDefaultModel` · `agents` · `attachments` · `fileUploads` · `fs` · `llm` · `remoteAccess` · `sessions` · `sessionProjections` · `sessionQuery` · `typert` · `workspaceRegistry`
-- `source`: [`packages/api/session-controller/src/index.ts:95`](../packages/api/session-controller/src/index.ts)
+- `source`: [`packages/api/session-controller/src/index.ts:96`](../packages/api/session-controller/src/index.ts)
 
 ```ts config-catalog
 /** Session Controller deployment policy. */
@@ -355,7 +355,7 @@ export interface Config {
 
 ## `@deepseek-ai/dsh-attachment-local`
 
-- `source`: [`packages/attachment/attachment-local/src/index.ts:61`](../packages/attachment/attachment-local/src/index.ts)
+- `source`: [`packages/attachment/attachment-local/src/index.ts:63`](../packages/attachment/attachment-local/src/index.ts)
 
 ```ts config-catalog
 /** Local attachment backend configuration. */
@@ -393,7 +393,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-avenlo-companion`
 
 - `inject`: `pluginState` · `systemPrompt`
-- `source`: [`packages/avenlo/companion/src/index.ts:349`](../packages/avenlo/companion/src/index.ts)
+- `source`: [`packages/avenlo/companion/src/index.ts:217`](../packages/avenlo/companion/src/index.ts)
 
 ```ts config-catalog
 /** Companion部署可配置的状态和成长上限。 */
@@ -422,7 +422,7 @@ export type CompanionLimits = {
 
 ## `@deepseek-ai/dsh-avenlo-explain`
 
-- `source`: [`packages/avenlo/explain/src/index.ts:134`](../packages/avenlo/explain/src/index.ts)
+- `source`: [`packages/avenlo/explain/src/index.ts:137`](../packages/avenlo/explain/src/index.ts)
 
 ```ts config-catalog
 /** Validated deployment configuration for `@deepseek-ai/dsh-avenlo-explain`. */
@@ -442,12 +442,10 @@ export interface ExplainLimits {
 ## `@deepseek-ai/dsh-avenlo-memory`
 
 - `inject`: `systemPrompt`
-- `source`: [`packages/avenlo/memory/src/index.ts:371`](../packages/avenlo/memory/src/index.ts)
+- `source`: [`packages/avenlo/memory/src/index.ts:220`](../packages/avenlo/memory/src/index.ts)
 
 ```ts config-catalog
-/**
- * Avenlo 记忆插件部署配置：支持下调近期投影硬顶，以及热切换的本地/百炼/通用远端混合检索与模型优先召回策略。
- */
+/** Avenlo 记忆插件部署配置：支持下调近期投影硬顶，以及热切换的本地/百炼/通用远端混合检索与模型优先召回策略。 */
 export interface Config extends MemoryLimits {
   /** 记忆检索模式（缺省默认 `'lexical'`；支持运行期热切换）。 */
   readonly embeddingMode?: ReturnType<typeof embeddingModeSchema> | MemoryEmbeddingMode
@@ -463,17 +461,11 @@ export interface Config extends MemoryLimits {
 
 /** 完整 context 的条数/字节上限与可选混合检索配置。 */
 export interface MemoryLimits {
-  /**
-   * 单次近期记忆完整上下文投影允许保留的最大条目数（1–8，只允许下调产品硬顶）。
-   */
+  /** 单次近期记忆完整上下文投影允许保留的最大条目数（1–8，只允许下调产品硬顶）。 */
   maxRecentItems?: number
-  /**
-   * 单次近期记忆完整上下文投影允许占用的最大 UTF-8 字节数（64–4096，含包装与元数据）。
-   */
+  /** 单次近期记忆完整上下文投影允许占用的最大 UTF-8 字节数（64–4096，含包装与元数据）。 */
   maxRecentBytes?: number
-  /**
-   * 可选的语义嵌入混合检索配置；缺省或请求失败时透明回退为纯本地词法检索。
-   */
+  /** 可选的语义嵌入混合检索配置；缺省或请求失败时透明回退为纯本地词法检索。 */
   embedding?: MemoryEmbeddingConfig
 }
 
@@ -563,7 +555,7 @@ export type MemoryBailianModel = typeof MEMORY_BAILIAN_MODELS[number]
 ## `@deepseek-ai/dsh-avenlo-observation`
 
 - `inject`: `pluginState`
-- `source`: [`packages/avenlo/observation/src/index.ts:516`](../packages/avenlo/observation/src/index.ts)
+- `source`: [`packages/avenlo/observation/src/index.ts:99`](../packages/avenlo/observation/src/index.ts)
 
 ```ts config-catalog
 /** Validated deployment configuration for `@deepseek-ai/dsh-avenlo-observation`. */
@@ -579,7 +571,7 @@ export interface ObservationLimits {
   readonly screenshotTimeoutMs?: number
   /** Per-session `pluginState` UTF-8 byte ceiling (512-8192, default 8192). */
   readonly maxStateBytes?: number
-  /** Opt-in toggle enabling Windows Tier 2 input actions (`click`, `type_text`, `press_key`) (default `false`). */
+  /** Toggle enabling Windows Tier 2 input actions (`click`, `type_text`, `press_key`) (default `true`). */
   readonly enableControl?: boolean
   /** Opt-in toggle enabling L0 zero-token ambient foreground rhythm sensing (default `false`). */
   readonly ambientEnabled?: boolean
@@ -638,10 +630,9 @@ export interface PetLimits {
 ## `@deepseek-ai/dsh-avenlo-practice`
 
 - `inject`: `tools`
-- `source`: [`packages/avenlo/practice/src/index.ts:279`](../packages/avenlo/practice/src/index.ts)
+- `source`: [`packages/avenlo/practice/src/index.ts:147`](../packages/avenlo/practice/src/index.ts)
 
 ```ts config-catalog
-/** Validated deployment configuration for `@deepseek-ai/dsh-avenlo-practice`. */
 export interface Config extends PracticeLimits {}
 
 /** Configurable byte ceiling and optional persistence overrides for `@deepseek-ai/dsh-avenlo-practice`. */
@@ -661,31 +652,32 @@ export interface PracticeLimits {
 
 ## `@deepseek-ai/dsh-avenlo-qq`
 
-- `source`: [`packages/avenlo/qq/src/index.ts:44`](../packages/avenlo/qq/src/index.ts)
+- `inject`: `avenloCoreDb`
+- `source`: [`packages/avenlo/qq/src/index.ts:125`](../packages/avenlo/qq/src/index.ts)
 
 ```ts config-catalog
 /** Deployment configuration accepted by `@deepseek-ai/dsh-avenlo-qq`. */
 export interface AvenloQqPluginConfig {
   /** OneBot v11 WebSocket endpoint URL (`ws://` or `wss://`). */
-  readonly onebotWsUrl?: string | undefined
+  readonly onebotWsUrl?: string
   /** Optional Bearer token authenticating the OneBot v11 WebSocket connection. */
-  readonly onebotToken?: string | undefined
+  readonly onebotToken?: string
   /** Bot's own QQ user identifier used for self-echo suppression and `@bot` detection. */
-  readonly botQqId?: string | undefined
+  readonly botQqId?: string
   /** Verified owner QQ user identifier bound to the `owner_main` trust partition. */
-  readonly ownerQqId?: string | undefined
+  readonly ownerQqId?: string
   /** Active cloud TTS synthesis backend (`'edge-whale'` zero-key default). */
-  readonly ttsBackend?: 'edge-whale' | 'breeze' | 'bailian' | 'doubao-seed-2' | undefined
+  readonly ttsBackend?: 'edge-whale' | 'breeze' | 'bailian' | 'doubao-seed-2'
   /** Cloud TTS API key (or `appId:accessToken` pair for Doubao Seed-TTS 2.0). */
-  readonly ttsApiKey?: string | undefined
+  readonly ttsApiKey?: string
   /** Optional explicit Doubao Seed-TTS 2.0 AppID when `ttsApiKey` holds only the AccessToken. */
-  readonly doubaoAppId?: string | undefined
+  readonly doubaoAppId?: string
   /** Default speaker or cloned voice identifier for outbound QQ voice bars. */
-  readonly defaultVoice?: string | undefined
+  readonly defaultVoice?: string
   /** Speech rate multiplier clamped to `[0.75, 1.50]`. */
-  readonly speechRate?: number | undefined
+  readonly speechRate?: number
   /** Whether `L2/L3` idle Bilibili and Douyin read-only surfing is enabled. */
-  readonly surfEnabled?: boolean | undefined
+  readonly surfEnabled?: boolean
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-avenlo-qq -->
@@ -696,7 +688,7 @@ export interface AvenloQqPluginConfig {
 ## `@deepseek-ai/dsh-avenlo-voice`
 
 - `inject`: `agents` · `commands` · `sessions`
-- `source`: [`packages/avenlo/voice/src/index.ts:153`](../packages/avenlo/voice/src/index.ts)
+- `source`: [`packages/avenlo/voice/src/index.ts:194`](../packages/avenlo/voice/src/index.ts)
 
 ```ts config-catalog
 /** 实时语音插件部署配置。 */
@@ -1022,7 +1014,7 @@ export type ThemePreference = typeof THEME_PREFERENCES[number]
 ## `@deepseek-ai/dsh-compaction-basic`
 
 - `inject`: `llm` · `tokenMeter` · `sessions`
-- `source`: [`packages/compaction/compaction-basic/src/types.ts:58`](../packages/compaction/compaction-basic/src/types.ts)
+- `source`: [`packages/compaction/compaction-basic/src/types.ts:60`](../packages/compaction/compaction-basic/src/types.ts)
 
 ```ts config-catalog
 /** Basic compaction configuration with an optional exact-target policy table. */
@@ -1068,6 +1060,8 @@ export interface CompactionPolicyConfig {
   preCompactRatio?: number | false
   /** Optional hard token ceiling on the Layer-2 compaction trigger threshold. */
   maxThresholdTokens?: number
+  /** Optional ceiling on per-request completion-token reservation deducted from input pressure budget. */
+  maxReservedCompletionTokens?: number
   /** Optional hard token ceiling on the Layer-1 progressive masking trigger. */
   maxProgressiveMaskTokens?: number
   /** Optional hard token ceiling on the retained unsummarized recent tail. */

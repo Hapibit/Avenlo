@@ -18,18 +18,6 @@ export function parsePreferenceEntry(raw: unknown): MemoryPreference {
 }
 
 /**
- * 校验完整排序元数据，损坏或重复身份不能当作空表覆盖。
- * @param value - 持久化边界输入。
- * @returns 原件排序字段及Host时间；不含事实正文。
- */
-export function parsePreferences(value: unknown): MemoryPreferencesDocument {
-  if (typeof value !== 'object' || value === null || !('version' in value) || value.version !== 1 || !('items' in value) || !Array.isArray(value.items)) throw new Error('memory: invalid preference document')
-  const items = value.items.map(parsePreferenceEntry)
-  if (new Set(items.map(item => item.factId)).size !== items.length) throw new Error('memory: duplicate preference identity')
-  return { version: 1, items }
-}
-
-/**
  * 移植home lib/learn.mjs的置顶100分与importance×0.6；未设置保留旧排序。
  * @param preference - 已校验、与当前有效事实身份配对的元数据。
  * @returns 用于降序排序的权重。未设置元数据时为 0。

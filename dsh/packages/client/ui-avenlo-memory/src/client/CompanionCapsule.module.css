@@ -1,6 +1,4 @@
 /* CompanionCapsule: session-header life status pill and lightweight vibe/proactive/memory popover deck. */
-.root { position: relative; display: inline-flex; }
-
 .capsuleTrigger {
   box-sizing: border-box;
   display: inline-flex;
@@ -37,24 +35,8 @@
 
 .capsuleTrigger:disabled { opacity: 0.5; cursor: default; }
 
-.breathDot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  corner-shape: round;
-  flex: none;
-  background: var(--dsw-alias-state-success-primary);
-  animation: capsuleBreath 2800ms ease-in-out infinite;
-}
-
-.breathDot[data-state="silent"] { background: var(--dsw-alias-label-tertiary); animation: none; opacity: 0.7; }
-
-@keyframes capsuleBreath {
-  0%, 100% { transform: scale(0.92); opacity: 0.72; }
-  50% { transform: scale(1.12); opacity: 1; }
-}
-
 .moodLabel { max-width: 132px; overflow: hidden; text-overflow: ellipsis; color: var(--dsw-alias-label-primary); }
+.capsuleTrigger[data-avenlo-companion-capsule="silent"] .moodLabel { color: var(--dsw-alias-label-secondary); }
 
 .countBadge {
   display: inline-flex;
@@ -82,7 +64,7 @@
   corner-shape: round;
   background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent);
   color: var(--dsw-alias-state-business-primary);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   line-height: 1;
   white-space: nowrap;
@@ -218,37 +200,6 @@
 .toggleTitle { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; color: var(--dsw-alias-label-primary); font-size: 12.5px; font-weight: 500; line-height: 1.4; }
 .toggleHint { color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 1.45; }
 
-.switchBtn {
-  position: relative;
-  flex: none;
-  box-sizing: border-box;
-  width: 36px;
-  height: 20px;
-  padding: 2px;
-  border: 0.5px solid var(--dsw-alias-border-l3);
-  border-radius: 999px;
-  corner-shape: round;
-  background: color-mix(in srgb, var(--dsw-alias-label-primary) 14%, var(--dsw-alias-bg-layer-1));
-  cursor: pointer;
-  transition: background-color 150ms ease-out, border-color 150ms ease-out, transform 100ms ease-out;
-}
-
-.switchBtn[aria-checked="true"] { background: var(--dsw-alias-state-business-primary); border-color: var(--dsw-alias-state-business-primary); }
-
-.switchThumb {
-  display: block;
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  corner-shape: round;
-  background: var(--dsw-static-neutral-00, #ffffff);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
-  transform: translateX(0);
-  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.switchBtn[aria-checked="true"] .switchThumb { transform: translateX(16px); }
-
 .budgetRow {
   display: flex;
   align-items: center;
@@ -308,13 +259,11 @@
 .capsuleTrigger:active:not(:disabled),
 .vibePill:active:not(:disabled),
 .studioBtn:active:not(:disabled),
-.switchBtn:active:not(:disabled),
 .consolidateBtn:active:not(:disabled),
 .intentChip:active:not(:disabled) { transform: scale(0.97); }
 
 .vibePill:disabled,
 .studioBtn:disabled,
-.switchBtn:disabled,
 .consolidateBtn:disabled,
 .intentChip:disabled,
 .studyReviewPillBtn:disabled { opacity: 0.5; cursor: default; }
@@ -322,7 +271,6 @@
 .capsuleTrigger:focus-visible,
 .vibePill:focus-visible,
 .studioBtn:focus-visible,
-.switchBtn:focus-visible,
 .consolidateBtn:focus-visible,
 .intentChip:focus-visible,
 .errorDismissBtn:focus-visible,
@@ -378,6 +326,14 @@
   transition: background-color 140ms ease-out, border-color 140ms ease-out;
 }
 
+.compactLens {
+  padding-block: 0 8px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+}
+.compactLens .lensRow { margin-top: 6px; }
+.compactLens .vibeDesc { margin: 6px 0 2px; }
+
 .lensSection {
   gap: 5px;
   padding: 7px 0 9px;
@@ -428,21 +384,17 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .breathDot,
   .popover { animation: none; }
   .slidingPill,
   .studyDisclosureSummary::after,
   .capsuleTrigger,
   .vibePill,
   .studioBtn,
-  .switchBtn,
-  .switchThumb,
   .consolidateBtn,
   .intentChip { transition: opacity 120ms ease; }
   .capsuleTrigger:active:not(:disabled),
   .vibePill:active:not(:disabled),
   .studioBtn:active:not(:disabled),
-  .switchBtn:active:not(:disabled),
   .consolidateBtn:active:not(:disabled),
   .intentChip:active:not(:disabled) { transform: none; }
 }

@@ -304,7 +304,8 @@ function normalizeGfmTableHeader(lineText: string): string {
     .slice(0, 300)
 }
 
-function stripTrailingAtxHashes(rawTitle: string): string {
+/** Strip optional closing `#` sequence from a Markdown ATX heading title per CommonMark. */
+export function stripTrailingAtxHashes(rawTitle: string): string {
   const trimmed = rawTitle.trimEnd()
   let end = trimmed.length
   while (end > 0 && trimmed.charAt(end - 1) === '#') end -= 1

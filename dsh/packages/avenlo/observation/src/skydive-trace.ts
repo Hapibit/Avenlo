@@ -21,13 +21,6 @@ export type SkydiveTraceStage =
   | 'verify_result'
   | 'turn_end'
 
-/** Desensitized foreground window identity captured around OS input dispatch. */
-export interface SkydiveTraceWindowInfo {
-  readonly pid?: number
-  readonly hwnd?: string
-  readonly exe?: string
-}
-
 /** Single structured JSONL record persisted to `$DSH_HOME/logs/skydive-trace/`. */
 export interface SkydiveTraceEvent {
   readonly traceId: string

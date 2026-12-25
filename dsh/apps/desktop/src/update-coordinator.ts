@@ -10,6 +10,21 @@ import { DesktopUpdateHttpExecutor } from './update-http-executor.ts'
 import { DesktopUpdatePreparationError } from './update-error.ts'
 
 const { autoUpdater } = electronUpdater
+const DEFAULT_UPDATE_HTTP_IDLE_TIMEOUT_MS = 60_000
+
+/**
+ * Resolve the Desktop updater HTTP idle timeout from an optional environment override.
+ * Unset, empty, or whitespace-only strings fall back to the 60s default; explicit non-empty
+ * strings convert numerically so invalid overrides still fail fast in {@link DesktopUpdateHttpExecutor}.
+ * @param raw - Raw `DSH_DESKTOP_UPDATE_HTTP_IDLE_TIMEOUT_MS` value.
+ * @returns Timeout in milliseconds.
+ */
+export function resolveUpdateHttpIdleTimeoutMs(raw: string | undefined): number {
+  const trimmed = raw?.trim()
+  return trimmed === undefined || trimmed.length === 0
+    ? DEFAULT_UPDATE_HTTP_IDLE_TIMEOUT_MS
+    : Number(trimmed)
+}
 
 /** Owns one updater target until its download and installation settle. */
 export class DesktopUpdateCoordinator {
@@ -62,7 +77,7 @@ export class DesktopUpdateCoordinator {
       // Real-Electron qualification exercises the pinned dependency integration.
       const transportOwner = updater as AppUpdater & { httpExecutor: DesktopUpdateHttpExecutor }
       transportOwner.httpExecutor = new DesktopUpdateHttpExecutor(
-        Number(process.env.DSH_DESKTOP_UPDATE_HTTP_IDLE_TIMEOUT_MS ?? 60_000),
+        resolveUpdateHttpIdleTimeoutMs(process.env.DSH_DESKTOP_UPDATE_HTTP_IDLE_TIMEOUT_MS),
         (authInfo, callback) => { updater.emit('login', authInfo, callback) },
       )
     }

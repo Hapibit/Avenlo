@@ -16,14 +16,14 @@ vi.mock('electron', () => ({ ipcMain: {
 
 type WindowFixture = EventEmitter & Pick<BrowserWindow, 'setMenu' | 'setTitle' | 'loadURL' | 'destroy' | 'isDestroyed'
   | 'isFocused' | 'isMinimized' | 'focus' | 'show' | 'restore'> & {
-    webContents: EventEmitter & Pick<WebContents, 'send' | 'setWindowOpenHandler'> & { mainFrame: Pick<WebFrameMain, 'url'> }
+    webContents: EventEmitter & Pick<WebContents, 'send' | 'setWindowOpenHandler' | 'isDestroyed'> & { mainFrame: Pick<WebFrameMain, 'url'> }
   }
 
 let window: ReturnType<typeof fakeWindow>
 let ui: DesktopMandatoryUpdateWindow | undefined
 function fakeWindow() {
   const contents = Object.assign(new EventEmitter(), { mainFrame: { url: 'dsh-app://shell/mandatory-update.html' },
-    send: vi.fn(), setWindowOpenHandler: vi.fn() })
+    send: vi.fn(), setWindowOpenHandler: vi.fn(), isDestroyed: (): boolean => false })
   return Object.assign(new EventEmitter(), { webContents: contents, setMenu: vi.fn(), setTitle: vi.fn(),
     loadURL: vi.fn(async () => {}), destroy: vi.fn(), isDestroyed: (): boolean => false,
     isFocused: () => true, isMinimized: () => false, focus: vi.fn(), show: vi.fn(), restore: vi.fn() })
@@ -211,4 +211,32 @@ it.each(['darwin', 'win32'] as const)('includes the installation wait notice onl
   expect(f.view().locale.messages.mandatoryReadyDetail).toBe(platform === 'win32'
     ? '更新期间应用将暂时关闭，完成后会自动打开。\n\n更新可能需要一些时间，请耐心等待，期间请勿重复启动应用。'
     : '更新期间应用将暂时关闭，完成后会自动打开。')
+})
+
+it('D3 L4: guards webContents.send and delayed 150ms destroy when window or webContents is destroyed', () => {
+  vi.useFakeTimers()
+  const f = setup('darwin')
+  window.webContents.send.mockClear()
+
+  // 1. Destroyed webContents skips send on blocking sync and clearance sync
+  vi.spyOn(window.webContents, 'isDestroyed').mockReturnValue(true)
+  expect(() => { ui!.sync() }).not.toThrow()
+  expect(window.webContents.send).not.toHaveBeenCalled()
+
+  // 2. Policy clears while window becomes destroyed before the 150ms delayed destroy fires
+  f.policy({ blocking: false, checking: false })
+  expect(window.webContents.send).not.toHaveBeenCalled()
+  vi.spyOn(window, 'isDestroyed').mockReturnValue(true)
+  vi.advanceTimersByTime(150)
+  expect(window.destroy).not.toHaveBeenCalled()
+  ui!.dispose()
+
+  // 3. Embedded Windows path guards webContents.isDestroyed() on sync, clearance, and dispose
+  const winF = setup('win32')
+  window.webContents.send.mockClear()
+  vi.spyOn(window.webContents, 'isDestroyed').mockReturnValue(true)
+  expect(() => { winF.policy({ blocking: true, checking: false }) }).not.toThrow()
+  expect(() => { winF.policy({ blocking: false, checking: false }) }).not.toThrow()
+  expect(() => { ui!.dispose() }).not.toThrow()
+  expect(window.webContents.send).not.toHaveBeenCalled()
 })

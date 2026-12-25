@@ -22,7 +22,7 @@ import { createSessionControlRedirectHandler, InFlightControlRedirector, isUserR
 import { createLiveVisionDesktopPulse, hasSessionVisionConsent, LiveVisionStreamManager, resolveSessionVisionTarget } from './live-vision-stream.ts'
 import { isPtcGuiAvailable, registerPtcGuiTool } from './ptc-gui-bridge.ts'
 import { mountObservationRuntimeExtensions } from './runtime-extensions.ts'
-import { cancelQueuedSkydive, installSkydivePolicy, isSkydiveReadOnly, isSkydiveTool, isSkydiveTurn, registerToolBatch } from './skydive-policy.ts'
+import { cancelQueuedSkydive, createSkydiveTraceRecorders, installSkydivePolicy, isSkydiveReadOnly, isSkydiveTool, isSkydiveTurn, registerToolBatch } from './skydive-policy.ts'
 import { buildObservationToolDefinitions } from './tools-schemas.ts'
 import { ObservationUiRemote } from './remote.ts'
 import { sanitizeFeatureSettingsPatch } from './remote-helpers.ts'
@@ -138,7 +138,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   if (lifetime.signal.aborted) return
 
   let controlEnabled = initialSettings.enableControl
-  let explicitControlDisabled = settingsStore.hasPersistedSettings() && !initialSettings.enableControl
+  let explicitControlDisabled = !initialSettings.enableControl
 
   const trackedSessions = new Set<SessionId>()
   const consentRef: { current: ObservationConsentManager | undefined } = { current: undefined }
@@ -199,6 +199,17 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   const kernel = new SkydiveControlKernel()
   kernel.setGlobalEnabled(controlEnabled)
   const skydiveSessions = new Set<SessionId>()
+  const sessionHardRevokeAt = new Map<SessionId, number>()
+  let globalHardRevokeAt = -1
+  const sessionRevokeEpoch = new Map<SessionId, number>()
+  let globalRevokeEpoch = 0
+  const currentControlEpoch = (sid: SessionId): number => globalRevokeEpoch + (sessionRevokeEpoch.get(sid) ?? 0)
+  const bumpSessionRevokeEpoch = (sid: SessionId): void => {
+    sessionRevokeEpoch.set(sid, (sessionRevokeEpoch.get(sid) ?? 0) + 1)
+  }
+  const bumpGlobalRevokeEpoch = (): void => {
+    globalRevokeEpoch += 1
+  }
   const execTokens = new Map<SessionId, Set<symbol>>()
   const beginExec = (id: SessionId, fromSkydive = false): (() => void) => {
     if (fromSkydive) skydiveSessions.add(id)
@@ -249,7 +260,19 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     return presence?.hasActiveCall?.(id) === true
   }
   const skydiveControlAvailable = () => !panicSilentActive && controlEnabled && resolveBackend().performAction !== undefined
+  const canRestoreSkydiveControl = (sid: SessionId, startedAtMs?: number, controlEpoch?: number): boolean => {
+    if (!skydiveControlAvailable()) return false
+    if (controlEpoch !== undefined) return controlEpoch === currentControlEpoch(sid)
+    const lastHardRevokeAt = Math.max(globalHardRevokeAt, sessionHardRevokeAt.get(sid) ?? -1)
+    return startedAtMs === undefined || lastHardRevokeAt < startedAtMs
+  }
+  const warmDefaultSkydiveWorker = (): void => {
+    if (process.platform !== 'win32' || resolveBackend() !== gatedDefaultBackend
+      || resolveFastControlSettings(currentSettingsDoc()).dryRunDefault) return
+    try { gatedDefaultBackend.warmWorker?.() } catch (e) { ctx.logger.debug('prewarm skipped: %s', e) }
+  }
   const revokeSkydive = (id: SessionId) => {
+    bumpSessionRevokeEpoch(id)
     warmInitialFrameCache.invalidate(id); threePlaneRef.current?.invalidateSession(id); uiRemoteRef.current?.endCoDriveSession(id)
     execTokens.delete(id); kernel.send(id, { type: 'HANGUP' })
     const owner = ctx.get('agents')?.roots().find(root => root.session.id === id)
@@ -373,24 +396,29 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       && isSkydiveSession(event.sessionId)
       ? { ...event, requireConfirmedPointer: true }
       : event
+    const resolvedControlState = stampedEvent.sessionId
+      ? kernel.stateOf(SessionId(stampedEvent.sessionId))
+      : (stampedEvent.controlState ?? (
+        stampedEvent.reason === 'panic' ? 'revoked'
+          : stampedEvent.reason === 'disabled' ? 'off'
+            : (controlEnabled ? 'idle' : 'off')
+      ))
+    const eventWithState: CoDriveEvent = { ...stampedEvent, controlState: resolvedControlState }
     if (
       !features.spotlightEnabled
-      && (stampedEvent.targetRect !== undefined
-        || stampedEvent.point !== undefined
-        || stampedEvent.ripple !== undefined
-        || stampedEvent.pointerConfirmed
-        || stampedEvent.annotation !== undefined)
+      && (eventWithState.targetRect !== undefined
+        || eventWithState.point !== undefined
+        || eventWithState.ripple !== undefined
+        || eventWithState.pointerConfirmed
+        || eventWithState.annotation !== undefined)
     ) {
       const {
         targetRect: _omittedRect, point: _omittedPoint, ripple: _omittedRipple,
         pointerConfirmed: _omittedConfirmation, annotation: _omittedAnnotation, ...withoutSpotlight
-      } = stampedEvent
+      } = eventWithState
       uiRemoteRef.current?.publishCoDriveState(withoutSpotlight)
       return
     }
-    const eventWithState = stampedEvent.sessionId
-      ? { ...stampedEvent, controlState: kernel.stateOf(SessionId(stampedEvent.sessionId)) }
-      : stampedEvent
     uiRemoteRef.current?.publishCoDriveState(eventWithState)
   }
   const redirectInFlight = createSessionControlRedirectHandler({
@@ -420,51 +448,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     if (!ui || lifetime.signal.aborted) throw new ObservationError('CONTROL_DENIED', '桌面接管服务不可用，已停止输入。')
     return ui.waitCoDriveReady(id, signal)
   }
-  const writeVerifyTrace = (event: {
-    readonly sessionId: SessionId
-    readonly callId?: string
-    readonly action: string
-    readonly verifyStatus: 'changed' | 'unchanged' | 'unknown'
-    readonly captureMs?: number
-  }): void => {
-    const traceId = skydiveTrace.getActiveTraceId(event.sessionId)
-    if (!traceId) return
-    skydiveTrace.write({
-      traceId, sessionId: event.sessionId, stage: 'verify_result', ts: Date.now(), action: event.action,
-      verifyStatus: event.verifyStatus,
-      ...(event.callId === undefined ? {} : { callId: event.callId }),
-      ...(event.captureMs === undefined ? {} : { captureMs: event.captureMs }),
-    })
-  }
-  const writeFocusLost = (sessionId: SessionId, action: string, detail?: string): void => {
-    const traceId = skydiveTrace.getActiveTraceId(sessionId)
-    if (!traceId) return
-    skydiveTrace.write({
-      traceId, sessionId, stage: 'input_dispatch', ts: Date.now(), action, outcome: 'focus_lost',
-      ...(detail === undefined ? {} : { detail }),
-    })
-  }
-  const writeFgSample = (sessionId: SessionId, action: string, fgBefore: unknown, fgAfter: unknown): void => {
-    const traceId = skydiveTrace.getActiveTraceId(sessionId)
-    if (!traceId) return
-    const asWin = (v: unknown): { readonly pid?: number; readonly hwnd?: string; readonly exe?: string } | undefined => {
-      if (typeof v !== 'object' || v === null) return undefined
-      const rec = v as { pid?: unknown; hwnd?: unknown; exe?: unknown }
-      const pid = typeof rec.pid === 'number' ? rec.pid : undefined
-      const hwnd = typeof rec.hwnd === 'string' ? rec.hwnd : undefined
-      const exe = typeof rec.exe === 'string' ? rec.exe.split(/[/\\]/u).pop() || undefined : undefined
-      if (pid === undefined && hwnd === undefined && exe === undefined) return undefined
-      return { ...(pid === undefined ? {} : { pid }), ...(hwnd === undefined ? {} : { hwnd }), ...(exe === undefined ? {} : { exe }) }
-    }
-    const before = asWin(fgBefore)
-    const after = asWin(fgAfter)
-    const ts = Date.now()
-    if (before) skydiveTrace.write({ traceId, sessionId, stage: 'fg_before', ts, action, ...before })
-    if (after) {
-      const fgChanged = before?.hwnd !== undefined && after.hwnd !== undefined ? before.hwnd !== after.hwnd : undefined
-      skydiveTrace.write({ traceId, sessionId, stage: 'fg_after', ts, action, ...after, ...(fgChanged === undefined ? {} : { fgChanged }) })
-    }
-  }
+  const { writeVerifyTrace, writeFocusLost, writeFgSample } = createSkydiveTraceRecorders(skydiveTrace)
   const isSkydiveUnavailable = (id: SessionId) => {
     const st = kernel.stateOf(id)
     return panicSilentActive || !skydiveControlAvailable() || st === 'revoked' || st === 'off'
@@ -505,7 +489,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       return next
     },
     redirectControl: redirectActiveControl,
-    dispatchSkydiveReflexKey: (sid, req) => executeSkydiveReflexDispatch({
+    dispatchSkydiveReflexKey: (sid, req, signal) => executeSkydiveReflexDispatch({
       findAgent: id => ctx.get('agents')?.roots().find(root => root.session.id === id),
       isLifetimeAborted: () => lifetime.signal.aborted, isSkydiveUnavailable,
       isDryRunDefault: () => resolveFastControlSettings(currentSettingsDoc()).dryRunDefault,
@@ -513,7 +497,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       getCaptureStore: () => controllerRef.current?.getCaptureStore(),
       getUiRemote: () => uiRemoteRef.current,
       consent, kernel, redirector, threePlane, trace: skydiveTrace, beginExec: id => beginExec(id, true),
-    }, sid, req),
+    }, sid, req, signal),
     handleSkydivePlayControl: (sid, action) => {
       const gear = kernel.speedGearOf(sid)
       const granted = consent.activeTargets(sid, 'control').length > 0
@@ -523,7 +507,10 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           return { handled: false, phase: 'idle', gear }
         }
         if (action === 'stop') {
+          sessionHardRevokeAt.set(sid, Date.now())
+          const epochBefore = currentControlEpoch(sid)
           kernel.send(sid, { type: 'HANGUP' }); kernel.setSpeedGear(sid, 'normal'); consent.revokeControlSession(sid)
+          if (currentControlEpoch(sid) === epochBefore) bumpSessionRevokeEpoch(sid)
           return { handled: true, phase: 'idle', gear: 'normal', spokenAck: '已停止自动操作。' }
         }
         kernel.send(sid, { type: 'USER_PAUSE' })
@@ -547,15 +534,28 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       return { handled: true, phase: 'running', gear, spokenAck: '好，我继续。' }
     },
     releaseSkydiveLease: (sid) => {
-      execTokens.delete(sid); kernel.send(sid, { type: 'HANGUP' }); kernel.setSpeedGear(sid, 'normal')
+      kernel.setSpeedGear(sid, 'normal')
       controllerRef.current?.getCaptureStore().setWebRtcViewport(sid, null)
-      threePlane.invalidateSession(sid); uiRemoteRef.current?.endCoDriveSession(sid)
+      const epochBefore = currentControlEpoch(sid)
+      consent.revokeControlSession(sid)
+      if (currentControlEpoch(sid) === epochBefore) revokeSkydive(sid)
     },
     setWebRtcViewport: (sid, viewport) => {
       controllerRef.current?.getCaptureStore().setWebRtcViewport(sid, viewport)
     },
+    currentSkydiveControlEpoch: currentControlEpoch,
+    beginSkydiveCall: (sid, startedAtMs) => {
+      if (!canRestoreSkydiveControl(sid, startedAtMs)) return
+      kernel.send(sid, { type: 'CALL_START' })
+      if (!consent.hasSessionGrant(sid, 'control', 'screen')) consent.grantTarget(sid, 'control', 'screen')
+      uiRemoteRef.current?.beginCoDriveSession(sid)
+      warmDefaultSkydiveWorker()
+      threePlane.capabilities.prepare(sid)
+    },
     prewarmSkydivePerception: (sid) => {
-      if (process.platform === 'win32' && skydiveControlAvailable()) { try { gatedDefaultBackend.warmWorker?.() } catch (e) { ctx.logger.debug('prewarm skipped: %s', e) } }
+      if (!skydiveControlAvailable() || !kernel.canExecute(sid)) return
+      if (consent.hasSessionGrant(sid, 'control', 'screen')) uiRemoteRef.current?.beginCoDriveSession(sid)
+      warmDefaultSkydiveWorker()
       threePlane.capabilities.prepare(sid)
     },
     isSkydiveTerseSpeechActive: sid => ctx.get('avenloSkydiveTurns')?.has(sid) === true
@@ -620,6 +620,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           sessionId: '',
           phase: 'paused',
           reason: 'disabled',
+          controlState: 'off',
         })
       }
       return extractFeaturePatch(updatedDoc)
@@ -632,6 +633,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     isLiveVisionActive: sessionId => liveVision.isActive(sessionId),
     isInFlightControl: sessionId => redirector.isInFlight(sessionId),
     onGlobalRevoke: () => {
+      globalHardRevokeAt = Date.now()
+      bumpGlobalRevokeEpoch()
       threePlane.invalidateAll(); clearAllObservationCaches(); liveVision.clearAll(); redirector.clearAll()
       execTokens.clear(); kernel.panicSessions(trackedSessions)
     },
@@ -640,6 +643,16 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       gatedDefaultBackend.hibernate?.()
     },
     onCoDriveInterrupt: async (info) => {
+      if (info.mode === 'hard_revoke') {
+        if (info.sessionId) {
+          const sid = SessionId(info.sessionId)
+          sessionHardRevokeAt.set(sid, Date.now())
+          bumpSessionRevokeEpoch(sid)
+        } else {
+          globalHardRevokeAt = Date.now()
+          bumpGlobalRevokeEpoch()
+        }
+      }
       if (info.mode === 'hard_revoke' && info.reason === 'panic') {
         if (info.sessionId) { const sid = SessionId(info.sessionId); execTokens.delete(sid); kernel.send(sid, { type: 'PANIC' }) }
         else { execTokens.clear(); kernel.sendAll({ type: 'PANIC' }) }
@@ -670,7 +683,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   ctx.on('session/event', (session, event) => {
     if (event.type === 'turn/end') {
       const skydiveActive = ctx.get('avenloSkydiveTurns')?.has(session.id) === true
-      if (!skydiveActive && !hasActiveVoiceCall(session.id)) {
+      if (!skydiveActive && !hasActiveVoiceCall(session.id) && kernel.stateOf(session.id) !== 'executing') {
         uiRemoteRef.current?.endCoDriveSession(session.id)
       }
       if (event.data.reason.kind === 'aborted') {
@@ -694,6 +707,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   ctx.on('avenlo/panic-silent', (silent) => {
     panicSilentActive = silent
     if (silent) {
+      globalHardRevokeAt = Date.now()
+      bumpGlobalRevokeEpoch()
       pendingInitialAmbient = false
       clearAmbientStartupTimer()
     }
@@ -705,7 +720,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     }
     threePlane.invalidateAll(); redirector.clearAll(); execTokens.clear()
     kernel.panicSessions(trackedSessions); clearAllObservationCaches()
-    publishGatedCoDrive({ active: false, sessionId: '', phase: 'paused', reason: 'panic' })
+    publishGatedCoDrive({ active: false, sessionId: '', phase: 'paused', reason: 'panic', controlState: 'revoked' })
     const active: ObservationBackend & Partial<ExtendedObservationBackend> = resolveBackend()
     if (active.releaseModifiers !== undefined) {
       void active.releaseModifiers(lifetime.signal).catch((error: unknown) => {
@@ -723,13 +738,18 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     if (silent) {
       pendingInitialAmbient = false
       clearAmbientStartupTimer()
+    } else if (panicSilentActive) {
+      panicSilentActive = false
+      liveVision.onPanicSilent(false)
+      for (const id of trackedSessions) liveVision.syncSession(id)
     }
     ambient.onPanicSilent(panicSilentActive || normalSilent)
   }, { global: true })
 
   cleanupRef.current = async () => {
     refreshToolsRef.current = undefined; pendingInitialAmbient = false; clearAmbientStartupTimer()
-    unsubscribeLiveVision(); threePlane.dispose(); liveVision.dispose(); execTokens.clear(); kernel.clearAll()
+    unsubscribeLiveVision(); threePlane.dispose(); liveVision.dispose(); execTokens.clear()
+    sessionHardRevokeAt.clear(); sessionRevokeEpoch.clear(); kernel.clearAll()
     redirector.dispose(); runtimeExtensions.dispose()
     disposeLinuxAdapter(); disposeMacAdapter(); ambient.dispose(); clearAllObservationCaches()
     gatedDefaultBackend.dispose?.(); consent.dispose(); await states.dispose()
@@ -749,7 +769,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         return registerToolBatch(defs.filter(t => isSkydiveTool(t.name)), tool => agent.ctx.tools.register(tool))
       }
       const disposeBase = registerObservationTools(agent, controller, lifetime.signal)
-      const disposePtc = isPtcGuiAvailable(agent.ctx)
+      const disposePtc = controller.supportsControlActions() && isPtcGuiAvailable(agent.ctx)
         ? registerPtcGuiTool(agent, controller, consent, lifetime.signal, {
           resolveBackend,
           isPanicSilent: () => panicSilentActive,
@@ -770,9 +790,12 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       scope,
       agent => kernel.canExecute(agent.session.id) && skydiveControlAvailable(),
       refreshAgent,
-      (agent, isNewTurn) => {
+      (agent, isNewTurn, createdAtMs, controlEpoch) => {
         skydiveSessions.add(agent.session.id)
-        if (isNewTurn || kernel.stateOf(agent.session.id) === 'revoked') {
+        if (
+          (isNewTurn || kernel.stateOf(agent.session.id) === 'revoked')
+          && canRestoreSkydiveControl(agent.session.id, createdAtMs, controlEpoch)
+        ) {
           kernel.send(agent.session.id, { type: 'CALL_START' })
         }
         if (kernel.canExecute(agent.session.id) && skydiveControlAvailable()) {
@@ -792,7 +815,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         const id = agent.session.id
         if (!hasActiveVoiceCall(id)) {
           threePlane.invalidateSession(id)
-          uiRemoteRef.current?.endCoDriveSession(id)
+          if (kernel.stateOf(id) !== 'executing') uiRemoteRef.current?.endCoDriveSession(id)
         }
       },
       kernel,
@@ -803,7 +826,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
 
     const teardownAgent = async (agent: Agent): Promise<void> => {
       const id = agent.session.id
-      threePlane.clearSession(id); execTokens.delete(id); skydiveSessions.delete(id); kernel.clearSession(id)
+      threePlane.clearSession(id); execTokens.delete(id); skydiveSessions.delete(id)
+      sessionHardRevokeAt.delete(id); sessionRevokeEpoch.delete(id); kernel.clearSession(id)
       const binding = installed.get(agent); installed.delete(agent); binding?.disposeTools()
       clearSessionObservationCaches(id); liveVision.clearSession(id); redirector.clearSession(id)
       consent.disposeSession(id); runtimeExtensions.clearBrowserSession(id); uiRemoteRef.current?.forgetSession(id)

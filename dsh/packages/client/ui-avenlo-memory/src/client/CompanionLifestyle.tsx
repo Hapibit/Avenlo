@@ -1,14 +1,15 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import type { CompanionAmbientNow, CompanionGenerationKind } from '@deepseek-ai/dsh-avenlo-companion/types'
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, SegmentedControl } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { MemoryEntryProps } from './MemoryEntry.tsx'
-import { HomeTabs } from './HomeCard.tsx'
 import { LifestylePanels } from './LifestylePanels.tsx'
 import { lifestyleAddress } from './resource.ts'
+import { formatFriendlyMemoryError, withOccurrenceKeys } from './ui-helpers.ts'
 import type {
   CompanionBodyActionOutcome,
   CompanionLifestyleTab,
   CompanionLifestyleTabRequest,
+  CompanionRelationshipMilestone,
   CompanionRootSessionOption,
 } from './types.ts'
 import css from './LifestylePanels.module.css'
@@ -19,6 +20,7 @@ export type CompanionLifestyleProps =
   & {
     active?: boolean
     sessionOptions?: readonly CompanionRootSessionOption[]
+    milestones?: readonly CompanionRelationshipMilestone[] | undefined
     refreshKey?: number | undefined
     requestedTab?: CompanionLifestyleTabRequest | undefined
   }
@@ -56,7 +58,7 @@ function formatNowSummary(
   if (locationText !== undefined && locationText.trim().length > 0 && !seen.has(locationText.trim())) {
     parts.push(locationText.trim())
   }
-  return parts.length > 0 ? parts.join(' · ') : ambient.summary
+  return parts.join('　')
 }
 
 /**
@@ -71,10 +73,11 @@ export function CompanionLifestyle({
   actionSessionId,
   active = true,
   sessionOptions,
+  milestones,
   refreshKey = 0,
   requestedTab,
 }: CompanionLifestyleProps) {
-  const [tab, setTab] = useState<CompanionLifestyleTab>(requestedTab?.tab ?? 'body')
+  const [tab, setTab] = useState<CompanionLifestyleTab>(requestedTab?.tab ?? 'life')
   const [day, setDay] = useState(localDay)
   const [month, setMonth] = useState(() => day.slice(0, 7))
   const [revision, setRevision] = useState(0)
@@ -92,7 +95,7 @@ export function CompanionLifestyle({
     active ? lifestyleAddress(day, month, revision + refreshKey) : '',
   )
   const ready = active && resource.status === 'live' && resource.value !== undefined
-  const error = resource.status === 'failed' ? resource.failure?.message || t('lifeActionFailed') : undefined
+  const error = resource.status === 'failed' ? formatFriendlyMemoryError(resource.failure, t('lifeActionFailed')) : undefined
   const generate = companionActions?.generate
   const generateSilently = companionActions?.generateSilently
   const hasGenerate = generateSilently !== undefined || (actionSessionId !== undefined && generate !== undefined)
@@ -122,7 +125,7 @@ export function CompanionLifestyle({
         setLateBusy(false)
         setLateNotice({
           kind: 'error',
-          text: cause instanceof Error && cause.message.trim().length > 0 ? cause.message : t('lifeActionFailed'),
+          text: formatFriendlyMemoryError(cause, t('lifeActionFailed')),
         })
       },
     )
@@ -165,7 +168,7 @@ export function CompanionLifestyle({
         }
       } catch (error: unknown) {
         if (!controller.signal.aborted) {
-          console.debug('[avenlo-memory] ambient overview unavailable:', error instanceof Error ? error.message : String(error))
+          console.warn('[avenlo-memory] ambient overview unavailable:', error instanceof Error ? error.message : String(error))
         }
       }
     })()
@@ -188,81 +191,96 @@ export function CompanionLifestyle({
   }, [day, active])
 
   const life = resource.value?.life
+  const nowSummary = ambient && formatNowSummary(
+    ambient,
+    ambient.location ? t('lifeNowLocation', { location: ambient.location }) : undefined,
+  )
+  const displayedItems = ready && tab === 'schedule' && life?.today?.date === day ? life.today.items : []
+  const currentInPlan = ambient && displayedItems.some(item =>
+    item.start === ambient.start && item.end === ambient.end && item.activity === ambient.activity,
+  )
+  const showRhythm = displayedItems.length === 0 && (ambient?.timeline.length ?? 0) > 0
   const nowHour = new Date().getHours()
   const missingTodayDiary = life !== undefined && life.settings.diaryEnabled && !life.diary.some(item => item.date === day)
   const tomorrow = nextDayOf(day)
   const missingTomorrowPlan = life !== undefined && life.settings.dayplanEnabled && life.tomorrow?.date !== tomorrow
   const showLatePrompt = ready && nowHour >= 21 && (missingTodayDiary || missingTomorrowPlan)
+  const latePromptSection = (showLatePrompt || lateNotice !== null) ? <>
+    {showLatePrompt && <div className={css.actions} data-avenlo-late-prompt="">
+      {missingTodayDiary && <>
+        <span className={css.note}>{t('lifeLatePromptDiary')}</span>
+        <Button size="sm" variant="outline" disabled={!hasGenerate || lateBusy}
+          onClick={() => { runLateGenerate('diary', day) }}>
+          {t('lifeLateGenerateDiary')}
+        </Button>
+      </>}
+      {missingTomorrowPlan && <>
+        <span className={css.note}>{t('lifeLatePromptPlan')}</span>
+        <Button size="sm" variant="outline" disabled={!hasGenerate || lateBusy}
+          onClick={() => { runLateGenerate('dayplan', tomorrow) }}>
+          {t('lifeLateGeneratePlan')}
+        </Button>
+      </>}
+    </div>}
+    {lateNotice !== null && <p className={css.note} role={lateNotice.kind === 'error' ? 'alert' : 'status'}>{lateNotice.text}</p>}
+  </> : null
 
   return <>
-    {ambient !== undefined && <section className={css.nowStrip} aria-label={t('lifeNowTitle')}>
-      <div className={css.nowHeader}>
-        <strong>{t('lifeNowAt', { activity: ambient.activity })}</strong>
-        <div className={css.nowHeaderMeta}>
-          <span className={css.nowTimePill}>{ambient.start}–{ambient.end}</span>
-          {ambient.timeline.length > 0 && (
-            <button
-              type="button"
-              className={css.nowRhythmToggle}
-              aria-expanded={timelineOpen}
-              onClick={() => { setTimelineOpen(open => !open) }}
-            >
-              <span>{t(timelineOpen ? 'lifeNowRhythmHide' : 'lifeNowRhythmShow')}</span>
-              <span className={css.nowRhythmChevron} aria-hidden="true">{timelineOpen ? '▴' : '▾'}</span>
-            </button>
-          )}
-        </div>
-      </div>
-      <p className={css.nowSummary}>
-        {formatNowSummary(
-          ambient,
-          ambient.location ? t('lifeNowLocation', { location: ambient.location }) : undefined,
-        )}
-      </p>
-      {timelineOpen && ambient.timeline.length > 0 && <div className={css.nowTimeline}>
-        <div className={css.nowTimelineHeading}>{t('lifeNowRhythmHeading')}</div>
-        {ambient.timeline.map(item => (
-          <div
-            key={`${item.start}-${item.end}-${item.kind}-${item.title}`}
-            className={css.timelineRow}
-            data-active={item.active ? 'true' : 'false'}
-          >
-            <span className={css.timelineTime}>{item.start}–{item.end}</span>
-            <span className={css.timelineTitle}>{item.title}</span>
-            {item.active && <span className={css.nowBadge}>{t('lifeNowMarker')}</span>}
-          </div>
-        ))}
-      </div>}
-      {showLatePrompt && <div className={css.actions}>
-        {missingTodayDiary && <>
-          <span className={css.note}>{t('lifeLatePromptDiary')}</span>
-          <Button size="sm" variant="outline" disabled={!hasGenerate || lateBusy}
-            onClick={() => { runLateGenerate('diary', day) }}>
-            {t('lifeLateGenerateDiary')}
-          </Button>
-        </>}
-        {missingTomorrowPlan && <>
-          <span className={css.note}>{t('lifeLatePromptPlan')}</span>
-          <Button size="sm" variant="outline" disabled={!hasGenerate || lateBusy}
-            onClick={() => { runLateGenerate('dayplan', tomorrow) }}>
-            {t('lifeLateGeneratePlan')}
-          </Button>
-        </>}
-      </div>}
-      {lateNotice !== null && <p className={css.note} role={lateNotice.kind === 'error' ? 'alert' : 'status'}>{lateNotice.text}</p>}
-    </section>}
-    <HomeTabs label={t('companionNavigation')} value={tab} onChange={setTab} items={[
-      { value: 'body', label: t('lifeBodyNow'), id: `${tabId}-body`, panelId: `${tabId}-body-panel` },
-      { value: 'life', label: t('lifeDiaryReview'), id: `${tabId}-life`, panelId: `${tabId}-life-panel` },
-      { value: 'schedule', label: t('lifeRoutine'), id: `${tabId}-schedule`, panelId: `${tabId}-schedule-panel` },
-      { value: 'qq', label: t('lifeQqCompanion'), id: `${tabId}-qq`, panelId: `${tabId}-qq-panel` },
+    <SegmentedControl id={tabId} label={t('companionNavigation')} className={css.lifeTabs} value={tab} onChange={setTab} options={[
+      { value: 'life', label: t('lifeDiaryReview') },
+      { value: 'schedule', label: t('lifeRoutine') },
+      { value: 'body', label: t('lifeBodyNow') },
+      { value: 'qq', label: t('lifeQqCompanion') },
     ]} />
+    {tab !== 'qq' && <>
+      {ambient !== undefined && !currentInPlan ? <section className={css.nowStrip} aria-label={t('lifeNowTitle')}>
+        <div className={css.nowHeader}>
+          <strong>{t('lifeNowAt', { activity: ambient.activity })}</strong>
+          <div className={css.nowHeaderMeta}>
+            <span className={css.nowTimePill}>{ambient.start}–{ambient.end}</span>
+            {showRhythm && (
+              <button
+                type="button"
+                className={css.nowRhythmToggle}
+                aria-expanded={timelineOpen}
+                onClick={() => { setTimelineOpen(open => !open) }}
+              >
+                <span>{t(timelineOpen ? 'lifeNowRhythmHide' : 'lifeNowRhythmShow')}</span>
+                <span className={css.nowRhythmChevron} aria-hidden="true">{timelineOpen ? '▴' : '▾'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+        {nowSummary && <p className={css.nowSummary}>{nowSummary}</p>}
+        {timelineOpen && showRhythm && <div className={css.nowTimeline}>
+          <div className={css.nowTimelineHeading}>{t('lifeNowRhythmHeading')}</div>
+          {withOccurrenceKeys(
+            ambient.timeline,
+            item => JSON.stringify([item.start, item.end, item.kind, item.title]),
+          ).map(({ item, key }) => (
+            <div
+              key={key}
+              className={css.timelineRow}
+              data-active={item.active ? 'true' : 'false'}
+            >
+              <span className={css.timelineTime}>{item.start}–{item.end}</span>
+              <span className={css.timelineTitle}>{item.title}</span>
+              {item.active && <span className={css.nowBadge}>{t('lifeNowMarker')}</span>}
+            </div>
+          ))}
+        </div>}
+        {latePromptSection}
+      </section> : latePromptSection !== null ? <section className={css.nowStrip} aria-label={t('lifeNowTitle')}>
+        {latePromptSection}
+      </section> : null}
+    </>}
     <div role="tabpanel" id={`${tabId}-${tab}-panel`} aria-labelledby={`${tabId}-${tab}`}>
       <LifestylePanels
         active={active}
         tab={tab}
         life={resource.value?.life}
         body={resource.value?.body}
+        {...milestones === undefined ? {} : { milestones }}
         currentDay={day}
         loading={resource.status === 'loading' || resource.status === 'none'}
         error={error}
@@ -288,6 +306,7 @@ export function CompanionLifestyle({
           companionActions?.actBody?.(action, day, signal) ?? Promise.reject(new Error(t('lifeActionFailed')))
         )}
         {...companionActions?.qqRemote === undefined ? {} : { qqRemote: companionActions.qqRemote }}
+        {...companionActions?.qqPane === undefined ? {} : { qqPane: companionActions.qqPane }}
         onMonthChange={setMonth}
         onRefresh={() => { setRevision(value => value + 1) }}
       />

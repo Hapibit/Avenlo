@@ -110,6 +110,25 @@ export function normalizeMemorySearchArgs<T extends {
   }
 }
 
+function parseCanonicalExpiresAt(rawExpiresAt: string): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|([+-])(\d{2}):(\d{2}))$/u.exec(rawExpiresAt)
+  if (match === null) {
+    throw new ToolArgsError(['memory: expires_at 必须为带时区的有效 ISO-8601 时间戳（如 2026-12-31T00:00:00Z 或 2026-12-31T23:59:59+08:00）。'])
+  }
+  const year = Number(match[1]), month = Number(match[2]), day = Number(match[3])
+  const hour = Number(match[4]), minute = Number(match[5]), second = Number(match[6])
+  const probe = new Date(Date.UTC(year, month - 1, day))
+  const validCalendarDate = month >= 1 && month <= 12 && day >= 1 && day <= 31
+    && probe.getUTCFullYear() === year && probe.getUTCMonth() === month - 1 && probe.getUTCDate() === day
+  const validClock = hour <= 23 && minute <= 59 && second <= 59
+  const validOffset = match[7] === 'Z' || (Number(match[9]) <= 23 && Number(match[10]) <= 59)
+  const parsedMs = Date.parse(rawExpiresAt)
+  if (!validCalendarDate || !validClock || !validOffset || !Number.isFinite(parsedMs)) {
+    throw new ToolArgsError([`memory: expires_at 不是合法的日历日期或时间：${rawExpiresAt}`])
+  }
+  return new Date(parsedMs).toISOString()
+}
+
 /**
  * Normalize camelCase aliases and reject unknown keys on `avenlo_memory_remember` / `avenlo_memory_correct`.
  * @param args - Raw memory write tool arguments.
@@ -136,11 +155,20 @@ export function normalizeMemoryWriteArgs<T extends {
   ])
   assertNoUnknownKeys(raw, allowed, canonical, operation === 'remember' ? 'avenlo_memory_remember' : 'avenlo_memory_correct')
   const rawExpiresAt = readStrictString(raw, 'expires_at', ['expiresAt'])
-  const expiresAt = rawExpiresAt !== undefined
-    && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u.test(rawExpiresAt)
-    && Number.isFinite(Date.parse(rawExpiresAt))
-    ? new Date(rawExpiresAt).toISOString()
-    : rawExpiresAt
+  const expiresAt = rawExpiresAt === undefined ? undefined : parseCanonicalExpiresAt(rawExpiresAt)
+  if (operation === 'remember') {
+    const mergeIds = readStrictStringArray(raw, 'merge', [])
+    const replacesId = readStrictString(raw, 'replaces', [])
+    if (mergeIds !== undefined) {
+      if (replacesId !== undefined) {
+        throw new ToolArgsError(['memory: merge 与 replaces 不能同时传入。'])
+      }
+      const trimmedIds = mergeIds.map(id => id.trim())
+      if (trimmedIds.length < 2 || trimmedIds.some(id => id.length === 0) || new Set(trimmedIds).size !== trimmedIds.length) {
+        throw new ToolArgsError(['memory: merge 必须包含至少 2 个互不重复的非空记忆 ID。'])
+      }
+    }
+  }
   const derivedFrom = readStrictStringArray(raw, 'derived_from', ['derivedFrom'])
   const sourceSeq = readStrictInteger(raw, 'source_seq', ['sourceSeq'])
   const artifactRef = readStrictString(raw, 'artifact_ref', ['artifactRef'])
@@ -186,6 +214,15 @@ export function normalizeMemoryDraftArgs<T extends {
  */
 export function normalizeMemoryReviewArgs<T extends { readonly ids: string[] }>(args: T): T {
   assertNoUnknownKeys({ ...args }, new Set(['ids']), ['ids'], 'avenlo_memory_review')
+  if (
+    !Array.isArray(args.ids)
+    || args.ids.length < 1
+    || args.ids.length > 8
+    || args.ids.some(id => typeof id !== 'string' || id.trim().length === 0)
+    || new Set(args.ids.map(id => id.trim())).size !== args.ids.length
+  ) {
+    throw new ToolArgsError(['memory (avenlo_memory_review): ids 必须为 1–8 个不重复的非空草稿 ID。'])
+  }
   return args
 }
 
@@ -264,4 +301,20 @@ export function normalizeMemoryProposeArgs<T extends {
   assertNoUnknownKeys(raw, new Set([...canonical, 'evidenceRefs']), canonical, 'avenlo_memory_propose')
   const evidenceRefs = readStrictStringArray(raw, 'evidence_refs', ['evidenceRefs'])
   return { ...args, ...(evidenceRefs === undefined ? {} : { evidence_refs: evidenceRefs }) }
+}
+
+const COMPANION_PROFILE_ROUTING_HINT =
+  '提示：若用户意在修改搭子名字、对主人的称呼或说话风格，请同步调用 avenlo_companion_profile_set（仅本轮临时调整请用 avenlo_companion_posture）以使跨端称呼与界面设置生效。'
+
+const COMPANION_PROFILE_INTENT_RE =
+  /(?:以后|之后|请|帮我|从现在起)?(?:叫我|称呼我|喊我).{1,12}|(?:给你改名|改名叫|换个名字叫|以后你叫)|(?:说话|回复|回答)(?:别太|不要太|更|保持)(?:啰嗦|长|简短|温柔|严肃|活泼|简洁)/u
+
+/**
+ * Return a non-blocking routing hint when a memory write matches companion rename,
+ * owner-address, or speaking-style change intent that should also update companion profile settings.
+ * @param text - Proposed memory text passed to `avenlo_memory_remember`.
+ * @returns Redirect hint text when matched; otherwise `undefined`.
+ */
+export function companionRoutingHintForMemoryText(text: string): string | undefined {
+  return COMPANION_PROFILE_INTENT_RE.test(text) ? COMPANION_PROFILE_ROUTING_HINT : undefined
 }

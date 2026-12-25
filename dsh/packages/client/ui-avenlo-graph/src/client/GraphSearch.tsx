@@ -4,6 +4,7 @@
 import { useEffect, useRef, type KeyboardEvent } from 'react'
 import type * as React from 'react'
 import { isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
+import { ChevronDownIcon, ChevronUpIcon, CloseIcon } from './icons.tsx'
 import css from './GraphSearch.module.css'
 
 export interface GraphSearchLabels {
@@ -34,31 +35,6 @@ function SearchIcon(): React.JSX.Element {
     <svg className={css.icon} width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
       <circle cx="11" cy="11" r="8" />
       <path d="m21 21-4.3-4.3" />
-    </svg>
-  )
-}
-
-function ChevronUpIcon(): React.JSX.Element {
-  return (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-      <path d="m18 15-6-6-6 6" />
-    </svg>
-  )
-}
-
-function ChevronDownIcon(): React.JSX.Element {
-  return (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-      <path d="m6 9 6 6 6-6" />
-    </svg>
-  )
-}
-
-function CloseIcon(): React.JSX.Element {
-  return (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-      <path d="M18 6 6 18" />
-      <path d="m6 6 12 12" />
     </svg>
   )
 }
@@ -110,13 +86,13 @@ export function GraphSearch({
         <span role="status" className={hits === 0 ? `${css.count} ${css.countEmpty}` : css.count}>{count}</span>
       )}
       <button type="button" className={css.button} title={labels.previous} aria-label={labels.previous} disabled={hits === 0} onClick={onPrevious}>
-        <ChevronUpIcon />
+        <ChevronUpIcon size={14} />
       </button>
       <button type="button" className={css.button} title={labels.next} aria-label={labels.next} disabled={hits === 0} onClick={onNext}>
-        <ChevronDownIcon />
+        <ChevronDownIcon size={14} />
       </button>
       <button type="button" className={css.button} title={labels.close} aria-label={labels.close} onClick={onClose}>
-        <CloseIcon />
+        <CloseIcon size={14} />
       </button>
     </div>
   )

@@ -63,7 +63,7 @@ kind: "package-reference"
 
 | 字段 | 默认值 | 含义 |
 |---|---|---|
-| `thresholdRatio` | `0.8` | 用于 `floor(min(W × thresholdRatio, W − O − headroomTokens))` 的窗口比例。 |
+| `thresholdRatio` | `0.8`（随附 Web preset 为 `0.90`） | 用于 `floor(min(W × thresholdRatio, W − O − headroomTokens))` 的窗口比例。 |
 | `headroomTokens` | `65536` | 路由请求输出预留之外的额外压力余量；必须为非负整数。 |
 | `retainRatio` | `0.16` | 以 `W − O` 的一部分表示逐字保留的近期对话；与 `retainTokens` 互斥。 |
 | `retainTokens` | — | 逐字保留的近期对话绝对预算；与 `retainRatio` 互斥，并且必须低于已解析阈值。 |
@@ -72,9 +72,9 @@ kind: "package-reference"
 | `maxTokens` | `headroomTokens`（`65536`） | 正数摘要输出上限，包含提供方计入的推理 token。显式模型上限覆盖显式全局上限；否则跟随解析后的余量。 |
 | `compactionRetries` | `1` | 压力仍高于阈值时，在首次压缩后进行的额外尝试次数。 |
 | `maxOverflowRetries` | `1` | 已确认上下文窗口溢出后的最大重试次数；`0` 只禁用恢复。 |
-| `progressiveMaskRatio` | `0.55`（随附 Web preset 为 `0.14`） | 挂载 `toolResultPruner` 时在硬阈值之前触发零 LLM 渐进式遮蔽（`deduplicateRepeatedToolResults`、`foldSupersededFileReads`、`pruneAgedToolResults`）的窗口比例，必须低于 `thresholdRatio`；设为 `0` 或 `false` 禁用。 |
-| `preCompactRatio` | —（随附 Web preset 为 `0.72`） | 位于 `(0, 1)` 的 `thresholdTokens` 比例；达到时向 `PreCompactionCache` 启动非阻塞后台预压缩；设为 `false` 或省略则禁用。 |
-| `proactiveFold` | 默认关闭（`enabled: false`） | 可选的 AgentFold 子任务粒度主动折叠配置：`{ enabled?: false, triggerRatio?: 0.55, minSpanTokens?: 1500, minToolCalls?: 2, retainRecentSubtasks?: 1 }`。 |
+| `progressiveMaskRatio` | `0.55`（随附 Web preset 为 `0.72`） | 挂载 `toolResultPruner` 时在硬阈值之前触发零 LLM 渐进式遮蔽（`deduplicateRepeatedToolResults`、`foldSupersededFileReads`、`pruneAgedToolResults`）的窗口比例，必须低于 `thresholdRatio`（随附 Web preset 中 `0.72 / 0.90 = 0.80`，即 `thresholdTokens` 的 80%）；设为 `0` 或 `false` 禁用。 |
+| `preCompactRatio` | —（随附 Web preset 为 `0.85`） | 位于 `(0, 1)` 的 `thresholdTokens` 比例；达到时向 `PreCompactionCache` 启动非阻塞后台预压缩；设为 `false` 或省略则禁用。 |
+| `proactiveFold` | 默认关闭（`enabled: false`；`standard`/`ptc`/`cordis` 启用且为 `0.92`，`super-agent` 为 `0.90`） | 可选的 AgentFold 子任务粒度主动折叠配置：`{ enabled?: false, triggerRatio?: 0.55, minSpanTokens?: 1500, minToolCalls?: 2, retainRecentSubtasks?: 1 }`；其中 `triggerRatio` 按 `thresholdTokens` 比例计算（不同于按上下文窗口计算的 `thresholdRatio` 与 `progressiveMaskRatio`）。 |
 | `modelPolicies` | `[]` | 针对个别模型路由的精确 `{ provider, model, ...partialPolicy }` 覆盖（包含 `progressiveMaskRatio` 与 `preCompactRatio`）。 |
 | `auto` | `true` | 启用自动压缩与溢出恢复；设为 `false` 则仅手动执行。 |
 
@@ -92,8 +92,8 @@ kind: "package-reference"
 
 在本包之前挂载 `dsh-compaction-tool-result-pruner`，即可在不发起额外模型调用的前提下回收上下文：
 
-- **零 LLM 渐进式遮蔽（`progressiveMaskRatio`）**：在达到硬触发阈值 `thresholdTokens` 之前，一旦用量达到 `progressiveMaskTokens`（默认窗口比例 `0.55`，随附 Web preset 的按模型策略设为 `0.14`），`compactIfNeeded` 依次执行 `deduplicateRepeatedToolResults` → `foldSupersededFileReads` → `pruneAgedToolResults`，每步结束后重新计量。在主动折叠、达到硬阈值压缩及上下文溢出恢复前仍会运行完整 `pruneSession`；若修剪后用量回落到 `thresholdTokens` 以下，则直接跳过摘要。
-- **后台预压缩（`preCompactRatio` / `PreCompactionCache`）**：配置 `preCompactRatio`（如随附 Web preset 中的 `0.72`）且用量在低于 `thresholdTokens` 时越过 `floor(thresholdTokens × preCompactRatio)`，会启动不阻塞当前轮次的后台摘要。`PreCompactionCache`（`src/precompact.ts`，默认空闲 TTL 300 秒并调用 `.unref()` 定时器）以 `(start, end, replaceGeneration, targetKey, rangeDigest, toolsDigest)` 作为确定性键，在正式压缩触发时复用匹配的就绪或在途摘要，并在表层替换、路由或工具目录变化、会话／Agent 销毁或插件卸载时确定性地中止并失效。
+- **零 LLM 渐进式遮蔽（`progressiveMaskRatio`）**：在达到硬触发阈值 `thresholdTokens` 之前，一旦用量达到 `progressiveMaskTokens`（默认窗口比例 `0.55`，随附 Web preset 设为 `0.72` 并配合 `thresholdRatio: 0.90`，即 `thresholdTokens` 的 `80%`），`compactIfNeeded` 依次执行 `deduplicateRepeatedToolResults` → `foldSupersededFileReads` → `pruneAgedToolResults`，每步结束后重新计量。在主动折叠、达到硬阈值压缩及上下文溢出恢复前仍会运行完整 `pruneSession`；若修剪后用量回落到 `thresholdTokens` 以下，则直接跳过摘要。
+- **后台预压缩（`preCompactRatio` / `PreCompactionCache`）**：配置 `preCompactRatio`（随附 Web preset 中为 `thresholdTokens` 的 `0.85`）且用量在低于 `thresholdTokens` 时越过 `floor(thresholdTokens × preCompactRatio)`，会启动不阻塞当前轮次的后台摘要。`PreCompactionCache`（`src/precompact.ts`，默认空闲 TTL 300 秒并调用 `.unref()` 定时器）以 `(start, end, replaceGeneration, targetKey, rangeDigest, toolsDigest)` 作为确定性键，在正式压缩触发时复用匹配的就绪或在途摘要，并在表层替换、路由或工具目录变化、会话／Agent 销毁或插件卸载时确定性地中止并失效。
 - **AgentFold 子任务折叠（`proactiveFold` / `foldCompletedSubtask`）**：`src/agent-fold.ts` 将非系统历史划分为工具调用成对平衡的用户子任务跨度，支持对单个高开销已完成子任务执行**细粒度（`granular`）**浓缩，或将较早的检查点与多个已完成子任务执行**深度（`deep`）**合并，同时逐字保留最近的 `retainRecentSubtasks` 个子任务。可通过 `proactiveFold: { enabled: true, ... }` 自动启用（发起辅助 LLM 调用前同样先跑零成本去重／过期读折叠／剪枝），也可在轮次内或空闲会话上直接调用 `foldCompletedSubtask(agent, signal, options)`。
 
 -----

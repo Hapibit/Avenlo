@@ -492,21 +492,22 @@ describe('AvenloToolDeferralService', () => {
     expect(minimalPrefix).not.toContain('Use Mermaid for a static diagram')
     expect(minimalPrefix).toContain('never fall back to raw Mermaid/SVG')
 
+    // Shipped web-app disables tool deferral so mounted tools are directly available on Turn 1.
+    expect(base).toMatch(/id:\s*avenlo-tool-deferral[\s\S]{0,120}enabled:\s*false/u)
+
     // PTC must route all Avenlo tools through run_code + tools.* SDK, never direct tool calls.
-    expect(ptcPrefix).toContain('await tools.avenlo_tools_search')
+    expect(ptcPrefix).toContain('tools.avenlo_explain_widget')
     expect(ptcPrefix).toContain('tools.avenlo_kb_outline')
     expect(ptcPrefix).toContain('tools.avenlo_kb_read')
     expect(ptcPrefix).toContain('never invoke SDK-declared tools directly outside `run_code`')
-    expect(ptcPrefix).not.toContain('call `avenlo_tools_search` first')
 
-    // Super-agent must activate deferred avenlo_readonly_ptc via avenlo_tools_search before calling it.
-    expect(superAgentPrefix).toContain('activate `avenlo_readonly_ptc` via `avenlo_tools_search`')
+    // Super-agent calls avenlo_readonly_ptc directly when mounted (never via avenlo_tools_search).
+    expect(superAgentPrefix).toContain('call `avenlo_readonly_ptc` directly when mounted')
 
-    // All 6 Web bundle prompt layers include crisp Turn-1 deferred tool routing categories.
+    // All 6 Web bundle prompt layers expose direct Turn-1 tools without stale avenlo_tools_search instructions.
     for (const content of [extractPrefix(base), standardPrefix, superAgentPrefix, ptcPrefix, minimalPrefix, extractPrefix(cordis)]) {
-      expect(content).toContain('avenlo_tools_search')
-      expect(content).toContain('category: "explain"')
-      expect(content).toContain('category: "graph"')
+      expect(content).not.toContain('avenlo_tools_search')
+      expect(content).toContain('directly available on Turn 1')
       expect(content).toContain('never fall back to raw Mermaid/SVG')
     }
   })
@@ -768,10 +769,16 @@ describe('AvenloToolDeferralService', () => {
     expect(searchAlreadyPresent.deferredTools).toBe(0)
     expect(searchAlreadyPresent.eagerTools).toBe(2)
 
-    // Service with enabled: false + registerAgentTool edge cases + mode projection fallbacks
+    // Service with enabled: false skips deferral/prefetch overhead while keeping diagnostics & telemetry active
     const ctxDisabled = new Context()
     await mountAgentLoopTestDependencies(ctxDisabled, { systemPrompt: { includeHarnessIdentity: false } })
-    ctxDisabled.llm.registerAdapter(['mock'], new MockAdapter())
+    let resolveModelCallsWhenDisabled = 0
+    ctxDisabled.llm.registerAdapter(['mock'], new class extends MockAdapter {
+      override async resolveModel(model: string): Promise<LlmResolvedModelInfo> {
+        resolveModelCallsWhenDisabled += 1
+        return { id: model, provider: 'mock', name: model }
+      }
+    }())
     const loopDisabled = await mountAgentLoopTestHarness(ctxDisabled)
     await ctxDisabled.plugin(AvenloToolDeferralService, { enabled: false })
     try {
@@ -784,14 +791,30 @@ describe('AvenloToolDeferralService', () => {
       const makeRawTool = (name: string) => defineTool({
         name,
         description: name,
-        parameters: {},
+        parameters: { target_path: { type: 'string', required: true, description: 'Target path' } },
         output: simpleOutput,
         execute: () => Promise.resolve({ ok: true }),
       })
       deferralDisabled.registerAgentTool(rootDisabled, makeRawTool('avenlo_graph_patch'))
       expect(ctxDisabled.tools.schemas(rootDisabled).map(s => s.name)).toContain('avenlo_graph_patch')
+      expect(ctxDisabled.tools.schemas(rootDisabled).map(s => s.name)).not.toContain(AVENLO_TOOLS_SEARCH_NAME)
       rootDisabled.session.append('plan/mode', { active: true })
       ctxDisabled.emit('tools/change')
+      ctxDisabled.emit('llm/adapters-updated')
+      await ctxDisabled.systemPrompt.assemble({ scope: rootDisabled, agent: rootDisabled, readonly: false })
+      expect(resolveModelCallsWhenDisabled).toBe(0)
+
+      // Diagnostics (`enrichInvalidToolArgsFailure`) & telemetry (`reliabilityTracker`) remain active when enabled: false.
+      const invalidRes = await ctxDisabled.tools.execute({
+        name: 'avenlo_graph_patch',
+        callId: ToolCallId('disabled-invalid-args'),
+        arguments: { targetPath: 'wrong-camel-case' },
+        agent: rootDisabled,
+        signal: new AbortController().signal,
+      })
+      expect(invalidRes.isError).toBe(true)
+      expect(JSON.stringify(invalidRes.content)).toContain('target_path')
+      expect(deferralDisabled.getToolCallStats(rootDisabled).failedCalls).toBe(1)
     } finally {
       await ctxDisabled.fiber.dispose()
     }
@@ -1709,6 +1732,7 @@ describe('AvenloToolDeferralService', () => {
     expect(detectPlainLanguageToolPrewarm('再跑一遍上次录制的宏')).toEqual([
       'avenlo_observe_replay_skill',
       'avenlo_observe_list_skills',
+      'avenlo_observe_save_skill',
     ])
 
     const localApiUrl = ['http:', '', 'localhost:3000', 'api', 'orders'].join('/')

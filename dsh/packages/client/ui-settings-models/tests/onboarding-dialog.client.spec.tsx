@@ -63,6 +63,23 @@ function deepSeekNamespace(apiKeyEnv: string | null): SettingsNamespaceView {
   }
 }
 
+function piAiNamespace(apiKeyEnv = 'DASHSCOPE_API_KEY'): SettingsNamespaceView {
+  return {
+    ns: 'llm-pi-ai',
+    schema: JSON.parse(JSON.stringify(Schema.object({
+      providers: Schema.dict(Schema.object({
+        apiKeyEnv: Schema.string().role('credential-ref'),
+      })),
+    }).toJSON())) as JsonValue,
+    value: { providers: { 'aliyun-bailian': { apiKeyEnv } } },
+    base: { providers: { 'aliyun-bailian': { apiKeyEnv } } },
+    user: {},
+    autoGenerate: true, applies: 'live',
+    secrets: [],
+    revision: 0,
+  }
+}
+
 function harness(options: {
   provider?: boolean
   providerSettingsNs?: string
@@ -75,6 +92,8 @@ function harness(options: {
   settingsWritable?: boolean
   providersFailure?: string
   setFailure?: string
+  bailian?: boolean | { active?: boolean; configured?: boolean; writable?: boolean; apiKeyEnv?: string }
+  includeSetDefaultModel?: boolean
 } = {}) {
   if (document.getElementById('root') === null) {
     const appRoot = document.createElement('div')
@@ -82,41 +101,63 @@ function harness(options: {
     document.body.append(appRoot)
   }
   let fileConfigured = false
+  let bailianConfigured = typeof options.bailian === 'object' ? options.bailian.configured === true : false
   const configured = options.configured ?? (() => fileConfigured)
   const apiKeyEnv = options.apiKeyEnv === undefined ? 'DEEPSEEK_API_KEY' : options.apiKeyEnv
+  const bailianConfig = options.bailian === true
+    ? {}
+    : typeof options.bailian === 'object' ? options.bailian : undefined
+  const bailianApiKeyEnv = bailianConfig?.apiKeyEnv ?? 'DASHSCOPE_API_KEY'
   const mutate = vi.fn(() => Promise.resolve(remoteOk(deepSeekNamespace(apiKeyEnv))))
-  const set = vi.fn((_ref: string, _value: string) => {
+  const set = vi.fn((ref: string, _value: string) => {
     if (options.setFailure !== undefined) return Promise.resolve(remoteFail(options.setFailure))
-    fileConfigured = true
+    if (ref === bailianApiKeyEnv) bailianConfigured = true
+    else fileConfigured = true
     return Promise.resolve(remoteOk(undefined))
   })
+  const setDefaultModel = vi.fn(async (_selection: { provider: string; model: string }) => remoteOk(undefined))
   const face = {
     llm: {
       listProviders: () => {
         if (options.providersFailure !== undefined) return Promise.resolve(remoteFail(options.providersFailure))
-        return Promise.resolve(remoteOk(
-          options.provider === false || options.providerActive === false
+        const list = [
+          ...(options.provider === false || options.providerActive === false
             ? []
-            : [{ id: 'deepseek-official', name: 'DeepSeek' }],
-        ))
+            : [{ id: 'deepseek-official', name: 'DeepSeek' }]),
+          ...(bailianConfig !== undefined && bailianConfig.active !== false
+            ? [{ id: 'aliyun-bailian', name: 'Alibaba Bailian' }]
+            : []),
+        ]
+        return Promise.resolve(remoteOk(list))
       },
-      listConfigurableProviders: () => Promise.resolve(remoteOk(
-        options.provider === false
+      listConfigurableProviders: () => Promise.resolve(remoteOk([
+        ...(options.provider === false
           ? []
           : [{
             provider: 'deepseek-official',
             displayName: 'DeepSeek',
             settingsNs: options.providerSettingsNs ?? 'llm-deepseek',
             settingsPath: [],
-          }],
-      )),
+          }]),
+        ...(bailianConfig !== undefined
+          ? [{
+            provider: 'aliyun-bailian',
+            displayName: 'Alibaba Bailian',
+            settingsNs: 'llm-pi-ai',
+            settingsPath: ['providers', 'aliyun-bailian'],
+          }]
+          : []),
+      ])),
       discoverModels: () => Promise.resolve(remoteOk([])),
     },
     settings: {
       describe: () => Promise.resolve(remoteOk({
         writable: options.settingsWritable ?? true,
         hasDocument: false,
-        namespaces: options.settingsNamespace === false ? [] : [deepSeekNamespace(apiKeyEnv)],
+        namespaces: [
+          ...(options.settingsNamespace === false ? [] : [deepSeekNamespace(apiKeyEnv)]),
+          ...(bailianConfig !== undefined ? [piAiNamespace(bailianApiKeyEnv)] : []),
+        ],
       })),
       mutate,
     },
@@ -130,13 +171,26 @@ function harness(options: {
               : {},
             writable: options.credential?.writable ?? true,
           },
+          ...(bailianConfig !== undefined
+            ? {
+              [bailianApiKeyEnv]: {
+                configured: bailianConfigured,
+                writable: bailianConfig.writable ?? true,
+              },
+            }
+            : {}),
         }))
         : Promise.resolve(remoteFail(options.describeFailure)),
       set,
     },
   }
+  const sessionRemote = {
+    initializeDefaultModel: async () => ({ ok: true, value: undefined }),
+    modelCatalog: async () => remoteOk({ groups: [] }),
+    ...(options.includeSetDefaultModel === false ? {} : { setDefaultModel }),
+  }
   // The page plugin's context, scripted down to the namespaces it reaches.
-  const ctx = { remote: { ...face, session: { initializeDefaultModel: async () => ({ ok: true, value: undefined }) } } } as never
+  const ctx = { remote: { ...face, session: sessionRemote } } as never
   const operations = createModelsOperations(ctx)
   const controller = new ModelsSettingsStore(ctx, settingsSchema, new SettingsDescribeMirror(ctx))
   const openSection = vi.fn()
@@ -160,7 +214,7 @@ function harness(options: {
     t: key => en[key],
   }
   return {
-    controller, complete, openSection, props, mutate, set,
+    controller, complete, openSection, props, mutate, set, setDefaultModel,
     configure: () => { fileConfigured = true },
   }
 }
@@ -350,5 +404,58 @@ it('closes explicit API key dialog after saving credentials and completes cleanl
     expect(missing.complete).toHaveBeenCalledOnce()
   })
   expect(screen.queryByRole('dialog')).toBeNull()
+  view2.unmount()
+})
+
+it('renders a SegmentedControl when both DeepSeek and Bailian exist, resets drafts on switch, and persists Bailian default model', async () => {
+  const h = harness({ bailian: true })
+  render(<DeepSeekOnboardingDialog {...h.props} />)
+  await screen.findByRole('dialog')
+
+  const deepSeekTab = screen.getByRole('tab', { name: en.onboardingProviderDeepSeek })
+  const bailianTab = screen.getByRole('tab', { name: en.onboardingProviderBailian })
+  expect(deepSeekTab.getAttribute('aria-selected')).toBe('true')
+
+  fireEvent.change(screen.getByLabelText(en.keyInput), { target: { value: 'sk-deepseek-draft' } })
+  fireEvent.click(bailianTab)
+  expect(bailianTab.getAttribute('aria-selected')).toBe('true')
+  expect(screen.getByLabelText<HTMLInputElement>(en.keyInput).value).toBe('')
+
+  fireEvent.change(screen.getByLabelText(en.keyInput), { target: { value: 'sk-bailian-live' } })
+  fireEvent.click(screen.getByRole('button', { name: en.onboardingSave }))
+  await waitFor(() => {
+    expect(h.set).toHaveBeenCalledWith('DASHSCOPE_API_KEY', 'sk-bailian-live')
+    expect(h.setDefaultModel).toHaveBeenCalledExactlyOnceWith({
+      provider: 'aliyun-bailian',
+      model: 'qwen3.8-omni-flash',
+    })
+  })
+})
+
+it('keeps DeepSeek saves untouched, handles missing setDefaultModel gracefully, and supports Bailian-only onboarding', async () => {
+  const deepSeek = harness({ bailian: true })
+  deepSeek.props.explicit = true
+  const view1 = render(<DeepSeekOnboardingDialog {...deepSeek.props} />)
+  await screen.findByRole('dialog')
+  fireEvent.change(screen.getByLabelText(en.keyInput), { target: { value: 'sk-ds-only' } })
+  fireEvent.click(screen.getByRole('button', { name: en.onboardingSave }))
+  await waitFor(() => {
+    expect(deepSeek.set).toHaveBeenCalledWith('DEEPSEEK_API_KEY', 'sk-ds-only')
+    expect(deepSeek.complete).toHaveBeenCalledOnce()
+  })
+  expect(deepSeek.setDefaultModel).not.toHaveBeenCalled()
+  view1.unmount()
+
+  const legacy = harness({ provider: false, bailian: true, includeSetDefaultModel: false })
+  legacy.props.explicit = true
+  const view2 = render(<DeepSeekOnboardingDialog {...legacy.props} />)
+  await screen.findByRole('dialog')
+  expect(screen.queryByRole('tablist')).toBeNull()
+  fireEvent.change(screen.getByLabelText(en.keyInput), { target: { value: 'sk-bailian-legacy' } })
+  fireEvent.click(screen.getByRole('button', { name: en.onboardingSave }))
+  await waitFor(() => {
+    expect(legacy.set).toHaveBeenCalledWith('DASHSCOPE_API_KEY', 'sk-bailian-legacy')
+    expect(legacy.complete).toHaveBeenCalledOnce()
+  })
   view2.unmount()
 })

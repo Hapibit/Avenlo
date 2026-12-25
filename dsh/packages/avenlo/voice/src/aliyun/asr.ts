@@ -3,6 +3,7 @@ import WebSocket from 'ws'
 import type { RawData } from 'ws'
 import { aliyunProviderFailure, aliyunSocketFailure } from '../failure.js'
 import { aliyunWorkspaceHeaders } from './config.js'
+import { ALIYUN_WORKSPACE_HOST_RE } from './protocol.js'
 
 /** 阿里云音频推理 socket 的最小接口；正式运行由 ws 的 WebSocket 满足，测试可注入替身。 */
 export interface VoiceSocket {
@@ -28,7 +29,7 @@ export interface SocketOptions {
 export function inferenceUrl(baseUrl: string): string {
   const url = new URL(baseUrl)
   const sharedHost = /^dashscope(?:-intl)?\.aliyuncs\.com$/u.test(url.hostname)
-  const workspaceHost = /^[a-z0-9-]+\.(?:cn-beijing|ap-southeast-1)\.maas\.aliyuncs\.com$/u.test(url.hostname)
+  const workspaceHost = ALIYUN_WORKSPACE_HOST_RE.test(url.hostname)
   const validHost = sharedHost || workspaceHost
   const realtime = url.pathname === '/api-ws/v1/realtime'
   const params = [...url.searchParams.entries()]
@@ -302,7 +303,7 @@ export function createAliyunAsr(options: AsrOptions) {
           } else {
             const attempt = reconnectAttempt
             reconnectAttempt = 0
-            console.log(`[avenlo-voice] trace mode=asr stage=asr_reconnected attempt=${attempt} ts=${Date.now()}`)
+            console.warn(`[avenlo-voice] trace mode=asr stage=asr_reconnected attempt=${attempt} ts=${Date.now()}`)
             options.onReconnected?.(attempt)
           }
         }

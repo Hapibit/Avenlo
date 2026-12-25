@@ -31,6 +31,12 @@ export interface VoiceSkydiveTraceEvent {
   readonly detail?: string
 }
 
+/** Speech onset timestamp and monotonic control epoch captured before ASR finalization. */
+export interface SpeechOnset {
+  readonly startedAt: number
+  readonly controlEpoch?: number
+}
+
 /** 单轮语音交互延迟与阶段时间戳追踪记录。 */
 export interface VoiceTurnTrace {
   /** End-to-end untruncated trace identifier shared across voice, host, and worker. */
@@ -38,6 +44,7 @@ export interface VoiceTurnTrace {
   readonly turn: number
   readonly createdAt: number
   readonly startedAt: number
+  controlEpoch?: number
   speechStoppedAt?: number
   asrFinalAt?: number
   claimedAt?: number
@@ -179,6 +186,8 @@ export class VoiceTraceTracker {
   private readonly marks = new Set<string>()
   private skydiveStep: { turn: number; step: number; attemptId: string; trace: VoiceTurnTrace } | undefined
   private readonly pendingInputs = new Map<string, { seq: SessionEvent['seq']; at: number }>()
+  private readonly speechOnsetByItemId = new Map<string, SpeechOnset>()
+  private unboundSpeechOnset: SpeechOnset | undefined
   private traceTurnSeq = 0
   private utteranceSeq = 0
   /** 当前正在组装或最近派发的用户话语状态。 */
@@ -372,12 +381,56 @@ export class VoiceTraceTracker {
   mark(label: string): void {
     if (this.marks.has(label)) return
     this.marks.add(label)
-    console.log(`[avenlo-voice] +${Date.now() - this.meta.t0}ms ${label}`)
+    console.warn(`[avenlo-voice] +${Date.now() - this.meta.t0}ms ${label}`)
+  }
+
+  recordSpeechOnset(itemId: string | undefined, startedAt: number, controlEpoch?: number): void {
+    const entry: SpeechOnset = controlEpoch === undefined ? { startedAt } : { startedAt, controlEpoch }
+    const normalizedId = itemId?.trim()
+    if (normalizedId) {
+      this.unboundSpeechOnset = undefined
+      setBoundedMapEntry(this.speechOnsetByItemId, normalizedId, entry, 64)
+      return
+    }
+    this.unboundSpeechOnset = entry
+  }
+
+  resolveSpeechOnset(ids: readonly (string | undefined)[]): SpeechOnset | undefined {
+    let startedAt: number | undefined
+    let controlEpoch: number | undefined
+    let hasExplicitId = false
+    for (const rawId of ids) {
+      const id = rawId?.trim()
+      if (!id) continue
+      hasExplicitId = true
+      const entry = this.speechOnsetByItemId.get(id)
+      if (entry === undefined) continue
+      if (startedAt === undefined || entry.startedAt < startedAt) startedAt = entry.startedAt
+      if (entry.controlEpoch !== undefined && (controlEpoch === undefined || entry.controlEpoch < controlEpoch)) {
+        controlEpoch = entry.controlEpoch
+      }
+    }
+    if (startedAt !== undefined) return controlEpoch === undefined ? { startedAt } : { startedAt, controlEpoch }
+    return hasExplicitId ? undefined : this.unboundSpeechOnset
+  }
+
+  stampOnset(utterance: ActiveUtterance, ids: readonly (string | undefined)[]): void {
+    const onset = this.resolveSpeechOnset(ids)
+    if (onset?.controlEpoch !== undefined
+      && (utterance.trace.controlEpoch === undefined || onset.controlEpoch < utterance.trace.controlEpoch)) {
+      utterance.trace.controlEpoch = onset.controlEpoch
+    }
+  }
+
+  clearSpeechOnsets(): void {
+    this.speechOnsetByItemId.clear()
+    this.unboundSpeechOnset = undefined
   }
 
   clear(): void {
     this.skydiveStep = undefined
     this.pendingInputs.clear()
+    this.clearSpeechOnsets()
     this.turnTraces.clear(); this.byMessageId.clear(); this.bySessionTurn.clear(); this.activeUtterance = undefined
   }
 }

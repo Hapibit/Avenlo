@@ -46,14 +46,6 @@ export interface PetR2ConfirmPayload {
   readonly denyLabel?: string
 }
 
-/** Decision emitted from Pet HUD when the user approves or denies an R2 confirmation card. */
-export interface PetR2DecisionEvent {
-  readonly token: string
-  readonly eventId?: string
-  readonly sessionId: string
-  readonly decision: 'allow-once' | 'allow-session' | 'deny'
-}
-
 /** Additional main-to-pet HUD messages routed over `PET_IPC.message`. */
 export type DesktopPetHudMessage =
   | {
@@ -75,6 +67,11 @@ export type DesktopPetHudMessage =
     readonly type: 'viewport'
     readonly generation: number
     readonly viewport: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+  }
+  | {
+    readonly type: 'skydive-passive'
+    readonly generation: number
+    readonly passive: boolean
   }
 
 /**

@@ -48,7 +48,8 @@ describe('Sprint C Host Voice Poteto Regressions (P1-V1b, P1-V3, P1-V4)', () => 
     cleanups.push(() => registry.closeAll())
     await registry.start({ sessionId: built.agent.session.id, voice: 'Cherry' })
 
-    // Trigger Omni end-call hangup while farewell audio is playing
+    // User explicitly requested hangup, then Omni triggers end-call while farewell audio is playing
+    capturedEvents?.onFinalTranscript?.('user-bye-1', '好了，拜拜，挂了吧')
     capturedEvents?.onEndCallRequested?.('call-end-1', 'bye')
     send.mockClear()
     cancelSpeech.mockClear()

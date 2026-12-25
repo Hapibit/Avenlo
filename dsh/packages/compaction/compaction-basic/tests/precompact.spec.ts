@@ -13,6 +13,7 @@ import type { BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic'
 import {
   resolveCompactSpec,
   resolveConfig,
+  resolveProactiveFoldThresholdTokens,
   resolveTargetPolicy,
 } from '@deepseek-ai/dsh-compaction-basic/src/config.ts'
 import { buildSummarizationInput, selectCompactableRange } from '@deepseek-ai/dsh-compaction-basic/src/region.ts'
@@ -852,25 +853,93 @@ describe('Dual-watermark zero-stall async pre-compaction', () => {
 
   it('orders preCompactRatio strictly below proactiveFold.triggerRatio in all shipped Web presets without artificial low maxThresholdTokens caps', () => {
     const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..')
-    for (const preset of ['standard', 'ptc', 'cordis', 'super-agent'] as const) {
+    for (const preset of ['standard', 'ptc', 'cordis', 'super-agent', 'minimal'] as const) {
       const yaml = readFileSync(resolve(repoRoot, `packages/bundle/web-app/presets/${preset}.patch.yml`), 'utf8')
+      const thresholdMatch = /^\s+thresholdRatio:\s*([0-9.]+)\s*$/mu.exec(yaml)
+      const maskMatch = /^\s+progressiveMaskRatio:\s*([0-9.]+)\s*$/mu.exec(yaml)
       const preCompactMatch = /^\s+preCompactRatio:\s*([0-9.]+)\s*$/mu.exec(yaml)
       const proactiveMatch = /^\s+proactiveFold:\s*\r?\n\s+enabled:\s*(true|false)\s*\r?\n\s+triggerRatio:\s*([0-9.]+)\s*$/mu.exec(yaml)
+      expect(thresholdMatch, `${preset} thresholdRatio`).not.toBeNull()
+      expect(maskMatch, `${preset} progressiveMaskRatio`).not.toBeNull()
       expect(preCompactMatch, `${preset} preCompactRatio`).not.toBeNull()
-      expect(proactiveMatch, `${preset} proactiveFold`).not.toBeNull()
 
+      const thresholdRatio = Number(thresholdMatch![1])
+      const progressiveMaskRatio = Number(maskMatch![1])
       const preCompactRatio = Number(preCompactMatch![1])
-      const proactiveEnabled = proactiveMatch![1] === 'true'
-      const triggerRatio = Number(proactiveMatch![2])
-      expect(proactiveEnabled).toBe(true)
+      expect(thresholdRatio).toBe(0.9)
+      expect(progressiveMaskRatio).toBe(0.72)
       expect(preCompactRatio).toBe(0.85)
-      expect(triggerRatio).toBe(preset === 'super-agent' ? 0.9 : 0.92)
-      expect(preCompactRatio).toBeLessThan(triggerRatio)
+      // Normalized against thresholdTokens: progressiveMask (0.72/0.90 = 0.80) < preCompact (0.85)
+      expect(progressiveMaskRatio / thresholdRatio).toBeLessThan(preCompactRatio)
 
       expect(yaml).not.toContain('maxProgressiveMaskTokens:')
       expect(yaml).not.toContain('maxThresholdTokens:')
       expect(yaml).not.toContain('maxRetainTokens:')
+
+      if (preset === 'minimal') {
+        expect(proactiveMatch, 'minimal omits proactiveFold').toBeNull()
+      } else {
+        expect(proactiveMatch, `${preset} proactiveFold`).not.toBeNull()
+        const proactiveEnabled = proactiveMatch![1] === 'true'
+        const triggerRatio = Number(proactiveMatch![2])
+        expect(proactiveEnabled).toBe(true)
+        expect(triggerRatio).toBe(preset === 'super-agent' ? 0.9 : 0.92)
+        expect(preCompactRatio).toBeLessThan(triggerRatio)
+
+        // Verify the full 4-stage monotonic token ladder across realistic context windows.
+        const resolved = resolveConfig({
+          thresholdRatio,
+          progressiveMaskRatio,
+          headroomTokens: 32_768,
+          maxReservedCompletionTokens: 32_768,
+          preCompactRatio,
+          retainRatio: 0.14,
+          maxTokens: 16_384,
+          proactiveFold: { enabled: true, triggerRatio },
+        })
+        const policy = resolveTargetPolicy(resolved, { provider: PROVIDER, model: MODEL })
+        for (const [windowTokens, reserved] of [[128_000, 16_384], [131_072, 8_192], [200_000, 32_768], [1_000_000, 16_384]] as const) {
+          const spec = resolveCompactSpec(policy, windowTokens, reserved)
+          const proactiveTokens = resolveProactiveFoldThresholdTokens(spec.thresholdTokens, resolved.proactiveFold)
+          expect(proactiveTokens).toBeDefined()
+          expect(spec.progressiveMaskTokens).toBeGreaterThan(0)
+          expect(spec.progressiveMaskTokens).toBeLessThan(spec.preCompactTokens)
+          expect(spec.preCompactTokens).toBeLessThan(proactiveTokens!)
+          expect(proactiveTokens!).toBeLessThan(spec.thresholdTokens)
+        }
+      }
     }
+
+    // resolveProactiveFoldThresholdTokens enforces disabled, tiny-threshold, and strictly-below-threshold bounds.
+    expect(resolveProactiveFoldThresholdTokens(10_000, undefined)).toBeUndefined()
+    expect(resolveProactiveFoldThresholdTokens(10_000, {
+      enabled: false,
+      triggerRatio: 0.9,
+      minSpanTokens: 1500,
+      minToolCalls: 2,
+      retainRecentSubtasks: 1,
+    })).toBeUndefined()
+    expect(resolveProactiveFoldThresholdTokens(1, {
+      enabled: true,
+      triggerRatio: 0.5,
+      minSpanTokens: 1500,
+      minToolCalls: 2,
+      retainRecentSubtasks: 1,
+    })).toBeUndefined()
+    expect(resolveProactiveFoldThresholdTokens(2, {
+      enabled: true,
+      triggerRatio: 0.1,
+      minSpanTokens: 1500,
+      minToolCalls: 2,
+      retainRecentSubtasks: 1,
+    })).toBe(1)
+    expect(resolveProactiveFoldThresholdTokens(1_000_000, {
+      enabled: true,
+      triggerRatio: 1 - Number.EPSILON / 2,
+      minSpanTokens: 1500,
+      minToolCalls: 2,
+      retainRecentSubtasks: 1,
+    })).toBe(999_999)
   })
 
   it('preserves KV prefix (no contentGeneration churn) and un-starves PreCompactionCache in [preCompactRatio, proactiveFold), and skips input rebuild on hit', async () => {

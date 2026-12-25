@@ -268,7 +268,6 @@ export async function syncLinkedFolder(
 
   for (const file of discovered) {
     signal.throwIfAborted()
-    seenPaths.add(file.logicalPath)
     const cached = nextEntries[file.logicalPath]
     const indexed = indexedByPath.get(file.logicalPath)
     if (
@@ -278,10 +277,18 @@ export async function syncLinkedFolder(
       && indexed !== undefined
       && indexed.sha256 === cached.sha256
     ) {
+      seenPaths.add(file.logicalPath)
       unchangedCount += 1
       continue
     }
-    const sha256 = await computeFileSha256(file.absPath, signal)
+    let sha256: string
+    try {
+      sha256 = await computeFileSha256(file.absPath, signal)
+    } catch (error) {
+      if (isMissing(error)) continue
+      throw error
+    }
+    seenPaths.add(file.logicalPath)
     if (indexed !== undefined && indexed.sha256 === sha256) {
       nextEntries[file.logicalPath] = {
         folderPath: canonicalFolder,

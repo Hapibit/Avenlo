@@ -3,6 +3,7 @@ import type { ProductEvent } from '@deepseek-ai/dsh-client-product-analytics/typ
 
 import { randomUUID } from 'node:crypto'
 import { desktopAccountBackend, type DesktopAccountBackend } from './account-backend.ts'
+import { isPlainRecord } from './record-guard.ts'
 
 /** Metadata needed before the native entry or workspace becomes visible. */
 export interface WelcomeState {
@@ -30,8 +31,12 @@ export interface DesktopWelcomeBackend {
   save(apiKey: string): Promise<{ ok: boolean }>
 }
 
-function record(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
+class RpcUnavailableError extends Error {}
+
+function isUnavailableRpcResult(result: Record<string, unknown>): boolean {
+  if (result.ok !== false || !isPlainRecord(result.error)) return false
+  const code = result.error.code
+  return code === 'NOT_FOUND' || code === 'METHOD_NOT_FOUND' || code === 'UNKNOWN_ENDPOINT'
 }
 
 /**
@@ -49,6 +54,8 @@ export async function connectDesktopWelcome(
   const authenticated = await send(authenticatedUrl, { credentials: 'include' })
   await authenticated.body?.cancel()
   if (!authenticated.ok) throw new Error('desktop welcome: Web authentication failed')
+  let accountAvailable: boolean | undefined
+  let analyticsAvailable: boolean | undefined
   const invoke = async (
     request: { namespace: string; method: string; args: Record<string, unknown> },
     signal?: AbortSignal,
@@ -60,28 +67,35 @@ export async function connectDesktopWelcome(
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ type: 'client-request', rpcId, method, payload: { args: request.args } }),
     })
+    if (response.status === 404 || response.status === 405 || response.status === 501) {
+      throw new RpcUnavailableError(`desktop welcome: Web RPC endpoint unavailable (${method})`)
+    }
     if (!response.ok) throw new Error('desktop welcome: Web request failed')
     const envelope: unknown = await response.json()
-    if (!record(envelope) || envelope.type !== 'server-response' || envelope.rpcId !== rpcId
-      || !record(envelope.result) || envelope.result.ok !== true) {
+    if (!isPlainRecord(envelope) || envelope.type !== 'server-response' || envelope.rpcId !== rpcId
+      || !isPlainRecord(envelope.result)) {
       throw new Error('desktop welcome: Web RPC failed')
     }
+    if (isUnavailableRpcResult(envelope.result)) {
+      throw new RpcUnavailableError(`desktop welcome: Web RPC endpoint unavailable (${method})`)
+    }
+    if (envelope.result.ok !== true) throw new Error('desktop welcome: Web RPC failed')
     return envelope.result.value
   }
   const account = desktopAccountBackend(origin, invoke, cookies)
   const settingsAndReference = async () => {
     const settings = await invoke({ namespace: 'settings', method: 'describe', args: {} })
-    if (!record(settings) || !Array.isArray(settings.namespaces)) throw new Error('desktop welcome: missing settings namespaces')
-    const official: unknown = settings.namespaces.find((item: unknown) => record(item) && item.ns === 'llm-deepseek')
+    if (!isPlainRecord(settings) || !Array.isArray(settings.namespaces)) throw new Error('desktop welcome: missing settings namespaces')
+    const official: unknown = settings.namespaces.find((item: unknown) => isPlainRecord(item) && item.ns === 'llm-deepseek')
     if (official === undefined) return { settings: { namespaces: settings.namespaces }, ref: undefined }
-    if (!record(official) || !record(official.value) || typeof official.value.apiKeyEnv !== 'string') {
+    if (!isPlainRecord(official) || !isPlainRecord(official.value) || typeof official.value.apiKeyEnv !== 'string') {
       throw new Error('desktop welcome: missing official DeepSeek credential reference')
     }
     return { settings: { namespaces: settings.namespaces }, ref: official.value.apiKeyEnv }
   }
   const localePreference = (namespaces: unknown[]): string | null => {
-    const locale: unknown = namespaces.find((item: unknown) => record(item) && item.ns === 'locale')
-    if (!record(locale) || !record(locale.value)
+    const locale: unknown = namespaces.find((item: unknown) => isPlainRecord(item) && item.ns === 'locale')
+    if (!isPlainRecord(locale) || !isPlainRecord(locale.value)
       || (locale.value.preference !== undefined && typeof locale.value.preference !== 'string')) {
       throw new Error('desktop welcome: invalid locale preference')
     }
@@ -93,30 +107,40 @@ export async function connectDesktopWelcome(
     if (!Array.isArray(providers)) throw new Error('desktop welcome: invalid provider directory')
     const namespaces = settings.namespaces
     const refs = providers.flatMap((provider: unknown) => {
-      if (!record(provider) || typeof provider.settingsNs !== 'string' || !Array.isArray(provider.settingsPath)) {
+      if (!isPlainRecord(provider) || typeof provider.settingsNs !== 'string' || !Array.isArray(provider.settingsPath)) {
         throw new Error('desktop welcome: invalid provider settings address')
       }
-      const namespace: unknown = namespaces.find((item: unknown) => record(item) && item.ns === provider.settingsNs)
-      let value: unknown = record(namespace) ? namespace.value : undefined
+      const namespace: unknown = namespaces.find((item: unknown) => isPlainRecord(item) && item.ns === provider.settingsNs)
+      let value: unknown = isPlainRecord(namespace) ? namespace.value : undefined
       for (const key of provider.settingsPath as unknown[]) {
         if (typeof key !== 'string') throw new Error('desktop welcome: invalid provider settings path')
-        value = record(value) ? value[key] : undefined
+        value = isPlainRecord(value) ? value[key] : undefined
       }
-      return record(value) && typeof value.apiKeyEnv === 'string' ? [value.apiKeyEnv] : []
+      return isPlainRecord(value) && typeof value.apiKeyEnv === 'string' ? [value.apiKeyEnv] : []
     })
     const unique = [...new Set([...(ref === undefined ? [] : [ref]), ...refs])]
     const states: Record<string, unknown> = {}
     // credentials.describe accepts at most 64 references per request.
     for (let offset = 0; offset < unique.length; offset += 64) {
       const batch = await invoke({ namespace: 'credentials', method: 'describe', args: { refs: unique.slice(offset, offset + 64) } })
-      if (!record(batch)) throw new Error('desktop welcome: invalid credential metadata')
+      if (!isPlainRecord(batch)) throw new Error('desktop welcome: invalid credential metadata')
       Object.assign(states, batch)
     }
-    if (ref !== undefined && !record(states[ref])) throw new Error('desktop welcome: missing credential metadata')
+    if (ref !== undefined && !isPlainRecord(states[ref])) throw new Error('desktop welcome: missing credential metadata')
+    let loggedIn = false
+    if (accountAvailable !== false) {
+      try {
+        loggedIn = (await account.state()).status === 'credential-stored'
+        accountAvailable = true
+      } catch (error) {
+        if (error instanceof RpcUnavailableError) accountAvailable = false
+        loggedIn = false
+      }
+    }
     return {
-      loggedIn: await account.state().then(value => value.status === 'credential-stored', () => false),
-      hasApiKey: Object.values(states).some(value => record(value) && value.configured === true),
-      writable: ref !== undefined && record(states[ref]) && states[ref].writable === true,
+      loggedIn,
+      hasApiKey: Object.values(states).some(value => isPlainRecord(value) && value.configured === true),
+      writable: ref !== undefined && isPlainRecord(states[ref]) && states[ref].writable === true,
       localePreference: localePreference(namespaces),
     }
   }
@@ -124,14 +148,36 @@ export async function connectDesktopWelcome(
     account,
     read,
     async analyticsEnabled() {
-      const enabled = await invoke({ namespace: 'productAnalytics', method: 'enabled', args: {} }, AbortSignal.timeout(1000))
-      if (typeof enabled !== 'boolean') throw new Error('desktop analytics: invalid collection policy')
-      return enabled
+      if (analyticsAvailable === false) return false
+      try {
+        const enabled = await invoke({ namespace: 'productAnalytics', method: 'enabled', args: {} }, AbortSignal.timeout(1000))
+        if (typeof enabled !== 'boolean') throw new Error('desktop analytics: invalid collection policy')
+        analyticsAvailable = true
+        return enabled
+      } catch (error) {
+        if (error instanceof RpcUnavailableError) {
+          analyticsAvailable = false
+          return false
+        }
+        throw error
+      }
     },
-    async report(event) { await invoke({ namespace: 'productAnalytics', method: 'report', args: { event } }, AbortSignal.timeout(1000)) },
+    async report(event) {
+      if (analyticsAvailable === false) return
+      try {
+        await invoke({ namespace: 'productAnalytics', method: 'report', args: { event } }, AbortSignal.timeout(1000))
+        analyticsAvailable = true
+      } catch (error) {
+        if (error instanceof RpcUnavailableError) {
+          analyticsAvailable = false
+          return
+        }
+        throw error
+      }
+    },
     async readLocalePreference() {
       const settings = await invoke({ namespace: 'settings', method: 'describe', args: {} })
-      if (!record(settings) || !Array.isArray(settings.namespaces)) throw new Error('desktop welcome: missing settings namespaces')
+      if (!isPlainRecord(settings) || !Array.isArray(settings.namespaces)) throw new Error('desktop welcome: missing settings namespaces')
       return localePreference(settings.namespaces)
     },
     async save(apiKey) {

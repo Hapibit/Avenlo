@@ -28,11 +28,6 @@ export function normalizeCommitmentKey(text: string): string {
   return text.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '').trim()
 }
 
-/** 归一化待办正文键（指向跨包统一 {@link normalizeCommitmentKey}）。 */
-export function normalizeTodoCommitmentKey(raw: string): string {
-  return normalizeCommitmentKey(raw)
-}
-
 function rowToTodoRecord(raw: unknown): TodoRecord {
   if (!isRecord(raw)) throw new Error('Invalid todo record')
   const status = raw['status']
@@ -121,14 +116,16 @@ function isBlockedByCausalWatermarkInTx(
 export class TodoStore {
   private readonly db: PetCoreDb
   private readonly ownsDb: boolean
+  private readonly now: () => number
   private readonly listeners = new Set<() => void>()
   private readonly unsubscribeDomain: () => void
   private cached: TodoRecord[] = []
 
   constructor(
     targetPathOrDb: string | AvenloCoreDbPort | PetCoreDb,
-    private readonly now: () => number = Date.now,
+    now: () => number = Date.now,
   ) {
+    this.now = now
     this.ownsDb = !(targetPathOrDb instanceof PetCoreDb) && typeof targetPathOrDb === 'string'
     this.db = openPetCoreDb(targetPathOrDb)
     this.unsubscribeDomain = this.db.subscribeDomainChanged((event) => {
@@ -232,14 +229,13 @@ export class TodoStore {
     const source = input.source?.trim() || 'pet-todo'
     try {
       signal?.throwIfAborted()
-      const created = this.db.withImmediateTx((_db, prepare) => {
+      const txOutcome = this.db.withImmediateTx((_db, prepare) => {
         signal?.throwIfAborted()
         // Validate existing rows fail-closed before mutating.
         const existing = readTodosInTx(prepare)
-        const normKey = normalizeTodoCommitmentKey(text)
+        const normKey = normalizeCommitmentKey(text)
         if (utteranceStartedAt !== undefined && isBlockedByCausalWatermarkInTx(prepare, text, normKey, utteranceStartedAt)) {
-          this.cached = existing.map(item => ({ ...item }))
-          return null
+          return { created: null as TodoRecord | null, nextCached: existing.map(item => ({ ...item })) }
         }
         const at = this.now()
         const todo: TodoRecord = {
@@ -258,14 +254,17 @@ export class TodoStore {
              due_at, snooze_until, last_reminded_at, created_at, updated_at, resolved_at, utterance_started_at, meta_json
            ) VALUES (?, 'todo', 'open', ?, ?, ?, NULL, NULL, ?, NULL, NULL, ?, ?, NULL, ?, '{}')`,
         ).run(todo.id, todo.text, normKey, source, todo.dueAt, todo.createdAt, todo.updatedAt, utteranceStartedAt ?? null)
-        this.cached = sortTodos([...existing, todo]).map(item => ({ ...item }))
-        return { ...todo }
+        return {
+          created: { ...todo },
+          nextCached: sortTodos([...existing, todo]).map(item => ({ ...item })),
+        }
       })
-      if (created !== null) {
-        this.db.notifyDomainChanged('commitments', { kind: 'todo', action: 'create', id: created.id })
+      this.cached = txOutcome.nextCached
+      if (txOutcome.created !== null) {
+        this.db.notifyDomainChanged('commitments', { kind: 'todo', action: 'create', id: txOutcome.created.id })
         this.emitLocalListeners()
       }
-      return Promise.resolve(created)
+      return Promise.resolve(txOutcome.created)
     } catch (error: unknown) {
       return Promise.reject(error instanceof Error ? error : new Error(String(error)))
     }
@@ -284,7 +283,7 @@ export class TodoStore {
     }
     try {
       signal?.throwIfAborted()
-      const updated = this.db.withImmediateTx((_db, prepare) => {
+      const txOutcome = this.db.withImmediateTx((_db, prepare) => {
         signal?.throwIfAborted()
         const existing = readTodosInTx(prepare)
         const previous = existing.find(item => item.id === id)
@@ -305,7 +304,7 @@ export class TodoStore {
         }
         const nextStatus = next.done ? 'done' : 'open'
         const resolvedAt = next.done ? (next.completedAt ?? at) : null
-        const normKey = normalizeTodoCommitmentKey(next.text)
+        const normKey = normalizeCommitmentKey(next.text)
         prepare(
           `UPDATE commitments
            SET text = ?, normalized_key = ?, due_at = ?, status = ?, last_reminded_at = ?, updated_at = ?, resolved_at = ?
@@ -318,12 +317,15 @@ export class TodoStore {
              ) VALUES (?, ?, 'todo', ?, ?, ?, 'done', 'pet-todo')`,
           ).run(`ct-${randomUUID()}`, id, normKey, next.text, resolvedAt ?? at)
         }
-        this.cached = sortTodos(existing.map(item => (item.id === id ? next : item))).map(item => ({ ...item }))
-        return { ...next }
+        return {
+          updated: { ...next },
+          nextCached: sortTodos(existing.map(item => (item.id === id ? next : item))).map(item => ({ ...item })),
+        }
       })
+      this.cached = txOutcome.nextCached
       this.db.notifyDomainChanged('commitments', { kind: 'todo', action: 'update', id })
       this.emitLocalListeners()
-      return Promise.resolve(updated)
+      return Promise.resolve(txOutcome.updated)
     } catch (error: unknown) {
       return Promise.reject(error instanceof Error ? error : new Error(String(error)))
     }
@@ -336,7 +338,7 @@ export class TodoStore {
     if (!Number.isFinite(expectedUpdatedAt)) throw new Error('Invalid todo version')
     try {
       signal?.throwIfAborted()
-      const removed = this.db.withImmediateTx((_db, prepare) => {
+      const txOutcome = this.db.withImmediateTx((_db, prepare) => {
         signal?.throwIfAborted()
         const existing = readTodosInTx(prepare)
         const target = existing.find(item => item.id === id)
@@ -347,13 +349,16 @@ export class TodoStore {
           `INSERT INTO commitment_tombstones (
              id, commitment_id, kind, normalized_key, text, resolved_at, reason, source
            ) VALUES (?, ?, 'todo', ?, ?, ?, 'removed', 'pet-todo')`,
-        ).run(`ct-${randomUUID()}`, id, normalizeTodoCommitmentKey(target.text), target.text, resolvedAt)
-        this.cached = sortTodos(existing.filter(item => item.id !== id)).map(item => ({ ...item }))
-        return 1
+        ).run(`ct-${randomUUID()}`, id, normalizeCommitmentKey(target.text), target.text, resolvedAt)
+        return {
+          removed: 1,
+          nextCached: sortTodos(existing.filter(item => item.id !== id)).map(item => ({ ...item })),
+        }
       })
+      this.cached = txOutcome.nextCached
       this.db.notifyDomainChanged('commitments', { kind: 'todo', action: 'remove', id })
       this.emitLocalListeners()
-      return Promise.resolve(removed)
+      return Promise.resolve(txOutcome.removed)
     } catch (error: unknown) {
       return Promise.reject(error instanceof Error ? error : new Error(String(error)))
     }
@@ -369,29 +374,32 @@ export class TodoStore {
     if (!Number.isFinite(at)) throw new Error('Invalid reminder timestamp')
     try {
       signal?.throwIfAborted()
-      const changed = this.db.withImmediateTx((_db, prepare) => {
+      const txOutcome = this.db.withImmediateTx((_db, prepare) => {
         signal?.throwIfAborted()
         const existing = readTodosInTx(prepare)
         const todo = existing.find(item => item.id === id)
-        if (todo === undefined) return false
+        if (todo === undefined) return { changed: false as const }
         const commitTime = this.now()
-        if (expiresAt !== undefined && (!Number.isFinite(commitTime) || commitTime < at || commitTime >= expiresAt)) {
-          return false
+        if (expiresAt !== undefined && (!Number.isFinite(commitTime) || at >= expiresAt || commitTime >= expiresAt)) {
+          return { changed: false as const }
         }
         if (todo.done || todo.dueAt === null || todo.updatedAt !== expectedUpdatedAt
           || todo.lastRemindedAt !== expectedLastRemindedAt || (todo.lastRemindedAt !== null && at <= todo.lastRemindedAt)) {
-          return false
+          return { changed: false as const }
         }
         prepare("UPDATE commitments SET last_reminded_at = ? WHERE id = ? AND kind = 'todo'").run(at, id)
-        this.cached = sortTodos(existing.map(item => (item.id === id ? { ...item, lastRemindedAt: at } : item)))
-          .map(item => ({ ...item }))
-        return true
+        return {
+          changed: true as const,
+          nextCached: sortTodos(existing.map(item => (item.id === id ? { ...item, lastRemindedAt: at } : item)))
+            .map(item => ({ ...item })),
+        }
       })
-      if (changed) {
+      if (txOutcome.changed) {
+        this.cached = txOutcome.nextCached
         this.db.notifyDomainChanged('commitments', { kind: 'todo', action: 'reminded', id })
         this.emitLocalListeners()
       }
-      return Promise.resolve(changed)
+      return Promise.resolve(txOutcome.changed)
     } catch (error: unknown) {
       return Promise.reject(error instanceof Error ? error : new Error(String(error)))
     }

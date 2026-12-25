@@ -7,10 +7,30 @@
 
 import { posix as posixPath } from 'node:path'
 import { isPlainRecord, toPosixSlashes } from './shared.ts'
+import type { PracticeBoundaryState } from './types.ts'
 
 /** Return whether `posixValue` starts with a Windows drive-letter root (`C:/` or bare `C:`). */
 export function isWindowsDrivePath(posixValue: string): boolean {
   return /^[a-zA-Z]:(?:\/|$)/u.test(posixValue)
+}
+
+/**
+ * Strip Windows/NTFS trailing dots and ASCII spaces from a single path segment
+ * while preserving navigation segments (`.` / `..`) and dot-only names.
+ */
+export function normalizeWindowsPathSegment(seg: string): string {
+  if (seg === '.' || seg === '..') return seg
+  const stripped = seg.replace(/[. ]+$/u, '')
+  if (stripped.length > 0) return stripped
+  const trimmedSpace = seg.replace(/ +$/u, '')
+  return trimmedSpace === '.' || trimmedSpace === '..' ? trimmedSpace : seg
+}
+
+/** Split a POSIX-normalized path tail into segments, applying NTFS trailing dot/space stripping on Windows. */
+export function splitPathSegments(posixTail: string, normalizeWin32 = process.platform === 'win32'): string[] {
+  const raw = posixTail.split('/').filter(seg => seg.length > 0 && seg !== '.')
+  if (!normalizeWin32) return raw
+  return raw.map(normalizeWindowsPathSegment).filter(seg => seg.length > 0 && seg !== '.')
 }
 
 /** Result of normalizing Windows extended/device prefixes and detecting ADS/UNC hazards. */
@@ -23,33 +43,39 @@ export interface WindowsPathInspection {
   readonly isUnc: boolean
   /** True when the path carries a colon after any Windows drive prefix (NTFS ADS such as `::$DATA`). */
   readonly hasNtfsAds: boolean
+  /** True when the path uses a Windows drive-relative form (`C:src/secret.ts`) lacking a root separator. */
+  readonly isDriveRelative: boolean
 }
 
 const WINDOWS_EXTENDED_OR_DEVICE_PREFIX = /^[\\/]{2}[?.](?:[\\/]|$)/u
 const WINDOWS_NT_OBJECT_MANAGER_PREFIX = /^[\\/]{1,2}\?\?(?:[\\/]|$)/u
 const WINDOWS_UNC_AFTER_EXTENDED = /^unc[\\/]/iu
+const WINDOWS_UNC_PREFIX = /^[\\/]{2}/u
 const WINDOWS_DRIVE_PREFIX = /^[a-zA-Z]:(?:[\\/]|$)/u
+const WINDOWS_DRIVE_RELATIVE_PREFIX = /^[a-zA-Z]:[^\\/]/u
 const WINDOWS_DRIVE_COLON = /^[a-zA-Z]:/u
 const URI_SCHEME_PREFIX = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//u
 const FILE_URI_PREFIX = /^file:\/\//iu
 const FILE_URI_DRIVE_PATH = /^\/[a-zA-Z]:(?:[\\/]|$)/u
+const FILE_URI_DRIVE_RELATIVE_PATH = /^\/[a-zA-Z]:[^\\/]/u
 
 /**
  * Strip safe Windows extended/device prefixes (`\\?\`, `\\.\`, `\\?\UNC\`) and flag
  * NT Object Manager prefixes (`\??\`, `\\??\`), non-drive device namespaces, UNC paths,
- * `file://` URI ADS/UNC hazards, and NTFS Alternate Data Stream colons (`::$DATA`).
+ * Windows drive-relative paths (`C:foo`), `file://` URI device/UNC/ADS hazards, and NTFS ADS colons (`::$DATA`).
  * @param rawPath - Raw path string from a tool argument or working directory.
  * @returns Structured normalization and hazard flags for fail-closed boundary evaluation.
  */
 export function inspectWindowsPathPrefix(rawPath: string): WindowsPathInspection {
   const trimmed = rawPath.trim()
   if (trimmed.length === 0) {
-    return { normalizedPath: '', isUnsafeDevice: false, isUnc: false, hasNtfsAds: false }
+    return { normalizedPath: '', isUnsafeDevice: false, isUnc: false, hasNtfsAds: false, isDriveRelative: false }
   }
 
   let normalizedPath = trimmed
   let isUnsafeDevice = false
   let isUnc = false
+  let isDriveRelative = false
 
   const ntMatch = WINDOWS_NT_OBJECT_MANAGER_PREFIX.exec(trimmed)
   const isWin32DevicePrefix = ntMatch === null && WINDOWS_EXTENDED_OR_DEVICE_PREFIX.test(trimmed)
@@ -75,17 +101,18 @@ export function inspectWindowsPathPrefix(rawPath: string): WindowsPathInspection
         isUnsafeDevice = true
       }
     }
-  } else if (trimmed.startsWith('\\\\') || trimmed.startsWith('//')) {
+  } else if (WINDOWS_UNC_PREFIX.test(trimmed)) {
     isUnc = true
   }
 
   let hasNtfsAds = false
   if (FILE_URI_PREFIX.test(normalizedPath)) {
     const withoutScheme = normalizedPath.slice('file://'.length)
-    const firstSlash = withoutScheme.indexOf('/')
+    const firstSlash = withoutScheme.search(/[\\/]/u)
     const authority = firstSlash === -1 ? withoutScheme : withoutScheme.slice(0, firstSlash)
     const rawUriPath = firstSlash === -1 ? '' : withoutScheme.slice(firstSlash)
-    if (authority.length > 0 && authority.toLowerCase() !== 'localhost') {
+    const hasRemoteAuthority = authority.length > 0 && authority.toLowerCase() !== 'localhost'
+    if (hasRemoteAuthority) {
       isUnc = true
     }
     let decodedUriPath = rawUriPath
@@ -94,24 +121,48 @@ export function inspectWindowsPathPrefix(rawPath: string): WindowsPathInspection
     } catch {
       isUnsafeDevice = true
     }
-    const candidatePath = FILE_URI_DRIVE_PATH.test(decodedUriPath)
+    const decodedTail = decodedUriPath.startsWith('/') ? decodedUriPath.slice(1) : ''
+    if (
+      WINDOWS_NT_OBJECT_MANAGER_PREFIX.test(decodedUriPath)
+      || WINDOWS_EXTENDED_OR_DEVICE_PREFIX.test(decodedUriPath)
+      || (decodedTail.length > 0 && (
+        WINDOWS_NT_OBJECT_MANAGER_PREFIX.test(decodedTail)
+        || WINDOWS_EXTENDED_OR_DEVICE_PREFIX.test(decodedTail)
+      ))
+    ) {
+      isUnsafeDevice = true
+    } else if (
+      WINDOWS_UNC_PREFIX.test(decodedUriPath)
+      || (decodedTail.length > 0 && WINDOWS_UNC_PREFIX.test(decodedTail))
+    ) {
+      isUnc = true
+    }
+    const candidatePath = FILE_URI_DRIVE_PATH.test(decodedUriPath) || FILE_URI_DRIVE_RELATIVE_PATH.test(decodedUriPath)
       ? decodedUriPath.slice(1)
       : decodedUriPath
+    if (WINDOWS_DRIVE_RELATIVE_PREFIX.test(candidatePath)) {
+      isDriveRelative = true
+    }
     const colonSearchRegion = WINDOWS_DRIVE_COLON.test(candidatePath)
       ? candidatePath.slice(2)
       : candidatePath
     hasNtfsAds = colonSearchRegion.includes(':') || /%3a/iu.test(rawUriPath)
-    if (candidatePath.length > 0) {
+    if (hasRemoteAuthority) {
+      normalizedPath = `//${authority}${decodedUriPath}`
+    } else if (candidatePath.length > 0) {
       normalizedPath = candidatePath
     }
   } else if (!URI_SCHEME_PREFIX.test(normalizedPath)) {
+    if (WINDOWS_DRIVE_RELATIVE_PREFIX.test(normalizedPath)) {
+      isDriveRelative = true
+    }
     const colonSearchRegion = WINDOWS_DRIVE_COLON.test(normalizedPath)
       ? normalizedPath.slice(2)
       : normalizedPath
     hasNtfsAds = colonSearchRegion.includes(':')
   }
 
-  return { normalizedPath, isUnsafeDevice, isUnc, hasNtfsAds }
+  return { normalizedPath, isUnsafeDevice, isUnc, hasNtfsAds, isDriveRelative }
 }
 
 /** Tokenize a single shell command segment while respecting single/double/backtick quotes. */
@@ -193,7 +244,8 @@ function countPatternMatches(text: string, patterns: readonly RegExp[]): number 
 }
 
 const SKIP_PATTERNS: readonly RegExp[] = [
-  /\.(?:skip|todo)\s*\(/u,
+  /\.(?:(?:skip|todo|only)(?:\.each)?|skipIf|todoIf)\s*\(/u,
+  /\[\s*['"`](?:skip|only|todo|skipIf|todoIf)['"`]\s*\]/u,
   /\b(?:xit|xdescribe|xtest)\s*\(/u,
   /\bt\.(?:Skip|SkipNow)\s*\(/u,
   /@pytest\.mark\.skip\b/u,
@@ -426,7 +478,7 @@ export function detectTestWeakening(oldContent: string, newContent: string): Tes
     return {
       weakened: true,
       reason: 'added-test-skip',
-      detail: 'Test file edits cannot add .skip / .todo / xit / @pytest.mark.skip / #[ignore] markers.',
+      detail: 'Test file edits cannot add .skip / .only / .todo / .skipIf / .todoIf / xit / @pytest.mark.skip / #[ignore] markers.',
     }
   }
 
@@ -479,6 +531,7 @@ const CODE_EVAL_FLAGS = new Set([
   '--output-file', '--outputfile', '--workspace', '--confcutdir', '--basetemp',
   '--junitxml', '--junit-xml', '--log-file', '--result-log', '--cov-report',
   '-vettool', '--vettool', '-modfile', '--modfile', '--manifest-path', '--target-dir',
+  '-overlay', '--overlay', '-ldflags', '--ldflags', '-gcflags', '--gcflags', '-asmflags', '--asmflags',
   '--script-shell', '--node-options', '--prefix', '--dir', '--userconfig', '--cwd',
   '-f', '--file', '-i', '-b', '--output-junit', '--test-dir', '--settings',
   '-gs', '--global-settings', '--gradle-user-home', '--project-dir', '--build-file',
@@ -508,6 +561,7 @@ const CODE_EVAL_FLAG_PREFIXES = [
   '--workspace=', '--confcutdir=', '--basetemp=',
   '--junitxml=', '--junit-xml=', '--log-file=', '--result-log=', '--cov-report=',
   '-vettool=', '--vettool=', '-modfile=', '--modfile=', '--manifest-path=', '--target-dir=',
+  '-overlay=', '--overlay=', '-ldflags=', '--ldflags=', '-gcflags=', '--gcflags=', '-asmflags=', '--asmflags=',
   '--script-shell=', '--node-options=', '--prefix=', '--dir=', '--userconfig=', '--cwd=',
   '-f=', '--file=', '-i=', '--output-junit=', '--test-dir=', '--settings=', '--settings:',
   '-gs=', '--global-settings=', '--gradle-user-home=', '--project-dir=', '--build-file=',
@@ -538,7 +592,7 @@ const NODE_TEST_VALUE_FLAGS = new Set([
 
 function isSafeNodeTestTarget(rawTarget: string): boolean {
   const inspected = inspectWindowsPathPrefix(rawTarget)
-  if (inspected.isUnsafeDevice || inspected.isUnc || inspected.hasNtfsAds) return false
+  if (inspected.isUnsafeDevice || inspected.isUnc || inspected.hasNtfsAds || inspected.isDriveRelative) return false
   const posixTarget = toPosixSlashes(inspected.normalizedPath)
   if (posixTarget.length === 0 || posixTarget.startsWith('/') || isWindowsDrivePath(posixTarget)) return false
   const rawSegments = posixTarget.split('/').filter(seg => seg.length > 0 && seg !== '.')
@@ -615,7 +669,7 @@ const PYTEST_NODE_SEGMENT_RE = /^[A-Za-z_][A-Za-z0-9_.\-[\]]*$/u
 
 function isSafeRelativeRunnerPath(rawPath: string): boolean {
   const inspected = inspectWindowsPathPrefix(rawPath)
-  if (inspected.isUnsafeDevice || inspected.isUnc || inspected.hasNtfsAds) return false
+  if (inspected.isUnsafeDevice || inspected.isUnc || inspected.hasNtfsAds || inspected.isDriveRelative) return false
   const posix = toPosixSlashes(inspected.normalizedPath)
   if (posix.length === 0 || posix.startsWith('/') || isWindowsDrivePath(posix)) return false
   const segments = posix.split('/').filter(seg => seg.length > 0 && seg !== '.')
@@ -781,4 +835,30 @@ export function reportPracticeUnexpectedFallback(
   if (code !== undefined && allowedCodes?.has(code) === true) return
   if (allowedCodes === undefined && error instanceof SyntaxError) return
   console.warn(`practice: unexpected ${scope} fallback (${error instanceof Error ? error.message : String(error)})`)
+}
+
+/**
+ * Determine whether updating `current` to `(nextProtectedGlobs, nextAllowGlobs)` relaxes
+ * an already-active `'protected-core'` boundary (removing any protected glob or adding
+ * a new allow exception) and therefore requires explicit user confirmation.
+ * @param current - Existing root-session boundary state.
+ * @param nextProtectedGlobs - Proposed normalized `protectedGlobs`.
+ * @param nextAllowGlobs - Proposed normalized `allowGlobs`.
+ * @returns True when the proposed update narrows protection or widens `allowGlobs`.
+ */
+export function isBoundaryRelaxation(
+  current: PracticeBoundaryState,
+  nextProtectedGlobs: readonly string[],
+  nextAllowGlobs: readonly string[],
+): boolean {
+  if (current.mode !== 'protected-core') return false
+  const nextProtected = new Set(nextProtectedGlobs)
+  for (const existingProtected of current.protectedGlobs) {
+    if (!nextProtected.has(existingProtected)) return true
+  }
+  const existingAllowed = new Set(current.allowGlobs)
+  for (const proposedAllow of nextAllowGlobs) {
+    if (!existingAllowed.has(proposedAllow)) return true
+  }
+  return false
 }

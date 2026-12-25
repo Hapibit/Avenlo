@@ -30,8 +30,22 @@ export type ModelDiscoveryOutcome =
   /** The interrogation was refused, with the Host's own diagnostic. */
   | { readonly kind: 'refused'; readonly message: string }
 
+/** Default model selection forwarded to `session.setDefaultModel`. */
+export interface DefaultModelSelection {
+  /** Registered provider route id. */
+  readonly provider: string
+  /** Provider-owned model id. */
+  readonly model: string
+}
+
 /** The Host operations the Models page and its cards invoke. */
 export interface ModelsOperations {
+  /**
+   * Persist the default model selection when the Host exposes `session.setDefaultModel`.
+   * @param selection - provider route id and model id to persist.
+   * @returns the refusal message, or undefined once saved or unavailable on an older remote.
+   */
+  setDefaultModel?(selection: DefaultModelSelection): Promise<string | undefined>
   /**
    * Store one credential literal under its reference.
    * @param ref - credential reference name.
@@ -75,6 +89,11 @@ export interface ModelsOperations {
  */
 export function createModelsOperations(ctx: ClientContext): ModelsOperations {
   return {
+    setDefaultModel: async (selection) => {
+      if (typeof ctx.remote.session.setDefaultModel !== 'function') return undefined
+      const response = await ctx.remote.session.setDefaultModel(selection)
+      return response.ok ? undefined : response.error.message
+    },
     storeCredential: async (ref, value) => {
       const response = await ctx.remote.credentials.set(ref, value)
       return response.ok ? undefined : response.error.message

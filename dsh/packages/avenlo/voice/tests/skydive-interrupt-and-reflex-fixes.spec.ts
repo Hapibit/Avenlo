@@ -5,7 +5,7 @@ import { LiveCallRegistry } from '../src/controller.js'
 import { renderLiveInstructions } from '../src/prompts.js'
 import type { VoiceProvider, VoiceProviderEvents, VoiceProviderSession } from '../src/provider/types.js'
 import {
-  classifySkydiveVoiceReflex,
+  classifySkydiveInstantKeyOrScroll,
   executeSkydiveVoiceReflex,
 } from '../src/skydive-reflex.js'
 import { UtteranceLifecycleMachine } from '../src/utterance-lifecycle.js'
@@ -84,9 +84,10 @@ describe('Skydive mid-task interrupt, VAD noise grace, and LLM-native routing fi
     })
     const call = await registry.start({ sessionId: 'sess-voice-guard', skydive: true })
     try {
-      // 1. Start a live Skydive Route B agent command.
+      // 1. Start a live Skydive command admitted via Omni voice_delegate_task.
       providerEvents.onEvent({ type: 'user.speech.started', itemId: 'u-1' })
       providerEvents.onFinalTranscript?.('u-1', '打开浏览器')
+      await providerEvents.onSkydiveToolCall?.({ callId: 'tc-1', name: 'voice_delegate_task', args: '{"text":"打开浏览器"}', speechItemId: 'u-1' })
       await vi.waitFor(() => { expect(fakeAgent.followup).toHaveBeenCalledTimes(1) })
       const dispatchedMessageId = (fakeAgent.followup.mock.calls[0]?.[0] as { id: string }).id
       expect(registry.currentSkydiveInstruction('sess-voice-guard', dispatchedMessageId)).toBe('打开浏览器')
@@ -102,9 +103,10 @@ describe('Skydive mid-task interrupt, VAD noise grace, and LLM-native routing fi
       providerEvents.onFinalTranscript?.('u-greet', '在吗')
       expect(registry.currentSkydiveInstruction('sess-voice-guard', dispatchedMessageId)).toBe('打开浏览器')
 
-      // 4. Route A directional reflex ("上") executes WITHOUT freezing or retiring skydiveCommand.
+      // 4. Omni desktop_quick_action ("上") executes WITHOUT freezing or retiring skydiveCommand.
       providerEvents.onEvent({ type: 'user.speech.started', itemId: 'u-up' })
       providerEvents.onFinalTranscript?.('u-up', '上')
+      await providerEvents.onSkydiveToolCall?.({ callId: 'tc-up', name: 'desktop_quick_action', args: '{"action":"key","key":"ArrowUp"}', speechItemId: 'u-up' })
       await vi.waitFor(() => { expect(dispatchSkydiveReflexKey).toHaveBeenCalledTimes(1) })
       expect(freezeDispatch).not.toHaveBeenCalled()
       expect(resumeDispatch).not.toHaveBeenCalled()
@@ -122,26 +124,27 @@ describe('Skydive mid-task interrupt, VAD noise grace, and LLM-native routing fi
   })
 
   it('delegates requires_control_review reflex denials cleanly and keeps minimal KEY_REFLEX_RULES', async () => {
-    expect(classifySkydiveVoiceReflex('上')).toEqual({ kind: 'key', key: 'ArrowUp', label: '上' })
-    expect(classifySkydiveVoiceReflex('往左')).toEqual({ kind: 'key', key: 'ArrowLeft', label: '左' })
-    expect(classifySkydiveVoiceReflex('第一个动作向上')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('上')).toEqual({ kind: 'key', key: 'ArrowUp', label: '上' })
+    expect(classifySkydiveInstantKeyOrScroll('往左')).toEqual({ kind: 'key', key: 'ArrowLeft', label: '左' })
+    expect(classifySkydiveInstantKeyOrScroll('第一个动作向上')).toBeUndefined()
 
     const hostCtx = new Context()
     hostCtx.provide('avenloDesktopPulse' as never, {
       dispatchSkydiveReflexKey: vi.fn(async () => ({ handled: false, reason: 'requires_control_review' })),
     } as never)
     try {
-      expect(await executeSkydiveVoiceReflex(hostCtx, 'sess-cf', { kind: 'key', key: 'ArrowUp', label: '上' })).toEqual({ delegate: true })
+      expect(await executeSkydiveVoiceReflex(hostCtx, 'sess-cf', { kind: 'key', key: 'ArrowUp', label: '上' })).toEqual({ kind: 'escalated' })
     } finally {
       await hostCtx.fiber.dispose()
     }
   })
 
-  it('keeps Omni voice-only in Skydive prompts & WebRTC tool schema (no skydive_fast_action)', () => {
+  it('exposes desktop_quick_action and voice_delegate_task in Omni-led Skydive prompts & WebRTC tool schema (no skydive_fast_action)', () => {
     const prompt = renderLiveInstructions('', { skydive: true, shareScreen: true })
     expect(prompt).not.toContain('skydive_fast_action')
     expect(prompt).not.toContain('primary desktop controller')
     expect(prompt).toContain('voice_delegate_task')
+    expect(prompt).toContain('desktop_quick_action')
 
     const update = buildAliyunSessionUpdate({
       skydive: true,
@@ -150,6 +153,6 @@ describe('Skydive mid-task interrupt, VAD noise grace, and LLM-native routing fi
       instructions: prompt,
     })
     const tools = ((update.session as Record<string, unknown>).tools as Array<{ function: { name: string } }>)
-    expect(tools.map(t => t.function.name)).toEqual(['voice_delegate_task', 'voice_end_call'])
+    expect(tools.map(t => t.function.name)).toEqual(['voice_delegate_task', 'desktop_quick_action', 'voice_end_call'])
   })
 })

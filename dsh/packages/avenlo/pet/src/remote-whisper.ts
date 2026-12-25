@@ -106,6 +106,7 @@ export async function generateFallbackStreamWhisper(
   input: string,
   signal: AbortSignal,
   isAutomatic = false,
+  permitAlreadyAcquired = false,
 ): Promise<{ kind: 'text'; text: string } | { kind: 'unavailable' }> {
   if (!fallbackStillEligible(agent, signal)) return { kind: 'unavailable' }
   try {
@@ -118,7 +119,16 @@ export async function generateFallbackStreamWhisper(
       signal,
       requireNoEphemeralHook: true,
       shouldContinue: () => fallbackStillEligible(agent, signal),
-      ...(isAutomatic ? { backgroundPermit: { kind: 'pet-whisper' as const, sessionId: String(agent.session.id), estimatedTokens: 512 } } : {}),
+      ...(isAutomatic
+        ? {
+          backgroundPermit: {
+            kind: 'pet-whisper' as const,
+            sessionId: String(agent.session.id),
+            estimatedTokens: 512,
+            ...(permitAlreadyAcquired ? { alreadyAcquired: true } : {}),
+          },
+        }
+        : {}),
     })
     return res.text !== undefined ? { kind: 'text', text: res.text } : { kind: 'unavailable' }
   } catch {

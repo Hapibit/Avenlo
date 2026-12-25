@@ -23,8 +23,6 @@ export const VOICES = [
 
 /** Default zero-key Edge TTS voice identifier. */
 export const DEFAULT_VOICE = 'zh-CN-XiaoyiNeural'
-/** Supported cloud TTS backend identifiers. */
-export type CloudTtsBackend = 'edge-whale' | 'breeze' | 'bailian' | 'doubao-seed-2'
 
 /** Speakable text span carrying an optional `[tone:...]` emotion directive. */
 export interface SaySegment {
@@ -63,7 +61,7 @@ export function isQueueStale(queuedMs: number, nowMs: number, waitMs = STALE_WAI
 }
 
 /**
- * Separate `[sticker:...]` directives, code/table/URL blocks, and `[tone:...]` speakable spans from a raw reply.
+ * Separate `[sticker:...]`/`<sticker:...>` directives, `<voice>` wrappers, code/table/URL blocks, and `[tone:...]` spans.
  * @param rawReply - Raw assistant reply text.
  * @returns Speakable voice segments, text-only blocks, and sticker queries.
  */
@@ -73,10 +71,16 @@ export function splitSpeakableReply(
   const textOnlyBlocks: string[] = []
   const stickerQueries: string[] = []
   const working = rawReply
-    .replace(/\[sticker:([^\]]{1,24})\]/giu, (_m, tag: string) => {
-      if (tag.trim()) stickerQueries.push(tag.trim())
-      return ''
-    })
+    .replace(
+      /\[sticker:([^\]]{1,24})\]|<sticker:([^>]{1,24})>(?:\s*<\/sticker>)?/giu,
+      (_m, bracketTag: string | undefined, angleTag: string | undefined) => {
+        const tag = (bracketTag ?? angleTag ?? '').trim()
+        if (tag) stickerQueries.push(tag)
+        return ''
+      },
+    )
+    .replace(/<\/?voice>/giu, '')
+    .replace(/\[voice:((?:\[tone:[^\]\r\n]{1,24}\]|[^[\]\r\n]|\[(?!tone:[^\]\r\n]{1,24}\]))+)\]/giu, '$1')
     .replace(/```[\s\S]*?```/gu, (b) => {
       textOnlyBlocks.push(b.trim())
       return ' '

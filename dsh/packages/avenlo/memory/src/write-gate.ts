@@ -2,7 +2,6 @@
 import type { EvolutionIntentKind } from './decision-decoder.ts'
 import type { MemoryDocument } from './durable.ts'
 import { pickDefined } from './internal-helpers.ts'
-import { readCommitHead } from './ops-log.ts'
 import type { MemoryId, MemoryRecord, MemoryView, MemoryWriteResult } from './types.ts'
 
 /** 异步巩固或延迟写入前捕获的乐观并发快照（支持全库 `expectedRev` 或目标记录级 `targetRecordRevs` 校验）。 */
@@ -253,20 +252,6 @@ export function checkWriteGateSync(
     records: document.records,
   })
   if (!check.ok) throw new WriteGateStaleError(check.stale)
-}
-
-/**
- * 在持锁原子提交前核验 `policyEpoch` 与修订基线（全库或目标级），过期则直接抛出 `WriteGateStaleError`。
- */
-export async function checkWriteGate(
-  snapshot: WriteGateSnapshot,
-  directory: string,
-  memoryCommitSeq: number,
-  document: Pick<MemoryDocument, 'records'>,
-  actualPolicyEpoch: number,
-): Promise<void> {
-  const diskHead = await readCommitHead(directory)
-  checkWriteGateSync(snapshot, diskHead?.commitSeq ?? 0, memoryCommitSeq, document, actualPolicyEpoch)
 }
 
 /**

@@ -1,10 +1,11 @@
 /** 可选的近 7 天本地脱敏桌面活跃节律聚合器：持久化至 `avenlo-core.sqlite`（`companion_rhythm_days`），零隐私明文。 */
 import type { Context } from '@deepseek-ai/cordis'
 import { CompanionCoreDb, openCompanionCoreDb } from './core-db-client.ts'
-import { calendarDate } from './life.ts'
+import { calendarDate, nextCalendarDay } from './life.ts'
 import type { UserRhythm7dSummary } from './schedule-forecast.ts'
 import { readDesktopPulseService, type AvenloCoreDbPort } from './service-contracts.ts'
 import { formatDayUtc, isRecord, isTimestampMs, localDay } from './shared.ts'
+import type { CompanionUserRhythmSummary } from './types.ts'
 
 /** 极粗粒度脱敏节律桶：将所有 L0 类别在落盘前即折叠，无法反推具体软件或内容。 */
 export type CoarseRhythmBucket = 'focus' | 'light' | 'relax' | 'idle'
@@ -275,6 +276,82 @@ export class UserRhythmStore {
     const dayKind = targetWeekend ? '周末' : '工作日'
     const pacingHint = `近 ${sampleDays} 天${dayKind}${parts.join('，')}，搭子可自然顺着这份节拍在专注时段安静陪伴、松弛时段留出轻互动空档。`
     return { sampleDays, totalBuckets, activeStartHour, activeEndHour, peakFocusHours, peakRelaxHours, pacingHint }
+  }
+
+  /**
+   * 面向拥有者界面汇总近 7 天（含今日 `[D-6, D]`）的脱敏桌面活跃节律摘要。
+   * 样本不足时诚实返回 `hasSummary: false` 及当前已记录天数，绝不虚构时段。
+   */
+  getSummaryForUi(nowMs = Date.now()): CompanionUserRhythmSummary {
+    const safeNow = Number.isFinite(nowMs) ? nowMs : Date.now()
+    const today = localDay(safeNow)
+    this.pruneBefore(today)
+    const targetDate = today === '9999-12-31' ? today : nextCalendarDay(today)
+    const summary = this.summarizeForTarget(targetDate)
+    if (summary !== undefined) {
+      return {
+        hasSummary: true,
+        recordedDays: this.days.size,
+        sampleDays: summary.sampleDays,
+        totalBuckets: summary.totalBuckets,
+        activeStartHour: summary.activeStartHour,
+        activeEndHour: summary.activeEndHour,
+        peakFocusHours: [...summary.peakFocusHours],
+        peakRelaxHours: [...summary.peakRelaxHours],
+        pacingHint: summary.pacingHint,
+      }
+    }
+    let sampleDays = 0
+    let totalBuckets = 0
+    for (const record of this.days.values()) {
+      let activeHours = 0
+      for (const counts of Object.values(record.hours)) {
+        const active = (counts.focus ?? 0) + (counts.light ?? 0) + (counts.relax ?? 0)
+        if (active > 0) {
+          activeHours += 1
+          totalBuckets += 1
+        }
+      }
+      if (activeHours > 0) sampleDays += 1
+    }
+    return {
+      hasSummary: false,
+      recordedDays: this.days.size,
+      sampleDays,
+      totalBuckets,
+      activeStartHour: null,
+      activeEndHour: null,
+      peakFocusHours: [],
+      peakRelaxHours: [],
+      pacingHint: null,
+    }
+  }
+
+  /** 清空内存节律缓存、待刷队列及 SQLite `companion_rhythm_days` 全部脱敏历史记录。 */
+  clear(signal?: AbortSignal): Promise<number> {
+    try {
+      signal?.throwIfAborted()
+      if (this.flushTimer !== undefined) {
+        clearTimeout(this.flushTimer)
+        this.flushTimer = undefined
+      }
+      const inMemoryCount = this.days.size
+      const deletedRows = this.db.withImmediateTx((_db, prepare) => {
+        signal?.throwIfAborted()
+        const countRow = prepare('SELECT COUNT(*) AS cnt FROM companion_rhythm_days').get() as { cnt?: unknown } | undefined
+        const dbCount = typeof countRow?.cnt === 'number' ? countRow.cnt : 0
+        prepare('DELETE FROM companion_rhythm_days').run()
+        return dbCount
+      })
+      this.days.clear()
+      this.dirtyDays.clear()
+      this.pruneCutoffPending = undefined
+      this.lastSampledAt = 0
+      this.latestWatermarkAt = 0
+      return Promise.resolve(Math.max(inMemoryCount, deletedRows))
+    } catch (error: unknown) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)))
+    }
   }
 
   /** 将变更的脱敏节律行增量原子写入 `companion_rhythm_days`。 */

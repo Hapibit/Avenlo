@@ -14,6 +14,7 @@ import {
   isSafeRoleText,
   localDay,
   parseClockMinutes,
+  pickDefined,
 } from './shared.ts'
 import type { CompanionAmbientNow, CompanionAmbientPromiseItem, CompanionAmbientTimelineItem } from './types.ts'
 
@@ -397,20 +398,28 @@ function synthesizeRoutineTimeline(
   }))
 }
 
-function buildDuePromises(overview: AmbientLifeInput, day: string, endOfDayMs: number, sessionId?: string): CompanionAmbientPromiseItem[] {
+function buildDuePromises(overview: AmbientLifeInput, endOfDayMs: number, sessionId?: string): CompanionAmbientPromiseItem[] {
   if (overview.duePromises !== undefined) {
     return [...overview.duePromises]
   }
   return (overview.promises ?? [])
     .filter(item => item.status === 'pending' && (item.dueAt === 0 || item.dueAt <= endOfDayMs)
       && isCompanionPromiseVisible(item, sessionId))
-    .sort((a, b) => (a.dueAt === 0 ? Number.MAX_SAFE_INTEGER : a.dueAt)
-      - (b.dueAt === 0 ? Number.MAX_SAFE_INTEGER : b.dueAt) || a.createdAt - b.createdAt)
+    .sort((a, b) => {
+      const aDated = a.dueAt > 0 ? 0 : 1
+      const bDated = b.dueAt > 0 ? 0 : 1
+      if (aDated !== bDated) return aDated - bDated
+      if (a.dueAt !== b.dueAt) return a.dueAt - b.dueAt
+      return a.createdAt - b.createdAt
+    })
     .slice(0, 2)
     .map(item => ({
       id: item.id,
       text: item.text.slice(0, 80),
-      targetDate: item.dueAt > 0 ? localDay(item.dueAt) : day,
+      dueAt: item.dueAt,
+      ...pickDefined({
+        targetDate: item.dueAt > 0 ? localDay(item.dueAt) : undefined,
+      }),
     }))
 }
 
@@ -440,7 +449,7 @@ export function computeAmbientNow(
   const minuteOfDay = date.getHours() * 60 + date.getMinutes()
   const plan = pickPlanForDay(overview, day, sessionId)
   const bodyCue = quantizeBodySignals(body)
-  const duePromises = buildDuePromises(overview, day, dayEndMs(safeNow), sessionId)
+  const duePromises = buildDuePromises(overview, dayEndMs(safeNow), sessionId)
   const lifeCue = extractAmbientLifeCue(overview, day, duePromises, sessionId)
 
   const visibleHistory = plan === null && overview.history !== undefined && overview.history.length > 0

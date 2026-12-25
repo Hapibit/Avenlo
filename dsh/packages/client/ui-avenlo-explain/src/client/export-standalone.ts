@@ -6,6 +6,7 @@
 
 import { writeClipboard } from '@deepseek-ai/dsh-client-ui-primitives'
 import { sanitizeExplainStateSnapshot } from './bridge.ts'
+import { escapeHtml } from './frame-constants.ts'
 import {
   buildExplainThemeTokens,
   buildSnapshotRuntimeScript,
@@ -69,21 +70,6 @@ export type ExplainCopySourceOutcome =
     /** Bounded failure reason code. */
     readonly reason: 'empty-html' | 'clipboard-denied' | 'clipboard-unavailable'
   }
-
-const HTML_ESCAPE_RE = /[&<>"']/gu
-const HTML_ESCAPE_MAP: Readonly<Record<string, string>> = {
-  '&': '&amp;',
-  '<': '&lt;',
-  '>': '&gt;',
-  '"': '&quot;',
-  "'": '&#39;',
-}
-
-function escapeHtml(value: string): string {
-  if (!HTML_ESCAPE_RE.test(value)) return value
-  HTML_ESCAPE_RE.lastIndex = 0
-  return value.replace(HTML_ESCAPE_RE, ch => HTML_ESCAPE_MAP[ch] ?? ch)
-}
 
 function stripControlChars(raw: string): string {
   let hasCtrl = false

@@ -19,6 +19,7 @@ import UserQuestions from '@deepseek-ai/dsh-user-questions'
 import type { AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
 import * as observation from '../src/index.ts'
 import { DEFAULT_STANDARD_SCREENSHOT_DIMENSION, MAX_SCREENSHOT_DIMENSION } from '../src/backend.ts'
+import { decodeSerializedDesktopScreenshot } from '../src/backend-window-codec.ts'
 
 class ImageCapableAdapter extends LlmAdapter {
   override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
@@ -253,5 +254,89 @@ describe('avenlo_observe_screen detail resolution budget', () => {
     })
     expect(uiTreeRes.isError).toBe(false)
     expect(observedMaxDims[4]).toBe(1024)
+  })
+
+  it('enforces effectiveMaxDimension ceiling in decodeSerializedDesktopScreenshot against oversized untrusted worker payloads', () => {
+    const pngWithDims = (width: number, height: number): string => {
+      const buf = Buffer.from(VALID_PNG)
+      buf.writeUInt32BE(width, 16)
+      buf.writeUInt32BE(height, 20)
+      return buf.toString('base64')
+    }
+
+    // 1. Reported dimensions exceeding effectiveMaxDimension must be rejected (no silent ceiling raise).
+    const oversizedReported = decodeSerializedDesktopScreenshot(
+      {
+        available: true,
+        screenshotWidth: 2560,
+        screenshotHeight: 1440,
+        captureLeft: 0,
+        captureTop: 0,
+        cropWidth: 2560,
+        cropHeight: 1440,
+        images: [{ mimeType: 'image/png', dataBase64: VALID_PNG.toString('base64') }],
+      },
+      1568,
+      'empty',
+    )
+    expect(oversizedReported.ok).toBe(false)
+    if (!oversizedReported.ok) {
+      expect(oversizedReported.reason).toContain('截图尺寸超出保护范围 (2560x1440)')
+    }
+
+    // 2. Omitted metadata falling back to oversized PNG IHDR dimensions must also be rejected.
+    const oversizedIhdrOnly = decodeSerializedDesktopScreenshot(
+      {
+        available: true,
+        images: [{ mimeType: 'image/png', dataBase64: pngWithDims(2560, 1440) }],
+      },
+      1568,
+      'empty',
+    )
+    expect(oversizedIhdrOnly.ok).toBe(false)
+    if (!oversizedIhdrOnly.ok) {
+      expect(oversizedIhdrOnly.reason).toContain('截图尺寸超出保护范围 (2560x1440)')
+    }
+
+    // 3. Spoofed small metadata wrapping an oversized PNG IHDR header must also be rejected.
+    const spoofedMetadata = decodeSerializedDesktopScreenshot(
+      {
+        available: true,
+        screenshotWidth: 800,
+        screenshotHeight: 600,
+        images: [{ mimeType: 'image/png', dataBase64: pngWithDims(3840, 2160) }],
+      },
+      1568,
+      'empty',
+    )
+    expect(spoofedMetadata.ok).toBe(false)
+    if (!spoofedMetadata.ok) {
+      expect(spoofedMetadata.reason).toContain('截图尺寸超出保护范围 (3840x2160)')
+    }
+
+    // 4. Legitimate captures within effectiveMaxDimension succeed (both standard 1568 and high-detail 4096).
+    const withinStandard = decodeSerializedDesktopScreenshot(
+      {
+        available: true,
+        screenshotWidth: 1568,
+        screenshotHeight: 882,
+        images: [{ mimeType: 'image/png', dataBase64: pngWithDims(1568, 882) }],
+      },
+      1568,
+      'empty',
+    )
+    expect(withinStandard.ok).toBe(true)
+
+    const withinHigh = decodeSerializedDesktopScreenshot(
+      {
+        available: true,
+        screenshotWidth: 3840,
+        screenshotHeight: 2160,
+        images: [{ mimeType: 'image/png', dataBase64: pngWithDims(3840, 2160) }],
+      },
+      4096,
+      'empty',
+    )
+    expect(withinHigh.ok).toBe(true)
   })
 })

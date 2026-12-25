@@ -7,7 +7,6 @@ import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import { BodyPane } from './BodyPane.tsx'
 import { LifePane } from './LifePane.tsx'
 import { SchedulePane } from './SchedulePane.tsx'
-import { QqCompanionPane } from './qq/QqCompanionPane.tsx'
 import type { LifestylePanelsProps, Run } from './lifestyle-helpers.ts'
 import type { LifeKey } from './lifestyle-locales.ts'
 import css from './LifestylePanels.module.css'
@@ -26,6 +25,7 @@ export function LifestylePanels({
   readDayPlan,
   tab,
   qqRemote,
+  qqPane: QqPane,
   life,
   body,
   milestones,
@@ -90,6 +90,7 @@ export function LifestylePanels({
         onLife={onLife}
         onConfigureAutoSchedule={onConfigureAutoSchedule}
         onGenerate={onGenerate}
+        onRefresh={onRefresh}
         currentDay={currentDay}
         removeLifeHistory={removeLifeHistory}
         actionSessionId={actionSessionId}
@@ -108,11 +109,12 @@ export function LifestylePanels({
         run={run}
         onLife={onLife}
         onGenerate={onGenerate}
+        onRefresh={onRefresh}
         currentDay={currentDay}
       />
     </div>
     <div className={css.paneWrap} hidden={tab !== 'qq'}>
-      <QqCompanionPane remote={qqRemote} active={active && tab === 'qq'} />
+      {QqPane !== undefined && <QqPane remote={qqRemote} active={active && tab === 'qq'} sampleTabLabel={t('lifeQqCompanion')} />}
     </div>
   </div>
 }

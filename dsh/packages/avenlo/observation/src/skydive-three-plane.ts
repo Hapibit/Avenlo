@@ -279,6 +279,7 @@ export async function tryExecuteSkydiveFastToolAction(input: {
     readonly verifyStatus: 'changed' | 'unchanged' | 'unknown'
     readonly captureMs?: number
   }) => void
+  readonly onRecordVerifyOutcome?: (verifyStatus: 'changed' | 'unchanged' | 'unknown') => number
 }): Promise<SkydiveFastToolAttempt> {
   const {
     sessionId, fastInput, capabilities, captureStore, guardStore, states,
@@ -392,6 +393,7 @@ export async function tryExecuteSkydiveFastToolAction(input: {
     verifyStatus,
     ...(outcome?.fusedCaptureMs === undefined ? {} : { captureMs: outcome.fusedCaptureMs }),
   })
+  const consecutiveUnchanged = input.onRecordVerifyOutcome?.(verifyStatus) ?? 0
   const diagnosticHint = resolvePostActionDiagnosticHint({
     actionKind: preliminary.kind,
     skydive: true,
@@ -400,6 +402,8 @@ export async function tryExecuteSkydiveFastToolAction(input: {
     hasCoordinates: stepResolved.inputCoords !== undefined,
     usedElementId: singleMeta?.resolvedElementId !== undefined,
     postActionDiff,
+    hasFusedScreenshot: outcome?.screenshotRef !== undefined,
+    consecutiveUnchanged,
   })
   const timings: Readonly<Record<string, number | undefined>> = { ...fastRes.timings }
   const receipt: ObservationControlReceipt = {

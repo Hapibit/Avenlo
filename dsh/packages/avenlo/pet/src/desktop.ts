@@ -341,7 +341,7 @@ export type PetDesktopMessage =
   | { type: 'command'; command: PetDesktopCommand }
   | { type: 'visibility'; visible: boolean }
   | { type: 'displays'; displays: readonly PetDesktopDisplay[] }
-  | { type: 'overlay-cancel' }
+  | { type: 'overlay-cancel'; includePanel?: boolean }
   | { type: 'cursor-gaze'; generation: number; nx: number; ny: number }
   | {
     type: 'notice'

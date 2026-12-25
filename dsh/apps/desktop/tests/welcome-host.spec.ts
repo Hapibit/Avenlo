@@ -110,4 +110,26 @@ describe('desktop welcome Web operations', () => {
     const send = vi.fn<Parameters<typeof connectDesktopWelcome>[1]>(async () => new Response(null, { status: 401 }))
     await expect(connectDesktopWelcome(url, send)).rejects.toThrow('Web authentication failed')
   })
+
+  it('degrades gracefully and caches disabled account and productAnalytics endpoints without repeated RPCs', async () => {
+    const host = transport()
+    const baseSend = host.send.getMockImplementation()!
+    host.send.mockImplementation(async (input, init) => {
+      if (input.includes('/api/account/getState') || input.includes('/api/productAnalytics/')) {
+        return new Response(null, { status: 404 })
+      }
+      return baseSend(input, init)
+    })
+    const backend = await connectDesktopWelcome(url, host.send)
+    host.send.mockClear()
+
+    expect(await backend.analyticsEnabled()).toBe(false)
+    await backend.report({ eventName: 'desktop_app_launch', timestamp: 100, attributes: {} })
+    expect(await backend.analyticsEnabled()).toBe(false)
+    expect(host.send.mock.calls.filter(([input]) => input.includes('/api/productAnalytics/'))).toHaveLength(1)
+
+    expect(await backend.read()).toMatchObject({ loggedIn: false, hasApiKey: false, writable: true })
+    expect(await backend.read()).toMatchObject({ loggedIn: false, hasApiKey: false, writable: true })
+    expect(host.send.mock.calls.filter(([input]) => input.includes('/api/account/getState'))).toHaveLength(1)
+  })
 })

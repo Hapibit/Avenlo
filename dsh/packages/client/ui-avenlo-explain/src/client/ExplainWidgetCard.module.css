@@ -562,6 +562,59 @@
 .errorRow { padding: 10px 12px; font-size: 12px; line-height: 18px; }
 .statusRow { color: var(--dsw-alias-label-secondary); }
 
+.streamingHeader {
+  align-items: flex-start;
+}
+
+.streamingBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-secondary);
+  white-space: nowrap;
+}
+
+.streamingDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--dsw-alias-state-business-primary);
+  flex-shrink: 0;
+  animation: avenloExplainPulse 1.4s var(--dsw-ease-out, ease-in-out) infinite;
+}
+
+.streamingScrollHint {
+  padding: 6px 12px;
+  border-top: 0.5px solid var(--dsw-alias-border-l3);
+  background: var(--dsw-alias-bg-module-platform);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+@keyframes avenloExplainPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.82); }
+}
+
+@media (max-width: 440px) {
+  .streamingHeader {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+
+  .streamingHeader .titleGroup {
+    flex: 0 0 auto;
+    width: 100%;
+  }
+}
+
 .confirmError,
 .errorRow { font-size: 12px; line-height: 18px; color: var(--dsw-alias-state-error-primary); }
 
@@ -642,6 +695,8 @@
   .sleepResumeBtn,
   .styleReplayBtn,
   .styleReplayDismissBtn { transition: none; }
+
+  .streamingDot { animation: none; }
 
   .labDialogExpanded {
     @starting-style {

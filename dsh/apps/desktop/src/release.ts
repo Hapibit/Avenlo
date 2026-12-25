@@ -2,6 +2,7 @@
 
 import { valid } from 'semver'
 import { DESKTOP_HOST_PROTOCOL_VERSION } from './host-protocol.ts'
+import { isPlainRecord } from './record-guard.ts'
 
 /** Release facts embedded in the bundled runtime descriptor. */
 export interface DesktopRelease {
@@ -13,13 +14,9 @@ export interface DesktopRelease {
   readonly pnpmVersion: string
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null
-}
-
 /** Validate release data read from an installed or packaged filesystem resource. */
 export function parseDesktopRelease(value: unknown): DesktopRelease {
-  if (!isRecord(value) || value.schemaVersion !== 1 || typeof value.version !== 'string'
+  if (!isPlainRecord(value) || value.schemaVersion !== 1 || typeof value.version !== 'string'
     || valid(value.version) === null || value.hostProtocolVersion !== DESKTOP_HOST_PROTOCOL_VERSION
     || typeof value.nodeVersion !== 'string' || valid(value.nodeVersion) === null
     || typeof value.pnpmVersion !== 'string' || valid(value.pnpmVersion) === null) {

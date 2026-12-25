@@ -231,3 +231,126 @@ it('blocks follow-up avenlo_observe_act in the same turn after voice stop/revoca
   expect(denied).toHaveLength(1)
   expect(denied[0]).toContain('当前前台控制不可用')
 })
+
+it('purges all queued skydive inbox messages on hangup and restores kernel+consent on fresh beginSkydiveCall reconnect', async () => {
+  const { ctx, agent, recorder, execute } = await fixture()
+  const pulse = ctx.get('avenloDesktopPulse') as {
+    releaseSkydiveLease: (sid: string) => void
+    beginSkydiveCall: (sid: string, startedAtMs?: number) => void
+    handleSkydivePlayControl: (sid: string, action: 'stop') => { handled: boolean }
+    dispatchSkydiveReflexKey: (
+      sid: string,
+      req: { kind: string; name?: string; key?: string },
+    ) => Promise<{ handled: boolean; reason?: string }>
+  }
+  const sid = String(agent.session.id)
+  const m1 = input(true, 'user', true)
+  const m2 = createUserMessage({ source: { kind: 'avenlo-voice', skydive: true }, content: [{ type: 'text', text: 'second queued' }] })
+  const nonSkydive = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'normal chat' }] })
+  agent.inbox.append('next-turn', m1)
+  agent.inbox.append('next-turn', m2)
+  agent.inbox.append('next-turn', nonSkydive)
+  expect(agent.inbox.nextTurn).toHaveLength(3)
+
+  pulse.releaseSkydiveLease(sid)
+
+  // Both consecutive skydive messages are removed (safe snapshot iteration) while normal chat remains untouched.
+  expect(agent.inbox.nextTurn.map(m => m.id)).toEqual([nonSkydive.id])
+  // While hung up (revoked), quick actions are blocked with control_stopped.
+  expect(await pulse.dispatchSkydiveReflexKey(sid, { kind: 'key', key: 'PageDown' }))
+    .toEqual({ handled: false, reason: 'control_stopped' })
+
+  // Fresh Skydive call reconnect (session.started -> beginSkydiveCall) restores CALL_START + control:screen grant.
+  const firstCallStartedAt = Date.now()
+  pulse.beginSkydiveCall(sid, firstCallStartedAt)
+  const afterReconnect = await pulse.dispatchSkydiveReflexKey(sid, { kind: 'key', key: 'PageDown' })
+  expect(afterReconnect.reason).not.toBe('control_stopped')
+  expect(afterReconnect.reason).not.toBe('no_control_consent')
+
+  // Explicit stop / hard revoke blocks delayed session.started from an earlier call, while a newer call recovers.
+  const ownerCtx = ctx.extend({ invocation: { peer: { principal: { kind: 'owner' } } } as never })
+  const ui = ownerCtx.get('avenloObservationUi') as {
+    interruptCoDrive: (input: { sessionId?: string; reason: string }, signal: AbortSignal) => Promise<unknown>
+    getActiveTakeoverLease: (sessionId: SessionId) => { readonly leaseId?: string; readonly armed: boolean }
+  }
+  // beginSkydiveCall silently prewarms the CoDrive takeover lease before the first tool action executes.
+  expect(ui.getActiveTakeoverLease(agent.session.id).leaseId).toBeDefined()
+
+  const preRevokeCallStart = Date.now() - 50
+  await ui.interruptCoDrive({ sessionId: sid, reason: 'panic' }, new AbortController().signal)
+  pulse.beginSkydiveCall(sid, preRevokeCallStart)
+  expect(await pulse.dispatchSkydiveReflexKey(sid, { kind: 'key', key: 'PageDown' }))
+    .toEqual({ handled: false, reason: 'control_stopped' })
+
+  // A stale background Skydive message created BEFORE panic arriving late into inbox MUST NOT resurrect CALL_START.
+  const denied: string[] = []
+  recorder.beforeReply = async () => {
+    if (!isSkydiveTurn(agent)) return
+    const res = await execute('avenlo_observe_act', { action: 'click', target: 'screen', x: 10, y: 10 })
+    denied.push(JSON.stringify(res.content))
+  }
+  agent.followup(createUserMessage({
+    source: { kind: 'avenlo-voice', skydive: true, createdAtMs: preRevokeCallStart },
+    content: [{ type: 'text', text: 'stale pre-panic task' }],
+  }))
+  await agent.whenIdle()
+  expect(denied).toHaveLength(1)
+  expect(denied[0]).toContain('当前前台控制不可用')
+  expect(await pulse.dispatchSkydiveReflexKey(sid, { kind: 'key', key: 'PageDown' }))
+    .toEqual({ handled: false, reason: 'control_stopped' })
+
+  pulse.beginSkydiveCall(sid, Date.now() + 50)
+  const afterNewCall = await pulse.dispatchSkydiveReflexKey(sid, { kind: 'key', key: 'PageDown' })
+  expect(afterNewCall.reason).not.toBe('control_stopped')
+  expect(afterNewCall.reason).not.toBe('no_control_consent')
+})
+
+it('blocks delayed Skydive message with stale controlEpoch even when createdAtMs is after the hard revoke', async () => {
+  const { ctx, agent, recorder, execute } = await fixture()
+  const pulse = ctx.get('avenloDesktopPulse') as {
+    currentSkydiveControlEpoch: (sid: string) => number
+    beginSkydiveCall: (sid: string, startedAtMs?: number) => void
+    handleSkydivePlayControl: (sid: string, action: 'stop') => { handled: boolean }
+    dispatchSkydiveReflexKey: (
+      sid: string,
+      req: { kind: string; name?: string; key?: string },
+    ) => Promise<{ handled: boolean; reason?: string }>
+  }
+  const sid = String(agent.session.id)
+  pulse.beginSkydiveCall(sid, Date.now())
+  const epochBeforeStop = pulse.currentSkydiveControlEpoch(sid)
+
+  pulse.handleSkydivePlayControl(sid, 'stop')
+  const epochAfterStop = pulse.currentSkydiveControlEpoch(sid)
+  expect(epochAfterStop).toBe(epochBeforeStop + 1)
+
+  const denied: string[] = []
+  recorder.beforeReply = async () => {
+    if (!isSkydiveTurn(agent)) return
+    const res = await execute('avenlo_observe_act', { action: 'click', target: 'screen', x: 10, y: 10 })
+    denied.push(JSON.stringify(res.content))
+  }
+  // Future createdAtMs MUST NOT bypass stale controlEpoch.
+  agent.followup(createUserMessage({
+    source: { kind: 'avenlo-voice', skydive: true, createdAtMs: Date.now() + 5_000, controlEpoch: epochBeforeStop },
+    content: [{ type: 'text', text: 'delayed pre-stop task' }],
+  }))
+  await agent.whenIdle()
+  expect(denied).toHaveLength(1)
+  expect(denied[0]).toContain('当前前台控制不可用')
+  expect(await pulse.dispatchSkydiveReflexKey(sid, { kind: 'key', key: 'PageDown' }))
+    .toEqual({ handled: false, reason: 'control_stopped' })
+
+  // A message stamped with the current epoch restores control cleanly.
+  const allowed: boolean[] = []
+  recorder.beforeReply = async () => {
+    if (!isSkydiveTurn(agent)) return
+    allowed.push((await execute('avenlo_observe_act', { action: 'click', target: 'screen', x: 10, y: 10 })).isError)
+  }
+  agent.followup(createUserMessage({
+    source: { kind: 'avenlo-voice', skydive: true, createdAtMs: Date.now() + 10_000, controlEpoch: epochAfterStop },
+    content: [{ type: 'text', text: 'fresh post-stop task' }],
+  }))
+  await agent.whenIdle()
+  expect(allowed).toEqual([false])
+})

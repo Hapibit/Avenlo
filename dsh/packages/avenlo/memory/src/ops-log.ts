@@ -188,22 +188,6 @@ export function appendMemoryOpInTx(
 }
 
 /**
- * 原子推进跨进程水位线并追加不可变操作日志条目至 `avenlo-core.sqlite`。
- * @param dirOrDbPath - 记忆存储目录或 `avenlo-core.sqlite` 路径。
- * @param entry - 待追加的不可变操作日志条目。
- * @param instanceId - 执行本次提交的实例标识。
- * @returns 推进后的最新提交水位线头信息。
- */
-export function appendMemoryOpAndHead(
-  dirOrDbPath: string,
-  entry: MemoryOpEntry,
-  instanceId: string,
-): Promise<MemoryCommitHead> {
-  const coreDb = openCoreDb(dirOrDbPath)
-  return Promise.resolve(coreDb.withImmediateTx((db, prepare) => appendMemoryOpInTx(db, prepare, entry, instanceId)))
-}
-
-/**
  * 读取指定 `commitSeq` 之后的增量操作记录（供跨进程对账与回溯）。
  * @param dirOrDbPath - 记忆存储目录或 `avenlo-core.sqlite` 路径。
  * @param afterCommitSeq - 起始提交序号阈值（仅返回严格大于该序号的条目）。

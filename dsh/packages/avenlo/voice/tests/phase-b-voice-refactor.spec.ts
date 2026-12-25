@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { attachWebRtcControlBridge, type AudioSocket } from '../src/controller-helpers.ts'
 import { LiveCallRegistry } from '../src/controller.ts'
 import {
-  classifySkydiveVoiceReflex,
+  classifySkydiveInstantKeyOrScroll,
 } from '../src/skydive-reflex.ts'
 import {
   parseVoiceWebRtcStreamViewport,
@@ -18,9 +18,9 @@ afterEach(() => {
 
 describe('Phase B Skydive Voice Refactor (P1-VOICE-1, P0-MM-1)', () => {
   it('routes named clicks to Route B and keeps negation out of Route A reflexes', () => {
-    expect(classifySkydiveVoiceReflex('点击一下设置')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('千万别按esc')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('往左')).toEqual({ kind: 'key', key: 'ArrowLeft', label: '左' })
+    expect(classifySkydiveInstantKeyOrScroll('点击一下设置')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('千万别按esc')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('往左')).toEqual({ kind: 'key', key: 'ArrowLeft', label: '左' })
   })
 
   it('parseVoiceWebRtcStreamViewport round-trips encodedFrameSize and encodedContentRect metadata', () => {

@@ -13,7 +13,7 @@ import {
 import type { PetChatAffectMood, PetDesktopApi, PetFeedingTreat, PetGestureKind } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import type {
   PetChatReplyView, PetCompanionState, PetCustomAppearance, PetOrganizeBatchResult,
-  PetOrganizeUserRules, PetOrganizedEntry, PetVibePreset, PetView,
+  PetOrganizedEntry, PetVibePreset, PetView,
 } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-api-remotes/client'
 import type {} from '@deepseek-ai/dsh-api-session-controller/client'
@@ -22,6 +22,7 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-resources/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-avenlo-pet/remote'
+import { isPetVibePreset, parseExplainReaction, patchViewProactive } from './mount-helpers.ts'
 import { buildPetOrganizerInjected } from './mount-organizer.ts'
 import { createVoiceSettingsReadinessCache, startPetAsrStreamRecorder } from './pet-asr-stream.ts'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
@@ -44,7 +45,7 @@ import { inferChatAffectFromText, inferCompanionMoodAffect } from './schedule.ts
 import {
   createPetVoiceCoordinator, LEGACY_PET_ID, startPetDesktopBridge,
   type PetBridgeHandle, type PetBridgeOptions, type PetBridgeRemote,
-  type PetExplainReactionInput, type PetVoiceControl, type PetVoiceCoordinator,
+  type PetVoiceControl, type PetVoiceCoordinator,
 } from './desktop-bridge.ts'
 import type {
   PetCollectionStatus,
@@ -96,21 +97,6 @@ function toReadonlyHook<T>(
     getSnapshot: () => store.getSnapshot(),
     subscribe: listener => store.subscribe(listener),
   }
-}
-
-function isPetVibePreset(value: unknown): value is PetVibePreset {
-  return value === 'focus-silent'
-    || value === 'quiet-companion'
-    || value === 'normal-buddy'
-    || value === 'chatty-clingy'
-}
-
-function isOrganizeUserRules(value: unknown): value is PetOrganizeUserRules {
-  if (!isPlainRecord(value)) return false
-  if (value.excludePatterns !== undefined && !Array.isArray(value.excludePatterns)) return false
-  if (value.extensionOverrides !== undefined && !isPlainRecord(value.extensionOverrides)) return false
-  if (value.keywordOverrides !== undefined && !Array.isArray(value.keywordOverrides)) return false
-  return true
 }
 
 async function waitForSpeech<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -620,6 +606,35 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
   })
   const companionFactorsStore = createSnapshotStore<Omit<PetCompanionState, 'resting'>>({})
   const companionNameStore = createSnapshotStore<string | undefined>(undefined)
+  const panicHiddenStore = createSnapshotStore<boolean>(false)
+  const PANIC_TOGGLE_RESULT_SYMBOL = Symbol.for('avenlo.panicToggleResult')
+  let directCompanionSetSilent: ((silent: boolean, signal: AbortSignal) => Promise<unknown>) | undefined
+  const resumeFromPanicSilence = async (): Promise<boolean> => {
+    let handledResult: unknown
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      const event = new CustomEvent('avenlo:panic-toggle', { detail: { muted: false }, cancelable: true })
+      window.dispatchEvent(event)
+      handledResult = Reflect.get(event, PANIC_TOGGLE_RESULT_SYMBOL)
+    }
+    if (handledResult instanceof Promise) {
+      const ok = Boolean(await handledResult)
+      if (ok) panicHiddenStore.set(false)
+      return ok
+    }
+    if (directCompanionSetSilent === undefined) return false
+    const controller = new AbortController()
+    const raw = await directCompanionSetSilent(false, controller.signal)
+    if (isPlainRecord(raw) && raw.ok === false) {
+      const errObj = raw.error
+      const message = isPlainRecord(errObj) && typeof errObj.message === 'string' ? errObj.message : t('resumeFromPanicSilenceFailed')
+      throw new Error(message)
+    }
+    panicHiddenStore.set(false)
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('avenlo:panic-hide-pet', { detail: { hidden: false } }))
+    }
+    return true
+  }
   const petVibePresets = new Map<string, PetVibePreset>()
   const desktopInteractionByPet = new Map<string, { edgePeekEnabled: boolean; windowSupervisorEnabled: boolean }>()
   const desktopInteractionListeners = new Set<(
@@ -643,6 +658,7 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
     for (const listener of chatAffectListeners) listener(mood, intensity)
   }
   let expression: { silent: boolean; moodLabel?: string } | undefined
+  let previousExpressionSilent: boolean | undefined
   let previousMoodLabel: string | undefined
   let startupExpression: ReturnType<NonNullable<PetBridgeOptions['startupExpressionState']>> = 'ready'
   let expressionDeadline: ReturnType<typeof setTimeout> | undefined
@@ -687,12 +703,20 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
     const globalCurrent = companion.globalCurrent?.bind(companion)
     const bodyOverview = companion.bodyOverview?.bind(companion)
     const watchSettings = companion.watchSettingsChanges?.bind(companion)
+    const setSilentMethod = getOptionalMethod(companion, 'setSilent')
+    if (setSilentMethod !== undefined) {
+      child.effect(() => {
+        directCompanionSetSilent = (silent, signal) => Promise.resolve(setSilentMethod.call(companion, silent, signal))
+        return () => { directCompanionSetSilent = undefined }
+      })
+    }
     if (watch === undefined && watchAmbient === undefined && globalCurrent === undefined && bodyOverview === undefined) return
     child.effect(() => {
       let active: AbortController | undefined
       const refresh = () => {
         active?.abort()
         if (stopped) return
+        previousExpressionSilent = undefined
         const controller = new AbortController()
         active = controller
         const readFactors = (globalCurrent !== undefined || bodyOverview !== undefined)
@@ -771,16 +795,26 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
             expressionDeadline = setTimeout(finishExpressionWait, 30_000)
             activityChanged()
           }
+          const watchFresh = (streamSignal: AbortSignal) => {
+            previousExpressionSilent = undefined
+            return watch(streamSignal)
+          }
           void (async () => {
             try {
-              for await (const frame of watchPetWithRetry(watch, controller.signal, 'Companion expression watch ended')) {
+              for await (const frame of watchPetWithRetry(watchFresh, controller.signal, 'Companion expression watch ended')) {
                 if (controller.signal.aborted) return
                 clearTimeout(expressionDeadline)
                 const nextMoodLabel = frame.moodLabel?.trim()
                 const changedLabel = nextMoodLabel !== undefined && nextMoodLabel.length > 0 && nextMoodLabel !== previousMoodLabel
+                const isFirstFrame = previousExpressionSilent === undefined
+                const expressionSilentChanged = isFirstFrame || frame.silent !== previousExpressionSilent
+                previousExpressionSilent = frame.silent
                 previousMoodLabel = nextMoodLabel
                 expression = frame
                 startupExpression = frame.silent ? 'blocked' : 'ready'
+                if (expressionSilentChanged && panicHiddenStore.getSnapshot() !== frame.silent) {
+                  panicHiddenStore.set(frame.silent)
+                }
                 if (changedLabel && !frame.silent) {
                   const mappedMood = inferCompanionMoodAffect(nextMoodLabel)
                   if (mappedMood !== 'neutral') {
@@ -1128,9 +1162,8 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
         if (abort !== undefined) combined.removeEventListener('abort', abort)
       }
     }
-    let recoverBridge: (petId: string) => void = () => {}
+    let recoverBridge: (petId: string, immediate?: boolean) => void = () => {}
     const wokenWindows = new Set<string>()
-    let panicHidden = false
     const syncSoftSleep = (): void => {
       const ambient = ambientStore.getSnapshot()
       const factors = companionFactorsStore.getSnapshot()
@@ -1156,7 +1189,10 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
         }
         handle.setCompanionState?.(statePayload)
         if (handle.isManualSleeping?.() !== true) {
-          const allow = wantRest && !panicHidden && !wokenWindows.has(ambient.windowKey) && handle.isIdleEligible?.(now) === true
+          const allow = wantRest
+            && !panicHiddenStore.getSnapshot()
+            && !wokenWindows.has(ambient.windowKey)
+            && handle.isIdleEligible?.(now) === true
           handle.setSoftSleep?.(allow)
         }
       }
@@ -1242,7 +1278,7 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
               if (startupSyncControllers.get(petId) === syncController) startupSyncControllers.delete(petId)
             })
         }
-        if (panicHidden) handle.setPanicHidden?.(true)
+        if (panicHiddenStore.getSnapshot()) handle.setPanicHidden?.(true)
         syncSoftSleep()
         const ended = (): void => {
           if (stopped || tokens.get(petId) !== token || !desired.has(petId)) return
@@ -1264,10 +1300,10 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
         recoverBridge(petId)
       }
     }
-    recoverBridge = (petId: string): void => {
+    recoverBridge = (petId: string, immediate = false): void => {
       if (stopped || !desired.has(petId) || bridges.has(petId) || retiring.has(petId) || recovering.has(petId)
         || !failedGeneration.has(petId)) return
-      const delay = petRetryDelays[retryCount.get(petId) ?? 0]
+      const delay = immediate ? 0 : petRetryDelays[retryCount.get(petId) ?? 0]
       if (delay === undefined) return
       const controller = new AbortController(), generation = failedGeneration.get(petId)
       recovering.set(petId, controller)
@@ -1276,7 +1312,7 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
         let restart = false
         let retry = false
         try {
-          if (!await waitForPetRetry(delay, controller.signal)) return
+          if (delay > 0 && !await waitForPetRetry(delay, controller.signal)) return
           if (generation !== undefined && await releaseRenderer(petId, generation, controller.signal) === null) return
           restart = !isStopped(controller.signal) && desired.has(petId)
         } catch (error) {
@@ -1294,10 +1330,11 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
     }
     retryFailedBridge = (petId: string): void => {
       if (!failedGeneration.has(petId) || bridges.has(petId)) return
+      clearFailure(petId)
       recovering.get(petId)?.abort()
       recovering.delete(petId)
       retryCount.delete(petId)
-      recoverBridge(petId)
+      recoverBridge(petId, true)
     }
     const retireBridge = (petId: string, reconnectingCollection = false): void => {
       startupSyncControllers.get(petId)?.abort()
@@ -1432,6 +1469,9 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
           clearFailure('selection')
           selectPet(selectedId, false)
         }
+        for (const petId of [...bridges.keys()]) {
+          if (failures.has(petId)) clearFailure(petId)
+        }
         for (const petId of failedGeneration.keys()) retryFailedBridge(petId)
       }
       watchCollection()
@@ -1460,7 +1500,11 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
       }
       desired.add(LEGACY_PET_ID)
       startBridge(LEGACY_PET_ID)
-      resumeConnection = () => { watchLegacy(); retryFailedBridge(LEGACY_PET_ID) }
+      resumeConnection = () => {
+        watchLegacy()
+        if (failures.has(LEGACY_PET_ID) && bridges.has(LEGACY_PET_ID)) clearFailure(LEGACY_PET_ID)
+        retryFailedBridge(LEGACY_PET_ID)
+      }
       watchLegacy()
     }
     retryCollection = resumeConnection
@@ -1493,43 +1537,8 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
     }
     desktopInteractionListeners.add(onDesktopInteractionSync)
     const idleSleepTimer = setInterval(syncSoftSleep, 30_000)
-    const sanitizeExplainText = (value: unknown, maxChars: number): string | undefined => {
-      if (typeof value !== 'string') return undefined
-      let cleaned = ''
-      for (const ch of value) {
-        const code = ch.codePointAt(0) ?? 0
-        cleaned += code <= 0x1f || code === 0x7f ? ' ' : ch
-      }
-      const normalized = Array.from(cleaned.replace(/\s+/g, ' ').trim()).slice(0, maxChars).join('')
-      return normalized.length > 0 ? normalized : undefined
-    }
-    const parseExplainReaction = (event: Event): PetExplainReactionInput | undefined => {
-      const raw: unknown = (event as CustomEvent<unknown>).detail
-      if (typeof raw !== 'object' || raw === null) return undefined
-      const record = raw as Record<string, unknown>
-      const kind = record.kind
-      if (kind !== 'explored' && kind !== 'aha' && kind !== 'confused') return undefined
-      const normalizedTopic = sanitizeExplainText(record.topic, 32)
-      if (normalizedTopic === undefined) return undefined
-      const normalizedTitle = sanitizeExplainText(record.title, 48)
-      const normalizedDetail = sanitizeExplainText(record.detail, 96)
-      const sessionId = typeof record.sessionId === 'string' && record.sessionId.trim().length > 0
-        ? record.sessionId.trim()
-        : undefined
-      const callId = typeof record.callId === 'string' && record.callId.trim().length > 0
-        ? record.callId.trim()
-        : undefined
-      return {
-        kind,
-        topic: normalizedTopic,
-        ...(normalizedTitle === undefined ? {} : { title: normalizedTitle }),
-        ...(normalizedDetail === undefined ? {} : { detail: normalizedDetail }),
-        ...(sessionId === undefined ? {} : { sessionId }),
-        ...(callId === undefined ? {} : { callId }),
-      }
-    }
     const onExplainReaction = (event: Event): void => {
-      if (stopped || panicHidden || isSilent()) return
+      if (stopped || panicHiddenStore.getSnapshot() || isSilent()) return
       const parsed = parseExplainReaction(event)
       if (parsed === undefined) return
       const ordered: PetBridgeHandle[] = []
@@ -1544,17 +1553,26 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
         if (handle.notifyExplainReaction?.(parsed) === true) break
       }
     }
+    const syncPanicHidden = (): void => {
+      const hidden = panicHiddenStore.getSnapshot()
+      for (const { handle } of bridges.values()) {
+        handle.setPanicHidden?.(hidden)
+        if (hidden) handle.setSoftSleep?.(false)
+      }
+      if (!hidden) syncSoftSleep()
+    }
+    const offPanicHidden = panicHiddenStore.subscribe(syncPanicHidden)
     const onPanicHide = (event: Event): void => {
       const detail = (event as CustomEvent<{ hidden?: boolean } | null | undefined>).detail
-      panicHidden = Boolean(detail?.hidden)
-      for (const { handle } of bridges.values()) {
-        handle.setPanicHidden?.(panicHidden)
-        if (panicHidden) handle.setSoftSleep?.(false)
+      const nextHidden = Boolean(detail?.hidden)
+      if (panicHiddenStore.getSnapshot() === nextHidden) {
+        syncPanicHidden()
+        return
       }
-      if (!panicHidden) syncSoftSleep()
+      panicHiddenStore.set(nextHidden)
     }
     const dispatchBridgeAffect = (mood: PetChatAffectMood, intensity: number): void => {
-      if (stopped || panicHidden || isSilent() || mood === 'neutral') return
+      if (stopped || panicHiddenStore.getSnapshot() || isSilent() || mood === 'neutral') return
       for (const { handle } of bridges.values()) {
         handle.notifyChatAffect?.(mood, intensity)
       }
@@ -1573,6 +1591,7 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
       offCompanionFactors()
       offCollectionName()
       offSelectedName()
+      offPanicHidden()
       companionStateListeners.delete(syncSoftSleep)
       desktopInteractionListeners.delete(onDesktopInteractionSync)
       clearInterval(idleSleepTimer)
@@ -1660,63 +1679,6 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
             windowSupervisorEnabled: resolvedWindowSupervisor ?? false,
           })
         }
-        const patchViewProactive = (view: PetView): PetView => {
-          const prevProactive = view.profile.proactiveChat
-          const nextVibe = isPetVibePreset(result.vibePreset)
-            ? result.vibePreset
-            : request.vibePreset ?? prevProactive?.vibePreset
-          const nextEnabled = typeof result.enabled === 'boolean'
-            ? result.enabled
-            : request.enabled ?? prevProactive?.enabled ?? false
-          const nextVoice = typeof result.voiceEnabled === 'boolean'
-            ? result.voiceEnabled
-            : request.vibePreset === 'focus-silent'
-              ? false
-              : request.voiceEnabled ?? prevProactive?.voiceEnabled
-          const nextVoiceHotkey = typeof result.voiceHotkey === 'string'
-            ? result.voiceHotkey
-            : request.voiceHotkey ?? prevProactive?.voiceHotkey
-          const nextAmbient = typeof result.ambientSightEnabled === 'boolean'
-            ? result.ambientSightEnabled
-            : request.ambientSightEnabled ?? view.profile.ambientSightEnabled
-          const prevDesktop = view.profile.desktopInteraction
-          const desktopPatch = pickDefined({
-            desktopWatchEnabled: typeof result.desktopWatchEnabled === 'boolean'
-              ? result.desktopWatchEnabled
-              : request.desktopWatchEnabled ?? prevDesktop?.desktopWatchEnabled,
-            warehouseDir: typeof result.warehouseDir === 'string'
-              ? result.warehouseDir
-              : request.warehouseDir ?? prevDesktop?.warehouseDir,
-            organizeRules: isOrganizeUserRules(result.organizeRules)
-              ? result.organizeRules
-              : request.organizeRules ?? prevDesktop?.organizeRules,
-            edgePeekEnabled: typeof result.edgePeekEnabled === 'boolean'
-              ? result.edgePeekEnabled
-              : request.edgePeekEnabled ?? prevDesktop?.edgePeekEnabled,
-            windowSupervisorEnabled: typeof result.windowSupervisorEnabled === 'boolean'
-              ? result.windowSupervisorEnabled
-              : request.windowSupervisorEnabled ?? prevDesktop?.windowSupervisorEnabled,
-          })
-          return {
-            ...view,
-            profile: pickDefined({
-              ...view.profile,
-              ambientSightEnabled: nextAmbient,
-              desktopInteraction: prevDesktop !== undefined || Object.keys(desktopPatch).length > 0
-                ? { ...(prevDesktop ?? {}), ...desktopPatch }
-                : undefined,
-              proactiveChat: pickDefined({
-                ...(prevProactive ?? {}),
-                enabled: nextEnabled,
-                vibePreset: nextVibe ?? 'normal-buddy',
-                voiceEnabled: nextVoice,
-                voiceHotkey: nextVoiceHotkey,
-                dailyMaxTurns: typeof result.dailyMaxTurns === 'number' ? result.dailyMaxTurns : undefined,
-                dailyMaxTokens: typeof result.dailyMaxTokens === 'number' ? result.dailyMaxTokens : undefined,
-              }),
-            }),
-          }
-        }
         const appliedVibe = isPetVibePreset(result.vibePreset) ? result.vibePreset : request.vibePreset
         const vibeTargetId = request.petId ?? selectedId ?? (supportsCollection ? undefined : LEGACY_PET_ID)
         if (vibeTargetId !== undefined && appliedVibe !== undefined && petVibePresets.get(vibeTargetId) !== appliedVibe) {
@@ -1726,13 +1688,13 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
         if (!supportsCollection) {
           const currentLegacy = petView.getSnapshot()
           if (currentLegacy !== undefined) {
-            petView.set(patchViewProactive(currentLegacy))
+            petView.set(patchViewProactive(currentLegacy, request, result))
           }
         } else {
           const targetPetId = request.petId ?? selectedId
           const currentSelected = selectedPet.getSnapshot()
           if (currentSelected !== undefined && (targetPetId === undefined || currentSelected.petId === targetPetId)) {
-            selectedPet.set({ petId: currentSelected.petId, view: patchViewProactive(currentSelected.view) })
+            selectedPet.set({ petId: currentSelected.petId, view: patchViewProactive(currentSelected.view, request, result) })
           }
         }
         return result
@@ -1764,6 +1726,8 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
       desktopAvailable: desktop !== undefined,
       isWebCarrier: desktop !== undefined && desktopApi() === undefined,
       companionName: toReadonlyHook(companionNameStore),
+      panicHidden: toReadonlyHook(panicHiddenStore),
+      resumeFromPanicSilence,
       hooks: {
         startupGreetingStatus: startupStatuses,
         desktopError: toReadonlyHook(desktopError),

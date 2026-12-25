@@ -226,9 +226,10 @@ export async function createAliyunTtsVoice(config: AliyunConfig, input: TtsVoice
  */
 export async function listAliyunTtsVoices(
   config: AliyunConfig,
-  options?: { readonly prefix?: string; readonly pageSize?: number; readonly signal?: AbortSignal },
+  options?: { readonly prefix?: string; readonly pageSize?: number; readonly targetModel?: string; readonly signal?: AbortSignal },
 ): Promise<ListedAliyunTtsVoice[]> {
   if (!config.apiKey) return []
+  const expectedModel = options?.targetModel?.trim() || ALIYUN_TTS_VOICE_MODEL
   const prefix = options?.prefix?.replaceAll(/[^A-Za-z0-9]/gu, '').slice(0, 10)
   const body = {
     model: 'voice-enrollment',
@@ -252,14 +253,17 @@ export async function listAliyunTtsVoices(
   for (const item of rawList as readonly unknown[]) {
     const entry = asPlainRecord(item)
     if (entry === undefined) continue
-    const voiceId = typeof entry.voice_id === 'string' ? entry.voice_id.trim() : ''
+    const rawVoiceId = typeof entry.voice_id === 'string'
+      ? entry.voice_id
+      : (typeof entry.voice === 'string' ? entry.voice : '')
+    const voiceId = rawVoiceId.trim()
     const targetModel = typeof entry.target_model === 'string' ? entry.target_model.trim() : ''
     if (!voiceId) continue
-    if (targetModel !== '' && targetModel !== ALIYUN_TTS_VOICE_MODEL) continue
-    if (targetModel === '' && !voiceId.startsWith(`${ALIYUN_TTS_VOICE_MODEL}-`)) continue
+    if (targetModel !== '' && targetModel !== expectedModel) continue
+    if (targetModel === '' && !voiceId.startsWith(`${expectedModel}-`)) continue
     voices.push({
       voiceId,
-      targetModel: targetModel || ALIYUN_TTS_VOICE_MODEL,
+      targetModel: targetModel || expectedModel,
       status: toVoiceReviewStatus(entry.status),
     })
   }

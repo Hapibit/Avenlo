@@ -88,7 +88,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   }
   const hooks: PetDocumentInteractionHooks = {
     resetDock: () => {}, requestInputSync: () => {}, openComposerFromBubble: () => {}, closeComposerFromOverlay: () => {},
-    menuToggleSleep: () => {}, menuShowTodo: () => {}, menuResetHome: () => {}, menuToggleCall: () => {},
+    menuToggleSleep: () => {}, menuShowTodo: () => {}, menuShowHistory: () => {}, menuResetHome: () => {}, menuToggleCall: () => {},
     cancelTransientOverlay: () => {}, releaseInput: () => {},
     syncBubbleHover: () => { bubbleTimer.setHovered(state.statusHovered, dom.status.classList.contains('is-on')) },
   }
@@ -212,15 +212,15 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
       else audioCtrl.playBubbleSpeechSfx(text)
     },
     onBubbleCleared: () => { audioCtrl.stopBubbleSpeechSfx() },
+    onHistoryChanged: () => { state.historyPanel?.refresh() },
     onUserGesture: () => { audioCtrl.unlockAudioOnGesture() },
     openComposerFromBubble: (draft) => { hooks.openComposerFromBubble(draft) },
     report: (event) => { report(event) },
   })
   const { setStatus } = bubbleView
 
-  const setWhisperStatus = (text: string, ttl: number, image?: string, interactiveMeta?: PetBubbleInteractiveMeta): void => {
-    setStatus(text, ttl, image, undefined, interactiveMeta)
-    state.whisperStatus = true
+  const setWhisperStatus = (text: string, ttl: number, image?: string, meta?: PetBubbleInteractiveMeta, ephemeral?: boolean): void => {
+    setStatus(text, ttl, image, undefined, meta, ephemeral === true ? { source: 'whisper', ephemeral: true } : 'whisper'); state.whisperStatus = true
   }
   const clearLocalWhisper = (): void => {
     state.pendingWhisper = undefined
@@ -229,7 +229,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   }
 
   container.dataset.petSleepPhase = 'awake'
-  setStatus(PET_LABELS.waiting)
+  setStatus(PET_LABELS.waiting, undefined, undefined, undefined, undefined, { ephemeral: true })
 
   const chatOverlay = createPetChatOverlayController(
     document, dom.chatLog, dom.composer, 6, () => { hooks.requestInputSync() }, resolvePetName,
@@ -321,6 +321,10 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   const reportTodoCancellation = (error: unknown): void => {
     console.warn('pet: todo cancellation failed', error instanceof Error ? error.name : typeof error)
   }
+  function closeHistory(): void {
+    state.historyObserver?.disconnect(); state.historyObserver = undefined
+    state.historyPanel?.dispose(); state.historyPanel = undefined
+  }
   function closeTodo(): void {
     state.todoObserver?.disconnect(); state.todoObserver = undefined
     state.todoPanel?.dispose(); state.todoPanel = undefined
@@ -372,7 +376,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
         if (state.pendingWhisper?.requestId !== requestId || state.pendingWhisper.generation !== boundGeneration) return
         clearLocalWhisper(); setWhisperStatus('碎碎念暂不可用，请稍后重试。', 6000)
       }, 120_000)
-      setWhisperStatus('正在想一想…', 6000)
+      setWhisperStatus('正在想一想…', 6000, undefined, undefined, true)
       void api.report(pickDefined({ type: 'whisper-request' as const, generation: boundGeneration, requestId, imageName: meme })).catch(() => {
         if (state.pendingWhisper?.requestId !== requestId || state.pendingWhisper.generation !== boundGeneration) return
         clearLocalWhisper(); setWhisperStatus('碎碎念暂不可用，请稍后重试。', 6000)
@@ -380,11 +384,13 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     },
     onPanicToggle: (boundGeneration) => { report({ type: 'panic-toggle', generation: boundGeneration }) },
     onBalanceRequest: (boundGeneration) => {
-      setStatus('正在查询余额…', 6000)
+      setStatus('正在查询余额…', 6000, undefined, undefined, undefined, { ephemeral: true })
       report({ type: 'balance-request', generation: boundGeneration })
       if (state.current !== undefined) playLocalEvent(state.current, 'balance')
     },
     onShowTodo: () => { hooks.menuShowTodo() },
+    onShowHistory: () => { hooks.menuShowHistory() },
+    getHistoryCount: () => bubbleView.getRecentHistoryCount(),
     onResetHome: () => { hooks.menuResetHome() },
     onShowChat: () => { hooks.openComposerFromBubble() },
     onToggleCall: () => { hooks.menuToggleCall() },
@@ -412,7 +418,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     hooks.releaseInput = () => {}; state.statusHovered = false
     hooks.syncBubbleHover = () => { bubbleTimer.setHovered(state.statusHovered, dom.status.classList.contains('is-on')) }
     hooks.openComposerFromBubble = () => {}; hooks.menuToggleSleep = () => {}
-    hooks.menuShowTodo = () => {}; hooks.menuResetHome = () => {}; hooks.menuToggleCall = () => {}
+    hooks.menuShowTodo = () => {}; hooks.menuShowHistory = () => {}; hooks.menuResetHome = () => {}; hooks.menuToggleCall = () => {}
   }
   const on = (target: EventTarget, name: string, listener: EventListener, capture = false): void => {
     target.addEventListener(name, listener, capture)
@@ -427,7 +433,6 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   const playLocal = (shape: Shape, action: PetActionMeta, loop: boolean): boolean => {
     if (shape.disposed || shape !== state.current) return false
     clearSchedule(shape)
-    if (shape.ambient !== undefined) stopAmbient(shape)
     const command = createLocalCommand(shape, action)
     shape.ambient = command.commandId
     shape.ambientIdle = loop && action.pool === 'idle' ? 'loading' : undefined
@@ -605,8 +610,8 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
       if (workState === 'success') audioCtrl.maybePlayWorkDoneVoice()
       else if (workState === 'error') audioCtrl.playVoice('error')
     }
-    stopAmbient(shape); motionRunner.stopMoveOnly(shape); shape.work.local = undefined
-    if (workState === 'idle') { enterDwell(shape); return }
+    motionRunner.stopMoveOnly(shape); shape.work.local = undefined
+    if (workState === 'idle') { stopAmbient(shape); enterDwell(shape); return }
     const action = selectWorkAction(shape, workState)
     const terminal = workState === 'success' || workState === 'error'
     if (workState !== 'thinking') {
@@ -619,7 +624,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
         runPetClientBestEffort('work-notification', () => { new Notification('桌宠', { body: label }) })
       }
     }
-    if (!action) { armNext(shape); return }
+    if (!action) { stopAmbient(shape); armNext(shape); return }
     playLocal(shape, action, !terminal)
     shape.work.local = shape.ambient
   }
@@ -653,9 +658,14 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     if (shape.ambient === command.commandId) { shape.ambient = undefined; shape.ambientIdle = undefined }
     shape.lastAction = command.name
     if (command.status === 'failed') {
-      state.pendingFollowUpAction = undefined; shape.failedLocals.add(command.name); shape.work.local = undefined
+      const isIdle = findActionMeta(shape, command.name)?.role === 'idle'
+      state.pendingFollowUpAction = undefined; shape.work.local = undefined
+      if (!isIdle) shape.failedLocals.add(command.name)
       if (shape.sleep !== 'awake') setSleepPhase(shape, 'awake')
-      setStatus('动作播放失败，正在尝试恢复。', 6000); resumeWork(shape); return
+      setStatus('动作播放失败，正在尝试恢复。', 6000)
+      if (isIdle) armNext(shape)
+      else resumeWork(shape)
+      return
     }
     if ((command.name === '用鲸鱼尾巴拍打屏幕' || command.name === '用鲸鱼尾巴拍打地面') && affect.snapshot().phase === 'tail-slap') {
       clearTailRush(shape); affect.enterSulkingAfterTailSlap()
@@ -916,7 +926,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   }
 
   const resetRuntimeTransient = (): void => {
-    failReminder(); closeTodo(); clearLocalWhisper(); clearChatInputs(); moveDispatcher.reset()
+    failReminder(); closeTodo(); closeHistory(); clearLocalWhisper(); clearChatInputs(); moveDispatcher.reset()
     state.voiceTranscriptPending = false
     state.lastGestureReportedAt.clear(); state.awakeClickTimes.length = 0
     if (state.sleepEmoteTimer !== undefined) { clearInterval(state.sleepEmoteTimer); state.sleepEmoteTimer = undefined }
@@ -942,7 +952,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   const bind = (boundGeneration: number): void => {
     bindPetDocumentInteractions({
       ...sharedHost, api, native, on, addBindingCleanup: (cleanup) => { bindings.push(cleanup) },
-      clearBindings, clearNegativeChatAffect, closeTodo, requestTodo, clearStagedFiles,
+      clearBindings, clearNegativeChatAffect, closeTodo, closeHistory, requestTodo, clearStagedFiles,
       syncStatusPill, setSleepPhase, startSleep, wake, stopActions,
     }, boundGeneration)
   }
@@ -963,6 +973,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     resetRuntimeTransient()
     renderFailedInputs()
     state.windowSupervisorEnabled = false; delete container.dataset.petWindowSupervisor
+    state.skydivePassive = false; delete container.dataset.petSkydivePassive
     edgePeekCtrl.setEnabled(false); dom.stage.style.transform = ''; dom.stage.style.transformOrigin = ''
     state.rendererIdentity = identity; state.generation = next
     state.callRequested = false; dom.callPanel.hidden = true
@@ -1016,17 +1027,11 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   return {
     dispose() {
       if (state.disposed) return
-      failReminder()
-      state.disposed = true
-      bubbleTimer.onCleared()
-      chatOverlay.reset()
-      audioCtrl.dispose()
-      resetRuntimeTransient()
-      livingRig.dispose(); stageFx.dispose(); edgePeekCtrl.dispose()
-      statusObserver?.disconnect(); state.incoming = undefined
-      unsubscribe()
-      destroy(state.current); state.current = undefined
-      container.replaceChildren()
+      failReminder(); state.disposed = true
+      bubbleTimer.onCleared(); bubbleView.clearRecentHistory(); chatOverlay.reset(); audioCtrl.dispose()
+      resetRuntimeTransient(); livingRig.dispose(); stageFx.dispose(); edgePeekCtrl.dispose()
+      statusObserver?.disconnect(); state.incoming = undefined; unsubscribe()
+      destroy(state.current); state.current = undefined; container.replaceChildren()
     },
   }
 }

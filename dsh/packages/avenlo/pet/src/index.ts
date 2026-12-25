@@ -1,7 +1,6 @@
 /** Host桌宠的单一生命周期：先收口持久操作，再撤回工具、Remote和自有域。 */
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
-import { z } from 'zod'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-plugin-state'
@@ -18,6 +17,7 @@ import {
   readDesktopPulseService, readMemoryDigestService, type FocusSignalInput,
 } from './service-contracts.ts'
 import { PetStore } from './store.ts'
+import { projectPluginStateCollectionView } from './store-runtime-views.ts'
 import { TodoStore } from './todo-store.ts'
 import { TodoReminderLeases } from './todo-reminder-lease.ts'
 declare module '@deepseek-ai/cordis' {
@@ -51,6 +51,8 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 import { wrapAttentionGateService } from './ambient-replan-dispatcher.ts'
+import { createPetProactiveDeliveryBridge } from './proactive-delivery-bridge.ts'
+import { parseProactiveFeedbackStateJson } from './proactive-replan-bridge.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { FlowBreakTracker } from './flow-break.ts'
@@ -453,24 +455,6 @@ export function readCompanionLearningHighlights(
   }
 }
 
-const ProactiveFeedbackFileSchema = z.object({
-  version: z.literal(1),
-  calibration: z.array(z.unknown()),
-  retiredIntentIds: z.array(z.unknown()),
-})
-
-const FeedbackCalibrationItemSchema = z.object({
-  kind: z.string(),
-  cooldownMultiplier: z.number(),
-  consecutiveNegative: z.number().catch(0),
-  positiveStreak: z.number().catch(0),
-  replied: z.number().catch(0),
-  dismissed: z.number().catch(0),
-  ignored: z.number().catch(0),
-  silencedAfter: z.number().catch(0),
-  lastFeedbackAt: z.number().optional().catch(undefined),
-})
-
 /**
  * @param ctx Host插件fiber。
  * @param config 有界部署配置。
@@ -481,22 +465,32 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   await ctx.effect(async () => {
     const lifetime = new AbortController()
     const sharedPort = readCoreDbPort(ctx)
-    const ownsCoreDb = sharedPort === undefined
     const coreDb = openPetCoreDb(sharedPort ?? dshHomePath('avenlo', 'avenlo-core.sqlite'))
-    const store = await PetStore.open(coreDb, config, dshHomePath('avenlo', 'pet', 'assets'))
-    const todos = new TodoStore(coreDb)
-    ctx.effect(() => async () => {
-      lifetime.abort(new Error('pet plugin disposed'))
-      todos.dispose()
-      await store.close()
-      if (ownsCoreDb) coreDb.close()
+    const cleanupRefs: { store?: PetStore; todos?: TodoStore; offSessionDisposed?: () => void } = {}
+    let shutdownReady = false; let cleanupPromise: Promise<void> | undefined
+    const installed = new Map<Agent, ReturnType<Context['inject']>>(); const retiring = new Set<Promise<void>>()
+    const cleanupAll = (): Promise<void> => (cleanupPromise ??= (async () => {
+      cleanupRefs.offSessionDisposed?.(); lifetime.abort(new Error('pet plugin disposed'))
+      cleanupRefs.todos?.dispose(); await cleanupRefs.store?.close(); coreDb.close()
+      const fibers = [...installed.values()]; installed.clear()
+      await Promise.all(fibers.map(fiber => fiber.dispose()))
+      while (retiring.size > 0) await Promise.all([...retiring])
+    })())
+    ctx.effect(() => async () => { if (!shutdownReady) await cleanupAll() })
+    void ctx.inject(['avenloCoreDb'], (dbScope) => {
+      const port = readCoreDbPort(dbScope)
+      if (port !== undefined && coreDb.attachExternalPort(port)) {
+        dbScope.effect(() => () => { coreDb.detachExternalPort(port) })
+      }
     })
+    const store = await PetStore.open(coreDb, config, dshHomePath('avenlo', 'pet', 'assets')); cleanupRefs.store = store
+    const todos = new TodoStore(coreDb); cleanupRefs.todos = todos
     const domain = ctx.pluginState.register('avenlo-pet', { scope: { kind: 'global' }, maxBytes: store.limits.maxSnapshotBytes, rootsOnly: true })
     let lastJson: string | undefined
     const publish = () => {
       if (lifetime.signal.aborted || ctx.fiber.uid === null) return
-      // 只发布有界集合摘要；逐宠完整视图通过工具和owner流读取。
-      const nextJson = JSON.stringify(store.cachedCollectionView())
+      // 只发布去除易变 placement 坐标与单调 revision 的有界摘要，避免拖宠触发 KV-Cache 抖动；完整视图归工具与 Remote。
+      const nextJson = JSON.stringify(projectPluginStateCollectionView(store.cachedCollectionView()))
       if (nextJson === lastJson) return
       lastJson = nextJson
       const value: unknown = JSON.parse(nextJson)
@@ -544,7 +538,10 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       readonly activity?: string
       readonly summary?: string
       readonly resting?: string
-      readonly duePromises?: readonly (string | { readonly id?: string; readonly text: string; readonly targetDate?: string })[]
+      readonly duePromises?: readonly (
+        | string
+        | { readonly id?: string; readonly text: string; readonly targetDate?: string; readonly dueAt?: number }
+      )[]
     } | undefined => {
       const service = readCompanionService(ctx)
       if (typeof service?.ambientNow !== 'function') return undefined
@@ -554,7 +551,10 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         const activity = nonEmptyTrimmed(raw.activity)
         const summary = nonEmptyTrimmed(raw.summary)
         const resting = nonEmptyTrimmed(raw.resting)
-        const duePromises: (string | { readonly id?: string; readonly text: string; readonly targetDate?: string })[] = []
+        const duePromises: (
+          | string
+          | { readonly id?: string; readonly text: string; readonly targetDate?: string; readonly dueAt?: number }
+        )[] = []
         if (Array.isArray(raw.duePromises)) {
           for (const entry of raw.duePromises) {
             if (typeof entry === 'string' && entry.trim().length > 0) {
@@ -563,9 +563,10 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
               const id = nonEmptyTrimmed(entry.id)?.slice(0, 80)
               const text = typeof entry.text === 'string' ? collapseWhitespace(entry.text).slice(0, 44) : ''
               const targetDate = typeof entry.targetDate === 'string' ? collapseWhitespace(entry.targetDate).slice(0, 16) : ''
+              const dueAt = typeof entry.dueAt === 'number' && Number.isFinite(entry.dueAt) && entry.dueAt > 0 ? entry.dueAt : undefined
               if (text.length > 0) {
                 duePromises.push({
-                  ...pickDefined({ id }),
+                  ...pickDefined({ id, dueAt }),
                   text,
                   ...(targetDate.length > 0 ? { targetDate } : {}),
                 })
@@ -592,20 +593,17 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       return isRecord(row) && typeof row['payload_json'] === 'string' ? row['payload_json'] : undefined
     }, undefined)
     if (rawFeedbackJson !== undefined) {
-      try {
-        const doc = ProactiveFeedbackFileSchema.safeParse(JSON.parse(rawFeedbackJson))
-        if (doc.success) {
-          const calibration = doc.data.calibration
-            .map(item => FeedbackCalibrationItemSchema.safeParse(item))
-            .filter(parsed => parsed.success)
-            .map(parsed => pickDefined({ ...parsed.data })) as import('./proactive-engine.ts').ProactiveCalibrationSnapshot[]
-          const retiredIntentIds = doc.data.retiredIntentIds.filter((entry): entry is string => typeof entry === 'string')
-          initialFeedbackState = { version: 1, calibration, retiredIntentIds }
-        }
-      } catch (error: unknown) {
-        debugPetOptionalError(ctx, 'proactive-feedback-load', error)
-      }
+      try { initialFeedbackState = parseProactiveFeedbackStateJson(rawFeedbackJson) }
+      catch (error: unknown) { debugPetOptionalError(ctx, 'proactive-feedback-load', error) }
     }
+    const proactiveDelivery = createPetProactiveDeliveryBridge({
+      ctx,
+      pushDesktopBubble: (sessionId, text, ttlMs, options) => store.pushSilentNotice(sessionId, text, ttlMs, options),
+      readDesktopIdleMs: () => { const p = readDesktopPulseSnapshot(ctx); return p?.enabled && !p.paused ? p.idleMs : undefined },
+      hasActiveVoiceCall: () => hasActiveVoiceCall(ctx),
+      isAborted: () => lifetime.signal.aborted,
+    })
+    const deliverProactiveNotice = (input: Parameters<typeof proactiveDelivery.deliver>[0]) => proactiveDelivery.deliver(input)
     const proactiveEngine = new ProactiveEngine({
       ctx,
       budget: proactiveBudget,
@@ -633,6 +631,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       readUpcomingTodos: () => todos.cachedUpcoming(4),
       readLearningHighlights: (sid, nowMs) => (isIncognitoPetSession(ctx, sid) ? [] : readCompanionLearningHighlights(ctx, sid, nowMs)),
       pushNotice: (sessionId, text, ttlMs, options) => store.pushSilentNotice(sessionId, text, ttlMs, options),
+      deliverNotice: deliverProactiveNotice,
       clearNotices: () => { store.clearSilentNotices() },
       ...pickDefined({ initialFeedbackState }),
       onFeedbackStateChanged: (nextState) => {
@@ -751,6 +750,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         budget: proactiveBudget,
         attentionGate: () => readAttentionArbiter(ctx),
         pushNotice: (sessionId, text, ttlMs, options) => store.pushSilentNotice(sessionId, text, ttlMs, options),
+        deliverNotice: deliverProactiveNotice,
         isSilent: () => readCompanionPosture(ctx).silent,
         isPanicSilent: () => panicSilent,
         hasActiveCall: () => hasActiveVoiceCall(ctx),
@@ -769,6 +769,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         readCompanionState: () => readCompanionInnerState(ctx, store),
         readDesktopPulse: () => readDesktopPulseSnapshot(ctx),
         pushNotice: (sessionId, text, ttlMs, options) => store.pushSilentNotice(sessionId, text, ttlMs, options),
+        deliverNotice: deliverProactiveNotice,
         clearNotices: () => { store.clearSilentNotices() },
       })
       let lastDesktopPulseSnapshot: ProactivePulseView | undefined
@@ -798,6 +799,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         syncArbiterFocusSignal(ctx, {
           desktopCategory: pulse.enabled ? pulse.category : null, desktopPaused: pulse.paused,
           pauseReason: pulse.pauseReason ?? null, continuousMinutes: Math.floor(pulse.continuousCategoryMs / 60_000),
+          idleMs: pulse.enabled ? pulse.idleMs : 0,
           inCall: hasActiveVoiceCall(ctx), dnd: panicSilent || readCompanionPosture(ctx).silent, nowMs: pulse.sampledAt,
         })
       }
@@ -846,8 +848,13 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           }
         }
       })
-      void ctx.inject(['avenloAttentionArbiter'], () => {
+      void ctx.inject(['avenloAttentionArbiter'], (arbiterCtx) => {
         if (lifetime.signal.aborted) return
+        const gate = wrapAttentionGateService(readAttentionArbiterPort(arbiterCtx))
+        if (gate !== undefined) {
+          const detach = proactiveDelivery.attachArbiter(gate)
+          arbiterCtx.effect(() => detach)
+        }
         proactiveEngine.syncCalibrationToAttentionGate()
         innerStateNotices.attachWakeupSchedule()
         if (lastDesktopPulseSnapshot !== undefined) pushPulseToArbiter(lastDesktopPulseSnapshot)
@@ -869,7 +876,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
               .catch(onVibeSyncError)
             return
           }
-          if (readCompanionPosture(ctx).silent && persistedVibe !== 'focus-silent') return
+          if (readCompanionPosture(ctx).silent || persistedVibe === 'focus-silent') return
           const compUi = readCompanionUiService(compCtx)
           if (typeof compUi?.setVibePreset === 'function') {
             void Promise.resolve(compUi.setVibePreset(persistedVibe, lifetime.signal)).catch(onVibeSyncError)
@@ -881,6 +888,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         innerStateNotices.onLifeGenerated(info)
       }, { global: true })
       const applySilenceTransition = (silent: boolean, fromPanic: boolean) => {
+        if (lifetime.signal.aborted) return
         if (fromPanic) panicSilent = silent
         else if (!silent) panicSilent = false
         syncArbiterFocusSignal(ctx, { dnd: silent || panicSilent || readCompanionPosture(ctx).silent, inCall: hasActiveVoiceCall(ctx) })
@@ -936,12 +944,11 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       }, { global: true })
       return () => {
         clearDesktopPulsePosture(); desktopWatcher.dispose(); off(); offLife(); offPanic(); offSilent()
-        flowBreak.dispose(); innerStateNotices.dispose(); proactiveEngine.dispose()
+        flowBreak.dispose(); innerStateNotices.dispose(); proactiveEngine.dispose(); proactiveDelivery.dispose()
       }
     }, 'pet session work status')
-    const installed = new Map<Agent, ReturnType<Context['inject']>>()
     const install = async (agent: Agent) => {
-      if (!ctx.agents.roots().includes(agent) || installed.has(agent)) return
+      if (lifetime.signal.aborted || !ctx.agents.roots().includes(agent) || installed.has(agent)) return
       const fiber = agent.ctx.inject(['tools'], (owner) => {
         owner.fiber.assertActive()
         lifetime.signal.throwIfAborted()
@@ -951,11 +958,10 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       await fiber
     }
     ctx.on('agent/created', async ({ agent }) => { await install(agent) })
-    const retiring = new Set<Promise<void>>()
     const offSessionDisposed = ctx.on('session/disposed', (session: unknown) => {
       const id = (session as { id?: unknown } | null)?.id
       if (typeof id === 'string' && id.length > 0) store.clearVerifiedPetSession(id)
-    })
+    }); cleanupRefs.offSessionDisposed = offSessionDisposed
     ctx.on('agent/disposed', ({ agent }) => {
       store.observeWhisperAgentDisposed(agent); store.clearWork(agent.session.id)
       if (ctx.get('sessions')?.get(agent.session.id) === undefined) store.clearVerifiedPetSession(agent.session.id)
@@ -966,15 +972,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         .finally(() => { retiring.delete(task) })
       retiring.add(task)
     })
-    const shutdown = async () => {
-      offSessionDisposed(); lifetime.abort(new Error('pet plugin disposed'))
-      todos.dispose(); await store.close()
-      if (ownsCoreDb) coreDb.close()
-      const fibers = [...installed.values()]; installed.clear()
-      await Promise.all(fibers.map(fiber => fiber.dispose()))
-      while (retiring.size > 0) await Promise.all([...retiring])
-    }
     for (const agent of ctx.agents.list()) await install(agent)
-    return shutdown
+    shutdownReady = true
+    return () => cleanupAll()
   }, 'pet owner lifecycle')
 }

@@ -1,7 +1,6 @@
 - insert:
     - id: avenlo-qq
       name: '@deepseek-ai/dsh-avenlo-qq'
-      disabled: true
       config:
         onebotWsUrl: 'ws://127.0.0.1:3001'
         ownerQqId: ''

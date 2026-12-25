@@ -58,6 +58,7 @@ describe('Skydive voice pipeline hardening (kept invariants)', () => {
       expect(built.followup).not.toHaveBeenCalled()
 
       events.onFinalTranscript?.('utt-2', '打开记事本')
+      await events.onSkydiveToolCall?.({ callId: 'tc-2', name: 'voice_delegate_task', args: '{"text":"打开记事本"}', speechItemId: 'utt-2' })
       await flush()
       expect(built.followup).toHaveBeenCalledTimes(1)
       expect(JSON.stringify(built.followup.mock.calls[0])).toContain('打开记事本')
@@ -66,6 +67,7 @@ describe('Skydive voice pipeline hardening (kept invariants)', () => {
       events.onEvent({ type: 'user.speech.started', itemId: 'noise-4' })
       events.onFinalTranscript?.('noise-4', '')
       events.onFinalTranscript?.('utt-3', '打开计算器')
+      await events.onSkydiveToolCall?.({ callId: 'tc-3', name: 'voice_delegate_task', args: '{"text":"打开计算器"}', speechItemId: 'utt-3' })
       await flush()
       expect(built.followup).toHaveBeenCalledTimes(2)
       expect(JSON.stringify(built.followup.mock.calls[1])).toContain('打开计算器')

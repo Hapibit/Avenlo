@@ -1,4 +1,5 @@
 // Cloud TTS provider adapters adapted from dsh-pet, dsh-pet-voice-fishy, and dsh-tts-service (all MIT).
+import { safeFetchArbitraryHttpsAudio } from './media-guard.ts'
 import { sliceUtf16Safe } from './types.ts'
 import {
   DEFAULT_VOICE,
@@ -52,6 +53,69 @@ export async function decodeMp3ToPcm24k(
   }
 }
 
+const TTS_AUDIO_MAX_BYTES = 16 * 1024 * 1024
+
+interface EdgeTtsSynthesisOptions {
+  readonly rate?: string | undefined
+  readonly signal?: AbortSignal | undefined
+  readonly timeout?: number | undefined
+}
+
+interface EdgeTtsInstanceLike {
+  synthesize?(text: string, voice: string, options?: EdgeTtsSynthesisOptions): Promise<void>
+  generate?(text: string, voice: string, options?: EdgeTtsSynthesisOptions): Promise<{ readonly audio?: Uint8Array | undefined }>
+  toBuffer?(): Buffer
+}
+
+type EdgeTtsCtor = new () => EdgeTtsInstanceLike
+
+async function withHardTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`${label} timed out after ${timeoutMs} ms`))
+        }, timeoutMs)
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+async function readBoundedResponseBytes(res: Response, maxBytes: number, label = 'Bailian audio'): Promise<Uint8Array> {
+  if (Number(res.headers.get('content-length') ?? 0) > maxBytes) {
+    throw Object.assign(new Error(`${label} content-length exceeded ${maxBytes} bytes`), { retryable: false })
+  }
+  if (!res.body) {
+    const buf = new Uint8Array(await res.arrayBuffer())
+    if (buf.byteLength > maxBytes) {
+      throw Object.assign(new Error(`${label} exceeded ${maxBytes} bytes`), { retryable: false })
+    }
+    return buf
+  }
+  const reader = res.body.getReader()
+  const chunks: Buffer[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const step = await reader.read()
+      if (step.done) break
+      total += step.value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel('maxBytes')
+        throw Object.assign(new Error(`${label} stream exceeded ${maxBytes} bytes`), { retryable: false })
+      }
+      chunks.push(Buffer.from(step.value))
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  return Buffer.concat(chunks)
+}
+
 /**
  * Synthesize speech via zero-key `@andresaya/edge-tts` (`晓伊` default) and transcode to 24 kHz PCM16LE.
  * @param input - Text, optional Edge voice id, and numeric speech rate multiplier.
@@ -64,19 +128,49 @@ export async function synthesizeEdgeWhalePcm24k(input: {
 }): Promise<Buffer> {
   const voice = input.voice && isKnownEdgeVoice(input.voice) ? input.voice : DEFAULT_VOICE
   const pct = Math.round(((input.speechRate ?? 1.0) - 1.0) * 100)
-  const mod = (await import('@andresaya/edge-tts')) as {
-    EdgeTTS?: new () => {
-      synthesize(t: string, v: string, o?: { rate?: string }): Promise<void>
-      toBuffer(): Buffer
+  const text = sliceUtf16Safe(input.text, MAX_TEXT_CHARS)
+  const rateOpt = `${pct >= 0 ? '+' : ''}${pct}%`
+  let lastError: unknown
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      const mp3 = await withHardTimeout(
+        (async () => {
+          const mod = (await import('@andresaya/edge-tts')) as {
+            EdgeTTS?: EdgeTtsCtor
+            default?: { EdgeTTS?: EdgeTtsCtor }
+          }
+          const Ctor = mod.EdgeTTS ?? mod.default?.EdgeTTS
+          if (!Ctor) throw new Error('@andresaya/edge-tts missing EdgeTTS')
+          const tts = new Ctor()
+          const synthOpts: EdgeTtsSynthesisOptions = {
+            rate: rateOpt,
+            signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
+            timeout: PROVIDER_TIMEOUT_MS,
+          }
+          if (typeof tts.synthesize === 'function') {
+            await tts.synthesize(text, voice, synthOpts)
+            return tts.toBuffer?.() ?? Buffer.alloc(0)
+          }
+          if (typeof tts.generate === 'function') {
+            const res = await tts.generate(text, voice, synthOpts)
+            if (res.audio) return Buffer.from(res.audio)
+            return tts.toBuffer?.() ?? Buffer.alloc(0)
+          }
+          throw new Error('@andresaya/edge-tts instance missing synthesize/generate')
+        })(),
+        PROVIDER_TIMEOUT_MS,
+        'EdgeTTS synthesis',
+      )
+      if (!mp3.byteLength) throw new Error('EdgeTTS returned empty MP3')
+      return await decodeMp3ToPcm24k(mp3)
+    } catch (err) {
+      lastError = err
+      const code = err instanceof Error && 'code' in err ? String(err.code) : ''
+      if (code === 'MODULE_NOT_FOUND' || code === 'ERR_MODULE_NOT_FOUND' || attempt === 3) throw err
+      await new Promise(r => setTimeout(r, 300 * attempt))
     }
   }
-  if (!mod.EdgeTTS) throw new Error('@andresaya/edge-tts missing EdgeTTS')
-  const tts = new mod.EdgeTTS()
-  const rateOpt = `${pct >= 0 ? '+' : ''}${pct}%`
-  await tts.synthesize(sliceUtf16Safe(input.text, MAX_TEXT_CHARS), voice, { rate: rateOpt })
-  const mp3 = tts.toBuffer()
-  if (!mp3.byteLength) throw new Error('EdgeTTS returned empty MP3')
-  return decodeMp3ToPcm24k(mp3)
+  throw lastError instanceof Error ? lastError : new Error('EdgeTTS synthesis failed')
 }
 
 /**
@@ -101,7 +195,7 @@ export async function synthesizeBreezeMp3(input: {
     try {
       const res = await fetchFn(`${base}/v1/text-to-speech/${encodeURIComponent(input.voice)}`, {
         method: 'POST',
-        headers: { 'xi-api-key': input.apiKey, 'content-type': 'application/json' },
+        headers: { 'xi-api-key': input.apiKey, 'content-type': 'application/json', accept: 'audio/mpeg, application/json' },
         body: JSON.stringify({
           text: sliceUtf16Safe(input.text, MAX_TEXT_CHARS),
           language_code: 'zh',
@@ -118,7 +212,36 @@ export async function synthesizeBreezeMp3(input: {
         const detail = await readErrorBodySafely(res)
         throw Object.assign(new Error(`Breeze API ${res.status}: ${detail}`), { status: retryable ? 502 : 400, retryable })
       }
-      const buf = Buffer.from(await res.arrayBuffer())
+      const ct = (res.headers.get('content-type') ?? '').toLowerCase()
+      if (ct.includes('application/json')) {
+        const jsonBytes = await readBoundedResponseBytes(res, TTS_AUDIO_MAX_BYTES, 'Breeze JSON')
+        const parsed = JSON.parse(Buffer.from(jsonBytes).toString('utf8')) as {
+          url?: string
+          audio_url?: string
+          data?: { url?: string; audio_url?: string }
+        }
+        const audioUrl = parsed.url ?? parsed.audio_url ?? parsed.data?.url ?? parsed.data?.audio_url ?? ''
+        if (!audioUrl.startsWith('https://')) {
+          throw Object.assign(new Error('Breeze API 返回 JSON 缺少安全音频地址'), { retryable: false })
+        }
+        if (!input.fetchImpl) {
+          const fetched = await safeFetchArbitraryHttpsAudio(audioUrl, {
+            maxBytes: TTS_AUDIO_MAX_BYTES,
+            timeoutMs: input.timeoutMs ?? 30_000,
+          })
+          return fetched.buffer
+        }
+        const parsedUrl = new URL(audioUrl)
+        if (parsedUrl.protocol !== 'https:' || parsedUrl.username || parsedUrl.password || (parsedUrl.port !== '' && parsedUrl.port !== '443')) {
+          throw Object.assign(new Error(`Blocked unsafe Breeze audio URL: ${parsedUrl.origin}`), { retryable: false })
+        }
+        const dl = await input.fetchImpl(parsedUrl.toString(), { signal: AbortSignal.timeout(input.timeoutMs ?? 30_000) })
+        if (!dl.ok) throw Object.assign(new Error(`Breeze audio HTTP ${dl.status}`), { retryable: dl.status >= 500 })
+        const buf = Buffer.from(await readBoundedResponseBytes(dl, TTS_AUDIO_MAX_BYTES, 'Breeze audio'))
+        if (!buf.byteLength) throw Object.assign(new Error('Breeze API 返回空音频'), { retryable: true })
+        return buf
+      }
+      const buf = Buffer.from(await readBoundedResponseBytes(res, TTS_AUDIO_MAX_BYTES, 'Breeze audio'))
       if (!buf.byteLength) throw Object.assign(new Error('Breeze API 返回空音频'), { retryable: true })
       return buf
     } catch (err) {
@@ -220,7 +343,8 @@ export async function synthesizeDoubaoSeed2Pcm24k(input: {
     signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
   })
   if (!res.ok) throw new Error(`Doubao Seed-TTS HTTP ${res.status}`)
-  return parseDoubaoConcatenatedJsonPcm(await res.text())
+  const raw = await readBoundedResponseBytes(res, TTS_AUDIO_MAX_BYTES * 2, 'Doubao TTS response')
+  return parseDoubaoConcatenatedJsonPcm(Buffer.from(raw).toString('utf8'))
 }
 
 /**
@@ -257,15 +381,29 @@ export async function synthesizeBailianPcm24k(input: {
   })
   if (!res.ok) throw new Error(`Bailian TTS HTTP ${res.status}`)
   if (!(res.headers.get('content-type') ?? '').includes('json')) {
-    const raw = new Uint8Array(await res.arrayBuffer())
+    const raw = await readBoundedResponseBytes(res, TTS_AUDIO_MAX_BYTES, 'Bailian audio')
     return isMp3Bytes(raw) ? decodeMp3ToPcm24k(raw) : stripWavToPcm16Le(raw)
   }
-  const p = (await res.json()) as { output?: { audio?: { url?: string; data?: string }; audio_url?: string } }
+  const jsonBytes = await readBoundedResponseBytes(res, TTS_AUDIO_MAX_BYTES * 2, 'Bailian TTS JSON')
+  const p = JSON.parse(Buffer.from(jsonBytes).toString('utf8')) as { output?: { audio?: { url?: string; data?: string }; audio_url?: string } }
   if (p.output?.audio?.data) return stripWavToPcm16Le(Buffer.from(p.output.audio.data, 'base64'))
   const url = p.output?.audio?.url ?? p.output?.audio_url
   if (!url?.startsWith('https://')) throw new Error('Bailian TTS missing audio URL')
-  const dl = await fetchFn(url, { signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS) })
-  if (!dl.ok) throw new Error(`Bailian audio HTTP ${dl.status}`)
-  const raw = new Uint8Array(await dl.arrayBuffer())
+  let raw: Uint8Array
+  if (!input.fetchImpl) {
+    const fetched = await safeFetchArbitraryHttpsAudio(url, {
+      maxBytes: TTS_AUDIO_MAX_BYTES,
+      timeoutMs: PROVIDER_TIMEOUT_MS,
+    })
+    raw = fetched.buffer
+  } else {
+    const parsed = new URL(url)
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || (parsed.port !== '' && parsed.port !== '443')) {
+      throw new Error(`Blocked unsafe Bailian audio URL: ${parsed.origin}`)
+    }
+    const dl = await input.fetchImpl(parsed.toString(), { signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS) })
+    if (!dl.ok) throw new Error(`Bailian audio HTTP ${dl.status}`)
+    raw = await readBoundedResponseBytes(dl, TTS_AUDIO_MAX_BYTES)
+  }
   return isMp3Bytes(raw) ? decodeMp3ToPcm24k(raw) : stripWavToPcm16Le(raw)
 }

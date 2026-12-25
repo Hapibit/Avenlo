@@ -1,7 +1,7 @@
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { describe, expect, it, vi } from 'vitest'
 import { createLocalObservationBackend, type ExtendedObservationBackend } from '../src/backend.ts'
-import type { CuaWorkerClient } from '../src/backend-cua-worker.ts'
+import { CuaWorkerClient } from '../src/backend-cua-worker.ts'
 import { ObservationCaptureStore } from '../src/capture-store.ts'
 import { resolveBatchOrSingleRaw } from '../src/control-resolve.ts'
 import {
@@ -152,20 +152,18 @@ describe('skydive-elements', () => {
   })
 
   it('omits elementToken and snapshotId from physical Skydive batch_act steps', async () => {
-    const batchPayloads: Array<Record<string, unknown>> = []
-    const fakeWorker = {
-      ensureStarted: vi.fn(async () => {}),
-      batchAct: vi.fn(async (payload: Record<string, unknown>) => {
-        batchPayloads.push(payload)
-        return {
-          batchSucceeded: true,
-          totalSteps: 2,
-          completedCount: 2,
-          completedSteps: [{ performed: 'click' }, { performed: 'type_text' }],
-        }
-      }),
-      dispose: vi.fn(async () => {}),
-    } as unknown as CuaWorkerClient
+    const batchPayloads: Array<Readonly<Record<string, unknown>>> = []
+    const fakeWorker = new CuaWorkerClient({ idleTimeoutMs: 0 })
+    vi.spyOn(fakeWorker, 'batchAct').mockImplementation(async (payload) => {
+      batchPayloads.push(payload)
+      return {
+        batchSucceeded: true,
+        totalSteps: 2,
+        completedCount: 2,
+        completedSteps: [{ performed: 'click' }, { performed: 'type_text' }],
+      }
+    })
+    vi.spyOn(fakeWorker, 'dispose').mockImplementation(() => {})
 
     const backend = createLocalObservationBackend({
       platform: 'win32',
@@ -284,40 +282,47 @@ describe('skydive-elements', () => {
     await expect(fetchSkydiveElements(backend, aborted.signal, 100)).resolves.toBeUndefined()
 
     // Backend shallowUiTree uses {120, 16} and skips hop-2 escalation + deep-profile learning.
-    const windowStateCalls: Array<Record<string, unknown>> = []
-    const batchPayloads: Array<Record<string, unknown>> = []
-    const fakeWorker = {
-      ensureStarted: vi.fn(async () => {}),
-      listWindows: vi.fn(async () => ({
-        windows: [{
-          windowId: '7777',
-          pid: 4242,
-          appName: 'chrome.exe',
-          exePath: 'C:\\Chrome\\chrome.exe',
-          title: 'Chrome',
-          isOnScreen: true,
-          zIndex: 10,
+    const windowStateCalls: Array<Parameters<CuaWorkerClient['getWindowState']>[0]> = []
+    const batchPayloads: Array<Readonly<Record<string, unknown>>> = []
+    const fakeWorker = new CuaWorkerClient({ idleTimeoutMs: 0 })
+    vi.spyOn(fakeWorker, 'listWindows').mockImplementation(async () => ({
+      windows: [{
+        windowId: '7777',
+        pid: 4242,
+        appName: 'chrome.exe',
+        exePath: 'C:\\Chrome\\chrome.exe',
+        title: 'Chrome',
+        bounds: { x: 0, y: 0, width: 1280, height: 720 },
+        isOnScreen: true,
+        isForeground: true,
+        zIndex: '10',
+      }],
+    }))
+    vi.spyOn(fakeWorker, 'getWindowState').mockImplementation(async (params) => {
+      windowStateCalls.push(params)
+      return {
+        pid: 4242,
+        windowId: '7777',
+        appName: 'chrome.exe',
+        windowTitle: 'Chrome',
+        truncated: true,
+        elementsComplete: false,
+        elements: [{
+          elementIndex: '1',
+          role: 'Button',
+          depth: 1,
+          label: 'A',
+          frame: { x: 10, y: 10, width: 40, height: 20 },
+          enabled: true,
         }],
-      })),
-      getWindowState: vi.fn(async (params: Record<string, unknown>) => {
-        windowStateCalls.push(params)
-        return {
-          pid: 4242,
-          windowId: '7777',
-          appName: 'chrome.exe',
-          windowTitle: 'Chrome',
-          truncated: true,
-          elementsComplete: false,
-          elements: [{ elementIndex: 1, role: 'Button', label: 'A', frame: { x: 10, y: 10, width: 40, height: 20 }, enabled: true }],
-          images: [],
-        }
-      }),
-      batchAct: vi.fn(async (payload: Record<string, unknown>) => {
-        batchPayloads.push(payload)
-        return { batchSucceeded: true, totalSteps: 1, completedCount: 1, completedSteps: [{ performed: 'click' }] }
-      }),
-      dispose: vi.fn(async () => {}),
-    } as unknown as CuaWorkerClient
+        images: [],
+      }
+    })
+    vi.spyOn(fakeWorker, 'batchAct').mockImplementation(async (payload) => {
+      batchPayloads.push(payload)
+      return { batchSucceeded: true, totalSteps: 1, completedCount: 1, completedSteps: [{ performed: 'click' }] }
+    })
+    vi.spyOn(fakeWorker, 'dispose').mockImplementation(() => {})
     const localBackend = createLocalObservationBackend({ platform: 'win32', enableControl: true, workerClient: fakeWorker })
 
     await localBackend.inspectScreen(

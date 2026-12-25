@@ -21,8 +21,8 @@ import {
   scopeScreenInspection, type CachedUiTreeEntry,
 } from './tools-capture.ts'
 import { SKYDIVE_CAPTURE_MAX_DIMENSION } from './frame-budget.ts'
-import { isSkydiveTurn, registerToolBatch } from './skydive-policy.ts'
-import { buildAnnotationCoDriveEvent } from './skydive-annotations.ts'
+import { isSkydiveTurn, recordSkydiveVerifyOutcome, registerToolBatch, resetSkydiveTurnConsecutiveUnchanged } from './skydive-policy.ts'
+import { resolveVisualAnnotation } from './skydive-annotations.ts'
 import { recordInspectionSecurityGuards, resolveSecurityWindowIdentity } from './skydive-security.ts'
 import { attachFusedScreenshotMeta, captureFusedPostActionScreenshot, resolveFusedScreenshotMode, type FusedScreenshotMode } from './skydive-fast-act.ts'
 import type { ActionEnvelopeSource } from './skydive-fast-input.ts'
@@ -47,10 +47,8 @@ import type {
   ZoomScreenResult,
 } from './tools-schemas.ts'
 import {
-  DEFAULT_VERIFY_STATE_TIMEOUT_MS,
-  DIRTY_RECT_HASH_TIMEOUT_MS,
-  ObservationGuardStore,
-  POST_ACTION_MAD_CHANGE_THRESHOLD,
+  DEFAULT_VERIFY_STATE_TIMEOUT_MS, DIRTY_RECT_HASH_TIMEOUT_MS, finalizeSkydiveControlReceipt,
+  ObservationGuardStore, POST_ACTION_MAD_CHANGE_THRESHOLD, resolveVerifyStatus,
 } from './tools-verify.ts'
 import {
   ObservationError,
@@ -170,11 +168,9 @@ export class ObservationController {
   }
 
   publishVisualAnnotation(agent: Agent, args: Readonly<Record<string, unknown>>): Record<string, unknown> {
-    const target = typeof args.target === 'string' && args.target.trim().length > 0 ? args.target.trim() : 'screen'
-    const geometry = this.getSessionGeometry(agent.session.id, target)
-    const built = buildAnnotationCoDriveEvent({ sessionId: agent.session.id, args, ...(geometry ? { geometry } : {}) })
-    this.coDrivePublisher?.(built.event)
-    return { performed: 'annotate', dryRun: true, target, point: built.point, annotation: built.annotation }
+    const resolved = resolveVisualAnnotation(this.captureStore, agent.session.id, args)
+    this.coDrivePublisher?.(resolved.event)
+    return resolved.response
   }
 
   /**
@@ -673,6 +669,7 @@ export class ObservationController {
     this.clearSessionSecurityScans(agent.session.id)
     this.clearSessionLastWindows(agent.session.id)
     this.threePlane?.clearSession(agent.session.id)
+    resetSkydiveTurnConsecutiveUnchanged(agent.ctx, agent.session.id)
     this.consent.revokeSession(agent.session.id)
     this.states.clear(agent.session.id)
     return { cleared: true, sessionId: agent.session.id }
@@ -751,6 +748,12 @@ export class ObservationController {
       return { receipt, ...(fastState.screenshotRef === undefined ? {} : { screenshotRef: fastState.screenshotRef }) }
     }
     if (receipt.dryRun || receipt.redirected || receipt.escalated) return { receipt }
+    const finalize = (base: ObservationControlReceipt, hasFusedScreenshot: boolean, label = targetLabel) => (
+      skydive ? finalizeSkydiveControlReceipt({
+        receipt: base, actionKind: raw.action, targetLabel: label, hasFusedScreenshot,
+        recordVerifyOutcome: status => recordSkydiveVerifyOutcome(agent.ctx, sessionId, status),
+      }) : base
+    )
     const startedAt = deliveredAt ?? performance.now()
     let releaseLease: (() => void) | undefined
     let verifyTraceCaptureMs: number | undefined
@@ -758,9 +761,9 @@ export class ObservationController {
       const imageCapable = await (imageCapability ?? isModelImageCapable(this.ctx, agent, controlSignal))
       assertSignalNotAborted(controlSignal)
       if (!imageCapable) {
-        return { receipt: attachFusedScreenshotMeta(receipt, {
+        return { receipt: finalize(attachFusedScreenshotMeta(receipt, {
           fusedScreenshotMode: mode, fusedCaptureMs: Math.round(performance.now() - startedAt), omittedReason: 'model_not_image_capable',
-        }) }
+        }), false) }
       }
       const observe = await this.authorizeObserveFlow(agent, targetLabel, controlSignal, 'observation: 观察授权已撤销，未采集操作后截图。')
       releaseLease = observe.releaseLease
@@ -780,14 +783,14 @@ export class ObservationController {
       verifyTraceCaptureMs = fused.fusedCaptureMs
       assertSignalNotAborted(observe.combinedSignal)
       return {
-        receipt: attachFusedScreenshotMeta(receipt, fused),
+        receipt: finalize(attachFusedScreenshotMeta(receipt, fused), fused.screenshotRef !== undefined, observe.target.label),
         ...(fused.screenshotRef === undefined ? {} : { screenshotRef: fused.screenshotRef }),
       }
     } catch (error: unknown) {
-      if (controlSignal.aborted) return { receipt: { ...receipt, fusedScreenshotOmittedReason: 'aborted' } }
+      if (controlSignal.aborted) return { receipt: finalize({ ...receipt, fusedScreenshotOmittedReason: 'aborted' }, false) }
       const detail = error instanceof Error ? error.message : String(error)
       this.ctx.logger.warn('observation: fused post-action screenshot failed: %s', detail)
-      return { receipt: { ...receipt, fusedScreenshotOmittedReason: detail } }
+      return { receipt: finalize({ ...receipt, fusedScreenshotOmittedReason: detail }, false) }
     } finally {
       releaseLease?.()
       if (skydive && raw.action !== 'wait') {
@@ -795,9 +798,7 @@ export class ObservationController {
           sessionId,
           ...(callId === undefined ? {} : { callId }),
           action: raw.action,
-          verifyStatus: receipt.postActionDiff === undefined || receipt.postActionDiff.verificationSource === 'none'
-            ? 'unknown'
-            : (receipt.postActionDiff.changed ? 'changed' : 'unchanged'),
+          verifyStatus: resolveVerifyStatus(receipt.postActionDiff),
           ...(verifyTraceCaptureMs === undefined ? {} : { captureMs: verifyTraceCaptureMs }),
         })
       }

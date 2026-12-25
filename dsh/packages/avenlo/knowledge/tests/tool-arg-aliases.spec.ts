@@ -16,7 +16,7 @@ import {
 describe('knowledge tool strict alias normalization & unknown-key guards', () => {
   it('normalizes camelCase search-output aliases cleanly and preserves CAS pins', () => {
     expect(normalizeKnowledgeReadArgs({
-      path: 'docs/guide.md',
+      path: 'notes/guide.md',
       libraryId: 'lib-1',
       documentId: 'doc-1',
       chunkId: 'chunk-1',
@@ -28,7 +28,7 @@ describe('knowledge tool strict alias normalization & unknown-key guards', () =>
       endLine: 40,
       verifyClaim: 'claim',
     } as never)).toEqual({
-      path: 'docs/guide.md',
+      path: 'notes/guide.md',
       library_id: 'lib-1',
       document_id: 'doc-1',
       chunk_id: 'chunk-1',
@@ -44,8 +44,8 @@ describe('knowledge tool strict alias normalization & unknown-key guards', () =>
     expect(normalizeKnowledgeSearchArgs({ query: 'rag', topK: 6, pathPrefix: 'notes/', libraryId: 'lib-1' } as never))
       .toEqual({ query: 'rag', top_k: 6, path_prefix: 'notes/', library_id: 'lib-1' })
 
-    expect(normalizeKnowledgeOutlineArgs({ path: 'docs/guide.md', libraryId: 'lib-1' } as never))
-      .toEqual({ path: 'docs/guide.md', library_id: 'lib-1' })
+    expect(normalizeKnowledgeOutlineArgs({ path: 'notes/guide.md', libraryId: 'lib-1' } as never))
+      .toEqual({ path: 'notes/guide.md', library_id: 'lib-1' })
   })
 
   it('rejects unknown keys and conflicting dual keys loudly across read, search, and outline', () => {
@@ -59,10 +59,10 @@ describe('knowledge tool strict alias normalization & unknown-key guards', () =>
       .toThrow(ToolArgsError)
     expect(() => { normalizeKnowledgeStatusArgs({ library_id: 'lib-1' }) })
       .toThrow(ToolArgsError)
-    expect(() => normalizeKnowledgeSyncArgs({ path: 'docs/a.md' } as never, false))
+    expect(() => normalizeKnowledgeSyncArgs({ path: 'notes/a.md' } as never, false))
       .toThrow(ToolArgsError)
-    expect(() => normalizeKnowledgeSyncArgs({ paths: ['docs/a.md'] }, true))
+    expect(() => normalizeKnowledgeSyncArgs({ paths: ['notes/a.md'] }, true))
       .toThrow(ToolArgsError)
-    expect(normalizeKnowledgeSyncArgs({ paths: ['docs/a.md'] }, false)).toEqual({ paths: ['docs/a.md'] })
+    expect(normalizeKnowledgeSyncArgs({ paths: ['notes/a.md'] }, false)).toEqual({ paths: ['notes/a.md'] })
   })
 })

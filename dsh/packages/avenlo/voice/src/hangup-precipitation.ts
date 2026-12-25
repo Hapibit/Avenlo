@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { TranscriptLine } from './handoff.js'
-import { asPlainRecord, pickDefined } from './host-utils.js'
+import { addBoundedSetEntry, asPlainRecord, pickDefined } from './host-utils.js'
 
 const MAX_PRECIPITATION_EXCHANGES = 8
 const MAX_COMMITMENTS = 4
@@ -23,12 +23,32 @@ const SECRET_PATTERN_RE = new RegExp(
   + '|(?:api[_ -]?key|access[_ -]?token|secret[_ -]?key|password|passwd|密码|密钥|口令|私钥)\\s*[:=：]\\s*\\S{4,}',
   'iu',
 )
+const TIME_ANCHOR_SRC = '(?:今天|今晚|明天|明早|后天|大后天|下周|这周|本周|月底|年底|周末|待会|一会儿?)'
 const COMMITMENT_CUE_RE = new RegExp(
-  '(?:记得|别忘|不要忘|提醒我|约定|约好|答应|说好了|回头|等会儿|待会儿|一会儿'
-  + '|今晚|明早|明天|明晚|后天|这周|周末|下周|下个月|一定要|别错过|准时'
-  + '|remind\\s+me|don[\'’]?t\\s+forget|promise|tomorrow|tonight|next\\s+week|this\\s+weekend)',
+  '(?:记得|别忘|不要忘|提醒我|约定|约好|答应|说好了|保证|承诺|发誓'
+  + `|我${TIME_ANCHOR_SRC}?(?:一定|肯定|会|要|准备|打算)(?:把|去|给|在|完成|提交|处理|修|发|看|买|办|联系|写|早睡|早起|弄|搞定|整理|交|学|练)`
+  + `|我${TIME_ANCHOR_SRC}?(?:一定|肯定)[^\\s，,。；;！!？?]+`
+  + `|我${TIME_ANCHOR_SRC}把[^\\s，,。；;！!？?]+`
+  + `|${TIME_ANCHOR_SRC}我?(?:一定|肯定)[^\\s，,。；;！!？?]+`
+  + '|remind\\s+me|don[\'’]?t\\s+forget|\\bi\\s+(?:promise|will|swear|committed\\s+to)\\b|\\bagreed\\s+to\\b)',
   'iu',
 )
+const COMMITMENT_NEGATION_RE = /(?:不会|不想|没|未|不)(?:答应|约定|约好|保证|承诺|记得)|不一定|不肯定|一定不|(?:don['’]?t|won['’]?t|not)\s+(?:promise|agree|remind)/iu
+const COMMITMENT_QUESTION_RE = /(?:[?？]\s*$|吗\s*$|嘛\s*$|能不能|可不可以|要不要|是不是)/u
+const COMMITMENT_CLAUSE_SPLIT_RE = /[，,。；;！!\n]+/u
+
+function isCommitmentUtterance(text: string): boolean {
+  for (const rawClause of text.split(COMMITMENT_CLAUSE_SPLIT_RE)) {
+    const clause = rawClause.trim()
+    if (
+      clause.length > 0
+      && COMMITMENT_CUE_RE.test(clause)
+      && !COMMITMENT_QUESTION_RE.test(clause)
+      && !COMMITMENT_NEGATION_RE.test(clause)
+    ) return true
+  }
+  return false
+}
 
 /** Spoken turn recorded during a realtime voice call, with optional session-emission metadata. */
 export interface VoiceSpokenTurn extends TranscriptLine {
@@ -120,26 +140,18 @@ function safeReadService(ctx: Context | undefined, key: string): Record<string, 
   }
 }
 
-function touchBoundedDedupeKey(key: string): boolean {
-  if (precipitatedExchangeKeys.has(key)) return false
-  precipitatedExchangeKeys.add(key)
-  while (precipitatedExchangeKeys.size > MAX_PRECIPITATED_EXCHANGE_KEYS) {
-    const oldest = precipitatedExchangeKeys.keys().next().value
-    if (oldest === undefined) break
-    precipitatedExchangeKeys.delete(oldest)
-  }
-  return true
-}
-
-function shouldForwardExchangeToMemory(callId: string, exchange: VoiceHangupExchange): boolean {
-  if (exchange.emittedToSession === true) return false
+function getPendingExchangeDedupeKeys(callId: string, exchange: VoiceHangupExchange): readonly string[] | undefined {
+  if (exchange.emittedToSession === true) return undefined
   const normalized = normalizeDedupeKey(exchange.userText)
-  if (normalized.length === 0) return false
-  if (!touchBoundedDedupeKey(`${callId}:${normalized}`)) return false
-  if (exchange.utteranceId !== undefined && !touchBoundedDedupeKey(`${callId}:uid:${exchange.utteranceId}`)) {
-    return false
+  if (normalized.length === 0) return undefined
+  const textKey = `${callId}:${normalized}`
+  if (precipitatedExchangeKeys.has(textKey)) return undefined
+  if (exchange.utteranceId !== undefined) {
+    const uidKey = `${callId}:uid:${exchange.utteranceId}`
+    if (precipitatedExchangeKeys.has(uidKey)) return undefined
+    return [textKey, uidKey]
   }
-  return true
+  return [textKey]
 }
 
 /**
@@ -186,7 +198,7 @@ export function extractVoicePrecipitationPayload(
       }
     }
 
-    const isCommitment = COMMITMENT_CUE_RE.test(userText)
+    const isCommitment = isCommitmentUtterance(userText)
     if (isCommitment && commitments.length < MAX_COMMITMENTS) {
       commitments.push(userText)
     }
@@ -270,7 +282,8 @@ export async function precipitateVoiceCallOnHangup(options: {
   if (memoryTarget !== undefined) {
     foundAnyTarget = true
     for (const exchange of payload.exchanges) {
-      if (!shouldForwardExchangeToMemory(payload.callId, exchange)) continue
+      const dedupeKeys = getPendingExchangeDedupeKeys(payload.callId, exchange)
+      if (dedupeKeys === undefined) continue
       try {
         await Promise.resolve(
           memoryTarget.fn.call(memoryTarget.service, {
@@ -281,6 +294,10 @@ export async function precipitateVoiceCallOnHangup(options: {
             at: payload.at,
           }),
         )
+        // Mark keys only after persistence resolves so transient errors stay retryable.
+        for (const key of dedupeKeys) {
+          addBoundedSetEntry(precipitatedExchangeKeys, key, MAX_PRECIPITATED_EXCHANGE_KEYS)
+        }
         submittedToMemory += 1
       } catch (error) {
         // Downstream memory service failures must never surface as unhandled rejections on hangup.
@@ -289,31 +306,28 @@ export async function precipitateVoiceCallOnHangup(options: {
     }
   }
 
-  // 2. Forward oral commitments to companion service when an optional voice commitment hook is mounted.
+  // 2. Forward oral commitments to companion service when `recordVoiceCommitment` is mounted.
   if (payload.commitments.length > 0) {
     const companionSvc = safeReadService(options.ctx, 'avenloCompanion')
-    if (companionSvc !== undefined) {
-      const hookName = (['recordVoicePromise', 'recordVoiceCommitment', 'recordCue'] as const)
-        .find(name => typeof companionSvc[name] === 'function')
-      if (hookName !== undefined) {
-        foundAnyTarget = true
-        const hook = companionSvc[hookName] as (...args: unknown[]) => unknown
-        for (const text of payload.commitments) {
-          try {
-            await Promise.resolve(
-              hook.call(companionSvc, {
-                sessionId: payload.sessionId,
-                callId: payload.callId,
-                text,
-                at: payload.at,
-                source: 'avenlo-voice',
-              }),
-            )
-            submittedToCompanion += 1
-          } catch (error) {
-            // Optional companion commitment hook failure must be silently isolated.
-            logPrecipitationFallback(options.ctx, 'hangup precipitation companion commitment skipped', error)
-          }
+    const hook = companionSvc?.recordVoiceCommitment
+    if (companionSvc !== undefined && typeof hook === 'function') {
+      foundAnyTarget = true
+      const recordCommitment = hook as (...args: unknown[]) => unknown
+      for (const text of payload.commitments) {
+        try {
+          await Promise.resolve(
+            recordCommitment.call(companionSvc, {
+              sessionId: payload.sessionId,
+              callId: payload.callId,
+              text,
+              at: payload.at,
+              source: 'avenlo-voice',
+            }),
+          )
+          submittedToCompanion += 1
+        } catch (error) {
+          // Optional companion commitment hook failure must be silently isolated.
+          logPrecipitationFallback(options.ctx, 'hangup precipitation companion commitment skipped', error)
         }
       }
     }

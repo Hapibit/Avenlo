@@ -42,6 +42,12 @@ import {
   type PetSilentNoticeEvent,
 } from './store-whisper-chat.ts'
 import {
+  PetRefreshController,
+  loadOrInitializeCollectionInCoreDb,
+  readPetStatePayload,
+  writePetStatePayload,
+} from './store-persistence.ts'
+import {
   PetWorkTracker,
   applyExternalReconcile,
   applyRuntimeMoodLabel,
@@ -54,7 +60,6 @@ import {
   createPetRuntime,
   dispatchRuntimePlayback,
   isRuntimeUserSleeping,
-  loadOrInitializeCollectionInCoreDb,
   prepareExternalReconcile,
   projectCachedCollectionView,
   projectCachedDesktopInteraction,
@@ -62,7 +67,6 @@ import {
   projectPendingCandidateView,
   projectCatalogForRuntime,
   projectRuntimeView,
-  readPetStatePayload,
   recordRuntimePetInteraction,
   replacePending,
   reportRuntimePlayback,
@@ -71,7 +75,6 @@ import {
   stageAddedPetCollection,
   stageRemovedPetCollection,
   teardownRemovedRuntime,
-  writePetStatePayload,
   type Pending,
   type PetRuntime,
 } from './store-runtime-views.ts'
@@ -103,10 +106,7 @@ export class PetStore {
   private readonly observers = new Set<() => void>()
   private readonly operations = new Set<Promise<unknown>>()
   private readonly assets: PetAssets
-  private readonly syncAbort = new AbortController()
-  private refreshTask: Promise<void> | undefined
-  private refreshAgain = false
-  private refreshFailure: Error | undefined
+  private readonly sync: PetRefreshController
   private persistedPayload: string
   /** Validated capacity and size limits for this store instance. */
   readonly limits: PetLimits
@@ -146,8 +146,18 @@ export class PetStore {
       assertLive,
       onWorkChanged: () => { this.changedWork() },
     })
+    this.sync = new PetRefreshController({
+      isActive,
+      readPayload: () => readPetStatePayload(this.coreDb),
+      persistedPayload: () => this.persistedPayload,
+      runRefresh: (signal, onReadPayload) => this.refreshFromDb(signal, onReadPayload),
+      onFirstFailure: () => {
+        for (const runtime of this.runtimes.values()) this.notify(runtime.observers)
+        this.notify(this.observers)
+      },
+    })
     this.unsubscribeDomain = this.coreDb.subscribeDomainChanged((event) => {
-      if (event.domain === 'pet' && isActive()) this.requestRefresh()
+      if (event.domain === 'pet' && isActive()) this.sync.requestRefresh()
     })
     for (const [key, state] of Object.entries(collection.pets)) {
       const id = parsePetId(key), appearance = appearances.get(id)
@@ -186,12 +196,11 @@ export class PetStore {
           limits,
           assets,
           provisionAbort.signal,
+          assetsDir,
         )
-        const store = new PetStore(coreDb, ownsDb, assetsDir, loaded.collection, limits, loaded.appearances, loaded.payloadJson)
-        loaded.commitDb()
-        return store
+        return new PetStore(coreDb, ownsDb, assetsDir, loaded.collection, limits, loaded.appearances, loaded.payloadJson)
       }, 'pet-state')
-      await opened.refreshFromDb(opened.syncAbort.signal)
+      await opened.refreshFromDb(opened.sync.signal)
       return opened
     } catch (error) {
       if (ownsDb) coreDb.close()
@@ -206,45 +215,14 @@ export class PetStore {
       catch (_error) { process.emitWarning('pet: observer callback failed') }
     }
   }
-  private markRefreshFailure(error: unknown): void {
-    const firstFailure = this.refreshFailure === undefined
-    this.refreshFailure = new Error('pet: external synchronization failed', { cause: error })
-    if (!firstFailure) return
-    for (const runtime of this.runtimes.values()) this.notify(runtime.observers)
-    this.notify(this.observers)
-  }
-  private requestRefresh(): void {
-    if (this.disposed || this.closing) return
-    if (this.refreshTask !== undefined) { this.refreshAgain = true; return }
-    const task = this.refreshFromDb(this.syncAbort.signal)
-    this.refreshTask = task
-    void task.catch((error: unknown) => { if (!this.disposed && !this.closing) this.markRefreshFailure(error) }).finally(() => {
-      if (this.refreshTask === task) this.refreshTask = undefined
-      if (this.refreshAgain && !this.disposed && !this.closing) { this.refreshAgain = false; this.requestRefresh() }
-    })
-  }
-  private async refreshFromDb(signal: AbortSignal): Promise<void> {
-    await this.locked(signal, () => {})
-  }
-  private currentPayload(): string {
-    if (this.refreshFailure !== undefined) {
-      if (this.refreshTask === undefined) this.requestRefresh()
-      throw this.refreshFailure
-    }
-    try {
-      const payload = readPetStatePayload(this.coreDb)
-      if (payload === undefined) throw new Error('pet: pet_state row missing')
-      return payload
-    } catch (error) {
-      if (this.refreshTask === undefined) this.requestRefresh()
-      throw new Error('pet: external state unavailable; refresh required', { cause: error })
-    }
+  private async refreshFromDb(signal: AbortSignal, onReadPayload?: (payload: string) => void): Promise<void> {
+    await this.locked(signal, () => {}, onReadPayload)
   }
   private needsPetRefresh(petId: PetId): boolean {
     this.live()
-    const payload = this.currentPayload()
+    const payload = this.sync.readCurrentPayload()
     if (payload === this.persistedPayload) return false
-    this.requestRefresh()
+    this.sync.requestRefresh()
     let collection: PetCollectionRead
     try { collection = parseCollection(JSON.parse(payload), this.limits) }
     catch (error) { throw new Error('pet: invalid external state', { cause: error }) }
@@ -254,9 +232,9 @@ export class PetStore {
   }
   private requireFreshCollection(): void {
     this.live()
-    const payload = this.currentPayload()
+    const payload = this.sync.readCurrentPayload()
     if (payload !== this.persistedPayload) {
-      this.requestRefresh()
+      this.sync.requestRefresh()
       throw new Error('pet: external collection state stale; refresh pending')
     }
   }
@@ -352,7 +330,7 @@ export class PetStore {
     if (this.closeTask !== undefined) return this.closeTask
     this.closing = true
     this.unsubscribeDomain()
-    this.syncAbort.abort(new Error('pet store closing'))
+    this.sync.abort(new Error('pet store closing'))
     for (const runtime of this.runtimes.values()) this.whispers.clearWhisper(runtime, 'deferred')
     this.closeTask = (async () => { await this.idle(); this.dispose() })()
     return this.closeTask
@@ -730,7 +708,7 @@ export class PetStore {
   async readCollectionView(signal: AbortSignal): Promise<PetCollectionView> {
     signal.throwIfAborted()
     this.live()
-    if (this.refreshFailure === undefined) {
+    if (!this.sync.hasFailure()) {
       const payload = readPetStatePayload(this.coreDb)
       if (payload === this.persistedPayload) return buildCollectionSummary(this.collection)
     }
@@ -799,7 +777,7 @@ export class PetStore {
   }
   private async reconcile(collection: PetCollectionRead, payloadJson: string, signal: AbortSignal): Promise<void> {
     if (payloadJson === this.persistedPayload) {
-      this.refreshFailure = undefined
+      this.sync.clearFailure()
       return
     }
     const changed = await prepareExternalReconcile({
@@ -814,7 +792,7 @@ export class PetStore {
     })
     this.collection = collection.state
     this.persistedPayload = payloadJson
-    this.refreshFailure = undefined
+    this.sync.clearFailure()
     const { removedRuntimes, updatedRuntimes } = applyExternalReconcile({
       collection: collection.state,
       runtimes: this.runtimes,
@@ -826,12 +804,17 @@ export class PetStore {
     for (const runtime of updatedRuntimes) this.notify(runtime.observers)
     this.changedCollection()
   }
-  private async locked<T>(signal: AbortSignal, operation: (collection: PetCollectionRead) => Promise<T> | T): Promise<T> {
+  private async locked<T>(
+    signal: AbortSignal,
+    operation: (collection: PetCollectionRead) => Promise<T> | T,
+    onReadPayload?: (payload: string) => void,
+  ): Promise<T> {
     this.live(); signal.throwIfAborted()
     const pending = runSerializedForPetDb(this.coreDb.dbPath, signal, async () => {
       this.live(); signal.throwIfAborted()
       const payload = readPetStatePayload(this.coreDb)
       if (payload === undefined) throw new Error('pet: pet_state row missing')
+      onReadPayload?.(payload)
       const collection = parseCollection(JSON.parse(payload), this.limits)
       await this.reconcile(collection, payload, signal)
       return operation(collection)
@@ -999,7 +982,7 @@ export class PetStore {
     if (this.disposed || this.closing) return
     const cleanId = text(id, 256)
     if (!Number.isFinite(atMs) || atMs < 0) throw new Error('pet: invalid surfaced digest timestamp')
-    await this.locked(this.syncAbort.signal, async (collection) => {
+    await this.locked(this.sync.signal, async (collection) => {
       if (this.disposed || this.closing) return
       const targetId = resolveOptionalRuntimePetId(this.runtimes, petId)
       if (targetId === undefined) return
@@ -1007,7 +990,7 @@ export class PetStore {
       const runtime = this.runtimes.get(targetId)
       if (current === undefined || runtime === undefined || runtime.pending !== undefined || runtime.writing) return
       const next = buildNextSurfacedDigestState(current, cleanId, atMs)
-      if (next !== undefined) await this.commit(targetId, runtime, next, runtime.appearance, this.syncAbort.signal, collection)
+      if (next !== undefined) await this.commit(targetId, runtime, next, runtime.appearance, this.sync.signal, collection)
     })
   }
   /**
@@ -1040,7 +1023,7 @@ export class PetStore {
     return !this.disposed && !this.closing && recordRuntimePetInteraction(this.runtimes, petId, action)
   }
   /**
-   * Persist a new `PetVibePreset` on the selected pet's `pet.json` profile without touching `persona.json`.
+   * Persist a new `PetVibePreset` on the selected pet's `avenlo-core.sqlite` `pet_state` record without touching companion persona state.
    * @param petId - Optional target pet identifier.
    * @param vibePreset - Desired vibe preset tier.
    * @param signal - Request cancellation signal.
@@ -1050,7 +1033,7 @@ export class PetStore {
     return this.updateProactiveSettings({ ...pickDefined({ petId }), vibePreset }, signal)
   }
   /**
-   * Atomically update proactive chat & L0 ambient sight settings in `pet.json` under file lock without CAS races.
+   * Atomically update proactive chat & L0 ambient sight settings in `avenlo-core.sqlite` `pet_state` under lock without CAS races.
    * @param request - Partial proactive chat and ambient sight settings.
    * @param signal - Request cancellation signal.
    * @returns Updated `PetView`.
@@ -1495,7 +1478,7 @@ export class PetStore {
     this.disposed = true
     this.workTracker.dispose()
     this.unsubscribeDomain()
-    this.syncAbort.abort(new Error('pet store disposed'))
+    this.sync.abort(new Error('pet store disposed'))
     for (const runtime of this.runtimes.values()) {
       this.whispers.clearWhisper(runtime, 'deferred')
       replacePending(runtime)

@@ -16,9 +16,6 @@ export const JUST_DRAGGED_MS = 100
 /** 双击第二下按住进入弹弓的最大按下间隔（ms）。 */
 export const SLINGSHOT_DOUBLE_MS = 200
 
-/** 宠物挂到屏幕外时至少留在工作区内的命中区宽度（DIP）。 */
-export const MIN_REACHABLE_PX = 24
-
 /** 走位距离的基准宠物宽度（DIP）；配置里的 minDist/maxDist 按实际宽度等比缩放。 */
 export const PET_REF_WIDTH = 462
 
@@ -124,6 +121,3 @@ export const SUBSTEP_PX = 8
 
 /** 单帧最多拆几步（兜底：极端速度下别把一帧拖成几百次积分）。 */
 export const SUBSTEP_MAX = 64
-
-/** 多宠物碰撞恢复系数：能量损失约 0.5%（e = 0.995，接近完全弹性）。 */
-export const PET_BOUNCE_E = 0.995

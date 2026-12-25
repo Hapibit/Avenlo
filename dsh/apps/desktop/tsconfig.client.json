@@ -7,6 +7,7 @@
   "include": [
     "src/client",
     "src/ghost-spotlight-protocol.ts",
+    "src/record-guard.ts",
     "src/skydive-protocol.ts",
     "src/welcome-api.ts",
     "src/locale.ts"

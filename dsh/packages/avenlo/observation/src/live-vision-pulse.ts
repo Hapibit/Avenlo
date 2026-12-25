@@ -31,10 +31,16 @@ export function createLiveVisionDesktopPulse(deps: {
   readonly isPanicSilent: () => boolean
   readonly setAmbientEnabled: (enabled: boolean) => DesktopPulseSnapshot
   readonly redirectControl: (sessionId: SessionId, reason: ControlRedirectReason) => boolean
-  readonly dispatchSkydiveReflexKey?: (sessionId: SessionId, request: SkydiveReflexKeyRequest) => Promise<SkydiveReflexKeyResult>
+  readonly dispatchSkydiveReflexKey?: (
+    sessionId: SessionId,
+    request: SkydiveReflexKeyRequest,
+    signal?: AbortSignal,
+  ) => Promise<SkydiveReflexKeyResult>
   readonly handleSkydivePlayControl?: (sessionId: SessionId, action: SkydivePlayControlAction) => SkydivePlayControlResult
   readonly releaseSkydiveLease?: (sessionId: SessionId) => void
   readonly setWebRtcViewport?: (sessionId: SessionId, viewport: WebRtcStreamViewport | null) => void
+  readonly currentSkydiveControlEpoch?: (sessionId: SessionId) => number
+  readonly beginSkydiveCall?: (sessionId: SessionId, startedAtMs?: number) => void
   readonly prewarmSkydivePerception?: (sessionId: SessionId) => void
   readonly isSkydiveTerseSpeechActive?: (sessionId: SessionId) => boolean
   readonly captureSkydiveInitialFrame?: (
@@ -47,7 +53,8 @@ export function createLiveVisionDesktopPulse(deps: {
     dispatchSkydiveReflexKey,
     handleSkydivePlayControl,
     releaseSkydiveLease, setWebRtcViewport,
-    prewarmSkydivePerception, isSkydiveTerseSpeechActive,
+    currentSkydiveControlEpoch,
+    beginSkydiveCall, prewarmSkydivePerception, isSkydiveTerseSpeechActive,
     captureSkydiveInitialFrame,
   } = deps
   return {
@@ -83,8 +90,8 @@ export function createLiveVisionDesktopPulse(deps: {
     },
     interruptForRedirect: (id, reason) => Boolean(id.trim()) && deps.redirectControl(SessionId(id.trim()), reason),
     ...(dispatchSkydiveReflexKey && {
-      dispatchSkydiveReflexKey: (id, req) => id.trim()
-        ? dispatchSkydiveReflexKey(SessionId(id.trim()), req)
+      dispatchSkydiveReflexKey: (id, req, signal) => id.trim()
+        ? dispatchSkydiveReflexKey(SessionId(id.trim()), req, signal)
         : Promise.resolve({ handled: false }),
     }),
     ...(handleSkydivePlayControl && {
@@ -100,6 +107,14 @@ export function createLiveVisionDesktopPulse(deps: {
     ...(setWebRtcViewport && {
       setWebRtcViewport: (id, viewport) => {
         if (id.trim()) setWebRtcViewport(SessionId(id.trim()), viewport)
+      },
+    }),
+    ...(currentSkydiveControlEpoch && {
+      currentSkydiveControlEpoch: id => id.trim() ? currentSkydiveControlEpoch(SessionId(id.trim())) : 0,
+    }),
+    ...(beginSkydiveCall && {
+      beginSkydiveCall: (id, startedAtMs) => {
+        if (id.trim()) beginSkydiveCall(SessionId(id.trim()), startedAtMs)
       },
     }),
     ...(prewarmSkydivePerception && {

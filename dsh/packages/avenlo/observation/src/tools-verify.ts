@@ -37,6 +37,7 @@ import type {
   BatchFailedStep,
   CoordinateSpace,
   ObservationAction,
+  ObservationControlReceipt,
   ObservationErrorCode,
   PostActionDiff,
   UiElementNode,
@@ -114,10 +115,45 @@ export function isWindowNotForeground(targetLabel: string, activeWindowAfter: st
   return filterTargetWindows([{ id: 0, processName: parsed.processName, title: parsed.title }], targetLabel).length === 0
 }
 
+/** Consecutive `unchanged` verification threshold triggering the Skydive anti-loop directive. */
+export const SKYDIVE_UNCHANGED_LOOP_THRESHOLD = 2
+
+/** Classify one {@link PostActionDiff} into `'changed' | 'unchanged' | 'unknown'`. */
+export function resolveVerifyStatus(postActionDiff: PostActionDiff | undefined): 'changed' | 'unchanged' | 'unknown' {
+  if (postActionDiff === undefined || postActionDiff.verificationSource === 'none') return 'unknown'
+  return postActionDiff.changed ? 'changed' : 'unchanged'
+}
+
+/** Build the unmistakable anti-loop directive appended after `>= 2` consecutive `unchanged` Skydive actions. */
+export function formatSkydiveUnchangedLoopDirective(consecutiveUnchanged: number): string {
+  return `【连续 ${String(consecutiveUnchanged)} 次无画面变化】立即停止重复点击同一位置或重复相同操作！只允许换一种策略尝试一次（如改用键盘快捷键或点击明显不同的区域），否则立刻停止并简短说明阻塞原因。`
+}
+
+function normalizeDiagnosticActionKind(action: string): ObservationAction['kind'] {
+  switch (action.trim().toLowerCase()) {
+    case 'click': return 'click'
+    case 'double_click': return 'double_click'
+    case 'triple_click': return 'triple_click'
+    case 'hover':
+    case 'mouse_move': return 'hover'
+    case 'drag': return 'drag'
+    case 'scroll': return 'scroll'
+    case 'type_text': return 'type_text'
+    case 'press_key': return 'press_key'
+    case 'hotkey': return 'hotkey'
+    case 'invoke_element': return 'invoke_element'
+    case 'set_value': return 'set_value'
+    case 'wait': return 'wait'
+    case 'open_url': return 'open_url'
+    case 'batch': return 'batch'
+    default: return 'click'
+  }
+}
+
 /**
  * Produce a concise actionable diagnostic hint when a control action failed or produced no visible UI change.
- * @param params - Action kind, target, coordinate space, post-action diff, and optional failed batch step.
- * @returns Diagnostic hint when the caller needs to verify the outcome before further input.
+ * @param params - Action kind, target, coordinate space, post-action diff, fused-screenshot status, and optional failed batch step.
+ * @returns Diagnostic hint when the caller needs to verify or adjust strategy before further input.
  */
 export function resolvePostActionDiagnosticHint(params: {
   readonly actionKind: ObservationAction['kind']
@@ -128,36 +164,120 @@ export function resolvePostActionDiagnosticHint(params: {
   readonly usedElementId: boolean
   readonly postActionDiff: PostActionDiff
   readonly failedStep?: BatchFailedStep
+  readonly hasFusedScreenshot?: boolean
+  readonly consecutiveUnchanged?: number
 }): string | undefined {
   if (params.actionKind === 'wait' || params.postActionDiff.changed) return undefined
-  if (params.skydive && !params.failedStep) {
-    const isClick = params.actionKind === 'click' || params.actionKind === 'double_click' || params.actionKind === 'triple_click'
-    if (isClick && params.postActionDiff.roiDiff !== undefined) {
-      return '未检测到画面变化，请先核对最新画面，勿重复执行已发送的操作。'
+  if (params.skydive) {
+    const fusedAttached = params.hasFusedScreenshot !== false
+    let baseHint: string | undefined
+    if (params.failedStep !== undefined) {
+      const stepLabel = `第 ${String(params.failedStep.stepIndex + 1)} 步（${params.failedStep.action}）`
+      if (fusedAttached && isWindowNotForeground(params.targetLabel, params.postActionDiff.activeWindowAfter)) {
+        baseHint = `批量步骤在${stepLabel}失败，当前前台窗口（${params.postActionDiff.activeWindowAfter ?? ''}）与目标「${params.targetLabel}」不一致：请直接查看已附带的操作后截图，调整坐标或改用快捷键激活目标窗口；仅当目标窗口不可见时再调用 avenlo_observe_screen(target="screen", include_ui_tree=false)。`
+      } else if (fusedAttached) {
+        baseHint = `批量步骤在${stepLabel}失败且未检测到画面变化：本次结果已附带操作后最新截图，请直接查看附图调整坐标或改用快捷键，勿重复执行已发送的操作。`
+      } else {
+        baseHint = `批量步骤在${stepLabel}失败且未检测到画面变化（本次未附带截图）：勿重复执行已发送的操作；如需核对界面可调用 avenlo_observe_screen(target="screen", include_ui_tree=false) 后调整坐标或改用快捷键。`
+      }
+    } else {
+      const isClick = params.actionKind === 'click' || params.actionKind === 'double_click' || params.actionKind === 'triple_click'
+      if (isClick && params.postActionDiff.roiDiff !== undefined) {
+        baseHint = fusedAttached
+          ? '未检测到画面变化：本次结果已附带操作后最新截图，请直接查看附图调整坐标或改用快捷键，勿重复执行已发送的操作。'
+          : '未检测到画面变化且本次未附带截图：勿重复执行已发送的操作；如需核对当前画面或目标窗口不可见，可调用 avenlo_observe_screen(target="screen", include_ui_tree=false) 后调整坐标或改用快捷键。'
+      }
     }
-    return undefined
+    const loopCount = params.consecutiveUnchanged ?? 0
+    if (loopCount >= SKYDIVE_UNCHANGED_LOOP_THRESHOLD && params.postActionDiff.verificationSource !== 'none') {
+      const directive = formatSkydiveUnchangedLoopDirective(loopCount)
+      return baseHint === undefined ? directive : `${baseHint} ${directive}`
+    }
+    return baseHint
   }
   if (params.postActionDiff.verificationSource === 'none' && params.failedStep === undefined) return undefined
+  const fusedAttached = params.hasFusedScreenshot === true
   if (isWindowNotForeground(params.targetLabel, params.postActionDiff.activeWindowAfter)) {
-    return `未检测到视觉或焦点变化：当前前台窗口（${params.postActionDiff.activeWindowAfter ?? ''}）与目标窗口「${params.targetLabel}」不一致（目标窗口可能未前置或被遮挡）；请先点击激活目标窗口，或先采集 avenlo_observe_screen(include_ui_tree=true) 后改用 element_id / invoke_element / set_value。`
+    return fusedAttached
+      ? `未检测到视觉或焦点变化：当前前台窗口（${params.postActionDiff.activeWindowAfter ?? ''}）与目标窗口「${params.targetLabel}」不一致（目标窗口可能未前置或被遮挡）；请直接查看本次已附带的操作后截图调整坐标或快捷键激活目标窗口，仅当目标窗口不可见时再重新看屏。`
+      : `未检测到视觉或焦点变化：当前前台窗口（${params.postActionDiff.activeWindowAfter ?? ''}）与目标窗口「${params.targetLabel}」不一致（目标窗口可能未前置或被遮挡）；请先点击激活目标窗口，或先采集 avenlo_observe_screen(include_ui_tree=true) 后改用 element_id / invoke_element / set_value。`
   }
   if (params.actionKind === 'batch') {
     if (params.failedStep !== undefined) {
-      return `批量步骤在第 ${String(params.failedStep.stepIndex + 1)} 步（${params.failedStep.action}）失败且未检测到视觉/焦点变化：请先调用 avenlo_observe_screen(include_ui_tree=true) 核对界面状态后调整步骤。`
+      return fusedAttached
+        ? `批量步骤在第 ${String(params.failedStep.stepIndex + 1)} 步（${params.failedStep.action}）失败且未检测到视觉/焦点变化：请直接查看本次已附带的操作后截图调整坐标或改用快捷键继续。`
+        : `批量步骤在第 ${String(params.failedStep.stepIndex + 1)} 步（${params.failedStep.action}）失败且未检测到视觉/焦点变化：请先调用 avenlo_observe_screen(include_ui_tree=true) 核对界面状态后调整步骤。`
     }
     return '批量步骤已执行但未检测到视觉或焦点变化：请确认目标窗口是否前置、坐标是否误将截图像素当作屏幕坐标（需设 coordinate_space="image"），或改用 element_id / invoke_element / set_value。'
   }
   if (params.hasCoordinates && params.coordinateSpace === 'screen' && !params.usedElementId) {
-    return '未检测到视觉或焦点变化：当前坐标按物理屏幕 coordinate_space="screen" 派发；若坐标来自截图，请确认是否漏设 coordinate_space="image"，或先调用 avenlo_observe_screen(include_ui_tree=true) 改用 element_id / invoke_element / set_value。'
+    return fusedAttached
+      ? '未检测到视觉或焦点变化：当前坐标按物理屏幕 coordinate_space="screen" 派发；请直接查看本次已附带的操作后截图，确认是否漏设 coordinate_space="image" 并调整坐标或改用快捷键。'
+      : '未检测到视觉或焦点变化：当前坐标按物理屏幕 coordinate_space="screen" 派发；若坐标来自截图，请确认是否漏设 coordinate_space="image"，或先调用 avenlo_observe_screen(include_ui_tree=true) 改用 element_id / invoke_element / set_value。'
   }
   if (params.hasCoordinates) {
     const modeLabel = params.usedElementId ? 'element_id 物理中心坐标' : 'image 缩放映射坐标'
-    return `未检测到视觉或焦点变化（已按 ${modeLabel} 派发）：目标控件可能未前置聚焦、处于禁用态或无视觉反馈；建议刷新 avenlo_observe_screen(include_ui_tree=true) 并改用 invoke_element / set_value 语义直调。`
+    return fusedAttached
+      ? `未检测到视觉或焦点变化（已按 ${modeLabel} 派发）：目标控件可能未前置聚焦、处于禁用态或无视觉反馈；请直接查看本次已附带的操作后截图调整坐标或改用快捷键。`
+      : `未检测到视觉或焦点变化（已按 ${modeLabel} 派发）：目标控件可能未前置聚焦、处于禁用态或无视觉反馈；建议刷新 avenlo_observe_screen(include_ui_tree=true) 并改用 invoke_element / set_value 语义直调。`
   }
   if (params.actionKind === 'type_text' || params.actionKind === 'press_key' || params.actionKind === 'hotkey') {
     return '未检测到视觉或焦点变化：按键或文本可能未落入可编辑焦点控件（受窗口未前置或 IME 漂移影响）；建议先点击目标输入框或改用 set_value 配合 element_id / automation_id 直接写入。'
   }
-  return '未检测到视觉或焦点变化：UIA 语义操作已派发但界面未产生显著变化（控件可能已处于目标状态或窗口未重绘）；可调用 avenlo_observe_screen(include_ui_tree=true) 核对最新控件状态。'
+  return fusedAttached
+    ? '未检测到视觉或焦点变化：操作已派发但界面未产生显著变化（控件可能已处于目标状态或窗口未重绘）；请直接查看本次已附带的操作后截图核对状态。'
+    : '未检测到视觉或焦点变化：UIA 语义操作已派发但界面未产生显著变化（控件可能已处于目标状态或窗口未重绘）；可调用 avenlo_observe_screen(include_ui_tree=true) 核对最新控件状态。'
+}
+
+/**
+ * Reconcile a Skydive control receipt with final fused-screenshot attachment state and per-turn
+ * consecutive-unchanged tracking so every execution path emits consistent, non-redundant hints.
+ */
+export function finalizeSkydiveControlReceipt(params: {
+  readonly receipt: ObservationControlReceipt
+  readonly actionKind: string
+  readonly targetLabel: string
+  readonly hasFusedScreenshot: boolean
+  readonly recordVerifyOutcome?: (verifyStatus: 'changed' | 'unchanged' | 'unknown') => number
+}): ObservationControlReceipt {
+  const { receipt, targetLabel, hasFusedScreenshot, recordVerifyOutcome } = params
+  const actionKind = normalizeDiagnosticActionKind(params.actionKind)
+  if (actionKind === 'wait' || receipt.dryRun || receipt.redirected || receipt.escalated) return receipt
+  const postActionDiff = receipt.postActionDiff
+  const verifyStatus = resolveVerifyStatus(postActionDiff)
+  const consecutiveUnchanged = recordVerifyOutcome?.(verifyStatus) ?? 0
+  if (postActionDiff === undefined) return receipt
+
+  let diagnosticHint: string | undefined
+  if (receipt.stopReason === 'no_visual_change' || receipt.stopReason === 'verification_unavailable') {
+    const baseStopHint = receipt.stopReason === 'no_visual_change'
+      ? (hasFusedScreenshot
+        ? '未检测到画面变化，已停止剩余步骤。请直接查看本次已附带的操作后截图调整坐标或改用快捷键，勿重复执行已发送的操作。'
+        : '未检测到画面变化，已停止剩余步骤。先核对当前画面，勿重复执行已发送的操作。')
+      : '无法核验画面变化，已停止剩余步骤。先检查当前画面，勿重复执行已发送的操作。'
+    diagnosticHint = consecutiveUnchanged >= SKYDIVE_UNCHANGED_LOOP_THRESHOLD && verifyStatus === 'unchanged'
+      ? `${baseStopHint} ${formatSkydiveUnchangedLoopDirective(consecutiveUnchanged)}`
+      : baseStopHint
+  } else {
+    diagnosticHint = resolvePostActionDiagnosticHint({
+      actionKind,
+      skydive: true,
+      targetLabel,
+      coordinateSpace: receipt.coordinateSpace,
+      hasCoordinates: receipt.inputCoords !== undefined,
+      usedElementId: receipt.resolvedElementId !== undefined,
+      postActionDiff,
+      ...(receipt.failedStep === undefined ? {} : { failedStep: receipt.failedStep }),
+      hasFusedScreenshot,
+      consecutiveUnchanged,
+    })
+  }
+  if (diagnosticHint === receipt.diagnosticHint) return receipt
+  if (diagnosticHint === undefined) {
+    const { diagnosticHint: _dropped, ...rest } = receipt
+    return rest
+  }
+  return { ...receipt, diagnosticHint }
 }
 
 /**
