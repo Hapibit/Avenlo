@@ -30,15 +30,15 @@ This matrix shows which packages dispatch each harness-owned event and which pac
 | `app-boot/config-reload` | `emit` | [`packages/boot/app-boot/src/index.ts:54`](../packages/boot/app-boot/src/index.ts) | [`app-boot`](../packages/boot/app-boot) (`emit`) | [`settings`](../packages/settings/settings) |
 | `approval/request` | `waterfall` | [`packages/interaction/user-approval/src/types.ts:109`](../packages/interaction/user-approval/src/types.ts) | [`user-approval`](../packages/interaction/user-approval) (`waterfall`) | [`acp`](../packages/acp/acp), `remotes` |
 | `authorization/settled` | `emit` | [`packages/credentials/authorization/src/index.ts:57`](../packages/credentials/authorization/src/index.ts) | [`authorization`](../packages/credentials/authorization) (`events.dispatch`) | - |
-| `avenlo/attention-escalation-changed` | `emit` | [`packages/avenlo/companion/src/index.ts:130`](../packages/avenlo/companion/src/index.ts) | `companion` (`emit`) | `companion` |
-| `avenlo/companion-life-generated` | `emit` | [`packages/avenlo/companion/src/index.ts:118`](../packages/avenlo/companion/src/index.ts) | `companion` (`emit`) | `pet`, `voice` |
+| `avenlo/attention-escalation-changed` | `emit` | [`packages/avenlo/companion/src/index.ts:131`](../packages/avenlo/companion/src/index.ts) | `companion` (`emit`) | `companion` |
+| `avenlo/companion-life-generated` | `emit` | [`packages/avenlo/companion/src/index.ts:119`](../packages/avenlo/companion/src/index.ts) | `companion` (`emit`) | `pet`, `voice` |
 | `avenlo/companion-life-generated` | `emit` | [`packages/avenlo/pet/src/index.ts:50`](../packages/avenlo/pet/src/index.ts) | `companion` (`emit`) | `pet`, `voice` |
 | `avenlo/companion-life-generated` | `emit` | [`packages/avenlo/voice/src/index.ts:183`](../packages/avenlo/voice/src/index.ts) | `companion` (`emit`) | `pet`, `voice` |
-| `avenlo/companion-updated` | `emit` | [`packages/avenlo/companion/src/index.ts:124`](../packages/avenlo/companion/src/index.ts) | `companion` (`emit`) | `voice` |
+| `avenlo/companion-updated` | `emit` | [`packages/avenlo/companion/src/index.ts:125`](../packages/avenlo/companion/src/index.ts) | `companion` (`emit`) | `voice` |
 | `avenlo/companion-updated` | `emit` | [`packages/avenlo/voice/src/index.ts:177`](../packages/avenlo/voice/src/index.ts) | `companion` (`emit`) | `voice` |
 | `avenlo/knowledge-revision-changed` | `emit` | [`packages/avenlo/knowledge/src/events.ts:23`](../packages/avenlo/knowledge/src/events.ts) | `knowledge` (`emit`) | `practice` |
 | `avenlo/knowledge-revision-changed` | `emit` | [`packages/avenlo/practice/src/mandate.ts:35`](../packages/avenlo/practice/src/mandate.ts) | `knowledge` (`emit`) | `practice` |
-| `avenlo/memory-changed` | `emit` | [`packages/avenlo/companion/src/index.ts:154`](../packages/avenlo/companion/src/index.ts) | `memory` (`emit`) | `companion`, `pet`, `voice` |
+| `avenlo/memory-changed` | `emit` | [`packages/avenlo/companion/src/index.ts:155`](../packages/avenlo/companion/src/index.ts) | `memory` (`emit`) | `companion`, `pet`, `voice` |
 | `avenlo/memory-changed` | `emit` | [`packages/avenlo/memory/src/index.ts:108`](../packages/avenlo/memory/src/index.ts) | `memory` (`emit`) | `companion`, `pet`, `voice` |
 | `avenlo/memory-changed` | `emit` | [`packages/avenlo/pet/src/service-contracts.ts:163`](../packages/avenlo/pet/src/service-contracts.ts) | `memory` (`emit`) | `companion`, `pet`, `voice` |
 | `avenlo/memory-changed` | `emit` | [`packages/avenlo/voice/src/index.ts:165`](../packages/avenlo/voice/src/index.ts) | `memory` (`emit`) | `companion`, `pet`, `voice` |
@@ -47,7 +47,7 @@ This matrix shows which packages dispatch each harness-owned event and which pac
 | `avenlo/memory-updated` | `emit` | [`packages/avenlo/voice/src/index.ts:171`](../packages/avenlo/voice/src/index.ts) | `memory` (`emit`) | `companion`, `voice` |
 | `avenlo/observation-consent-changed` | `emit` | [`packages/avenlo/observation/src/index.ts:88`](../packages/avenlo/observation/src/index.ts) | `observation` (`emit`) | `practice` |
 | `avenlo/observation-consent-changed` | `emit` | [`packages/avenlo/practice/src/mandate.ts:29`](../packages/avenlo/practice/src/mandate.ts) | `observation` (`emit`) | `practice` |
-| `avenlo/panic-silent` | `emit` | [`packages/avenlo/companion/src/index.ts:106`](../packages/avenlo/companion/src/index.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
+| `avenlo/panic-silent` | `emit` | [`packages/avenlo/companion/src/index.ts:107`](../packages/avenlo/companion/src/index.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
 | `avenlo/panic-silent` | `emit` | [`packages/avenlo/observation/src/index.ts:75`](../packages/avenlo/observation/src/index.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
 | `avenlo/panic-silent` | `emit` | [`packages/avenlo/pet/src/index.ts:38`](../packages/avenlo/pet/src/index.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
 | `avenlo/panic-silent` | `emit` | [`packages/avenlo/practice/src/mandate.ts:41`](../packages/avenlo/practice/src/mandate.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
@@ -56,8 +56,8 @@ This matrix shows which packages dispatch each harness-owned event and which pac
 | `avenlo/pedagogy-transfer-check` | `emit` | [`packages/avenlo/practice/src/index.ts:106`](../packages/avenlo/practice/src/index.ts) | `practice` (`emit`) | `memory` |
 | `avenlo/practice-boundary-changed` | `emit` | [`packages/avenlo/practice/src/mandate.ts:23`](../packages/avenlo/practice/src/mandate.ts) | `practice` (`emit`) | `practice` |
 | `avenlo/practice-verified` | `emit` | [`packages/avenlo/practice/src/index.ts:98`](../packages/avenlo/practice/src/index.ts) | `practice` (`emit`) | - |
-| `avenlo/promise-fulfilled` | `emit` | [`packages/avenlo/companion/src/index.ts:142`](../packages/avenlo/companion/src/index.ts) | `companion` (`emit`) | - |
-| `avenlo/silent-changed` | `emit` | [`packages/avenlo/companion/src/index.ts:112`](../packages/avenlo/companion/src/index.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
+| `avenlo/promise-fulfilled` | `emit` | [`packages/avenlo/companion/src/index.ts:143`](../packages/avenlo/companion/src/index.ts) | `companion` (`emit`) | `companion` |
+| `avenlo/silent-changed` | `emit` | [`packages/avenlo/companion/src/index.ts:113`](../packages/avenlo/companion/src/index.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
 | `avenlo/silent-changed` | `emit` | [`packages/avenlo/observation/src/index.ts:81`](../packages/avenlo/observation/src/index.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
 | `avenlo/silent-changed` | `emit` | [`packages/avenlo/pet/src/index.ts:44`](../packages/avenlo/pet/src/index.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
 | `avenlo/silent-changed` | `emit` | [`packages/avenlo/practice/src/mandate.ts:47`](../packages/avenlo/practice/src/mandate.ts) | `companion` (`emit`) | `companion`, `observation`, `pet`, `practice`, `voice` |
@@ -66,6 +66,7 @@ This matrix shows which packages dispatch each harness-owned event and which pac
 | `avenlo/skydive-input-ack` | `emit` | [`packages/avenlo/voice/src/index.ts:127`](../packages/avenlo/voice/src/index.ts) | `observation` (`emit`) | `observation`, `voice` |
 | `avenlo/skydive-trace` | `emit` | [`packages/avenlo/observation/src/index.ts:69`](../packages/avenlo/observation/src/index.ts) | `voice` (`emit`) | `observation` |
 | `avenlo/skydive-trace` | `emit` | [`packages/avenlo/voice/src/index.ts:147`](../packages/avenlo/voice/src/index.ts) | `voice` (`emit`) | `observation` |
+| `avenlo/token-usage-recorded` | `emit` | [`packages/avenlo/companion/src/token-usage.ts:108`](../packages/avenlo/companion/src/token-usage.ts) | `companion` (`emit`) | `companion` |
 | `commands/change` | `emit` | [`packages/interaction/commands/src/types.ts:89`](../packages/interaction/commands/src/types.ts) | [`commands`](../packages/interaction/commands) (`events.dispatch`) | `remotes` |
 | `compaction/summary-error` | `waterfall` | [`packages/compaction/compaction/src/index.ts:106`](../packages/compaction/compaction/src/index.ts) | [`compaction-basic`](../packages/compaction/compaction-basic) (`waterfall`) | [`compaction-image-offload`](../packages/compaction/compaction-image-offload) |
 | `connection/request` | `waterfall` | [`packages/client/connection/src/index.ts:72`](../packages/client/connection/src/index.ts) | `connection` (`waterfall`) | - |

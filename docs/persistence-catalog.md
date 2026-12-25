@@ -6611,7 +6611,7 @@ Sources: [`packages/core/session/src/types.ts:203`](../packages/core/session/src
 
 SHA-256: `db732b2b4aa62e212459ea3d47a92c39c98627ee1254a7b936433fc1d10e7183`
 
-Sources: [`packages/avenlo/companion/src/generation.ts:124`](../packages/avenlo/companion/src/generation.ts)
+Sources: [`packages/avenlo/companion/src/generation.ts:125`](../packages/avenlo/companion/src/generation.ts)
 
 | Property | Presence | Type |
 |---|---|---|

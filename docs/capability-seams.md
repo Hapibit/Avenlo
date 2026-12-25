@@ -300,6 +300,8 @@ flowchart LR
   svc_avenloAttentionGate["ctx.avenloAttentionGate<br/>Avenlo dual-channel attention gate"]
   pkg_avenlo_practice["avenlo-practice"]
   svc_avenloCompanionUi["ctx.avenloCompanionUi<br/>Avenlo companion UI remote"]
+  svc_avenloTokenUsage["ctx.avenloTokenUsage<br/>Avenlo local token usage ledger"]
+  svc_avenloTokenUsageUi["ctx.avenloTokenUsageUi<br/>Avenlo token usage UI remote"]
   pkg_avenlo_knowledge["avenlo-knowledge"]
   svc_avenloKnowledgeUi["ctx.avenloKnowledgeUi<br/>Avenlo knowledge UI remote"]
   pkg_avenlo_memory["avenlo-memory"]
@@ -346,6 +348,8 @@ flowchart LR
   pkg_avenlo_companion --> svc_avenloAttentionGate
   pkg_avenlo_companion --> svc_avenloCompanionUi
   pkg_avenlo_companion --> svc_avenloOutputBudget
+  pkg_avenlo_companion --> svc_avenloTokenUsage
+  pkg_avenlo_companion --> svc_avenloTokenUsageUi
   pkg_avenlo_knowledge --> svc_avenloKnowledgeUi
   pkg_avenlo_memory --> svc_avenloCoreDb
   pkg_avenlo_memory --> svc_avenloMemoryConsolidate
@@ -534,6 +538,7 @@ flowchart LR
   svc_avenloOutputBudget --> pkg_avenlo_memory
   svc_avenloOutputBudget --> pkg_avenlo_pet
   svc_avenloOutputBudget --> pkg_avenlo_qq
+  svc_avenloTokenUsage --> pkg_avenlo_companion
   svc_browserUse --> pkg_experimental_browser_use_chrome_devtools_mcp
   svc_browserUse --> pkg_experimental_browser_use_playwright_mcp
   svc_browserUse --> pkg_experimental_browser_use_stagehand_native
@@ -786,6 +791,8 @@ flowchart LR
 | `ctx.avenloPetUi` | `core` | [`avenlo-pet`](../packages/avenlo/pet) | - | - | - | Host UI service for pet configuration, appearance, playback, personal todos, and original-Session actions; the package README owns the contract. |
 | `ctx.avenloAttentionGate` | `core` | [`avenlo-companion`](../packages/avenlo/companion) | - | [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-practice`](../packages/avenlo/practice) | - | Dual-channel attention gate isolating low-priority ambient companionship notices from structured escalation alerts under global silence and cooldown budgets. |
 | `ctx.avenloCompanionUi` | `core` | [`avenlo-companion`](../packages/avenlo/companion) | - | - | - | Host UI service for persona, simulated mood and body, growth, lifestyle, and original-Session generation; the package README owns the contract. |
+| `ctx.avenloTokenUsage` | `core` | [`avenlo-companion`](../packages/avenlo/companion) | - | [`avenlo-companion`](../packages/avenlo/companion) | - | Aggregates local-first LLM token usage across desktop chat, QQ, voice, surf, and background companion runs into avenlo-core.sqlite. |
+| `ctx.avenloTokenUsageUi` | `core` | [`avenlo-companion`](../packages/avenlo/companion) | - | - | - | Owner-only Host UI Remote serving 90/180/365-day token heatmaps, day drill-downs, and coalesced revision updates; the package README owns the contract. |
 | `ctx.avenloKnowledgeUi` | `core` | [`avenlo-knowledge`](../packages/avenlo/knowledge) | - | - | - | Host UI service for workspace-folder knowledge base status and manual incremental synchronization; the package README owns the contract. |
 | `ctx.avenloMemoryConsolidate` | `core` | [`avenlo-memory`](../packages/avenlo/memory) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-voice`](../packages/avenlo/voice) | - | Host memory consolidation and ephemeral cue recording service supporting post-turn cue precipitation and Dream consolidation. |
 | `ctx.avenloMemoryDigest` | `core` | [`avenlo-memory`](../packages/avenlo/memory) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-pet`](../packages/avenlo/pet), [`client-ui-avenlo-memory`](../packages/client/ui-avenlo-memory) | - | Read-only Host memory digest and topic summary service consumed by companion generation, pet proactive briefings, and memory UI. |

@@ -2805,6 +2805,67 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     ],
   },
   {
+    key: 'avenloTokenUsage',
+    summary: 'Host service facade exposed as `ctx.avenloTokenUsage` for programmatic inspection and recording.',
+    description: 'Host service facade exposed as `ctx.avenloTokenUsage` for programmatic inspection and recording.',
+    methods: [
+      {
+        signature: 'record(sample: TokenUsageRecordInput): boolean',
+        description: 'Record one direct cross-surface token usage sample.',
+        parameters: [{ name: 'sample', description: 'Validated cross-surface token counters and source metadata.' }],
+        returns: '`true` when the sample carried positive usage and was persisted.',
+      },
+      {
+        signature: 'getOverview(query?: TokenUsageOverviewQuery): TokenUsageOverview',
+        description: 'Query aggregated overview and calendar heatmap.',
+        parameters: [{ name: 'query', description: 'Optional range, surface filter, and timezone offset.' }],
+        returns: 'Aggregated local token usage overview snapshot.',
+      },
+      {
+        signature: 'getDayDetail(day: string): TokenUsageDayDetail',
+        description: 'Query detailed per-model and per-surface breakdown for one calendar day.',
+        parameters: [{ name: 'day', description: 'Local calendar date in `YYYY-MM-DD` format.' }],
+        returns: 'Single-day token usage breakdown.',
+      },
+      {
+        signature: 'backfillNow(signal?: AbortSignal): Promise<{ readonly backfilling: boolean }>',
+        description: 'Trigger an incremental historical backfill pass.',
+        parameters: [{ name: 'signal', description: 'Optional cancellation signal.' }],
+        returns: 'Whether additional historical sessions still remain to scan.',
+      },
+    ],
+  },
+  {
+    key: 'avenloTokenUsageUi',
+    summary: 'Owner-authenticated Remote service for Avenlo\'s Token Statistics & Heatmap workspace.',
+    description: 'Owner-authenticated Remote service for Avenlo\'s Token Statistics & Heatmap workspace.',
+    methods: [
+      {
+        signature: 'changed(): void',
+        description: 'Notify subscribed UI clients that local token usage totals changed.',
+        parameters: [],
+      },
+      {
+        signature: '@Remote async getOverview( input?: TokenUsageOverviewQuery, signal?: AbortSignal, ): Promise<TokenUsageOverview>',
+        description: 'Read the contiguous 90/180/365-day token usage overview, heatmap cells, streaks, and breakdowns.',
+        parameters: [{ name: 'input', description: 'Optional range, surface filter, and caller timezone offset.' }, { name: 'signal', description: 'Caller cancellation signal.' }],
+        returns: 'Aggregated local token usage snapshot.',
+      },
+      {
+        signature: '@Remote async getDayDetail(day: string, signal?: AbortSignal): Promise<TokenUsageDayDetail>',
+        description: 'Read exact per-model and per-surface breakdown for a single clicked calendar day (`YYYY-MM-DD`).',
+        parameters: [{ name: 'day', description: 'Calendar date in `YYYY-MM-DD` format.' }, { name: 'signal', description: 'Caller cancellation signal.' }],
+        returns: 'Single-day token usage detail.',
+      },
+      {
+        signature: '@Remote({ mode: \'stream\' }) async *watchChanges(signal: AbortSignal): AsyncIterable<number>',
+        description: 'Subscribe to coalesced monotonic revision ticks whenever local token usage updates.',
+        parameters: [{ name: 'signal', description: 'Caller cancellation signal.' }],
+        returns: 'Stream of monotonic revision numbers.',
+      },
+    ],
+  },
+  {
     key: 'browserUse',
     summary: 'Owns one optional provider registration in the shared browser-use service.',
     description: 'Owns one optional provider registration in the shared browser-use service.',
@@ -4598,6 +4659,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Select the first available account model after login when no provider API key is configured.',
         parameters: [],
         returns: 'after saving the first available model or retaining the existing default.',
+      },
+      {
+        signature: '@Remote(\'setDefaultModel\') async setDefaultModel(selection: Pick<ModelSelection, \'provider\' | \'model\'>): Promise<void>',
+        description: 'Persist the default model selection used by subsequently created Sessions. Rejects blank or unavailable provider/model pairs before updating the default.',
+        parameters: [{ name: 'selection', description: 'requested provider route id and model id.' }],
+        returns: 'after persisting the validated default model selection.',
       },
       {
         signature: '@Remote(\'modelCatalog\') modelCatalog(): Promise<ModelCatalog>',
@@ -7065,6 +7132,14 @@ export const EVENT_API: readonly EventApiEntry[] = [
     summary: 'Structured desensitized Skydive trace event persisted by `avenlo-observation`.',
     description: 'Structured desensitized Skydive trace event persisted by `avenlo-observation`.',
     parameters: [{ name: 'payload', description: 'Lifecycle timing, route, focus, and verification metadata.' }],
+  },
+  {
+    name: 'avenlo/token-usage-recorded',
+    mode: 'emit',
+    signature: '\'avenlo/token-usage-recorded\'(sample: { readonly source: \'chat\' | \'qq\' | \'voice\' | \'surf\' | \'companion\' readonly provider?: string | undefined readonly model?: string | undefined readonly inputTokens?: number | undefined readonly cacheReadTokens?: number | undefined readonly cacheWriteTokens?: number | undefined readonly outputTokens?: number | undefined readonly reasoningTokens?: number | undefined readonly totalTokens?: number | undefined readonly callCount?: number | undefined readonly estimated?: boolean | undefined readonly occurredAtMs?: number | undefined readonly day?: string | undefined }): void',
+    summary: 'Record a local token usage sample from any Avenlo surface (QQ, Voice, Surf, Companion).',
+    description: 'Record a local token usage sample from any Avenlo surface (QQ, Voice, Surf, Companion).',
+    parameters: [{ name: 'sample', description: 'Token usage counters, source surface, model route, and estimation flag.' }],
   },
   {
     name: 'commands/change',
@@ -12513,6 +12588,58 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'TokenUsage',
     declaration: 'export interface TokenUsage {\n    inputTokens: number;\n    outputTokens: number;\n    totalTokens?: number;\n    cacheReadTokens?: number;\n    cacheWriteTokens?: number;\n    reasoningTokens?: number;\n}',
+  },
+  {
+    name: 'TokenUsageCostEstimate',
+    declaration: 'export interface TokenUsageCostEstimate {\n    readonly usd: number;\n    readonly cny: number;\n    readonly cacheSavedUsd: number;\n    readonly cacheSavedCny: number;\n    readonly pricedCoverage: number;\n}',
+  },
+  {
+    name: 'TokenUsageDayDetail',
+    declaration: 'export interface TokenUsageDayDetail {\n    readonly day: string;\n    readonly totals: TokenUsageTotals;\n    readonly byModel: readonly TokenUsageModelRow[];\n    readonly bySource: readonly TokenUsageSourceRow[];\n}',
+  },
+  {
+    name: 'TokenUsageHeatmapCell',
+    declaration: 'export interface TokenUsageHeatmapCell {\n    readonly day: string;\n    readonly totalTokens: number;\n    readonly inputTokens: number;\n    readonly cacheReadTokens: number;\n    readonly cacheWriteTokens: number;\n    readonly outputTokens: number;\n    readonly reasoningTokens: number;\n    readonly callCount: number;\n    readonly estimatedTokens: number;\n    readonly level: 0 | 1 | 2 | 3 | 4;\n}',
+  },
+  {
+    name: 'TokenUsageModelRow',
+    declaration: 'export interface TokenUsageModelRow {\n    readonly provider: string;\n    readonly model: string;\n    readonly totalTokens: number;\n    readonly inputTokens: number;\n    readonly cacheReadTokens: number;\n    readonly cacheWriteTokens: number;\n    readonly outputTokens: number;\n    readonly reasoningTokens: number;\n    readonly callCount: number;\n    readonly exactTokens: number;\n    readonly estimatedTokens: number;\n    readonly cacheHitRate: number;\n    readonly estimatedUsd: number | null;\n    readonly estimatedCny: number | null;\n}',
+  },
+  {
+    name: 'TokenUsageOverview',
+    declaration: 'export interface TokenUsageOverview {\n    readonly range: {\n        readonly days: TokenUsageRangeDays;\n        readonly startDay: string;\n        readonly endDay: string;\n        readonly today: string;\n    };\n    readonly sourceFilter: TokenUsageSourceFilter;\n    readonly totals: TokenUsageTotals;\n    readonly streaks: TokenUsageStreaks;\n    readonly heatmap: readonly TokenUsageHeatmapCell[];\n    readonly byModel: readonly TokenUsageModelRow[];\n    readonly bySource: readonly TokenUsageSourceRow[];\n    readonly availableSources: readonly TokenUsageSource[];\n    readonly pricingTableVersion: string;\n    readonly backfilling: boolean;\n    readonly updatedAtMs: number;\n}',
+  },
+  {
+    name: 'TokenUsageOverviewQuery',
+    declaration: 'export interface TokenUsageOverviewQuery {\n    readonly days?: TokenUsageRangeDays | undefined;\n    readonly source?: TokenUsageSourceFilter | undefined;\n    readonly timezoneOffsetMinutes?: number | undefined;\n}',
+  },
+  {
+    name: 'TokenUsageRangeDays',
+    declaration: 'export type TokenUsageRangeDays = 90 | 180 | 365;',
+  },
+  {
+    name: 'TokenUsageRecordInput',
+    declaration: 'export interface TokenUsageRecordInput {\n    readonly source: TokenUsageSource;\n    readonly provider?: string | undefined;\n    readonly model?: string | undefined;\n    readonly inputTokens?: number | undefined;\n    readonly cacheReadTokens?: number | undefined;\n    readonly cacheWriteTokens?: number | undefined;\n    readonly outputTokens?: number | undefined;\n    readonly reasoningTokens?: number | undefined;\n    readonly totalTokens?: number | undefined;\n    readonly callCount?: number | undefined;\n    readonly estimated?: boolean | undefined;\n    readonly occurredAtMs?: number | undefined;\n    readonly day?: string | undefined;\n}',
+  },
+  {
+    name: 'TokenUsageSource',
+    declaration: 'export type TokenUsageSource = \'chat\' | \'qq\' | \'voice\' | \'surf\' | \'companion\';',
+  },
+  {
+    name: 'TokenUsageSourceFilter',
+    declaration: 'export type TokenUsageSourceFilter = TokenUsageSource | \'all\';',
+  },
+  {
+    name: 'TokenUsageSourceRow',
+    declaration: 'export interface TokenUsageSourceRow {\n    readonly source: TokenUsageSource;\n    readonly totalTokens: number;\n    readonly inputTokens: number;\n    readonly cacheReadTokens: number;\n    readonly cacheWriteTokens: number;\n    readonly outputTokens: number;\n    readonly reasoningTokens: number;\n    readonly callCount: number;\n    readonly exactTokens: number;\n    readonly estimatedTokens: number;\n    readonly cacheHitRate: number;\n    readonly estimatedUsd: number | null;\n    readonly estimatedCny: number | null;\n}',
+  },
+  {
+    name: 'TokenUsageStreaks',
+    declaration: 'export interface TokenUsageStreaks {\n    readonly currentStreakDays: number;\n    readonly longestStreakDays: number;\n    readonly activeDays: number;\n    readonly peakDay: {\n        readonly day: string;\n        readonly totalTokens: number;\n    } | null;\n}',
+  },
+  {
+    name: 'TokenUsageTotals',
+    declaration: 'export interface TokenUsageTotals {\n    readonly totalTokens: number;\n    readonly inputTokens: number;\n    readonly cacheReadTokens: number;\n    readonly cacheWriteTokens: number;\n    readonly outputTokens: number;\n    readonly reasoningTokens: number;\n    readonly callCount: number;\n    readonly exactTokens: number;\n    readonly estimatedTokens: number;\n    readonly cacheHitRate: number;\n    readonly cacheDenominator: number;\n    readonly cost: TokenUsageCostEstimate;\n}',
   },
   {
     name: 'ToolAdditionBlock',

@@ -3008,6 +3008,80 @@ Typert `@Remote` Host service exposing `avenloQq` endpoints exclusively to `owne
 
 Source: [`packages/avenlo/qq/src/remote.ts`](../../packages/avenlo/qq/src/remote.ts)
 
+<a id="ctxavenlotokenusage--avenlotokenusageservice"></a>
+
+### `ctx.avenloTokenUsage` — `AvenloTokenUsageService`
+
+Host service facade exposed as `ctx.avenloTokenUsage` for programmatic inspection and recording.
+
+```ts cordis-catalog
+/**
+ * Record one direct cross-surface token usage sample.
+ * @param sample - Validated cross-surface token counters and source metadata.
+ * @returns `true` when the sample carried positive usage and was persisted.
+ */
+record(sample: TokenUsageRecordInput): boolean
+
+/**
+ * Query aggregated overview and calendar heatmap.
+ * @param query - Optional range, surface filter, and timezone offset.
+ * @returns Aggregated local token usage overview snapshot.
+ */
+getOverview(query?: TokenUsageOverviewQuery): TokenUsageOverview
+
+/**
+ * Query detailed per-model and per-surface breakdown for one calendar day.
+ * @param day - Local calendar date in `YYYY-MM-DD` format.
+ * @returns Single-day token usage breakdown.
+ */
+getDayDetail(day: string): TokenUsageDayDetail
+
+/**
+ * Trigger an incremental historical backfill pass.
+ * @param signal - Optional cancellation signal.
+ * @returns Whether additional historical sessions still remain to scan.
+ */
+backfillNow(signal?: AbortSignal): Promise<{ readonly backfilling: boolean }>
+```
+
+Source: [`packages/avenlo/companion/src/token-usage.ts`](../../packages/avenlo/companion/src/token-usage.ts)
+
+<a id="ctxavenlotokenusageui--tokenusageuiremote"></a>
+
+### `ctx.avenloTokenUsageUi` — `TokenUsageUiRemote`
+
+Owner-authenticated Remote service for Avenlo's Token Statistics & Heatmap workspace.
+
+```ts cordis-catalog
+/** Notify subscribed UI clients that local token usage totals changed. */
+changed(): void
+
+/**
+ * Read the contiguous 90/180/365-day token usage overview, heatmap cells, streaks, and breakdowns.
+ * @param input - Optional range, surface filter, and caller timezone offset.
+ * @param signal - Caller cancellation signal.
+ * @returns Aggregated local token usage snapshot.
+ */
+@Remote async getOverview( input?: TokenUsageOverviewQuery, signal?: AbortSignal, ): Promise<TokenUsageOverview>
+
+/**
+ * Read exact per-model and per-surface breakdown for a single clicked calendar day (`YYYY-MM-DD`).
+ * @param day - Calendar date in `YYYY-MM-DD` format.
+ * @param signal - Caller cancellation signal.
+ * @returns Single-day token usage detail.
+ */
+@Remote async getDayDetail(day: string, signal?: AbortSignal): Promise<TokenUsageDayDetail>
+
+/**
+ * Subscribe to coalesced monotonic revision ticks whenever local token usage updates.
+ * @param signal - Caller cancellation signal.
+ * @returns Stream of monotonic revision numbers.
+ */
+@Remote({ mode: 'stream' }) async *watchChanges(signal: AbortSignal): AsyncIterable<number>
+```
+
+Source: [`packages/avenlo/companion/src/token-usage-remote.ts`](../../packages/avenlo/companion/src/token-usage-remote.ts)
+
 <a id="avenlo-events"></a>
 
 ### `avenlo/*` events
@@ -3631,4 +3705,21 @@ Structured desensitized Skydive trace event persisted by `avenlo-observation`.
 ```
 
 Source: [`packages/avenlo/voice/src/index.ts`](../../packages/avenlo/voice/src/index.ts)
+
+<a id="avenlotoken-usage-recorded--emit"></a>
+
+#### `avenlo/token-usage-recorded` — emit
+
+Record a local token usage sample from any Avenlo surface (QQ, Voice, Surf, Companion).
+
+```ts cordis-catalog
+/**
+ * Record a local token usage sample from any Avenlo surface (QQ, Voice, Surf, Companion).
+ * @param sample - Token usage counters, source surface, model route, and estimation flag.
+ * @mode emit
+ */
+'avenlo/token-usage-recorded'(sample: { readonly source: 'chat' | 'qq' | 'voice' | 'surf' | 'companion' readonly provider?: string | undefined readonly model?: string | undefined readonly inputTokens?: number | undefined readonly cacheReadTokens?: number | undefined readonly cacheWriteTokens?: number | undefined readonly outputTokens?: number | undefined readonly reasoningTokens?: number | undefined readonly totalTokens?: number | undefined readonly callCount?: number | undefined readonly estimated?: boolean | undefined readonly occurredAtMs?: number | undefined readonly day?: string | undefined }): void
+```
+
+Source: [`packages/avenlo/companion/src/token-usage.ts`](../../packages/avenlo/companion/src/token-usage.ts)
 <!-- END GENERATED cordis-surface -->

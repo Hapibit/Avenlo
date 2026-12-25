@@ -2260,6 +2260,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     occupants: [
       'client-ui-avenlo-graph GraphPanel',
       'client-ui-avenlo-memory CompanionPage',
+      'client-ui-avenlo-memory TokenUsagePage',
       'client-ui-conversation ConversationPanel key \'conversation\'',
       'client-ui-plugin-manager PluginManagerPage',
       'client-ui-schedule TaskManagerPage',
@@ -3796,6 +3797,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     occupants: [
       'client-ui-avenlo-graph GraphIcon',
       'client-ui-avenlo-memory CompanionIcon',
+      'client-ui-avenlo-memory TokenUsageIcon',
       'client-ui-plugin-manager PluginsPanelIcon',
       'client-ui-schedule TaskManagerIcon',
     ],

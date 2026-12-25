@@ -931,6 +931,22 @@ const SERVICE_ROLES: ServiceRole[] = [
     note: 'Host UI service for persona, simulated mood and body, growth, lifestyle, and original-Session generation; the package README owns the contract.',
   },
   {
+    key: 'avenloTokenUsage',
+    pkg: 'avenlo-companion',
+    title: 'Avenlo local token usage ledger',
+    mode: 'core',
+    consumers: ['avenlo-companion'],
+    note: 'Aggregates local-first LLM token usage across desktop chat, QQ, voice, surf, and background companion runs into avenlo-core.sqlite.',
+  },
+  {
+    key: 'avenloTokenUsageUi',
+    pkg: 'avenlo-companion',
+    title: 'Avenlo token usage UI remote',
+    mode: 'core',
+    consumers: [],
+    note: 'Owner-only Host UI Remote serving 90/180/365-day token heatmaps, day drill-downs, and coalesced revision updates; the package README owns the contract.',
+  },
+  {
     key: 'avenloKnowledgeUi',
     pkg: 'avenlo-knowledge',
     title: 'Avenlo knowledge UI remote',
