@@ -23,6 +23,7 @@ export interface SkydiveRouterHost {
   readonly isInputInactive: () => boolean
   readonly isAgentRunning: () => boolean
   readonly hasOpenSpeechOtherThan?: (itemId: string) => boolean
+  readonly clearStaleOpenSpeech?: (excludeId: string, staleBeforeMs: number) => boolean
   readonly emitRoute: (trace: VoiceTurnTrace, route: 'local_reflex' | 'agent', reason: string) => void
   readonly recordReflexRequest: (trace: VoiceTurnTrace, at: number) => void
   readonly recordReflexAck: (trace: VoiceTurnTrace, at: number, requestAt: number) => void
@@ -37,6 +38,8 @@ interface PrefetchedFrame {
 }
 
 const MAX_PREFETCH_FRAME_AGE_MS = 1_500
+const DEFERRED_OPEN_SPEECH_FLUSH_MS = 1_200
+const DEFERRED_OPEN_SPEECH_MAX_WAIT_MS = 3_000
 
 export class SkydiveRouter {
   private reflexSeq = 0
@@ -48,9 +51,11 @@ export class SkydiveRouter {
     readonly id: string
     readonly content: string
     readonly utterance: ActiveUtterance
+    readonly parkedAt: number
     readonly frame?: SkydiveInitialFramePayload
     readonly frameCapturedAt?: number
     readonly callSignal?: AbortSignal
+    readonly onDispatch?: (frame?: SkydiveInitialFramePayload) => void
     readonly settle?: () => void
     readonly cleanupAbort?: () => void
   } | undefined
@@ -74,7 +79,7 @@ export class SkydiveRouter {
   }
 
   private parkDeferredDispatch(
-    entry: Omit<NonNullable<SkydiveRouter['deferredAgentDispatch']>, 'cleanupAbort'>,
+    entry: Omit<NonNullable<SkydiveRouter['deferredAgentDispatch']>, 'cleanupAbort' | 'parkedAt'>,
   ): void {
     this.clearDeferredDispatch()
     const callSignal = entry.callSignal
@@ -94,7 +99,9 @@ export class SkydiveRouter {
       callSignal.addEventListener('abort', onAbort, { once: true })
       cleanupAbort = () => { callSignal.removeEventListener('abort', onAbort) }
     }
-    this.deferredAgentDispatch = cleanupAbort === undefined ? entry : { ...entry, cleanupAbort }
+    const parkedAt = Date.now()
+    this.deferredAgentDispatch = cleanupAbort === undefined ? { ...entry, parkedAt } : { ...entry, parkedAt, cleanupAbort }
+    this.scheduleDeferredFlush(DEFERRED_OPEN_SPEECH_FLUSH_MS)
   }
 
   private clearDeferredFlushTimer(): void {
@@ -150,23 +157,37 @@ export class SkydiveRouter {
     this.clearDeferredFlushTimer()
     this.deferredFlushTimer = setTimeout(() => {
       this.deferredFlushTimer = undefined
-      this.flushDeferredAgentDispatch()
+      this.flushDeferredAgentDispatch(true)
     }, graceMs)
     this.deferredFlushTimer.unref()
   }
 
-  flushDeferredAgentDispatch(): void {
-    this.clearDeferredFlushTimer()
+  flushDeferredAgentDispatch(fromTimer = false): void {
     const deferred = this.deferredAgentDispatch
-    if (deferred === undefined) return
+    if (deferred === undefined) {
+      this.clearDeferredFlushTimer()
+      return
+    }
     const settleDeferred = deferred.settle ?? (() => {})
     if (this.pendingAgentSeq !== deferred.seq || this.host.isTerminated() || this.host.isInputInactive() || deferred.callSignal?.aborted) {
+      this.clearDeferredFlushTimer()
       this.clearDeferredDispatch()
       if (deferred.callSignal?.aborted && this.pendingAgentSeq === deferred.seq) this.pendingAgentSeq = undefined
       settleDeferred()
       return
     }
-    if (this.host.hasOpenSpeechOtherThan?.(deferred.id) === true) return
+    if (this.host.hasOpenSpeechOtherThan?.(deferred.id) === true) {
+      if (!fromTimer || this.host.clearStaleOpenSpeech === undefined) return
+      const now = Date.now()
+      const elapsed = now - deferred.parkedAt
+      const staleBeforeMs = elapsed >= DEFERRED_OPEN_SPEECH_MAX_WAIT_MS ? now : now - DEFERRED_OPEN_SPEECH_FLUSH_MS
+      if (!this.host.clearStaleOpenSpeech(deferred.id, staleBeforeMs)) {
+        const remainingWait = DEFERRED_OPEN_SPEECH_MAX_WAIT_MS - elapsed
+        if (remainingWait > 0) this.scheduleDeferredFlush(Math.min(DEFERRED_OPEN_SPEECH_FLUSH_MS, remainingWait))
+        return
+      }
+    }
+    this.clearDeferredFlushTimer()
     this.clearDeferredDispatch()
     const isFrameStale = deferred.frame !== undefined
       && deferred.frameCapturedAt !== undefined
@@ -199,6 +220,7 @@ export class SkydiveRouter {
               utterance: deferred.utterance,
               settle: settleDeferred,
               ...(callSignal === undefined ? {} : { callSignal }),
+              ...(deferred.onDispatch === undefined ? {} : { onDispatch: deferred.onDispatch }),
               ...(freshFrame === undefined ? {} : { frame: freshFrame, frameCapturedAt: freshCapturedAt }),
             })
             return
@@ -206,7 +228,9 @@ export class SkydiveRouter {
           this.pendingAgentSeq = undefined
           const freshEnough = freshFrame !== undefined && Date.now() - freshCapturedAt <= MAX_PREFETCH_FRAME_AGE_MS
           try {
-            this.host.dispatchDelegation(deferred.id, deferred.content, deferred.utterance, freshEnough ? freshFrame : undefined)
+            const payloadFrame = freshEnough ? freshFrame : undefined
+            if (deferred.onDispatch !== undefined) deferred.onDispatch(payloadFrame)
+            else this.host.dispatchDelegation(deferred.id, deferred.content, deferred.utterance, payloadFrame)
           } finally {
             settleDeferred()
           }
@@ -216,7 +240,9 @@ export class SkydiveRouter {
     }
     this.pendingAgentSeq = undefined
     try {
-      this.host.dispatchDelegation(deferred.id, deferred.content, deferred.utterance, isFrameStale ? undefined : deferred.frame)
+      const payloadFrame = isFrameStale ? undefined : deferred.frame
+      if (deferred.onDispatch !== undefined) deferred.onDispatch(payloadFrame)
+      else this.host.dispatchDelegation(deferred.id, deferred.content, deferred.utterance, payloadFrame)
     } finally {
       settleDeferred()
     }
@@ -239,6 +265,17 @@ export class SkydiveRouter {
     callSignal?: AbortSignal,
   ): Promise<void> {
     return this.dispatchAgent(id, content, utterance, reason, true, prefetchAliasIds, callSignal)
+  }
+
+  /** Dispatch a single-model (`qwen3.8-omni-flash`) Skydive turn with Turn-1 frame prefetching. */
+  dispatchOwnedSkydiveTurn(
+    id: string,
+    content: string,
+    utterance: ActiveUtterance,
+    prefetchAliasIds: ReadonlySet<string> | undefined,
+    onDispatch: (frame?: SkydiveInitialFramePayload) => void,
+  ): Promise<void> {
+    return this.dispatchAgent(id, content, utterance, 'single_model_skydive', false, prefetchAliasIds, undefined, onDispatch)
   }
 
   /** Route a session-owned reflex with fallback to `enqueueOwned` when explicitly escalated. */
@@ -290,6 +327,7 @@ export class SkydiveRouter {
     alreadyClaimedByOmni = false,
     prefetchAliasIds?: ReadonlySet<string>,
     callSignal?: AbortSignal,
+    onDispatch?: (frame?: SkydiveInitialFramePayload) => void,
   ): Promise<void> {
     if (callSignal?.aborted) return Promise.resolve()
     const seq = ++this.reflexSeq
@@ -302,7 +340,8 @@ export class SkydiveRouter {
       this.prefetched = undefined
       this.settlePendingAgent()
       deferredSettle?.()
-      this.host.dispatchDelegation(id, content, utterance)
+      if (onDispatch !== undefined) onDispatch(undefined)
+      else this.host.dispatchDelegation(id, content, utterance)
       return Promise.resolve()
     }
     const current = this.prefetched
@@ -358,6 +397,7 @@ export class SkydiveRouter {
             utterance,
             settle,
             ...(callSignal === undefined ? {} : { callSignal }),
+            ...(onDispatch === undefined ? {} : { onDispatch }),
             ...(frame === undefined ? {} : { frame, frameCapturedAt: actualCapturedAt }),
           })
           return
@@ -365,7 +405,9 @@ export class SkydiveRouter {
         this.pendingAgentSeq = undefined
         const freshEnough = frame !== undefined && Date.now() - actualCapturedAt <= MAX_PREFETCH_FRAME_AGE_MS
         try {
-          this.host.dispatchDelegation(id, content, utterance, freshEnough ? frame : undefined)
+          const payloadFrame = freshEnough ? frame : undefined
+          if (onDispatch !== undefined) onDispatch(payloadFrame)
+          else this.host.dispatchDelegation(id, content, utterance, payloadFrame)
         } finally {
           settle()
         }

@@ -6,33 +6,34 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import {
-  type ConfigureCall,
-  type LlmCallControls,
-  type LlmResolvedModelInfo,
-  type RequestMessage,
-  type ReasoningEffortId,
+  createAssistantMessage, type ConfigureCall, type LlmCallControls, type LlmResolvedModelInfo,
+  type RequestMessage, type ReasoningEffortId,
 } from '@deepseek-ai/dsh-llm'
+import { wrapAttentionGateService, type AmbientAttentionGate } from './ambient-replan-dispatcher.ts'
 import {
-  wrapAttentionGateService,
-  type AmbientAttentionGate,
-} from './ambient-replan-dispatcher.ts'
-import {
-  extractReasoningModelCapabilities,
-  isMandatoryReasoningModel,
-  readAttentionArbiterPort,
-  readCompanionService,
-  readDebugLogger,
-  readDefaultModelSelectionService,
-  readLlmModelInfoResolver,
-  readMemoryContextService,
-  readMemoryCueRecorder,
-  readMemoryDigestService,
+  extractReasoningModelCapabilities, isMandatoryReasoningModel, readAttentionArbiterPort, readCompanionService,
+  readDebugLogger, readDefaultModelSelectionService, readLlmModelInfoResolver, readMemoryContextService,
+  readMemoryCueRecorder, readMemoryDigestService,
 } from './service-contracts.ts'
 import { errnoCode, isRecord, pickDefined, stripAsciiControls } from './shared.ts'
+import {
+  buildEphemeralChatSystemPrompt,
+  buildEphemeralChatUserContext,
+  formatTeachingStyleHint,
+  formatTemporalGroundingLine,
+  type EphemeralChatSystemPromptInput,
+  type EphemeralChatUserContextInput,
+} from './ephemeral-chat-prompts.ts'
 
-export { stripAsciiControls }
-
-const WEEKDAY_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const
+export {
+  buildEphemeralChatSystemPrompt,
+  buildEphemeralChatUserContext,
+  formatTeachingStyleHint,
+  formatTemporalGroundingLine,
+  stripAsciiControls,
+  type EphemeralChatSystemPromptInput,
+  type EphemeralChatUserContextInput,
+}
 
 /**
  * Safely read an optional named service from a Cordis context without throwing when absent.
@@ -312,58 +313,6 @@ export const pickLowReasoningEffort: ConfigureCall = (
 }
 
 /**
- * Map a 24-hour local hour (`0`–`23`) to a natural Chinese time-of-day label.
- * @param hour - Local hour in `[0, 23]`.
- * @returns Chinese period label (e.g. `'清晨'`, `'上午'`, `'深夜'`).
- */
-function formatChinesePeriod(hour: number): string {
-  if (hour >= 5 && hour < 8) return '清晨'
-  if (hour >= 8 && hour < 12) return '上午'
-  if (hour >= 12 && hour < 14) return '中午'
-  if (hour >= 14 && hour < 18) return '下午'
-  if (hour >= 18 && hour < 20) return '傍晚'
-  if (hour >= 20 && hour < 23) return '晚上'
-  return '深夜'
-}
-
-/**
- * Format an elapsed millisecond duration into a natural Chinese relative-time phrase.
- * @param elapsedMs - Non-negative elapsed duration in milliseconds.
- * @returns Human-readable Chinese elapsed phrase (e.g. `'刚刚'`, `'约 15 分钟前'`).
- */
-function formatElapsedChinese(elapsedMs: number): string {
-  const safeMs = Math.max(0, elapsedMs)
-  if (safeMs < 90_000) return '刚刚'
-  const minutes = Math.round(safeMs / 60_000)
-  if (minutes < 60) return `约 ${minutes} 分钟前`
-  const hours = Math.round(minutes / 60)
-  if (hours < 24) return `约 ${hours} 小时前`
-  return '隔了一天以上'
-}
-
-/**
- * Format exact local clock and elapsed gap since the previous user/pet interaction
- * so both ephemeral replies and proactive openers stay naturally grounded in real time.
- * @param nowMs - Current epoch timestamp in milliseconds.
- * @param lastInteractionAt - Optional epoch timestamp of the previous interaction.
- * @returns Formatted local clock and elapsed-gap grounding line.
- */
-export function formatTemporalGroundingLine(nowMs: number, lastInteractionAt?: number): string {
-  const date = new Date(nowMs)
-  const year = date.getFullYear()
-  const month = String(date.getMonth() + 1).padStart(2, '0')
-  const day = String(date.getDate()).padStart(2, '0')
-  const weekday = WEEKDAY_ZH[date.getDay()] ?? '周日'
-  const hh = String(date.getHours()).padStart(2, '0')
-  const mm = String(date.getMinutes()).padStart(2, '0')
-  const period = formatChinesePeriod(date.getHours())
-  const gapText = lastInteractionAt === undefined
-    ? '本次对话刚开始'
-    : `距上次说话${formatElapsedChinese(Math.max(0, nowMs - lastInteractionAt))}`
-  return `${year}-${month}-${day} ${weekday} ${hh}:${mm}（${period}），${gapText}`
-}
-
-/**
  * Convert a raw LLM error message into a user-friendly Chinese bubble notice while redacting secrets.
  * @param rawDetail - Raw error or stream failure message.
  * @returns Sanitized user-facing failure notice.
@@ -398,24 +347,6 @@ export function isAbortFailure(error: unknown, signal: { readonly aborted: boole
   return signal.aborted || (error instanceof Error && error.name === 'AbortError')
 }
 
-const TEACHING_STYLE_HINTS: Readonly<Record<string, string>> = {
-  'analogy-first': '直观类比优先（先用生活直觉和具象类比讲透，再补术语细节）',
-  'hands-on-lab': '实验台动手优先（优先引导动手拨弄、改参数观察因果）',
-  'concise-direct': '极简直给结论（先用 1～2 句直击关键结论与不变量，少铺垫）',
-}
-
-/**
- * 将教学风格枚举值映射为供桌宠单轮互动参考的清晰短提示；`balanced` 或未知值返回 `undefined`。
- * @param style - 原始教学风格枚举值。
- * @returns 适合注入提示词的简短教学偏好提示，或 `undefined`。
- */
-export function formatTeachingStyleHint(style: unknown): string | undefined {
-  if (typeof style !== 'string') return undefined
-  const normalized = style.trim()
-  if (!normalized || normalized === 'balanced') return undefined
-  return TEACHING_STYLE_HINTS[normalized]
-}
-
 /**
  * 安全只读获取当前搭子教学风格短提示（兼容旧 mock/测试环境未提供 `teachingStyle()` 的情况）。
  * @param ctx - Host 上下文。
@@ -426,6 +357,115 @@ export function readCompanionTeachingStyle(ctx: Context): string | undefined {
   if (typeof service?.teachingStyle !== 'function') return undefined
   try {
     return formatTeachingStyleHint(service.teachingStyle())
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 读取搭子人设的静态身份部分（可 KV-Cache）与易变运行时状态部分（放入 user 上下文）。
+ */
+export function readCompanionPersonaParts(
+  ctx: Context,
+  sessionId?: string,
+  nowMs = Date.now(),
+): { readonly staticContext?: string; readonly volatileContext?: string; readonly hasCustomStyle?: boolean } | undefined {
+  const service = readCompanionService(ctx)
+  if (service === undefined) return undefined
+  try {
+    let raw: unknown
+    const cleanSession = sessionId?.trim()
+    if (cleanSession !== undefined && cleanSession.length > 0 && typeof service.snapshotFor === 'function') {
+      raw = service.snapshotFor(cleanSession)
+    } else if (typeof service.snapshot === 'function') {
+      raw = service.snapshot()
+    } else if (typeof service.getSnapshot === 'function') {
+      raw = service.getSnapshot()
+    }
+    const state = asRecord(raw)
+    if (state === undefined) return undefined
+    const persona = asRecord(state.persona)
+    const staticParts: string[] = []
+    const volatileParts: string[] = []
+    let hasCustomStyle = false
+    const personaName = trimBounded(persona?.name ?? persona?.displayName, 24)
+    if (personaName) staticParts.push(`搭子名:${personaName}`)
+    const description = trimBounded(persona?.description ?? persona?.summary ?? persona?.bio, 120)
+    if (description) staticParts.push(`设定:${description}`)
+    const styleObj = asRecord(persona?.style)
+    if (styleObj !== undefined) {
+      const styleHints: string[] = []
+      const legacyTone = trimBounded(styleObj.tone, 48)
+      if (legacyTone) styleHints.push(legacyTone)
+      const customStyle = trimBounded(styleObj.custom, 48)
+      if (customStyle) {
+        styleHints.push(customStyle)
+        hasCustomStyle = true
+      }
+      if (typeof styleObj.playfulness === 'number' && Number.isFinite(styleObj.playfulness)) {
+        if (styleObj.playfulness >= 70) styleHints.push('很俏皮爱打趣')
+        else if (styleObj.playfulness <= 25) styleHints.push('温和沉稳')
+      }
+      if (typeof styleObj.cute === 'number' && Number.isFinite(styleObj.cute)) {
+        if (styleObj.cute >= 2) styleHints.push('带点可爱撒娇感')
+        else if (styleObj.cute >= 1) styleHints.push('带点自然可爱感')
+      }
+      if (styleObj.selfMock === true) styleHints.push('偶尔会自嘲')
+      if (typeof styleObj.swearLevel === 'string' && styleObj.swearLevel !== 'off') {
+        styleHints.push(`口语毒舌度:${styleObj.swearLevel}`)
+      }
+      if (styleHints.length > 0) staticParts.push(`风格:${styleHints.join('、')}`)
+    }
+    if (typeof service.teachingStyle === 'function') {
+      try {
+        const teachingHint = formatTeachingStyleHint(service.teachingStyle())
+        if (teachingHint) staticParts.push(`教学偏好:${teachingHint}`)
+      } catch (error: unknown) {
+        debugPetOptionalError(ctx, 'companion-teaching-style', error)
+      }
+    }
+    if (state.growthEnabled !== false && Array.isArray(state.growth)) {
+      const growthLines = state.growth
+        .map((entry) => {
+          const item = asRecord(entry)
+          if (item === undefined || item.enabled === false) return undefined
+          return trimBounded(item.text, 64)
+        })
+        .filter((item): item is string => item !== undefined)
+        .slice(0, 4)
+      if (growthLines.length > 0) {
+        volatileParts.push(`成长习惯:${growthLines.join('；')}`)
+      }
+    }
+    if (typeof service.relationshipSummary === 'function') {
+      const rel = asRecord(service.relationshipSummary(nowMs))
+      const stageLabel = trimBounded(rel?.stageLabel, 24)
+      const toneHint = trimBounded(rel?.toneHint, 100)
+      if (stageLabel && toneHint) {
+        volatileParts.push(`关系阶段:${stageLabel}（${toneHint}）`)
+      } else if (stageLabel) {
+        volatileParts.push(`关系阶段:${stageLabel}`)
+      }
+    }
+    const postureLabel = trimBounded(asRecord(state.posture)?.label, 24)
+    if (postureLabel && postureLabel !== '自然') volatileParts.push(`当前姿态:${postureLabel}`)
+    const mood = trimBounded(asRecord(state.mood)?.label, 24)
+    if (mood) volatileParts.push(`此刻心情:${mood}`)
+    const vitalsLabel = trimBounded(asRecord(state.vitals)?.label, 32)
+    if (vitalsLabel) volatileParts.push(`身体状态:${vitalsLabel}`)
+    if (typeof service.recentPetMoment === 'function') {
+      const moment = asRecord(service.recentPetMoment(nowMs))
+      const momentSummary = trimBounded(moment?.summary, 120)
+      if (momentSummary) volatileParts.push(`近期桌宠余韵:${momentSummary}`)
+    }
+    if (staticParts.length === 0 && volatileParts.length === 0) return undefined
+    return {
+      ...pickDefined({
+        staticContext: staticParts.length > 0 ? staticParts.join('；') : undefined,
+        volatileContext: volatileParts.length > 0 ? volatileParts.join('；') : undefined,
+      }),
+      ...(hasCustomStyle ? { hasCustomStyle: true } : {}),
+    }
   } catch {
     return undefined
   }
@@ -443,93 +483,10 @@ export function readCompanionPersonaContext(
   sessionId?: string,
   nowMs = Date.now(),
 ): string | undefined {
-  const service = readCompanionService(ctx)
-  if (service === undefined) return undefined
-  try {
-    let raw: unknown
-    const cleanSession = sessionId?.trim()
-    if (cleanSession !== undefined && cleanSession.length > 0 && typeof service.snapshotFor === 'function') {
-      raw = service.snapshotFor(cleanSession)
-    } else if (typeof service.snapshot === 'function') {
-      raw = service.snapshot()
-    } else if (typeof service.getSnapshot === 'function') {
-      raw = service.getSnapshot()
-    }
-    const state = asRecord(raw)
-    if (state === undefined) return undefined
-    const persona = asRecord(state.persona)
-    const parts: string[] = []
-    const personaName = trimBounded(persona?.name ?? persona?.displayName, 24)
-    if (personaName) parts.push(`搭子名:${personaName}`)
-    const description = trimBounded(persona?.description ?? persona?.summary ?? persona?.bio, 120)
-    if (description) parts.push(`设定:${description}`)
-    const styleObj = asRecord(persona?.style)
-    if (styleObj !== undefined) {
-      const styleHints: string[] = []
-      const legacyTone = trimBounded(styleObj.tone, 48)
-      if (legacyTone) styleHints.push(legacyTone)
-      const customStyle = trimBounded(styleObj.custom, 48)
-      if (customStyle) styleHints.push(customStyle)
-      if (typeof styleObj.playfulness === 'number' && Number.isFinite(styleObj.playfulness)) {
-        if (styleObj.playfulness >= 70) styleHints.push('很俏皮爱打趣')
-        else if (styleObj.playfulness <= 25) styleHints.push('温和沉稳')
-      }
-      if (typeof styleObj.cute === 'number' && Number.isFinite(styleObj.cute)) {
-        if (styleObj.cute >= 2) styleHints.push('带点可爱撒娇感')
-        else if (styleObj.cute >= 1) styleHints.push('带点自然可爱感')
-      }
-      if (styleObj.selfMock === true) styleHints.push('偶尔会自嘲')
-      if (typeof styleObj.swearLevel === 'string' && styleObj.swearLevel !== 'off') {
-        styleHints.push(`口语毒舌度:${styleObj.swearLevel}`)
-      }
-      if (styleHints.length > 0) parts.push(`风格:${styleHints.join('、')}`)
-    }
-    if (state.growthEnabled !== false && Array.isArray(state.growth)) {
-      const growthLines = state.growth
-        .map((entry) => {
-          const item = asRecord(entry)
-          if (item === undefined || item.enabled === false) return undefined
-          return trimBounded(item.text, 64)
-        })
-        .filter((item): item is string => item !== undefined)
-        .slice(0, 4)
-      if (growthLines.length > 0) {
-        parts.push(`成长习惯:${growthLines.join('；')}`)
-      }
-    }
-    if (typeof service.relationshipSummary === 'function') {
-      const rel = asRecord(service.relationshipSummary(nowMs))
-      const stageLabel = trimBounded(rel?.stageLabel, 24)
-      const toneHint = trimBounded(rel?.toneHint, 100)
-      if (stageLabel && toneHint) {
-        parts.push(`关系阶段:${stageLabel}（${toneHint}）`)
-      } else if (stageLabel) {
-        parts.push(`关系阶段:${stageLabel}`)
-      }
-    }
-    const postureLabel = trimBounded(asRecord(state.posture)?.label, 24)
-    if (postureLabel && postureLabel !== '自然') parts.push(`当前姿态:${postureLabel}`)
-    const mood = trimBounded(asRecord(state.mood)?.label, 24)
-    if (mood) parts.push(`此刻心情:${mood}`)
-    const vitalsLabel = trimBounded(asRecord(state.vitals)?.label, 32)
-    if (vitalsLabel) parts.push(`身体状态:${vitalsLabel}`)
-    if (typeof service.recentPetMoment === 'function') {
-      const moment = asRecord(service.recentPetMoment(nowMs))
-      const momentSummary = trimBounded(moment?.summary, 120)
-      if (momentSummary) parts.push(`近期桌宠余韵:${momentSummary}`)
-    }
-    if (typeof service.teachingStyle === 'function') {
-      try {
-        const teachingHint = formatTeachingStyleHint(service.teachingStyle())
-        if (teachingHint) parts.push(`教学偏好:${teachingHint}`)
-      } catch (error: unknown) {
-        debugPetOptionalError(ctx, 'companion-teaching-style', error)
-      }
-    }
-    return parts.length > 0 ? parts.join('；') : undefined
-  } catch {
-    return undefined
-  }
+  const parts = readCompanionPersonaParts(ctx, sessionId, nowMs)
+  if (parts === undefined) return undefined
+  const joined = [parts.staticContext, parts.volatileContext].filter((item): item is string => Boolean(item)).join('；')
+  return joined.length > 0 ? joined : undefined
 }
 
 /**
@@ -593,7 +550,7 @@ export function readCompanionAmbient(ctx: Context, sessionId?: string): {
     const summary = trimBounded(raw.summary, 180)
     const promises = Array.isArray(raw.duePromises)
       ? raw.duePromises
-        .map(item => trimBounded(asRecord(item)?.text ?? asRecord(item)?.title, 48))
+        .map(item => trimBounded(typeof item === 'string' ? item : (asRecord(item)?.text ?? asRecord(item)?.title), 48))
         .filter((item): item is string => item !== undefined)
         .slice(0, 2)
       : []
@@ -644,75 +601,24 @@ export function recordOptionalEphemeralMemoryCue(
   for (const serviceName of ['avenloMemory', 'avenloMemoryConsolidate'] as const) {
     const service = readMemoryCueRecorder(ctx, serviceName)
     if (service === undefined) continue
-    const invoke = (): unknown => {
-      if (typeof service.recordEphemeralCue === 'function') return service.recordEphemeralCue(payload)
-      if (typeof service.recordCue === 'function') return service.recordCue(payload)
-      if (typeof service.addCue === 'function') return service.addCue(payload)
-      if (typeof service.noteCue === 'function') return service.noteCue(payload)
-      return undefined
+    let invoked = false
+    try {
+      let pending: unknown
+      if (typeof service.recordEphemeralCue === 'function') { pending = service.recordEphemeralCue(payload); invoked = true }
+      else if (typeof service.recordCue === 'function') { pending = service.recordCue(payload); invoked = true }
+      else if (typeof service.addCue === 'function') { pending = service.addCue(payload); invoked = true }
+      else if (typeof service.noteCue === 'function') { pending = service.noteCue(payload); invoked = true }
+      if (!invoked) continue
+      void Promise.resolve(pending).catch((error: unknown) => { debugPetOptionalError(ctx, 'memory-cue', error) })
+    } catch (error: unknown) {
+      debugPetOptionalError(ctx, 'memory-cue', error)
     }
-    if (
-      typeof service.recordEphemeralCue === 'function'
-      || typeof service.recordCue === 'function'
-      || typeof service.addCue === 'function'
-      || typeof service.noteCue === 'function'
-    ) {
-      try {
-        void Promise.resolve(invoke()).catch((error: unknown) => {
-          debugPetOptionalError(ctx, 'memory-cue', error)
-        })
-      } catch (error: unknown) {
-        debugPetOptionalError(ctx, 'memory-cue', error)
-      }
-      return
-    }
+    return
   }
 }
 
-/**
- * Build the system prompt for a single ephemeral pet bubble reply grounded in local time, persona, and mood.
- * @param input - Grounding inputs including pet name, clock, persona, mood, learning signal, and todos.
- * @returns Complete Chinese system instruction string for ephemeral pet chatter.
- */
-export function buildEphemeralChatSystemPrompt(input: {
-  readonly petName: string
-  readonly nowMs: number
-  readonly lastTurnAt?: number
-  readonly personaContext?: string
-  readonly teachingStyle?: string
-  readonly moodLabel?: string
-  readonly recentTactile?: string
-  readonly recentLearning?: string
-  readonly ambientSummary?: string
-  readonly digest?: string
-  readonly upcomingTodos: readonly string[]
-}): string {
-  const temporalLine = formatTemporalGroundingLine(input.nowMs, input.lastTurnAt)
-  const teachingHint = input.teachingStyle === undefined
-    ? undefined
-    : (formatTeachingStyleHint(input.teachingStyle) ?? (input.teachingStyle.trim() === 'balanced' ? undefined : trimBounded(input.teachingStyle, 80)))
-  const hasTeachingInPersona = input.personaContext?.includes('教学偏好:') === true
-  const contextParts = [
-    `当前时间:${temporalLine}`,
-    `宠物名称:${input.petName}`,
-    ...(input.personaContext ? [input.personaContext] : []),
-    ...(teachingHint && !hasTeachingInPersona ? [`教学偏好:${teachingHint}`] : []),
-    ...(input.moodLabel ? [`表情语气:${input.moodLabel}`] : []),
-    ...(input.recentTactile ? [`近期体感余韵:${input.recentTactile}`] : []),
-    ...(input.recentLearning ? [`学习探索现场:${input.recentLearning}`] : []),
-    ...(input.ambientSummary ? [`搭子自身模拟日常（仅虚拟小屋背景，非用户日程）:${input.ambientSummary}`] : []),
-    ...(input.digest ? [`用户近期真实记忆线索:${input.digest}`] : []),
-    ...(input.upcomingTodos.length > 0 ? [`用户个人待办:${input.upcomingTodos.join('、')}`] : []),
-  ]
-  const petName = input.petName.trim() || '大肥鱼'
-  return [
-    `你是真实生活在用户桌面里、陪在手边的 AI 虚拟伴侣「${petName}」。`,
-    '核心原则（一切以用户为准，严防幻觉与混淆）：用户当下说的话、正在做的事和真实记忆永远优先。`搭子自身模拟日常`只是你在虚拟小屋里的轻量背景人设，绝不是用户的日程，更不是你和用户一起经历过的事；严禁把虚拟行程说成“用户正在做”或“刚才我们一起做过”，严禁编造未发生的共同经历；若任何背景信息与用户原话冲突，无条件以用户为准并自然顺着用户聊，不要硬插或炫耀自己的虚拟日程。',
-    '请严格贴合你的设定与风格，带着清晰的时间感、连续的情绪余韵和当下的小习惯自然开口，只输出 1～2 句适合直接语音朗读的自然纯口语短句（不超过 120 字），绝不机械客服腔、不重复之前说过的套话、不强行出题考用户。',
-    '严禁输出括号动作或神态描写（如“（眨眨眼）”“*摇尾巴*”）、颜文字、工具调用字样、Markdown 列表、代码块或网址，避免语音合成读出怪异内容。',
-    `当前参考状态：${contextParts.join('；')}`,
-  ].join('\n')
-}
+/** Single prior turn stored in the ephemeral pet bubble short-term rolling buffer. */
+export interface EphemeralChatHistoryTurn { readonly user: string; readonly assistant: string; readonly at: number }
 
 /** Options for {@link runPetLlmFallbackStream}. */
 export interface PetLlmFallbackStreamOptions {
@@ -856,18 +762,19 @@ export async function generateFallbackEphemeralChat(
   userText: string,
   signal: AbortSignal,
   petName = '大肥鱼',
+  history: readonly Pick<EphemeralChatHistoryTurn, 'user' | 'assistant'>[] = [],
 ): Promise<{ kind: 'text'; text: string } | { kind: 'unavailable'; reason?: string }> {
   if (signal.aborted) return { kind: 'unavailable' }
+  const messages: RequestMessage[] = []
+  for (const turn of history) {
+    messages.push(
+      { role: 'user', content: [{ type: 'text', text: turn.user }] },
+      createAssistantMessage({ content: [{ type: 'text', text: turn.assistant }], source: { provider: 'avenlo-pet', model: 'ephemeral' } }),
+    )
+  }
+  messages.push({ role: 'user', content: [{ type: 'text', text: userText }] })
   try {
-    const res = await runPetLlmFallbackStream({
-      ctx,
-      agent,
-      system,
-      messages: [{ role: 'user', content: [{ type: 'text', text: userText }] }],
-      budgets: [1024, 2048],
-      signal,
-      allowUnfinishedText: true,
-    })
+    const res = await runPetLlmFallbackStream({ ctx, agent, system, messages, budgets: [1024, 2048], signal, allowUnfinishedText: true })
     if (res.missingLlm) return { kind: 'unavailable', reason: '模型服务暂未就绪，请稍后再试～' }
     if (res.missingModel) return { kind: 'unavailable', reason: '尚未配置默认模型，请先在设置中选好模型哦～' }
     if (res.text !== undefined) return { kind: 'text', text: res.text }

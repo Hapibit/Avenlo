@@ -219,8 +219,8 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   })
   const { setStatus } = bubbleView
 
-  const setWhisperStatus = (text: string, ttl: number, image?: string, interactiveMeta?: PetBubbleInteractiveMeta): void => {
-    setStatus(text, ttl, image, undefined, interactiveMeta, 'whisper'); state.whisperStatus = true
+  const setWhisperStatus = (text: string, ttl: number, image?: string, meta?: PetBubbleInteractiveMeta, ephemeral?: boolean): void => {
+    setStatus(text, ttl, image, undefined, meta, ephemeral === true ? { source: 'whisper', ephemeral: true } : 'whisper'); state.whisperStatus = true
   }
   const clearLocalWhisper = (): void => {
     state.pendingWhisper = undefined
@@ -229,7 +229,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   }
 
   container.dataset.petSleepPhase = 'awake'
-  setStatus(PET_LABELS.waiting)
+  setStatus(PET_LABELS.waiting, undefined, undefined, undefined, undefined, { ephemeral: true })
 
   const chatOverlay = createPetChatOverlayController(
     document, dom.chatLog, dom.composer, 6, () => { hooks.requestInputSync() }, resolvePetName,
@@ -376,7 +376,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
         if (state.pendingWhisper?.requestId !== requestId || state.pendingWhisper.generation !== boundGeneration) return
         clearLocalWhisper(); setWhisperStatus('碎碎念暂不可用，请稍后重试。', 6000)
       }, 120_000)
-      setWhisperStatus('正在想一想…', 6000)
+      setWhisperStatus('正在想一想…', 6000, undefined, undefined, true)
       void api.report(pickDefined({ type: 'whisper-request' as const, generation: boundGeneration, requestId, imageName: meme })).catch(() => {
         if (state.pendingWhisper?.requestId !== requestId || state.pendingWhisper.generation !== boundGeneration) return
         clearLocalWhisper(); setWhisperStatus('碎碎念暂不可用，请稍后重试。', 6000)
@@ -384,7 +384,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     },
     onPanicToggle: (boundGeneration) => { report({ type: 'panic-toggle', generation: boundGeneration }) },
     onBalanceRequest: (boundGeneration) => {
-      setStatus('正在查询余额…', 6000)
+      setStatus('正在查询余额…', 6000, undefined, undefined, undefined, { ephemeral: true })
       report({ type: 'balance-request', generation: boundGeneration })
       if (state.current !== undefined) playLocalEvent(state.current, 'balance')
     },

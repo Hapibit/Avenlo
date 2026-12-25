@@ -85,7 +85,20 @@ function makeFixture(options: {
       winIdx += 1
       return [...cur]
     }),
-    inspectScreen: vi.fn(async () => {
+    inspectScreen: vi.fn(async (): Promise<{
+      target: string
+      uiTree: {
+        windowTitle: string
+        processName: string
+        pid: number
+        windowId?: string
+        coordinateSpace: 'screen'
+        truncated: boolean
+        visitedCount: number
+        elapsedMs: number
+        elements: readonly UiElementNode[]
+      }
+    }> => {
       const seq = options.treeSequence ?? [[]]
       const elements = seq[Math.min(treeIdx, seq.length - 1)] ?? []
       treeIdx += 1
@@ -293,7 +306,7 @@ describe('skydive-open-target', () => {
     const other: ObservedWindow = { id: 200, processName: 'Antigravity.exe', title: 'Workspace', windowId: '600', isForeground: true }
     const startMenu: ObservedWindow = { id: 210, processName: 'SearchHost.exe', title: 'Search', windowId: '610', isForeground: true }
     const fx = makeFixture({
-      windowsSequence: [[other], [other], [startMenu], [startMenu], [other]],
+      windowsSequence: [[other], [other], [startMenu], [startMenu], [startMenu], [other]],
       treeSequence: [[], []],
     })
 
@@ -414,7 +427,7 @@ describe('skydive-open-target', () => {
       winIdx = 0
       treeIdx = 0
       winSeq = [
-        [antigravity], [antigravity], [antigravity], [antigravity], [searchHost], [searchHost], [chromeWin],
+        [antigravity], [antigravity], [antigravity], [antigravity], [searchHost], [searchHost], [searchHost], [chromeWin],
       ]
       treeSeq = [[], []]
       const o4Promise = runSkydiveNamedTarget(deps, sid, { kind: 'open', name: 'chrome' })
@@ -423,7 +436,7 @@ describe('skydive-open-target', () => {
       // 3. O3 Win+D -> double_click desktop icon
       winIdx = 0
       treeIdx = 0
-      winSeq = [[antigravity], [antigravity], [antigravity], [antigravity], [chromeWin]]
+      winSeq = [[antigravity], [antigravity], [antigravity], [antigravity], [antigravity], [chromeWin]]
       treeSeq = [
         [],
         [{ elementIndex: '0', role: 'ListItem', depth: 1, label: 'Google Chrome', frame: { x: 20, y: 400, width: 72, height: 80 }, enabled: true }],
@@ -560,7 +573,7 @@ describe('skydive-open-target', () => {
     ])
 
     const fxLostFocus = makeFixture({
-      windowsSequence: [[other], [other], [startMenu], [other]],
+      windowsSequence: [[other], [other], [startMenu], [startMenu], [other]],
       treeSequence: [[], []],
     })
     const p2 = runSkydiveNamedTarget(fxLostFocus.deps, SessionId('s1'), { kind: 'open', name: 'chrome' })
@@ -582,7 +595,7 @@ describe('skydive-open-target', () => {
     }
 
     const fxOk = makeFixture({
-      windowsSequence: [[chromeSettings], [chromeSettings], [startMenu], [startMenu], [settingsFrame]],
+      windowsSequence: [[chromeSettings], [chromeSettings], [startMenu], [startMenu], [startMenu], [settingsFrame]],
       treeSequence: [[], []],
     })
     const pOk = runSkydiveNamedTarget(fxOk.deps, SessionId('s1'), { kind: 'open', name: '设置' })
@@ -591,7 +604,7 @@ describe('skydive-open-target', () => {
     expect(fxOk.actions).toHaveLength(4)
 
     const fxMissing = makeFixture({
-      windowsSequence: [[chromeSettings], [chromeSettings], [startMenu], [startMenu], [chromeSettings]],
+      windowsSequence: [[chromeSettings], [chromeSettings], [startMenu], [startMenu], [startMenu], [chromeSettings]],
       treeSequence: [[], []],
     })
     const pMiss = runSkydiveNamedTarget(fxMissing.deps, SessionId('s1'), { kind: 'open', name: '设置' })
@@ -609,7 +622,7 @@ describe('skydive-open-target', () => {
       const startMenu: ObservedWindow = { id: 210, processName: 'SearchHost.exe', title: 'Search', windowId: '61', isForeground: true }
       const settingsApp: ObservedWindow = { id: 600, processName: 'SystemSettings.exe', title: 'Settings', windowId: '70', isForeground: true }
       const fx = makeFixture({
-        windowsSequence: [[avenloHost], [untitledExplorer], [startMenu], [startMenu], [settingsApp]],
+        windowsSequence: [[avenloHost], [untitledExplorer], [startMenu], [startMenu], [startMenu], [settingsApp]],
         treeSequence: [[], []],
       })
       const promise = runSkydiveNamedTarget(fx.deps, SessionId('s1'), { kind: 'open', name: 'settings' })
@@ -926,5 +939,104 @@ describe('skydive-open-target', () => {
       { kind: 'open', name: '搜索' },
     )).toEqual({ handled: false, reason: 'target_moved' })
     expect(fxO2Moved.actions).toEqual([])
+  })
+
+  it('always runs verifyElementUnchanged on warm cache and blocks shifted, identity-swapped, or relabeled elements before clicking', async () => {
+    const btn = makeNode({ id: 'e3', name: '搜索', automationId: 'search-btn', bounds: { x: 400, y: 300, w: 100, h: 40 } })
+    const btnShifted = makeNode({ id: 'e3', name: '搜索', automationId: 'search-btn', bounds: { x: 520, y: 300, w: 100, h: 40 } })
+    const btnMutatedId = makeNode({ id: 'e3', name: '搜索', automationId: 'other-btn', bounds: { x: 400, y: 300, w: 100, h: 40 } })
+    const btnRelabeled = makeNode({ id: 'e3', name: '发送', automationId: 'search-btn', bounds: { x: 400, y: 300, w: 100, h: 40 } })
+
+    // 1. Warm cache (capMissing: false, no waitTakeoverReady): shifted bounds MUST be blocked with zero OS actions.
+    const fxWarmShifted = makeFixture({ treeSequence: [[btn], [btnShifted]] })
+    expect(await runSkydiveNamedTarget(fxWarmShifted.deps, SessionId('s1'), { kind: 'click', name: '搜索' }))
+      .toEqual({ handled: false, reason: 'target_moved' })
+    expect(fxWarmShifted.preparePointVerified).not.toHaveBeenCalled()
+    expect(fxWarmShifted.backend.inspectScreen).toHaveBeenCalledTimes(2)
+    expect(fxWarmShifted.actions).toEqual([])
+
+    // 2. Warm cache: mutated automationId at identical coordinates MUST be blocked with zero OS actions.
+    const fxWarmMutated = makeFixture({ treeSequence: [[btn], [btnMutatedId]] })
+    expect(await runSkydiveNamedTarget(fxWarmMutated.deps, SessionId('s1'), { kind: 'click', name: '搜索' }))
+      .toEqual({ handled: false, reason: 'target_moved' })
+    expect(fxWarmMutated.preparePointVerified).not.toHaveBeenCalled()
+    expect(fxWarmMutated.actions).toEqual([])
+
+    // 3. Warm cache: relabeled element (now a different/destructive label) MUST be blocked with zero OS actions.
+    const fxWarmRelabeled = makeFixture({ treeSequence: [[btn], [btnRelabeled]] })
+    expect(await runSkydiveNamedTarget(fxWarmRelabeled.deps, SessionId('s1'), { kind: 'click', name: '搜索' }))
+      .toEqual({ handled: false, reason: 'target_not_found' })
+    expect(fxWarmRelabeled.preparePointVerified).not.toHaveBeenCalled()
+    expect(fxWarmRelabeled.actions).toEqual([])
+  })
+
+  it('fails closed when fresh UIA tree omits windowId or pid, and runs startStillForeground on warm cache before O4 type_text', async () => {
+    const btn = makeNode({ id: 'e3', name: '搜索', automationId: 'search-btn', bounds: { x: 400, y: 300, w: 100, h: 40 } })
+
+    // 1. freshTree omits windowId while originalTree had windowId -> target_moved (0 OS actions).
+    const fxMissingWindowId = makeFixture({ treeSequence: [[btn], [btn]] })
+    let inspectCalls1 = 0
+    fxMissingWindowId.backend.inspectScreen = vi.fn(async () => {
+      inspectCalls1 += 1
+      return {
+        target: 'screen',
+        uiTree: {
+          windowTitle: 'Desktop',
+          processName: 'explorer.exe',
+          pid: 1,
+          ...(inspectCalls1 === 1 ? { windowId: '10' } : {}),
+          coordinateSpace: 'screen' as const,
+          truncated: false,
+          visitedCount: 1,
+          elapsedMs: 5,
+          elements: [btn],
+        },
+      }
+    })
+    expect(await runSkydiveNamedTarget(fxMissingWindowId.deps, SessionId('s1'), { kind: 'click', name: '搜索' }))
+      .toEqual({ handled: false, reason: 'target_moved' })
+    expect(fxMissingWindowId.actions).toEqual([])
+
+    // 2. freshTree reports pid 0 while originalTree had pid > 0 -> target_moved (0 OS actions).
+    const fxMissingPid = makeFixture({ treeSequence: [[btn], [btn]] })
+    let inspectCalls2 = 0
+    fxMissingPid.backend.inspectScreen = vi.fn(async () => {
+      inspectCalls2 += 1
+      return {
+        target: 'screen',
+        uiTree: {
+          windowTitle: 'Desktop',
+          processName: 'explorer.exe',
+          pid: inspectCalls2 === 1 ? 1 : 0,
+          windowId: '10',
+          coordinateSpace: 'screen' as const,
+          truncated: false,
+          visitedCount: 1,
+          elapsedMs: 5,
+          elements: [btn],
+        },
+      }
+    })
+    expect(await runSkydiveNamedTarget(fxMissingPid.deps, SessionId('s1'), { kind: 'click', name: '搜索' }))
+      .toEqual({ handled: false, reason: 'target_moved' })
+    expect(fxMissingPid.actions).toEqual([])
+
+    // 3. O4 Start search on warm cache (capMissing: false, no waitTakeoverReady):
+    //    if Start loses foreground right before type_text, startStillForeground MUST abort before typing.
+    vi.useFakeTimers()
+    const other: ObservedWindow = { id: 200, processName: 'Antigravity.exe', title: 'Workspace', windowId: '600', isForeground: true }
+    const startMenu: ObservedWindow = { id: 210, processName: 'SearchHost.exe', title: 'Search', windowId: '610', isForeground: true }
+    const fxLostBeforeType = makeFixture({
+      windowsSequence: [[other], [other], [startMenu], [other]],
+      treeSequence: [[], []],
+    })
+    const promise = runSkydiveNamedTarget(fxLostBeforeType.deps, SessionId('s1'), { kind: 'open', name: 'chrome' })
+    await vi.runAllTimersAsync()
+    expect(await promise).toEqual({ handled: false, reason: 'unconfirmed_input' })
+    expect(fxLostBeforeType.preparePointVerified).not.toHaveBeenCalled()
+    expect(fxLostBeforeType.actions).toEqual([
+      { kind: 'hotkey', target: 'screen', keys: ['Win', 'd'] },
+      { kind: 'hotkey', target: 'screen', keys: ['Win'] },
+    ])
   })
 })

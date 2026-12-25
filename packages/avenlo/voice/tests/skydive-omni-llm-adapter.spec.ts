@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -33,10 +34,11 @@ import {
 } from '../src/aliyun/skydive-omni-llm-adapter.js'
 import { LiveCallRegistry } from '../src/controller.js'
 import { resolveCallReasoningDowngrade } from '../src/controller-reasoning.js'
+import { LIVE_CALLS_PATH } from '../src/ids.js'
 import * as voicePlugin from '../src/index.js'
-import type { VoiceProvider } from '../src/provider/types.js'
-import { clearProviderConfigCache } from '../src/settings.js'
-import { provideOwnerAdmission } from './test-doubles.js'
+import type { VoiceProvider, VoiceProviderEvents } from '../src/provider/types.js'
+import { clearProviderConfigCache, writeProviderConfig } from '../src/settings.js'
+import { createHttpExchange, createTestAgent, provideOwnerAdmission } from './test-doubles.js'
 
 const cleanups: Array<() => Promise<void> | void> = []
 
@@ -193,7 +195,8 @@ describe('SkydiveOmniLlmAdapter & Aliyun config fallback', () => {
 
     const resolvedModel = await adapter.resolveModel(SKYDIVE_OMNI_LLM_PROVIDER, SKYDIVE_OMNI_LLM_DEFAULT_MODEL)
     expect(resolvedModel.inputModalities).toEqual(['text', 'image'])
-    expect(resolvedModel.context?.contextWindow).toBeGreaterThan(0)
+    expect(resolvedModel.context?.contextWindow).toBe(1_000_000)
+    expect(resolvedModel.defaultMaxTokens).toBe(16_384)
     // Internal Skydive route stays hidden from global GUI/ACP/subagent model pickers.
     expect(await adapter.listModels(SKYDIVE_OMNI_LLM_PROVIDER)).toEqual([])
 
@@ -718,7 +721,7 @@ describe('SkydiveOmniLlmAdapter & Aliyun config fallback', () => {
       .map((msg, idx) => (msg.role === 'system' ? idx : -1))
       .filter(idx => idx >= 0)
     expect(systemIndices).toEqual([0])
-    expect(wireMessages[0]).toEqual({ role: 'system', content: 'Base sys\n\nOld history sys\n\nUpdated mid-history sys' })
+    expect(wireMessages[0]).toEqual({ role: 'system', content: 'Updated mid-history sys' })
     expect(wireMessages[3]).toEqual({ role: 'user', content: 'Developer context note' })
     expect(wireMessages[4]).toEqual({
       role: 'user',
@@ -729,7 +732,7 @@ describe('SkydiveOmniLlmAdapter & Aliyun config fallback', () => {
     })
   })
 
-  it('preserves options.system and every leading/mid-history system message in order without dropping earlier rules', async () => {
+  it('keeps only the latest non-empty historical role:system message instead of concatenating superseded snapshots', async () => {
     const capturedBodies: Array<Record<string, unknown>> = []
     const adapter = createSkydiveOmniLlmAdapter({
       resolveConfig: () => ({
@@ -746,6 +749,7 @@ describe('SkydiveOmniLlmAdapter & Aliyun config fallback', () => {
       },
     })
 
+    // 1. With options.system + multiple historical system messages + trailing blank system message
     const chunks = await collectChunks(adapter.stream({
       provider: SKYDIVE_OMNI_LLM_PROVIDER,
       model: SKYDIVE_OMNI_LLM_DEFAULT_MODEL,
@@ -759,6 +763,7 @@ describe('SkydiveOmniLlmAdapter & Aliyun config fallback', () => {
           content: [{ type: 'text', text: 'ack' }],
         }),
         createSystemMessage('MID_RULE_C'),
+        createSystemMessage('   '),
         createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'turn 2' }] }),
       ],
     }))
@@ -768,7 +773,27 @@ describe('SkydiveOmniLlmAdapter & Aliyun config fallback', () => {
     expect(wireMessages.filter(m => m.role === 'system')).toHaveLength(1)
     expect(wireMessages[0]).toEqual({
       role: 'system',
-      content: 'BASE_SYSTEM_RULE\n\nLEADING_RULE_A\n\nMID_RULE_B\n\nMID_RULE_C',
+      content: 'MID_RULE_C',
+    })
+
+    // 2. Without options.system (standard session projection path): keeps ONLY the latest non-empty system snapshot
+    const chunks2 = await collectChunks(adapter.stream({
+      provider: SKYDIVE_OMNI_LLM_PROVIDER,
+      model: SKYDIVE_OMNI_LLM_DEFAULT_MODEL,
+      messages: [
+        createSystemMessage('SNAPSHOT_V1'),
+        createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'turn 1' }] }),
+        createSystemMessage('SNAPSHOT_V2'),
+        createSystemMessage(''),
+        createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'turn 2' }] }),
+      ],
+    }))
+    expect(chunks2.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
+    const wireMessages2 = (capturedBodies[1]?.messages ?? []) as Array<Record<string, unknown>>
+    expect(wireMessages2.filter(m => m.role === 'system')).toHaveLength(1)
+    expect(wireMessages2[0]).toEqual({
+      role: 'system',
+      content: 'SNAPSHOT_V2',
     })
   })
 
@@ -858,5 +883,537 @@ describe('SkydiveOmniLlmAdapter & Aliyun config fallback', () => {
     expect(JSON.stringify(warnSpy.mock.calls)).toContain('Skydive Omni LLM routing failed')
     expect(JSON.stringify(warnSpy.mock.calls)).toContain('credential store offline')
     expect(JSON.stringify(warnSpy.mock.calls)).not.toContain(secretKey)
+  })
+
+  it('toggles enable_thinking based on reasoningEffort and runs single-model sessionOwned Skydive with Turn-1 frame, silent tool ack, and spoken Q&A', async () => {
+    // 1. Selective enable_thinking on qwen3.8-omni-flash
+    const thinkingFlags: unknown[] = []
+    const thinkingAdapter = createSkydiveOmniLlmAdapter({
+      resolveConfig: () => ({
+        baseUrl: 'https://ws-think.cn-beijing.maas.aliyuncs.com',
+        apiKey: 'sk-think-test',
+        model: SKYDIVE_OMNI_LLM_DEFAULT_MODEL,
+      }),
+      fetch: async (_input, init) => {
+        thinkingFlags.push(readFetchJsonBody(init).enable_thinking)
+        return sseResponse([
+          'data: {"id":"t1","choices":[{"index":0,"delta":{"content":"好了"},"finish_reason":"stop"}]}\n\n',
+          'data: [DONE]\n\n',
+        ])
+      },
+    })
+    for (const effort of [undefined, ReasoningEffortId('off'), ReasoningEffortId('high')] as const) {
+      await collectChunks(thinkingAdapter.stream({
+        provider: SKYDIVE_OMNI_LLM_PROVIDER,
+        model: SKYDIVE_OMNI_LLM_DEFAULT_MODEL,
+        ...(effort === undefined ? {} : { reasoningEffort: effort }),
+        messages: [createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '测试' }] })],
+      }))
+    }
+    expect(thinkingFlags).toEqual([false, false, true])
+
+    // 2. End-to-end single-model sessionOwned Skydive call:
+    //    ASR -> prefetched Turn-1 screenshot + UIA -> qwen3.8-omni-flash -> silent routine tool reply / spoken Q&A
+    const home = await mkdtemp(join(tmpdir(), 'avenlo-skydive-single-model-'))
+    cleanups.push(() => rm(home, { recursive: true, force: true, maxRetries: 5 }))
+    vi.stubEnv('DSH_HOME', home)
+    vi.stubEnv('DASHSCOPE_API_KEY', 'sk-single-model-test')
+    vi.stubEnv('DASHSCOPE_WORKSPACE_ID', 'ws-single-model')
+    clearProviderConfigCache()
+
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx, {
+      systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false },
+    })
+    ctx.llm.registerAdapter(['deepseek'], new (class extends LlmAdapter {
+      override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+        return Promise.resolve({ provider, id: model, name: model, context: { contextWindow: 8192 } })
+      }
+      override async *stream(): AsyncIterable<StreamChunk> {
+        throw new Error('DeepSeek must not be invoked during single-model Skydive')
+      }
+    })())
+
+    let turnNumber = 0
+    const receivedBodies: Array<Record<string, unknown>> = []
+    const imgRef = makeImageRef('sha256:turn1screen', 'image/jpeg')
+    ctx.llm.registerAdapter([SKYDIVE_OMNI_LLM_PROVIDER], createSkydiveOmniLlmAdapter({
+      resolveConfig: () => resolveAliyunConfig(process.env),
+      resolveAttachments: () => ({
+        readImageRequest: async () => ({ data: new Uint8Array([0xff, 0xd8, 0xff]), mediaType: 'image/jpeg' }),
+      }),
+      fetch: async (_input, init) => {
+        receivedBodies.push(readFetchJsonBody(init))
+        turnNumber += 1
+        if (turnNumber === 1) {
+          return sseResponse([
+            'data: {"id":"sm-1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_click_1","type":"function","function":{"name":"mock_skydive_act","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}\n\n',
+            'data: [DONE]\n\n',
+          ])
+        }
+        if (turnNumber === 2) {
+          return sseResponse([
+            'data: {"id":"sm-2","choices":[{"index":0,"delta":{"content":"好了"},"finish_reason":"stop"}]}\n\n',
+            'data: [DONE]\n\n',
+          ])
+        }
+        return sseResponse([
+          'data: {"id":"sm-3","choices":[{"index":0,"delta":{"content":"左上角显示网络已断开，要不要重连？"},"finish_reason":"stop"}]}\n\n',
+          'data: [DONE]\n\n',
+        ])
+      },
+    }))
+    ctx.tools.register({
+      name: 'mock_skydive_act',
+      description: 'Mock desktop click',
+      parameters: { type: 'object', properties: {} },
+      output: {
+        schema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] },
+        render: () => [{ type: 'text', text: 'clicked' }],
+      },
+      execute: async () => ({ ok: true }),
+    })
+    const captureInitialFrame = vi.fn(async () => ({
+      attachment: imgRef,
+      width: 1280,
+      height: 720,
+      capturedAtMs: Date.now(),
+      activeWindow: { processName: 'Code.exe', title: 'Avenlo' },
+      elementsText: 'e1 [Button] "设置"',
+    }))
+    const pulseKey: string = 'avenloDesktopPulse'
+    ctx.provide(pulseKey, {
+      beginSkydiveCall: vi.fn(),
+      prewarmSkydivePerception: vi.fn(),
+      captureSkydiveInitialFrame: captureInitialFrame,
+      isSkydiveTerseSpeechActive: () => true,
+      currentSkydiveControlEpoch: () => 1,
+      releaseSkydiveLease: vi.fn(),
+    })
+
+    const loop = await mountAgentLoopTestHarness(ctx)
+    const agent = await loop.create(SessionId('skydive-single-sess'), { provider: 'deepseek', model: 'deepseek-chat' })
+    const spokenTexts: string[] = []
+    let providerEvents!: Parameters<VoiceProvider['start']>[1]
+    const provider: VoiceProvider = {
+      kind: 'aliyun',
+      sessionOwned: true,
+      status: async () => ({ kind: 'aliyun', ready: true, hasKey: true, voices: [] }),
+      start: async (_input, events) => {
+        providerEvents = events
+        return {
+          kind: 'aliyun',
+          callId: 'call-single-model',
+          transport: 'aliyun-websocket',
+          sessionOwned: true,
+          connect: async () => { events.onEvent({ type: 'session.started', session: { id: 'call-single-model' } }) },
+          send: async () => {},
+          sendAudio: async () => {},
+          speak: async (text) => { spokenTexts.push(text) },
+          speakSegment: async (text) => { if (text) spokenTexts.push(text) },
+          finishSpeech: async () => {},
+          cancelSpeech: async () => {},
+          close: async () => {},
+        }
+      },
+    }
+    const registry = new LiveCallRegistry(() => agent, { aliyun: provider, ctx, turnSettleMs: 0 })
+    const call = await registry.start({ sessionId: 'skydive-single-sess', skydive: true })
+    try {
+      // Turn 1: Action command -> prefetches Turn-1 screenshot + UIA -> qwen3.8-omni-flash tool call -> "好了" stays silent!
+      providerEvents.onEvent({ type: 'user.speech.started', itemId: 'seg-1' })
+      providerEvents.onFinalTranscript?.('seg-1', '点击设置')
+      await new Promise<void>(resolve => setTimeout(resolve, 25))
+      await agent.whenIdle()
+      expect(captureInitialFrame).toHaveBeenCalledTimes(1)
+      expect(receivedBodies).toHaveLength(2)
+      expect(receivedBodies[0]?.model).toBe('qwen3.8-omni-flash')
+      const turn1WireMessages = receivedBodies[0]?.messages as Array<{ role?: string; content?: unknown }>
+      const userTurn1 = turn1WireMessages.find(m => m.role === 'user')
+      expect(Array.isArray(userTurn1?.content)).toBe(true)
+      expect(JSON.stringify(userTurn1?.content)).toContain('data:image/jpeg;base64,/9j/')
+      expect(JSON.stringify(userTurn1?.content)).toContain('e1 [Button]')
+      expect(spokenTexts).toEqual([])
+
+      // Turn 2: Screen Q&A -> qwen3.8-omni-flash answers directly -> spoken concisely via TTS!
+      providerEvents.onEvent({ type: 'user.speech.started', itemId: 'seg-2' })
+      providerEvents.onFinalTranscript?.('seg-2', '左上角写的什么错误')
+      await new Promise<void>(resolve => setTimeout(resolve, 25))
+      await agent.whenIdle()
+      expect(receivedBodies).toHaveLength(3)
+      expect(spokenTexts).toEqual(['左上角显示网络已断开，要不要重连？'])
+    } finally {
+      await call.close()
+    }
+  })
+
+  it('recovers promptly from noise finals, preserves buffered commands on silent noise bursts, and flushes deferredAgentDispatch without onSpeechStopped', async () => {
+    vi.useFakeTimers()
+    try {
+      const makeSessionOwnedRig = async (opts: {
+        readonly turnSettleMs: number
+        readonly captureSkydiveInitialFrame?: () => Promise<undefined>
+      }) => {
+        const built = createTestAgent('skydive-no-stopped')
+        const hostCtx = new Context()
+        const pulseKey: string = 'avenloDesktopPulse'
+        hostCtx.provide(pulseKey, {
+          beginSkydiveCall: vi.fn(),
+          prewarmSkydivePerception: vi.fn(),
+          currentSkydiveControlEpoch: () => 1,
+          releaseSkydiveLease: vi.fn(),
+          ...(opts.captureSkydiveInitialFrame === undefined ? {} : { captureSkydiveInitialFrame: opts.captureSkydiveInitialFrame }),
+        })
+        let events!: VoiceProviderEvents
+        const provider: VoiceProvider = {
+          kind: 'aliyun',
+          sessionOwned: true,
+          status: async () => ({ kind: 'aliyun', ready: true, hasKey: true, voices: [] }),
+          start: async (_input, nextEvents) => {
+            events = nextEvents
+            return {
+              kind: 'aliyun',
+              callId: 'call-no-stopped',
+              transport: 'aliyun-websocket',
+              sessionOwned: true,
+              connect: async () => { nextEvents.onEvent({ type: 'session.started', session: { id: 'call-no-stopped' } }) },
+              send: async () => {},
+              sendAudio: async () => {},
+              cancelSpeech: async () => {},
+              close: async () => {},
+            }
+          },
+        }
+        const registry = new LiveCallRegistry(() => built.agent, {
+          aliyun: provider,
+          ctx: hostCtx,
+          turnSettleMs: opts.turnSettleMs,
+          turnContinuationMs: 3_000,
+        })
+        const call = await registry.start({ sessionId: 'skydive-no-stopped', skydive: true })
+        return {
+          built,
+          events,
+          call,
+          dispose: async () => {
+            await call.close()
+            await hostCtx.fiber.dispose()
+            await built.ctx.fiber.dispose()
+          },
+        }
+      }
+
+      // 1A. Noise final clears open speech and re-arms Skydive settle (<=60ms) instead of stalling 3,000ms.
+      const rigA = await makeSessionOwnedRig({ turnSettleMs: 300 })
+      try {
+        rigA.events.onEvent({ type: 'user.speech.started', itemId: 's1' })
+        rigA.events.onFinalTranscript?.('s1', '点击设置')
+        await vi.advanceTimersByTimeAsync(20)
+        rigA.events.onEvent({ type: 'user.speech.started', itemId: 's2' })
+        await vi.advanceTimersByTimeAsync(50)
+        expect(rigA.built.followup).not.toHaveBeenCalled()
+        rigA.events.onFinalTranscript?.('s2', '嗯')
+        expect(rigA.built.followup).not.toHaveBeenCalled()
+        await vi.advanceTimersByTimeAsync(100)
+        expect(rigA.built.followup).toHaveBeenCalledTimes(1)
+        expect(JSON.stringify(rigA.built.followup.mock.calls[0])).toContain('点击设置')
+      } finally {
+        await rigA.dispose()
+      }
+
+      // 1B. Unfinalized noise segment without onSpeechStopped must NOT drop buffered S1 when continuation timer fires.
+      const rigB = await makeSessionOwnedRig({ turnSettleMs: 300 })
+      try {
+        rigB.events.onEvent({ type: 'user.speech.started', itemId: 's1' })
+        rigB.events.onFinalTranscript?.('s1', '点击设置')
+        await vi.advanceTimersByTimeAsync(20)
+        rigB.events.onEvent({ type: 'user.speech.started', itemId: 's2-silent-noise' })
+        await vi.advanceTimersByTimeAsync(500)
+        expect(rigB.built.followup).not.toHaveBeenCalled()
+        await vi.advanceTimersByTimeAsync(2_600)
+        expect(rigB.built.followup).toHaveBeenCalledTimes(1)
+        expect(JSON.stringify(rigB.built.followup.mock.calls[0])).toContain('点击设置')
+      } finally {
+        await rigB.dispose()
+      }
+
+      // 1C. Parked deferredAgentDispatch flushes after bounded 1,200ms silent-speech timer when onSpeechStopped never arrives.
+      const gate = Promise.withResolvers<undefined>()
+      const rigC = await makeSessionOwnedRig({
+        turnSettleMs: 0,
+        captureSkydiveInitialFrame: () => gate.promise,
+      })
+      try {
+        rigC.events.onEvent({ type: 'user.speech.started', itemId: 's1' })
+        rigC.events.onFinalTranscript?.('s1', '点击设置')
+        rigC.events.onEvent({ type: 'user.speech.started', itemId: 's2-noise' })
+        gate.resolve(undefined)
+        await Promise.resolve()
+        await Promise.resolve()
+        expect(rigC.built.followup).not.toHaveBeenCalled()
+        await vi.advanceTimersByTimeAsync(1_250)
+        await Promise.resolve()
+        await Promise.resolve()
+        expect(rigC.built.followup).toHaveBeenCalledTimes(1)
+        expect(JSON.stringify(rigC.built.followup.mock.calls[0])).toContain('点击设置')
+      } finally {
+        await rigC.dispose()
+      }
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('aborts running qwen3.8-omni-flash turn on stop/pause, speaks hangup farewells, preserves active tasks on greetings, and resists pre-tool noise & post-unmute single-packet drops', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'avenlo-skydive-harden-'))
+    cleanups.push(() => rm(home, { recursive: true, force: true, maxRetries: 5 }))
+    vi.stubEnv('DSH_HOME', home)
+    vi.stubEnv('DASHSCOPE_API_KEY', 'sk-harden-test')
+    vi.stubEnv('DASHSCOPE_WORKSPACE_ID', 'ws-harden')
+    clearProviderConfigCache()
+
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx, {
+      systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false },
+    })
+
+    let scenario: 'stop' | 'greeting' | 'noise-qa' | 'hangup' | 'unmute' = 'stop'
+    let hangupStep = 0
+    let stopSignalAborted = false
+    let streamStartedGate = Promise.withResolvers<undefined>()
+    let releaseStreamGate = Promise.withResolvers<undefined>()
+    const encoder = new TextEncoder()
+
+    ctx.llm.registerAdapter([SKYDIVE_OMNI_LLM_PROVIDER], createSkydiveOmniLlmAdapter({
+      resolveConfig: () => resolveAliyunConfig(process.env),
+      fetch: async (_input, init) => {
+        const signal = init?.signal
+        if (scenario === 'stop') {
+          return new Response(new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode('data: {"id":"st-1","choices":[{"index":0,"delta":{"content":"正在"},"finish_reason":null}]}\n\n'))
+              streamStartedGate.resolve(undefined)
+              const onAbort = (): void => {
+                stopSignalAborted = true
+                try { controller.close() } catch { /* stream already closed */ }
+              }
+              if (signal?.aborted) onAbort()
+              else signal?.addEventListener('abort', onAbort, { once: true })
+            },
+          }), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+        }
+        if (scenario === 'greeting') {
+          streamStartedGate.resolve(undefined)
+          await releaseStreamGate.promise
+          return sseResponse([
+            'data: {"id":"gr-1","choices":[{"index":0,"delta":{"content":"设置窗口已经打开，还有两项待确认。"},"finish_reason":"stop"}]}\n\n',
+            'data: [DONE]\n\n',
+          ])
+        }
+        if (scenario === 'noise-qa') {
+          streamStartedGate.resolve(undefined)
+          await releaseStreamGate.promise
+          return sseResponse([
+            'data: {"id":"qa-1","choices":[{"index":0,"delta":{"content":"左上角显示网络已断开"},"finish_reason":"stop"}]}\n\n',
+            'data: [DONE]\n\n',
+          ])
+        }
+        if (scenario === 'hangup') {
+          hangupStep += 1
+          if (hangupStep === 1) {
+            return sseResponse([
+              'data: {"id":"hu-1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_hu_1","type":"function","function":{"name":"avenlo_voice_hangup","arguments":"{\\"reason\\":\\"user_requested\\"}"}}]},"finish_reason":"tool_calls"}]}\n\n',
+              'data: [DONE]\n\n',
+            ])
+          }
+          return sseResponse([
+            'data: {"id":"hu-2","choices":[{"index":0,"delta":{"content":"好的"},"finish_reason":"stop"}]}\n\n',
+            'data: [DONE]\n\n',
+          ])
+        }
+        return sseResponse([
+          'data: {"id":"um-1","choices":[{"index":0,"delta":{"content":"单包指令已收到"},"finish_reason":"stop"}]}\n\n',
+          'data: [DONE]\n\n',
+        ])
+      },
+    }))
+
+    const interruptForRedirect = vi.fn(() => true)
+    const handleSkydivePlayControl = vi.fn(() => ({ handled: true, spokenAck: '已暂停。' }))
+    const captureSkydiveInitialFrame = vi.fn(async () => undefined)
+    const pulseKey: string = 'avenloDesktopPulse'
+    ctx.provide(pulseKey, {
+      beginSkydiveCall: vi.fn(),
+      prewarmSkydivePerception: vi.fn(),
+      interruptForRedirect,
+      handleSkydivePlayControl,
+      captureSkydiveInitialFrame,
+      isSkydiveTerseSpeechActive: () => true,
+      currentSkydiveControlEpoch: () => 1,
+      releaseSkydiveLease: vi.fn(),
+    })
+
+    const loop = await mountAgentLoopTestHarness(ctx)
+    const agent = await loop.create(SessionId('skydive-harden-sess'), { provider: 'deepseek', model: 'deepseek-chat' })
+    const spokenTexts: string[] = []
+    const cancelSpeech = vi.fn(async () => {})
+    let providerEvents!: VoiceProviderEvents
+    const provider: VoiceProvider = {
+      kind: 'aliyun',
+      sessionOwned: true,
+      status: async () => ({ kind: 'aliyun', ready: true, hasKey: true, voices: [] }),
+      start: async (_input, events) => {
+        providerEvents = events
+        return {
+          kind: 'aliyun',
+          callId: 'call-harden',
+          transport: 'aliyun-websocket',
+          sessionOwned: true,
+          connect: async () => { events.onEvent({ type: 'session.started', session: { id: 'call-harden' } }) },
+          send: async () => {},
+          sendAudio: async () => {},
+          speak: async (text) => { spokenTexts.push(text) },
+          speakSegment: async (text) => { if (text) spokenTexts.push(text) },
+          finishSpeech: async () => {},
+          cancelSpeech,
+          close: async () => {},
+        }
+      },
+    }
+    const registry = new LiveCallRegistry(() => agent, { aliyun: provider, ctx, turnSettleMs: 0 })
+    const call = await registry.start({ sessionId: 'skydive-harden-sess', skydive: true })
+    try {
+      // Bug 3: "停" aborts running qwen3.8-omni-flash Agent turn and interrupts desktop control immediately.
+      scenario = 'stop'
+      streamStartedGate = Promise.withResolvers<undefined>()
+      providerEvents.onEvent({ type: 'user.speech.started', itemId: 's-run-1' })
+      providerEvents.onFinalTranscript?.('s-run-1', '点击设置')
+      await streamStartedGate.promise
+      expect(agent.status).toBe('running')
+
+      providerEvents.onEvent({ type: 'user.speech.started', itemId: 's-stop-1' })
+      providerEvents.onFinalTranscript?.('s-stop-1', '停')
+      await agent.whenIdle()
+      expect(stopSignalAborted).toBe(true)
+      expect(interruptForRedirect).toHaveBeenCalledWith('skydive-harden-sess', 'voice_barge_in')
+      await vi.waitFor(() => { expect(spokenTexts).toContain('已暂停。') })
+
+      // Bug 5: Greeting ("在吗") during active single-model Skydive speaks "在的" without retiring command or interrupting Agent.
+      spokenTexts.length = 0
+      interruptForRedirect.mockClear()
+      captureSkydiveInitialFrame.mockClear()
+      scenario = 'greeting'
+      streamStartedGate = Promise.withResolvers<undefined>()
+      releaseStreamGate = Promise.withResolvers<undefined>()
+      providerEvents.onEvent({ type: 'user.speech.started', itemId: 's-task-2' })
+      providerEvents.onFinalTranscript?.('s-task-2', '打开系统设置')
+      await streamStartedGate.promise
+      expect(captureSkydiveInitialFrame).toHaveBeenCalledTimes(1)
+
+      providerEvents.onEvent({ type: 'user.speech.started', itemId: 's-greet-2' })
+      providerEvents.onFinalTranscript?.('s-greet-2', '在吗')
+      await vi.waitFor(() => { expect(spokenTexts).toContain('在的') })
+      expect(interruptForRedirect).not.toHaveBeenCalled()
+      expect(captureSkydiveInitialFrame).toHaveBeenCalledTimes(1)
+      expect(agent.status).toBe('running')
+
+      releaseStreamGate.resolve(undefined)
+      await agent.whenIdle()
+      await vi.waitFor(() => { expect(spokenTexts).toContain('设置窗口已经打开，还有两项待确认。') })
+
+      // Bug 7: Noise user.speech.started before any tool call must NOT bump speechGeneration or drop Q&A reply.
+      spokenTexts.length = 0
+      cancelSpeech.mockClear()
+      scenario = 'noise-qa'
+      streamStartedGate = Promise.withResolvers<undefined>()
+      releaseStreamGate = Promise.withResolvers<undefined>()
+      providerEvents.onEvent({ type: 'user.speech.started', itemId: 's-qa-3' })
+      providerEvents.onFinalTranscript?.('s-qa-3', '左上角写的什么错误')
+      await streamStartedGate.promise
+      cancelSpeech.mockClear()
+
+      providerEvents.onEvent({ type: 'user.speech.started', itemId: 's-cough-3' })
+      providerEvents.onFinalTranscript?.('s-cough-3', '嗯')
+      expect(cancelSpeech).not.toHaveBeenCalled()
+
+      releaseStreamGate.resolve(undefined)
+      await agent.whenIdle()
+      await vi.waitFor(() => { expect(spokenTexts).toEqual(['左上角显示网络已断开']) })
+
+      // Bug 6: Single-packet post-unmute ASR final (no user.speech.started) is accepted, while quarantined pre-mute item stays dropped.
+      spokenTexts.length = 0
+      scenario = 'unmute'
+      const audioSocket = Object.assign(new EventEmitter(), { send: vi.fn(), close: vi.fn() })
+      await call.attachAudio?.(audioSocket as never)
+      providerEvents.onEvent({ type: 'user.speech.started', itemId: 's-premute' })
+      audioSocket.emit('message', JSON.stringify({ type: 'skydive-input', muted: true }), false)
+      audioSocket.emit('message', JSON.stringify({ type: 'skydive-input', muted: false }), false)
+      providerEvents.onFinalTranscript?.('s-premute', '旧指令')
+      providerEvents.onFinalTranscript?.('s-single-packet', '点击设置')
+      await vi.waitFor(() => { expect(spokenTexts).toEqual(['单包指令已收到']) })
+
+      // Bug 4: Brief farewell ("好的") after avenlo_voice_hangup is NOT silenced by suppressRoutineOwned.
+      spokenTexts.length = 0
+      scenario = 'hangup'
+      hangupStep = 0
+      providerEvents.onEvent({ type: 'user.speech.started', itemId: 's-hangup-4' })
+      providerEvents.onFinalTranscript?.('s-hangup-4', '挂电话')
+      await agent.whenIdle()
+      await vi.waitFor(() => { expect(spokenTexts).toEqual(['好的']) })
+    } finally {
+      await call.close()
+    }
+  })
+
+  it('rejects legacy non-qwen3.8 Aliyun models without a Model Studio workspace on Skydive dial (index.ts prepareDial)', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'avenlo-skydive-dial-ws-'))
+    cleanups.push(() => rm(home, { recursive: true, force: true, maxRetries: 5 }))
+    vi.stubEnv('DSH_HOME', home)
+    vi.stubEnv('DASHSCOPE_API_KEY', 'sk-legacy-model-key')
+    vi.stubEnv('AI_DASHSCOPE_API_KEY', '')
+    vi.stubEnv('QWEN_API_KEY', '')
+    vi.stubEnv('DASHSCOPE_WORKSPACE_ID', '')
+    vi.stubEnv('ALIYUN_WORKSPACE_ID', '')
+    vi.stubEnv('DASHSCOPE_BASE_URL', '')
+    clearProviderConfigCache()
+    await writeProviderConfig({
+      provider: 'aliyun',
+      transportMode: 'omni',
+      model: 'qwen3-omni-flash-realtime',
+      baseUrl: 'https://dashscope.aliyuncs.com',
+    })
+
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    provideOwnerAdmission(ctx)
+    const routes = new Map<string, (req: ReturnType<typeof createHttpExchange>['req'], res: ReturnType<typeof createHttpExchange>['res']) => void | Promise<void>>()
+    const webServerKey: string = 'webServer'
+    ctx.provide(webServerKey, {
+      register: (route: { path: string; handler: (req: ReturnType<typeof createHttpExchange>['req'], res: ReturnType<typeof createHttpExchange>['res']) => void | Promise<void> }) => {
+        routes.set(route.path, route.handler)
+        return () => { routes.delete(route.path) }
+      },
+      registerUpgrade: () => () => {},
+    })
+    const { agent } = createTestAgent('skydive-legacy-dial')
+    const agentsKey: string = 'agents'
+    ctx.provide(agentsKey, { roots: () => [agent] })
+    const commandsKey: string = 'commands'
+    ctx.provide(commandsKey, { register: () => () => {} })
+    const sessionsKey: string = 'sessions'
+    ctx.provide(sessionsKey, {})
+
+    await ctx.plugin(voicePlugin)
+    await new Promise<void>(resolve => setImmediate(resolve))
+
+    const exchange = createHttpExchange({
+      method: 'POST',
+      body: JSON.stringify({ sessionId: 'skydive-legacy-dial', skydive: true }),
+    })
+    await routes.get(LIVE_CALLS_PATH)?.(exchange.req, exchange.res)
+    expect(exchange.writeHead.mock.calls[0]?.[0]).toBe(400)
+    expect(JSON.parse(exchange.bodyText())).toMatchObject({ code: 'WORKSPACE_ID_REQUIRED' })
   })
 })

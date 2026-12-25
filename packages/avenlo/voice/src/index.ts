@@ -10,7 +10,11 @@ import {
 } from './aliyun/voices.js'
 import { resolveTtsVoiceInRegion } from './aliyun/voices-catalog.js'
 import { aliyunEndpointRegion } from './aliyun/config.js'
-import { createSkydiveOmniLlmAdapter, SKYDIVE_OMNI_LLM_PROVIDER } from './aliyun/skydive-omni-llm-adapter.js'
+import {
+  canUseSkydiveOmniLlmConfig,
+  createSkydiveOmniLlmAdapter,
+  SKYDIVE_OMNI_LLM_PROVIDER,
+} from './aliyun/skydive-omni-llm-adapter.js'
 import {
   disposeBuiltinWhaleWarmupTimers,
   resolveBuiltinWhaleOmniVoiceForDial,
@@ -27,10 +31,10 @@ import { AliyunVoiceProvider } from './aliyun/client.js'
 import { createAliyunAsr } from './aliyun/asr.js'
 import { executeLiveCommand, LIVE_COMMAND_DESCRIPTION } from './command.js'
 import {
+  createRecentConversationSnapshotCache,
   isCompanionSilent,
   renderCompanionContext,
   renderMemoryContext,
-  renderRecentConversationContext,
   renderSkydiveCompanionPersona,
 } from './companion-context.js'
 import { LiveCallRegistry } from './controller.js'
@@ -158,7 +162,7 @@ declare module '@deepseek-ai/cordis' {
      * @mode emit
      * @param detail - 变更类型摘要。
      */
-    'avenlo/memory-changed'(detail: { readonly kind: string }): void
+    'avenlo/memory-changed'(detail: { readonly kind: string; readonly affectedIds?: readonly string[] }): void
     /**
      * 记忆库新增、演化或结算完成通知，用于刷新活跃 Omni 实时通话的指令上下文。
      * @mode emit
@@ -625,6 +629,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     },
     start: async (input, events) => (await selectedAliyun()).start(input, events),
   }
+  const recentCache = createRecentConversationSnapshotCache(ctx)
   const registry = new LiveCallRegistry(
     sessionId => ctx.agents.roots().find(agent => agent.session.id === sessionId),
     {
@@ -638,7 +643,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           renderCompanionContext(ctx, sessionId),
           {
             memory: renderMemoryContext(ctx, sessionId),
-            recentConversation: renderRecentConversationContext(ctx, sessionId),
+            recentConversation: recentCache.read(sessionId, options?.refresh),
             ...options,
           },
         ),
@@ -660,9 +665,12 @@ export function apply(ctx: Context, config: Config = {}): void {
             },
           }
         }
-        const transportMode = skydive ? 'omni' : stored.transportMode ?? DEFAULT_LIVE_TRANSPORT
+        const transportMode = skydive ? 'asr-tts' : stored.transportMode ?? DEFAULT_LIVE_TRANSPORT
         const resolved = await resolveAliyunConfigFor(ctx, process.env, stored)
-        const issue = aliyunConfigError(resolved, transportMode)
+        // Single-model Skydive runs on `qwen3.8-omni-flash` (Model Studio workspace) + streaming ASR/TTS;
+        // validate workspace credentials with `'omni'` rules without dialing Omni Realtime.
+        const issue = aliyunConfigError(resolved, skydive ? 'omni' : transportMode)
+          ?? (skydive && !canUseSkydiveOmniLlmConfig(resolved) ? voiceConnectionError('WORKSPACE_ID_REQUIRED') : undefined)
         if (issue !== undefined) throw issue
         if (transportMode === 'omni') {
           const customVoiceIds = (stored.customVoices ?? [])
@@ -841,12 +849,15 @@ export function apply(ctx: Context, config: Config = {}): void {
   for (const eventName of [
     'avenlo/memory-changed',
     'avenlo/memory-updated',
-    'avenlo/companion-updated',
     'avenlo/companion-life-generated',
   ] as const) {
     ctx.on(eventName, onRefreshMemory, { global: true })
   }
+  ctx.on('avenlo/companion-updated', (detail?: { readonly kind?: string }) => {
+    if (detail?.kind !== 'mood' && detail?.kind !== 'vitals') onRefreshMemory()
+  }, { global: true })
   ctx.on('session/disposed', (session) => {
+    recentCache.delete(session.id)
     registry.clearVerifiedAsrForSession(session.id)
   }, { global: true })
   ctx.effect(() => () => {

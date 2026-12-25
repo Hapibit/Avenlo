@@ -40,20 +40,6 @@ export function viewportToProjectionBounds(viewport: WebRtcStreamViewport): Phys
   }
 }
 
-/** Build a synthetic {@link CaptureGeometry} aligned strictly to `viewport.physicalBounds`. */
-export function viewportToCaptureGeometry(viewport: WebRtcStreamViewport): CaptureGeometry {
-  const bounds = viewportToProjectionBounds(viewport)
-  return {
-    captureLeft: bounds.left,
-    captureTop: bounds.top,
-    cropWidth: bounds.width,
-    cropHeight: bounds.height,
-    outputWidth: bounds.width,
-    outputHeight: bounds.height,
-    capturedAt: new Date().toISOString(),
-  }
-}
-
 function rectsIntersect(a: PhysicalProjectionBounds, b: PhysicalProjectionBounds): boolean {
   return a.left < b.left + b.width
     && a.left + a.width > b.left

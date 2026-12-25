@@ -4,7 +4,6 @@
  */
 import type { DatabaseSync, StatementSync } from 'node:sqlite'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { ConfigureCall, LlmCallControls, LlmResolvedModelInfo } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 
 /** 可选 Cordis 服务只读查询接口（与 `Context` 结构兼容，零类型强转）。 */
@@ -148,9 +147,21 @@ export interface AttentionArbiterServicePort {
   rescheduleWakeups?(nowMs?: number): unknown
 }
 
-/** `avenloMemoryContext` 可选隐私滤镜查询契约。 */
+/** `avenloMemoryContext` 可选隐私滤镜与遗忘墓碑查询契约。 */
 export interface MemoryContextServicePort {
   getSessionLens?(sessionId: string): unknown
+  isTombstoned?(text: string, scope?: unknown, options?: { readonly sessionId?: string }): unknown
+}
+
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    /**
+     * 记忆库更正、遗忘或撤销通知，用于清理桌宠自由聊缓存中的已遗忘条目。
+     * @mode emit
+     * @param detail - 变更类型摘要。
+     */
+    'avenlo/memory-changed'(detail: { readonly kind: string; readonly affectedIds?: readonly string[] }): void
+  }
 }
 
 /** `avenloMemoryDigest` 可选脱敏记忆摘要与变更订阅契约。 */
@@ -187,6 +198,16 @@ export interface CompanionServicePort {
   learningTrailFor?(sessionId: string, nowMs?: number): unknown
   lifeOverview?(day?: string): unknown
   setVibePreset?(preset: string, signal?: AbortSignal, options?: { readonly preserveSilent?: boolean }): unknown
+  recordOwnerChatPromise?(
+    input: {
+      readonly sessionId: string
+      readonly text: string
+      readonly messageId?: string
+      readonly at?: number
+      readonly source?: string
+    },
+    signal?: AbortSignal,
+  ): unknown
 }
 
 /** `avenloCompanionUi` 可选氛围档位同步契约。 */
@@ -398,11 +419,3 @@ export function isMandatoryReasoningModel(input: {
   const modelId = input.modelId?.trim() ?? ''
   return modelId.length > 0 && REASONING_MODEL_ID_RE.test(modelId)
 }
-
-/** 类型对齐导出，保持 `ConfigureCall` 签名同步检查。 */
-export type PetConfigureCall = (
-  controls: Readonly<LlmCallControls>,
-  modelInfo: Readonly<LlmResolvedModelInfo>,
-) => LlmCallControls
-
-export type PetLlmConfigureHook = ConfigureCall

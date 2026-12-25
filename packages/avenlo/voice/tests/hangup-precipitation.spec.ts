@@ -269,4 +269,25 @@ describe('avenlo-voice post-hangup memory and oral commitment precipitation', ()
 
     await ctx.fiber.dispose()
   })
+
+  it('invokes only public avenloCompanion.recordVoiceCommitment and ignores internal recordVoicePromise fallback', async () => {
+    const ctx = new Context()
+    const recordVoicePromise = vi.fn(async () => true)
+    ctx.provide('avenloCompanion' as never, { recordVoicePromise } as never)
+
+    const res = await precipitateVoiceCallOnHangup({
+      ctx,
+      sessionId: 'sess-no-internal-fallback',
+      callId: 'call-no-internal-fallback',
+      spoken: [{ role: 'user', text: '明天记得提醒我更新服务器证书' }],
+    })
+    expect(recordVoicePromise).not.toHaveBeenCalled()
+    expect(res).toEqual({
+      attempted: 1,
+      submittedToMemory: 0,
+      submittedToCompanion: 0,
+      skippedReason: 'no-target-service',
+    })
+    await ctx.fiber.dispose()
+  })
 })

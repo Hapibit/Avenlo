@@ -42,7 +42,7 @@ const PROVIDER_REASONS = {
 
 const CONNECTION_MESSAGES: Record<LiveConnectionCode, string> = {
   CALL_BUSY: 'A voice call is already active. Hang up the current call before starting another.',
-  SKYDIVE_REALTIME_REQUIRED: 'Skydive requires a realtime voice model. Select Alibaba Cloud Bailian in Settings → Voice calls.',
+  SKYDIVE_REALTIME_REQUIRED: 'Skydive requires Alibaba Cloud Bailian with a Model Studio workspace. Select Alibaba Cloud Bailian in Settings → Voice calls.',
   API_KEY_REQUIRED: 'Aliyun API key is required.',
   API_KEY_INVALID: 'Aliyun rejected the API key. Check the key and selected region.',
   WORKSPACE_ID_REQUIRED: 'Qwen3.8 realtime needs the Model Studio workspace ID.',

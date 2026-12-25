@@ -22,7 +22,7 @@ import {
 } from './tools-capture.ts'
 import { SKYDIVE_CAPTURE_MAX_DIMENSION } from './frame-budget.ts'
 import { isSkydiveTurn, recordSkydiveVerifyOutcome, registerToolBatch, resetSkydiveTurnConsecutiveUnchanged } from './skydive-policy.ts'
-import { buildAnnotationCoDriveEvent } from './skydive-annotations.ts'
+import { resolveVisualAnnotation } from './skydive-annotations.ts'
 import { recordInspectionSecurityGuards, resolveSecurityWindowIdentity } from './skydive-security.ts'
 import { attachFusedScreenshotMeta, captureFusedPostActionScreenshot, resolveFusedScreenshotMode, type FusedScreenshotMode } from './skydive-fast-act.ts'
 import type { ActionEnvelopeSource } from './skydive-fast-input.ts'
@@ -168,11 +168,9 @@ export class ObservationController {
   }
 
   publishVisualAnnotation(agent: Agent, args: Readonly<Record<string, unknown>>): Record<string, unknown> {
-    const target = typeof args.target === 'string' && args.target.trim().length > 0 ? args.target.trim() : 'screen'
-    const geometry = this.getSessionGeometry(agent.session.id, target)
-    const built = buildAnnotationCoDriveEvent({ sessionId: agent.session.id, args, ...(geometry ? { geometry } : {}) })
-    this.coDrivePublisher?.(built.event)
-    return { performed: 'annotate', dryRun: true, target, point: built.point, annotation: built.annotation }
+    const resolved = resolveVisualAnnotation(this.captureStore, agent.session.id, args)
+    this.coDrivePublisher?.(resolved.event)
+    return resolved.response
   }
 
   /**

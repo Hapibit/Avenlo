@@ -215,7 +215,8 @@ describe('single-dial config/credential dedup, instruction skip, and TTS OK stat
     await voicesHandler(createVoice.req as never, createVoice.res as never)
     expect(createVoice.res.statusCode).toBe(200)
 
-    // Skydive uses native audio and tool calls, even when regular voice defaults to independent ASR.
+    // Single-model Skydive runs on `qwen3.8-omni-flash` + streaming ASR/TTS (zero Omni Realtime sessionUpdate),
+    // while still requiring Aliyun Bailian + workspaceId and leaving regular voice transportMode untouched.
     const dial = async (fields: Record<string, unknown>) => {
       const tx = createHttpExchange({ method: 'POST', body: JSON.stringify({ sessionId: 'dial-dedup-session', ...fields }) })
       await callsHandler(tx.req as never, tx.res as never)
@@ -229,21 +230,13 @@ describe('single-dial config/credential dedup, instruction skip, and TTS OK stat
     await writeProviderConfig({ ...config, provider: 'openai-compatible' })
     const blocked = await dial({ skydive: true })
     expect(JSON.parse(blocked.bodyText())).toMatchObject({ code: 'SKYDIVE_REALTIME_REQUIRED' })
-    await writeProviderConfig({ ...config, workspaceId: 'ws-omni-dedup', transportMode: 'asr-tts' })
+    await writeProviderConfig({ ...config, workspaceId: 'ws-omni-dedup', transportMode: 'omni' })
     const sky = await dial({ skydive: true, voice: 'Tina' })
     expect(sky.res.statusCode).toBe(200)
-    expect(JSON.parse(sky.bodyText())).toMatchObject({ skydive: true, shareScreen: false })
-    expect(sockets.at(-1)?.sessionUpdate).toMatchObject({
-      session: {
-        modalities: ['text', 'audio'],
-        tools: [
-          { function: { name: 'voice_delegate_task' } },
-          { function: { name: 'desktop_quick_action' } },
-          { function: { name: 'voice_end_call' } },
-        ],
-      },
-    })
-    expect((await readStoredProviderConfig()).transportMode).toBe('asr-tts')
+    expect(JSON.parse(sky.bodyText())).toMatchObject({ skydive: true, shareScreen: false, transport: 'aliyun-websocket' })
+    expect(sockets.at(-1)?.sessionUpdate).toBeUndefined()
+    expect((await readStoredProviderConfig()).transportMode).toBe('omni')
+    await writeProviderConfig({ ...config, workspaceId: 'ws-omni-dedup', transportMode: 'asr-tts' })
     const normal = await dial({})
     expect(normal.res.statusCode).toBe(200)
     expect(JSON.parse(normal.bodyText())).not.toHaveProperty('skydive')

@@ -108,3 +108,44 @@ void test('lease expires while waiting for todo read and cannot confirm', async 
     manager.close()
   } finally { closeAllPetCoreDbs(); await rm(dir, { recursive: true, force: true }) }
 })
+
+void test('retains lease in pet_leases until markReminded finishes so a concurrent process cannot claim a duplicate reminder', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'avenlo-lease-inflight-'))
+  try {
+    const dbPath = join(dir, 'avenlo-core.sqlite'), todos = new TodoStore(dbPath, () => 1000)
+    const item = await todos.create({ text: '防重提醒', dueAt: 1000 })
+    assert.ok(item)
+    const entered = Promise.withResolvers<undefined>(), release = Promise.withResolvers<undefined>()
+    const manager = new TodoReminderLeases(dbPath, {
+      list: signal => todos.list(signal),
+      markReminded: async (id, updatedAt, last, at, signal, expiresAt) => {
+        entered.resolve(undefined)
+        await release.promise
+        return todos.markReminded(id, updatedAt, last, at, signal, expiresAt)
+      },
+    }, () => 1000)
+    const lease = await manager.acquire(item, 30000)
+    assert.ok(lease)
+    const pending = manager.confirm(lease)
+    await entered.promise
+
+    const script = `import { TodoStore } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, '../src/todo-store.ts')).href)}; import { TodoReminderLeases } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, '../src/todo-reminder-lease.ts')).href)}; const t=new TodoStore(process.argv[1],()=>1000); const l=new TodoReminderLeases(process.argv[1],t,()=>1000); try { const result=await l.acquire(JSON.parse(process.argv[2]),30000); process.stdout.write(JSON.stringify(result)); } finally { l.close(); t.dispose(); }`
+    const rivalRaw = await new Promise<string>((resolve, reject) => {
+      const proc = spawn(process.execPath, ['--experimental-transform-types', '--input-type=module', '-e', script, dbPath, JSON.stringify({ id: item.id, updatedAt: item.updatedAt, lastRemindedAt: null })], { stdio: ['ignore', 'pipe', 'pipe'] })
+      let out = '', err = ''
+      proc.stdout.setEncoding('utf8').on('data', (d: string) => { out += d })
+      proc.stderr.setEncoding('utf8').on('data', (d: string) => { err += d })
+      proc.on('error', reject)
+      proc.on('close', (code) => {
+        if (code === 0) resolve(out)
+        else reject(new Error(err))
+      })
+    })
+    assert.equal(JSON.parse(rivalRaw), null)
+
+    release.resolve(undefined)
+    assert.equal(await pending, true)
+    assert.equal((await todos.list())[0]?.lastRemindedAt, 1000)
+    manager.close(); todos.dispose()
+  } finally { closeAllPetCoreDbs(); await rm(dir, { recursive: true, force: true }) }
+})

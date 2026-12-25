@@ -1,6 +1,6 @@
 /** Electron Node-mode child lifecycle for the shared Web application. */
 
-import { spawn, type ChildProcess } from 'node:child_process'
+import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { join } from 'node:path'
 import type { PlatformSession } from '@deepseek-ai/dsh-deepseek-account'
 import { desktopNodeEnvironment } from './node-environment.ts'
@@ -47,6 +47,50 @@ export interface DesktopQuitInspection {
 
 /** Quit inspection deadline; a slower Host counts as unknown work and the shell asks before quitting. */
 export const QUIT_INSPECTION_DEADLINE_MS = 2_000
+
+/** Optional overrides for forced shutdown timing and Windows process-tree termination. */
+export interface DesktopHostTerminationOptions {
+  readonly platform?: NodeJS.Platform | undefined
+  readonly gracefulDeadlineMs?: number | undefined
+  readonly forceKillDeadlineMs?: number | undefined
+  readonly killProcessTree?: ((pid: number) => Promise<boolean>) | undefined
+}
+
+/** Minimal callback-based `execFile` contract for Windows process-tree termination. */
+export type ProcessTreeExecFile = (
+  file: string,
+  args: readonly string[],
+  options: { readonly windowsHide: boolean; readonly timeout: number },
+  callback: (error: Error | null) => void,
+) => unknown
+
+const defaultProcessTreeExecFile: ProcessTreeExecFile = (file, args, options, callback) => {
+  execFile(file, args, options, (error) => { callback(error) })
+}
+
+/**
+ * Terminate a Windows process tree (`taskkill.exe /PID <pid> /T /F`) without throwing.
+ * @param pid - Direct child process identifier whose entire tree should be terminated.
+ * @param execFileImpl - Optional `execFile` implementation override for tests.
+ * @returns `true` when `taskkill.exe` exited cleanly, otherwise `false`.
+ */
+export async function killWindowsProcessTree(
+  pid: number,
+  execFileImpl: ProcessTreeExecFile = defaultProcessTreeExecFile,
+): Promise<boolean> {
+  return await new Promise<boolean>((resolve) => {
+    try {
+      execFileImpl(
+        'taskkill.exe',
+        ['/PID', String(pid), '/T', '/F'],
+        { windowsHide: true, timeout: 5_000 },
+        (error) => { resolve(error === null) },
+      )
+    } catch {
+      resolve(false)
+    }
+  })
+}
 
 const MAX_HOST_DIAGNOSTIC_CHARS = 64 * 1024
 
@@ -177,6 +221,7 @@ export class DesktopHostProcess {
     private readonly packageManager?: { readonly pnpm: string; readonly nodeBin: string },
 
     private readonly onPlatformSession?: (session: PlatformSession | null) => void,
+    private readonly termination?: DesktopHostTerminationOptions,
   ) {}
 
   /**
@@ -298,12 +343,23 @@ export class DesktopHostProcess {
     this.stopping = true
     this.onPlatformSession?.(null)
     if (child.connected) child.send({ type: 'shutdown' }, (error) => { if (error !== null) this.fail(error) })
+    const platform = this.termination?.platform ?? process.platform
+    const gracefulDeadlineMs = this.termination?.gracefulDeadlineMs ?? 10_000
+    const forceKillDeadlineMs = this.termination?.forceKillDeadlineMs ?? 5_000
     const exited = this.exitPromise ?? Promise.resolve()
-    const graceful = await exitsWithin(exited, 10_000)
-    if (!graceful) child.kill('SIGTERM')
-    if (!await exitsWithin(exited, 5_000)) {
+    const graceful = await exitsWithin(exited, gracefulDeadlineMs)
+    if (!graceful) {
+      if (platform === 'win32') {
+        const killTree = this.termination?.killProcessTree ?? killWindowsProcessTree
+        const treeKilled = child.pid !== undefined ? await killTree(child.pid) : false
+        if (!treeKilled) child.kill('SIGKILL')
+      } else {
+        child.kill('SIGTERM')
+      }
+    }
+    if (!await exitsWithin(exited, forceKillDeadlineMs)) {
       child.kill('SIGKILL')
-      if (!await exitsWithin(exited, 5_000)) {
+      if (!await exitsWithin(exited, forceKillDeadlineMs)) {
         throw new Error('dsh desktop host did not exit after SIGKILL')
       }
     }

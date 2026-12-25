@@ -3,17 +3,18 @@
  * backing {@link ObservationUiRemote}.
  */
 
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { pickDefined } from './internal-utils.ts'
 import {
   ObservationError,
   type CoDriveEvent,
+  type CoDriveInterruptInput,
+  type CoDriveInterruptReceipt,
   type DesktopSkillStoreLike,
   type FastControlSettingsPatch,
   type ObservationFeatureSettingsPatch,
   type ObservationSettingsView,
   type ObservationUiStatus,
-  type R2ConfirmationPreview,
 } from './types.ts'
 import { isMouseSpeedProfile } from './types-fast-control.ts'
 import { sameCoDriveAnnotation } from './skydive-annotations.ts'
@@ -115,21 +116,6 @@ export function sameObservationSettingsView(
     && left.dryRunDefault === right.dryRunDefault
     && left.cornerFailSafe === right.cornerFailSafe
   )
-}
-
-/**
- * Compare two R2 confirmation previews by token, expiry, and image payload.
- * @param left - Previous emitted R2 preview or `null`.
- * @param right - Candidate next R2 preview or `null`.
- * @returns `true` when both previews are identical.
- */
-export function sameR2ConfirmationPreview(
-  left: R2ConfirmationPreview | null,
-  right: R2ConfirmationPreview | null,
-): boolean {
-  if (left === right) return true
-  if (left === null || right === null) return false
-  return left.token === right.token && left.expiresAt === right.expiresAt && left.pngBase64 === right.pngBase64
 }
 
 /**
@@ -264,5 +250,123 @@ export async function* streamObservationChanges<T>(
   } finally {
     signal.removeEventListener('abort', onAbort)
     unsubscribe()
+  }
+}
+
+/**
+ * Serialize optimistic disable-first or persist-first boolean setting toggles with rollback on abort.
+ * @param options - Channel callbacks, persistence hook, and rollback logger.
+ */
+export async function runBooleanSettingToggle(options: {
+  readonly enabled: boolean
+  readonly combined: AbortSignal
+  readonly channel: 'control' | 'ambient'
+  readonly nextSeq: () => number
+  readonly readSeq: () => number
+  readonly persist?: ((enabled: boolean) => Promise<void>) | undefined
+  readonly enqueuePersist: <T>(channel: 'control' | 'ambient', task: () => Promise<T>) => Promise<T>
+  readonly notifySettingsChanged: () => void
+  readonly onDisableSync: () => void
+  readonly onEnableSync: () => void
+  readonly onRollbackError: (error: unknown) => void
+}): Promise<void> {
+  const seq = options.nextSeq()
+  if (!options.enabled) {
+    options.onDisableSync()
+    options.notifySettingsChanged()
+    await options.enqueuePersist(options.channel, async () => {
+      if (seq !== options.readSeq()) return
+      await options.persist?.(false)
+    })
+    return
+  }
+  const persistedTrue = await options.enqueuePersist(options.channel, async () => {
+    if (seq !== options.readSeq() || options.combined.aborted) return false
+    await options.persist?.(true)
+    return true
+  })
+  if (options.combined.aborted) {
+    if (persistedTrue && seq === options.readSeq()) {
+      try {
+        await options.enqueuePersist(options.channel, async () => {
+          if (seq !== options.readSeq()) return
+          await options.persist?.(false)
+        })
+      } catch (rollbackError) {
+        options.onRollbackError(rollbackError)
+      }
+    }
+    options.combined.throwIfAborted()
+  }
+  if (seq !== options.readSeq()) return
+  options.onEnableSync()
+  options.notifySettingsChanged()
+}
+
+/**
+ * Execute a CoDrive soft-yield or hard-revoke interruption and await native modifier release confirmation.
+ * @param deps - Runtime callbacks wired from {@link ObservationUiRemote}.
+ * @param input - Interruption request payload.
+ * @returns Interruption receipt with independently confirmed modifier release status.
+ */
+export async function executeCoDriveInterrupt(
+  deps: {
+    readonly shouldSoftYieldCoDrive?: ((sessionId: SessionId) => boolean) | undefined
+    readonly onCoDriveSoftYield?: ((sessionId: SessionId) => boolean) | undefined
+    readonly onCoDriveInterrupt?: ObservationUiRemoteOptions['onCoDriveInterrupt']
+    readonly currentTakeoverSessionId: () => SessionId | undefined
+    readonly currentCoDriveSessionId: () => string
+    readonly retireTakeover: () => void
+    readonly revokeControlSession: (sessionId: SessionId) => void
+    readonly revokeAllControlSessions: () => readonly SessionId[]
+    readonly collectCandidateSessions: () => Set<SessionId>
+    readonly publishCoDriveState: (event: CoDriveEvent) => void
+    readonly logWarn: (message: string, error: unknown) => void
+  },
+  input: CoDriveInterruptInput,
+): Promise<CoDriveInterruptReceipt> {
+  const startedAt = performance.now()
+  const reason = input.reason ?? 'wm_input'
+  const targetSession = input.sessionId?.trim()
+  const targetSid = targetSession ? SessionId(targetSession) : undefined
+  const softYield = (reason === 'wm_input' || reason === 'esc') && targetSid !== undefined && input.mode !== 'hard_revoke'
+    && (input.mode === 'soft_yield' || deps.shouldSoftYieldCoDrive?.(targetSid) === true)
+  if (!softYield && (!targetSid || targetSid === deps.currentTakeoverSessionId())) deps.retireTakeover()
+  let softYielded = false
+  if (softYield) {
+    try {
+      softYielded = deps.onCoDriveSoftYield?.(targetSid) === true
+    } catch (error) {
+      deps.logWarn('observation: soft yield failed, revoking control: %s', error)
+    }
+  }
+  if (!softYielded) {
+    if (targetSid) deps.revokeControlSession(targetSid)
+    else {
+      const revoked = new Set(deps.revokeAllControlSessions())
+      for (const id of deps.collectCandidateSessions()) {
+        if (!revoked.has(id)) deps.revokeControlSession(id)
+      }
+    }
+  }
+  deps.publishCoDriveState({ active: false, sessionId: targetSession ?? deps.currentCoDriveSessionId(), phase: 'paused', reason })
+  let modifierStatus: CoDriveInterruptReceipt['modifierStatus'] = 'unconfirmed'
+  if (deps.onCoDriveInterrupt) {
+    try {
+      const release = await deps.onCoDriveInterrupt({
+        ...pickDefined({ sessionId: targetSession }), reason, mode: softYielded ? 'soft_yield' : 'hard_revoke',
+      })
+      if (release === true) modifierStatus = 'confirmed'
+      else if (release === 'not_needed') modifierStatus = 'not_needed'
+    } catch (error) {
+      deps.logWarn('observation: onCoDriveInterrupt modifier release failed: %s', error)
+    }
+  }
+  return {
+    interrupted: true,
+    elapsedMs: Number((performance.now() - startedAt).toFixed(2)),
+    releasedModifiers: modifierStatus === 'confirmed',
+    modifierStatus,
+    ...pickDefined({ requestId: input.requestId, takeoverId: input.takeoverId, softYielded: softYielded || undefined }),
   }
 }

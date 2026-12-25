@@ -6,12 +6,19 @@ import type { PetDesktopAppearance, PetDesktopMessage, PetRendererApi } from '@d
 import { createPetLayoutController } from '../src/client/pet-document-layout.ts'
 import { createPetAudioController } from '../src/client/pet-document-dom.ts'
 import { createInitialPetDocumentState, type DesktopPetHudMessage, type Shape } from '../src/client/pet-document-types.ts'
+import type { DesktopPetLocaleMessage } from '../src/client/pet-document-protocol.ts'
+import { PET_DOCUMENT_URL, syncPetWindowLocale } from '../src/ipc.ts'
 import type { PlaybackIdentity } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type {
   PetPlayer, PetPlayerOptions, PetPlayerReceipt, PetPlayerAppearance, PetPlayerCommand,
 } from '@deepseek-ai/dsh-client-ui-avenlo-pet/player'
 import { mountPetDocument } from '../src/client/pet-document.ts'
 import { createPetBubbleTimerController } from '../src/client/pet-bubble-controller.ts'
+import {
+  createPetBubbleHistoryPanel,
+  createPetBubbleHistoryStore,
+  resolveDesktopPetLocale,
+} from '../src/client/pet-bubble-history.ts'
 import { createPetBubbleViewController } from '../src/client/pet-bubble-view.ts'
 import { createPetChatOverlayController } from '../src/client/pet-chat-overlay.ts'
 import { createPetTactileReactionHelper } from '../src/client/pet-tactile-reactions.ts'
@@ -142,6 +149,9 @@ it('reports initial sleep and visibility facts in a legacy window without an own
 })
 
 function dispatchHud(dispatch: (message: PetDesktopMessage) => void, message: DesktopPetHudMessage): void {
+  Reflect.apply(dispatch, undefined, [message])
+}
+function dispatchLocale(dispatch: (message: PetDesktopMessage) => void, message: DesktopPetLocaleMessage): void {
   Reflect.apply(dispatch, undefined, [message])
 }
 
@@ -6207,4 +6217,306 @@ it('closes open menus/panels, releases hit regions with empty rects on panic-hid
   expect(restored?.body).toBeDefined()
   expect(restored?.body?.width).toBeGreaterThan(0)
   expect(restored?.body?.height).toBeGreaterThan(0)
+})
+
+it('P3-2a: skips ephemeral bubbles regardless of language across store and mounted pet protocol while preserving legacy placeholder filtering', async () => {
+  const store = createPetBubbleHistoryStore(20, () => 10_000)
+  expect(store.record({ text: 'Thinking…', ttl: 4500, ephemeral: true })).toBeUndefined()
+  expect(store.record({ text: 'Listening…', ttl: 4500, source: 'system', ephemeral: true })).toBeUndefined()
+  expect(store.record({ text: '正在想…', ttl: 4500 })).toBeUndefined()
+  expect(store.record({ text: 'Ready to help!', ttl: 4500, source: 'reply' })?.text).toBe('Ready to help!')
+  expect(store.count()).toBe(1)
+
+  const { container, dispatch } = await activated()
+  const body = container.querySelector<HTMLElement>('[data-pet-body]')!
+
+  // Ephemeral thinking, listening, and sending notices (in English) must not pollute history
+  dispatch({ type: 'notice', generation: 1, text: 'Thinking…', actionHint: 'think' })
+  dispatch({
+    type: 'notice',
+    generation: 1,
+    text: 'Listening…',
+    actionHint: 'listen',
+    priority: 'interactive',
+    actions: [{ id: 'voice-reply-send', label: 'Send', primary: true }],
+  })
+  // Menu whisper & balance requests also emit ephemeral placeholders
+  openMenu(container)
+  clickMenu(container, '[data-pet-balance]')
+  // Real non-ephemeral reply and proactive notice ARE retained in history
+  dispatch({ type: 'notice', generation: 1, noticeId: 'chat-reply-en-1', text: 'Here is your summary.' })
+  dispatch({ type: 'notice', generation: 1, noticeId: 'proactive-en-1', text: 'Time to stretch!' })
+
+  body.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientY: 120 }))
+  container.querySelector<HTMLButtonElement>('[data-pet-history]')!.click()
+  const panel = container.querySelector<HTMLElement>('[data-pet-history-panel]')!
+  const texts = [...panel.querySelectorAll<HTMLElement>('.pet-history-text')].map(node => node.textContent)
+  expect(texts).toEqual(['Time to stretch!', 'Here is your summary.'])
+})
+
+it('P3-2a: renders pet-bubble-history in both English and Chinese based on <html lang> and stubbed navigator.language', () => {
+  const prevLang = document.documentElement.lang
+  try {
+    // 1. Explicit <html lang="en-US"> selects English
+    document.documentElement.lang = 'en-US'
+    expect(resolveDesktopPetLocale(document)).toBe('en')
+
+    const nowMs = 1_700_000_000_000
+    const entries = [
+      { id: 'e1', text: 'Stand up for a break', timestamp: nowMs - 10_000, source: 'proactive' as const, ttl: 8000 },
+      { id: 'e2', text: 'Build finished cleanly', timestamp: nowMs - 5 * 60_000, source: 'reply' as const, ttl: 8000 },
+      { id: 'e3', text: 'Soft ocean breeze', timestamp: nowMs - 12 * 60_000, source: 'whisper' as const, ttl: 8000 },
+      { id: 'e4', text: 'Design review at 3pm', timestamp: nowMs - 20 * 60_000, source: 'reminder' as const, ttl: 8000 },
+      { id: 'e5', text: 'Connected', timestamp: nowMs - 30 * 60_000, source: 'system' as const, ttl: 8000 },
+    ]
+    let currentEntries = entries
+    const panel = createPetBubbleHistoryPanel({
+      document,
+      getEntries: () => currentEntries,
+      onSelect: () => {},
+      onClear: () => { currentEntries = [] },
+      onClose: () => {},
+      now: () => nowMs,
+    })
+    document.body.append(panel.el)
+    cleanups.push(() => { panel.dispose() })
+
+    expect(panel.el.getAttribute('aria-label')).toBe('Recent messages')
+    expect(panel.el.querySelector('.pet-history-title')?.textContent).toBe('Recent messages (5)')
+    expect(panel.el.querySelector('[data-pet-history-clear]')?.textContent).toBe('Clear')
+    expect(panel.el.querySelector('[data-pet-history-clear]')?.getAttribute('aria-label')).toBe('Clear recent messages')
+    expect(panel.el.querySelector('[data-pet-history-close]')?.getAttribute('aria-label')).toBe('Close recent messages')
+    expect([...panel.el.querySelectorAll('.pet-history-source')].map(n => n.textContent)).toEqual([
+      'Reminder', 'Reply', 'Whisper', 'Schedule', 'Status',
+    ])
+    expect([...panel.el.querySelectorAll('.pet-history-time')].slice(0, 2).map(n => n.textContent)).toEqual([
+      'Just now', '5 min ago',
+    ])
+    expect(panel.el.textContent ?? '').not.toMatch(/[\u4e00-\u9fff]/u)
+
+    currentEntries = []
+    panel.refresh()
+    expect(panel.el.querySelector('.pet-history-empty')?.textContent).toBe('No recent pet messages yet')
+    expect(panel.el.querySelector('.pet-history-title')?.textContent).toBe('Recent messages')
+
+    // 2. Switching <html lang="zh-CN"> renders Chinese copy on refresh
+    document.documentElement.lang = 'zh-CN'
+    expect(resolveDesktopPetLocale(document)).toBe('zh')
+    currentEntries = entries.slice(0, 2)
+    panel.refresh()
+    expect(panel.el.querySelector('.pet-history-title')?.textContent).toBe('最近消息 (2)')
+    expect(panel.el.querySelector('[data-pet-history-clear]')?.textContent).toBe('清空')
+    expect([...panel.el.querySelectorAll('.pet-history-source')].map(n => n.textContent)).toEqual([
+      '主动提醒', '对话回复',
+    ])
+    expect([...panel.el.querySelectorAll('.pet-history-time')].map(n => n.textContent)).toEqual([
+      '刚刚', '5 分钟前',
+    ])
+    currentEntries = []
+    panel.refresh()
+    expect(panel.el.querySelector('.pet-history-empty')?.textContent).toBe('最近还没有桌宠消息～')
+
+    // 3. Empty <html lang=""> honors explicitly stubbed navigator.language
+    document.documentElement.lang = ''
+    const navSpy = vi.spyOn(window.navigator, 'language', 'get').mockReturnValue('en-GB')
+    try {
+      expect(resolveDesktopPetLocale(document)).toBe('en')
+    } finally {
+      navSpy.mockRestore()
+    }
+  } finally {
+    document.documentElement.lang = prevLang
+  }
+})
+
+it('P3-2b: renders pet-todo panel cleanly in English with zero hardcoded Chinese copy and preserves Chinese in zh-CN', async () => {
+  const prevLang = document.documentElement.lang
+  try {
+    document.documentElement.lang = 'en'
+    let failUpdate = false
+    let rows = [{ id: 't1', text: 'Buy milk', done: false, dueAt: Date.UTC(2030, 0, 2, 12, 30), updatedAt: 1 }]
+    const panelEn = createPetTodoPanel({
+      list: async () => rows,
+      add: async () => {},
+      update: async () => { if (failUpdate) throw 'raw-error' },
+      remove: async () => {},
+    })
+    document.body.append(panelEn.el)
+    cleanups.push(() => { panelEn.dispose() })
+
+    expect(panelEn.el.querySelector('h3')?.textContent).toBe('Personal Todos')
+    const textInput = panelEn.el.querySelector<HTMLInputElement>('[name="text"]')!
+    const dueInput = panelEn.el.querySelector<HTMLInputElement>('[name="due"]')!
+    const submitBtn = panelEn.el.querySelector<HTMLButtonElement>('[type="submit"]')!
+    const cancelBtn = panelEn.el.querySelector<HTMLButtonElement>('[data-action="cancel"]')!
+    const rebaseBtn = panelEn.el.querySelector<HTMLButtonElement>('[data-action="rebase"]')!
+    expect(textInput.getAttribute('aria-label')).toBe('Todo text')
+    expect(textInput.placeholder).toBe('Add a todo')
+    expect(dueInput.getAttribute('aria-label')).toBe('Due time')
+    expect(submitBtn.textContent).toBe('Add')
+    expect(cancelBtn.textContent).toBe('Cancel edit')
+    expect(rebaseBtn.textContent).toBe('Refresh version, keep draft')
+    expect(panelEn.el.querySelector('.empty')?.textContent).toBe('Loading…')
+
+    await panelEn.refresh()
+    expect(panelEn.el.querySelector<HTMLInputElement>('[type="checkbox"]')?.getAttribute('aria-label')).toBe('Complete Buy milk')
+    expect(panelEn.el.querySelector('.todo-content small')?.textContent).toContain('Due:')
+    expect(panelEn.el.querySelector('[data-action="edit"]')?.textContent).toBe('Edit')
+    expect(panelEn.el.querySelector('[data-action="delete"]')?.textContent).toBe('Delete')
+
+    // Confirm-delete flow & edit/error flow stay 100% English
+    panelEn.el.querySelector<HTMLButtonElement>('[data-action="delete"]')!.click()
+    expect(panelEn.el.querySelector('[data-action="confirm-delete"]')?.textContent).toBe('Confirm delete')
+    expect(panelEn.el.querySelector('[data-action="cancel-delete"]')?.textContent).toBe('Cancel')
+    panelEn.el.querySelector<HTMLButtonElement>('[data-action="cancel-delete"]')!.click()
+
+    panelEn.el.querySelector<HTMLButtonElement>('[data-action="edit"]')!.click()
+    expect(submitBtn.textContent).toBe('Save')
+    failUpdate = true
+    panelEn.el.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flush()
+    expect(panelEn.el.querySelector('[role="alert"]')?.textContent).toBe('Operation failed, please retry')
+    rebaseBtn.click()
+    await flush()
+    expect(panelEn.el.querySelector('[role="alert"]')?.textContent).toBe('Version refreshed. Review the list and your draft before saving.')
+    cancelBtn.click()
+
+    rows = []
+    await panelEn.refresh()
+    expect(panelEn.el.querySelector('.empty')?.textContent).toBe('No todos yet')
+    expect(panelEn.el.textContent ?? '').not.toMatch(/[\u4e00-\u9fff]/u)
+
+    // Chinese locale keeps Chinese labels
+    document.documentElement.lang = 'zh-CN'
+    const panelZh = createPetTodoPanel({
+      list: async () => [{ id: 't2', text: '喝水', done: false, dueAt: null, updatedAt: 1 }],
+      add: async () => {},
+      update: async () => {},
+      remove: async () => {},
+    })
+    document.body.append(panelZh.el)
+    cleanups.push(() => { panelZh.dispose() })
+    await panelZh.refresh()
+    expect(panelZh.el.querySelector('h3')?.textContent).toBe('个人待办')
+    expect(panelZh.el.querySelector<HTMLInputElement>('[name="text"]')?.getAttribute('aria-label')).toBe('待办内容')
+    expect(panelZh.el.querySelector<HTMLInputElement>('[type="checkbox"]')?.getAttribute('aria-label')).toBe('完成 喝水')
+  } finally {
+    document.documentElement.lang = prevLang
+  }
+})
+
+it('P1/P2: syncs live locale (zh -> en -> zh) to mounted pet-todo & pet-bubble-history panels and preserves keyboard focus across delete/cancel and locale re-renders', async () => {
+  const prevLang = document.documentElement.lang
+  try {
+    document.documentElement.lang = 'zh-CN'
+    const { container, api, dispatch } = await activated()
+
+    // 1. Mount pet-todo panel in zh-CN, populate two rows via Host todo notice
+    openMenu(container)
+    clickMenu(container, '[data-pet-todo]')
+    const todoReq = api.report.mock.calls.find(([event]) => event.type === 'todo-request')?.[0]
+    expect(todoReq).toBeDefined()
+    if (todoReq === undefined || todoReq.type !== 'todo-request') throw new Error('missing todo-request')
+    dispatch({
+      type: 'notice',
+      generation: 1,
+      identity: { petId: 'alpha', ownerEpoch: 'epoch-one' },
+      text: '',
+      todo: {
+        requestId: todoReq.requestId,
+        ok: true,
+        items: [
+          { id: 't1', text: 'Ship release', done: false, dueAt: Date.UTC(2030, 0, 2, 12, 30), updatedAt: 1 },
+          { id: 't2', text: 'Review notes', done: false, dueAt: null, updatedAt: 2 },
+        ],
+      },
+    })
+    await flush()
+
+    const todoEl = container.querySelector<HTMLElement>('.pet-todo-panel')!
+    expect(todoEl.querySelector('h3')?.textContent).toBe('个人待办')
+    expect(todoEl.querySelector<HTMLInputElement>('[name="text"]')?.placeholder).toBe('添加一件待办')
+    expect(todoEl.querySelector<HTMLInputElement>('[name="text"]')?.getAttribute('aria-label')).toBe('待办内容')
+    expect(todoEl.querySelector<HTMLInputElement>('[name="due"]')?.getAttribute('aria-label')).toBe('截止时间')
+    expect(todoEl.querySelector('[type="submit"]')?.textContent).toBe('添加')
+    expect(todoEl.querySelector('li[data-todo-id="t1"] [data-action="delete"]')?.textContent).toBe('删除')
+
+    // 2. Focus preservation on delete -> confirm-delete -> live locale switch (zh -> en -> zh) -> cancel-delete -> delete
+    const deleteBtn1 = todoEl.querySelector<HTMLButtonElement>('li[data-todo-id="t1"] [data-action="delete"]')!
+    deleteBtn1.focus()
+    expect(document.activeElement).toBe(deleteBtn1)
+    deleteBtn1.click()
+    const confirmBtnZh = todoEl.querySelector<HTMLButtonElement>('li[data-todo-id="t1"] [data-action="confirm-delete"]')!
+    expect(confirmBtnZh.textContent).toBe('确认删除')
+    expect(document.activeElement).toBe(confirmBtnZh)
+
+    // Switch locale zh -> en while confirm-delete is focused: copy updates dynamically AND focus stays on confirm-delete!
+    dispatchLocale(dispatch, { type: 'locale', locale: 'en' })
+    expect(document.documentElement.lang).toBe('en')
+    expect(todoEl.querySelector('h3')?.textContent).toBe('Personal Todos')
+    expect(todoEl.querySelector<HTMLInputElement>('[name="text"]')?.placeholder).toBe('Add a todo')
+    expect(todoEl.querySelector<HTMLInputElement>('[name="text"]')?.getAttribute('aria-label')).toBe('Todo text')
+    expect(todoEl.querySelector<HTMLInputElement>('[name="due"]')?.getAttribute('aria-label')).toBe('Due time')
+    expect(todoEl.querySelector('[type="submit"]')?.textContent).toBe('Add')
+    expect(todoEl.querySelector('li[data-todo-id="t1"] .todo-content small')?.textContent).toContain('Due:')
+    expect(todoEl.querySelector('li[data-todo-id="t2"] [data-action="edit"]')?.textContent).toBe('Edit')
+    const confirmBtnEn = todoEl.querySelector<HTMLButtonElement>('li[data-todo-id="t1"] [data-action="confirm-delete"]')!
+    expect(confirmBtnEn.textContent).toBe('Confirm delete')
+    expect(document.activeElement).toBe(confirmBtnEn)
+
+    // Focus cancel-delete, switch en -> zh -> en, then click cancel-delete: focus restores to row t1's delete button!
+    const cancelDeleteEn = todoEl.querySelector<HTMLButtonElement>('li[data-todo-id="t1"] [data-action="cancel-delete"]')!
+    cancelDeleteEn.focus()
+    expect(document.activeElement).toBe(cancelDeleteEn)
+    dispatchLocale(dispatch, { type: 'locale', locale: 'zh' })
+    expect(document.documentElement.lang).toBe('zh-CN')
+    expect(todoEl.querySelector('h3')?.textContent).toBe('个人待办')
+    const cancelDeleteZh = todoEl.querySelector<HTMLButtonElement>('li[data-todo-id="t1"] [data-action="cancel-delete"]')!
+    expect(cancelDeleteZh.textContent).toBe('取消')
+    expect(document.activeElement).toBe(cancelDeleteZh)
+    cancelDeleteZh.click()
+    const restoredDeleteBtn = todoEl.querySelector<HTMLButtonElement>('li[data-todo-id="t1"] [data-action="delete"]')!
+    expect(document.activeElement).toBe(restoredDeleteBtn)
+
+    // Focus row t2 edit button and switch zh -> en: focus stays on row t2's edit button!
+    const editBtn2Zh = todoEl.querySelector<HTMLButtonElement>('li[data-todo-id="t2"] [data-action="edit"]')!
+    editBtn2Zh.focus()
+    dispatchLocale(dispatch, { type: 'locale', locale: 'en' })
+    const editBtn2En = todoEl.querySelector<HTMLButtonElement>('li[data-todo-id="t2"] [data-action="edit"]')!
+    expect(editBtn2En.textContent).toBe('Edit')
+    expect(document.activeElement).toBe(editBtn2En)
+
+    // 3. Mounted pet-bubble-history panel also updates dynamically on live locale switch (en -> zh -> en)
+    dispatch({ type: 'notice', generation: 1, noticeId: 'chat-reply-live-locale', text: 'Live sync check' })
+    openMenu(container)
+    clickMenu(container, '[data-pet-history]')
+    const historyPanel = container.querySelector<HTMLElement>('[data-pet-history-panel]')!
+    expect(historyPanel.querySelector('.pet-history-title')?.textContent).toBe('Recent messages (1)')
+    expect(historyPanel.querySelector('[data-pet-history-clear]')?.textContent).toBe('Clear')
+    expect(historyPanel.querySelector('.pet-history-source')?.textContent).toBe('Reply')
+
+    dispatchLocale(dispatch, { type: 'locale', locale: 'zh' })
+    expect(document.documentElement.lang).toBe('zh-CN')
+    expect(historyPanel.querySelector('.pet-history-title')?.textContent).toBe('最近消息 (1)')
+    expect(historyPanel.querySelector('[data-pet-history-clear]')?.textContent).toBe('清空')
+    expect(historyPanel.querySelector('.pet-history-source')?.textContent).toBe('对话回复')
+
+    dispatchLocale(dispatch, { type: 'locale', locale: 'en' })
+    expect(document.documentElement.lang).toBe('en')
+    expect(historyPanel.querySelector('.pet-history-title')?.textContent).toBe('Recent messages (1)')
+    expect(historyPanel.querySelector('[data-pet-history-clear]')?.textContent).toBe('Clear')
+
+    // 4. Main-process helper syncPetWindowLocale only targets non-destroyed trusted dsh-app://pet/index.html frames
+    const petSend = vi.fn()
+    const appSend = vi.fn()
+    const destroyedSend = vi.fn()
+    expect(syncPetWindowLocale({ mainFrame: { url: PET_DOCUMENT_URL }, isDestroyed: () => false, send: petSend }, 'dsh:pet:message', 'en')).toBe(true)
+    expect(petSend).toHaveBeenCalledExactlyOnceWith('dsh:pet:message', { type: 'locale', locale: 'en' })
+    expect(syncPetWindowLocale({ mainFrame: { url: 'dsh-app://app/' }, isDestroyed: () => false, send: appSend }, 'dsh:pet:message', 'en')).toBe(false)
+    expect(appSend).not.toHaveBeenCalled()
+    expect(syncPetWindowLocale({ mainFrame: { url: PET_DOCUMENT_URL }, isDestroyed: () => true, send: destroyedSend }, 'dsh:pet:message', 'zh')).toBe(false)
+    expect(destroyedSend).not.toHaveBeenCalled()
+  } finally {
+    document.documentElement.lang = prevLang
+  }
 })

@@ -538,7 +538,10 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       readonly activity?: string
       readonly summary?: string
       readonly resting?: string
-      readonly duePromises?: readonly (string | { readonly id?: string; readonly text: string; readonly targetDate?: string })[]
+      readonly duePromises?: readonly (
+        | string
+        | { readonly id?: string; readonly text: string; readonly targetDate?: string; readonly dueAt?: number }
+      )[]
     } | undefined => {
       const service = readCompanionService(ctx)
       if (typeof service?.ambientNow !== 'function') return undefined
@@ -548,7 +551,10 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         const activity = nonEmptyTrimmed(raw.activity)
         const summary = nonEmptyTrimmed(raw.summary)
         const resting = nonEmptyTrimmed(raw.resting)
-        const duePromises: (string | { readonly id?: string; readonly text: string; readonly targetDate?: string })[] = []
+        const duePromises: (
+          | string
+          | { readonly id?: string; readonly text: string; readonly targetDate?: string; readonly dueAt?: number }
+        )[] = []
         if (Array.isArray(raw.duePromises)) {
           for (const entry of raw.duePromises) {
             if (typeof entry === 'string' && entry.trim().length > 0) {
@@ -557,9 +563,10 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
               const id = nonEmptyTrimmed(entry.id)?.slice(0, 80)
               const text = typeof entry.text === 'string' ? collapseWhitespace(entry.text).slice(0, 44) : ''
               const targetDate = typeof entry.targetDate === 'string' ? collapseWhitespace(entry.targetDate).slice(0, 16) : ''
+              const dueAt = typeof entry.dueAt === 'number' && Number.isFinite(entry.dueAt) && entry.dueAt > 0 ? entry.dueAt : undefined
               if (text.length > 0) {
                 duePromises.push({
-                  ...pickDefined({ id }),
+                  ...pickDefined({ id, dueAt }),
                   text,
                   ...(targetDate.length > 0 ? { targetDate } : {}),
                 })

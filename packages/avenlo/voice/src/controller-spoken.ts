@@ -19,7 +19,6 @@ import {
   type SpokenStreamSlice,
 } from './text.js'
 import {
-  addToBoundedSet,
   buildPlaybackTracePayload,
   hasValidPcmAudio,
   isCommentaryReceiptStatus,
@@ -33,7 +32,7 @@ import {
   type AudioSocket,
   type VoiceTurnTrace,
 } from './controller-helpers.js'
-import { briefErrorMessage } from './host-utils.js'
+import { addBoundedSetEntry, briefErrorMessage } from './host-utils.js'
 
 /** `asr-tts` 模式下单步流式 `<spoken>` 切片与语音合成协调状态。 */
 export interface OwnedStreamSpeechState {
@@ -178,7 +177,7 @@ export class SpokenPlaybackCoordinator {
   }
 
   private rememberBlockedResponseId(responseId: string | undefined): void {
-    if (responseId) addToBoundedSet(this.blockedResponseIds, responseId, MAX_BLOCKED_RESPONSE_IDS)
+    if (responseId) addBoundedSetEntry(this.blockedResponseIds, responseId, MAX_BLOCKED_RESPONSE_IDS)
   }
 
   private clearUnheardTraceSummary(trace: VoiceTurnTrace | undefined): void {
@@ -420,13 +419,13 @@ export class SpokenPlaybackCoordinator {
         this.traceCall(trace, 'first_pcm', undefined, now)
         if (!trace.playbackTraceSent && typeof socket.send === 'function') {
           trace.playbackTraceSent = true
-          if (effectiveResponseId !== undefined) addToBoundedSet(this.announcedResponseIds, effectiveResponseId, 16)
+          if (effectiveResponseId !== undefined) addBoundedSetEntry(this.announcedResponseIds, effectiveResponseId, 16)
           const payload = buildPlaybackTracePayload({ callId: this.host.callId, mode, trace, effectiveResponseId, firstPcmTs: now })
           socket.send(JSON.stringify(payload))
         }
       }
       if (effectiveResponseId !== undefined && !this.announcedResponseIds.has(effectiveResponseId) && typeof socket.send === 'function') {
-        addToBoundedSet(this.announcedResponseIds, effectiveResponseId, 16)
+        addBoundedSetEntry(this.announcedResponseIds, effectiveResponseId, 16)
         socket.send(JSON.stringify({ type: 'playback-response', responseId: effectiveResponseId }))
       }
       if (typeof socket.send === 'function') socket.send(pcm16)
@@ -465,7 +464,7 @@ export class SpokenPlaybackCoordinator {
    */
   handlePlaybackDrained(responseId: string): void {
     if (this.host.provider.sessionOwned) {
-      if (responseId !== this.activeResponseIdValue) { addToBoundedSet(this.drainedResponseIds, responseId, 16); return }
+      if (responseId !== this.activeResponseIdValue) { addBoundedSetEntry(this.drainedResponseIds, responseId, 16); return }
       if (this.ownedStreamSpeech?.responseId === responseId && !this.ownedStreamSpeech.finishedSpeaking) return
       this.drainedResponseIds.delete(responseId); this.clearSpeechDrainTimer(); this.resetSpeechPlayback(); this.emitIdleOrWorkingPhase()
       return
@@ -633,7 +632,7 @@ export class SpokenPlaybackCoordinator {
       const logicalKey = `${input.turn}:${normalizeForCompare(result.text)}`
       const shouldSpeakNow = input.suppressRoutineSpeech !== true || shouldSpeakSkydiveToolReply(distilled)
       if (shouldSpeakNow && hasPlayback(result.liveId) && !input.spokenLogicalResults.has(logicalKey)) {
-        addToBoundedSet(input.spokenLogicalResults, logicalKey, 256)
+        addBoundedSetEntry(input.spokenLogicalResults, logicalKey, 256)
         this.markSummaryReady(input.trace); this.grantOmniPlayback(input.trace, input.turn)
         input.fanout([result.liveId], text, 'speakable')
       } else {

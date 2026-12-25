@@ -129,7 +129,7 @@ export class VoiceInputBuffer {
           turnContinuationMs: this.options.turnContinuationMs,
         })
         if (remaining > 0) {
-          console.log(`[avenlo-voice] +${Date.now() - this.options.t0}ms active speech extends continuation by ${remaining}ms`)
+          console.warn(`[avenlo-voice] +${Date.now() - this.options.t0}ms active speech extends continuation by ${remaining}ms`)
           this.scheduleCommitTimer(remaining)
           return
         }

@@ -6,6 +6,7 @@ import { isAbsolute, join, relative, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { valid } from 'semver'
 import { DESKTOP_HOST_PACKAGE } from './core-package-set.ts'
+import { isPlainRecord } from './record-guard.ts'
 import { parseDesktopRelease, type DesktopRelease } from './release.ts'
 
 /** Descriptor at the root of the immutable Desktop resource tree. */
@@ -56,12 +57,8 @@ export interface UnverifiedDesktopRuntimeDescriptor {
 const PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/[a-z0-9][a-z0-9._~-]*|[a-z0-9][a-z0-9._~-]*)$/u
 const readRuntimeFile = promisify(readFile)
 
-function record(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
 function isUnverifiedRelease(value: unknown): value is UnverifiedDesktopRelease {
-  return record(value)
+  return isPlainRecord(value)
     && typeof value.version === 'string'
     && typeof value.nodeVersion === 'string'
     && typeof value.pnpmVersion === 'string'
@@ -154,7 +151,7 @@ export function writeDesktopRuntime(
     if (!PACKAGE_NAME.test(name)) throw new Error(`desktop runtime: invalid shared package ${name}`)
     const path = `node_modules/${name}`
     const manifest: unknown = JSON.parse(readFileSync(join(runtimePath(root, path), 'package.json'), 'utf8'))
-    if (!record(manifest) || manifest.name !== name || typeof manifest.version !== 'string' || valid(manifest.version) === null) {
+    if (!isPlainRecord(manifest) || manifest.name !== name || typeof manifest.version !== 'string' || valid(manifest.version) === null) {
       throw new Error(`desktop runtime: invalid shared package manifest ${name}`)
     }
     return { name, version: manifest.version, path }
@@ -174,7 +171,7 @@ export function writeDesktopRuntime(
  */
 export function readDesktopRuntime(root: string): UnverifiedDesktopRuntimeDescriptor {
   const value: unknown = JSON.parse(readFileSync(join(root, DESKTOP_RUNTIME_FILE), 'utf8'))
-  if (!record(value) || typeof value.platform !== 'string' || typeof value.arch !== 'string'
+  if (!isPlainRecord(value) || typeof value.platform !== 'string' || typeof value.arch !== 'string'
     || !Array.isArray(value.sharedPackages) || !Array.isArray(value.files)) {
     throw new Error('desktop runtime: invalid descriptor')
   }
@@ -183,7 +180,7 @@ export function readDesktopRuntime(root: string): UnverifiedDesktopRuntimeDescri
   }
   const release = value.release
   const sharedPackages = value.sharedPackages.map((entry: unknown): DesktopSharedPackage => {
-    if (!record(entry) || typeof entry.name !== 'string' || !PACKAGE_NAME.test(entry.name)
+    if (!isPlainRecord(entry) || typeof entry.name !== 'string' || !PACKAGE_NAME.test(entry.name)
       || typeof entry.version !== 'string' || valid(entry.version) === null || entry.path !== `node_modules/${entry.name}`) {
       throw new Error('desktop runtime: invalid shared package record')
     }
@@ -221,7 +218,7 @@ export async function verifyDesktopRuntime(
   if (release.version !== expectedVersion) throw new Error(`desktop runtime: bundled ${release.version} is not the expected ${expectedVersion}`)
   for (const entry of descriptor.sharedPackages) {
     const manifest: unknown = JSON.parse(readFileSync(join(runtimePath(root, entry.path), 'package.json'), 'utf8'))
-    if (!record(manifest) || manifest.name !== entry.name || manifest.version !== entry.version) {
+    if (!isPlainRecord(manifest) || manifest.name !== entry.name || manifest.version !== entry.version) {
       throw new Error(`desktop runtime: shared package metadata mismatch for ${entry.name}`)
     }
   }

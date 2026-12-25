@@ -10,17 +10,16 @@ import { SESSION_QUERY_READ_WINDOW_MAX } from '@deepseek-ai/dsh-session-query'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import {
-  asRecord as record, buildEphemeralChatSystemPrompt, checkPetBackgroundLlmPermit, debugPetOptionalError,
-  generateFallbackEphemeralChat, isAbortFailure, isIncognitoPetSession, readCompanionAmbient, readCompanionLearningSignal,
-  readCompanionPersonaContext, readMemoryDigestSummary, readOptionalService, recordOptionalEphemeralMemoryCue,
-  recordPetBackgroundLlmUsage, sanitizeModelFailureReason, stripToolCallMarkup, trimBounded,
+  asRecord as record, checkPetBackgroundLlmPermit, debugPetOptionalError,
+  readCompanionAmbient, readOptionalService, recordPetBackgroundLlmUsage, sanitizeModelFailureReason,
 } from './ephemeral-chat.ts'
+import { EphemeralChatFlightCoordinator } from './ephemeral-chat-flight.ts'
 import {
   readCompanionService, readCompanionUiService, readCoreDbPort, readDesktopPulseService, readMemoryDigestService,
 } from './service-contracts.ts'
 import { executePetRichInput } from './remote-rich-input.ts'
 import {
-  buildWhisperContextJson, fallbackStillEligible, generateFallbackStreamWhisper, hasActiveVoiceCall, hasBlockedAttentionFocus,
+  buildWhisperContextJson, generateFallbackStreamWhisper, hasActiveVoiceCall, hasBlockedAttentionFocus,
 } from './remote-whisper.ts'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { normalizeOrganizeUserRules } from './file-organizer-rules.ts'
@@ -42,7 +41,7 @@ import type {
   NormalizedOrganizeUserRules, TodoRecord, TodoPatch, ReminderLease, ReminderVersion, FileOrganizePreviewPlan,
   PetOrganizeBatchResult, PetOrganizePreviewItem, PetOrganizeUserRules, PetOrganizedEntry,
 } from './types.ts'
-import { PET_OWNER_SESSION, extractPetChatReplyText } from './store.ts'
+import { PET_OWNER_SESSION } from './store.ts'
 import { LEGACY_PET_ID, parsePetId } from './collection.ts'
 import { queryPetBalance } from './balance.ts'
 import { MEME_DESCRIPTIONS } from './meme-descriptions.ts'
@@ -134,35 +133,14 @@ export function readCompanionPosture(ctx: Context, sessionId?: string): { silent
 
 declare module '@deepseek-ai/dsh-llm' { interface MessageSourceMap { 'avenlo-pet': { kind: 'avenlo-pet'; sessionId: SessionId; requestId: string } } }
 
-type EphemeralChatResult = {
-  ok: boolean
-  reply?: string
-  error?: string
-}
-
-type EphemeralChatIdentity = {
-  readonly text: string
-  readonly petId: string | undefined
-  readonly sessionId: string | undefined
-}
-
-function sameEphemeralChatIdentity(left: EphemeralChatIdentity, right: EphemeralChatIdentity): boolean {
-  return left.text === right.text && left.petId === right.petId && left.sessionId === right.sessionId
-}
-
 /** 原根Session的桌宠owner控制面，非用户输入明确标注avenlo-pet来源。 */
 export class PetUiRemote extends TypertRemoteService {
   private version = 0
   private readonly observers = new Set<() => void>()
   private readonly inputs = new Map<string, { sessionId: SessionId; text: string }>()
   private readonly whispers = new Map<string, { petId: PetId; sessionId: SessionId; imageName: string | undefined }>()
-  private readonly ephemeralResults = new Map<string, { readonly identity: EphemeralChatIdentity; readonly result: EphemeralChatResult }>()
-  private readonly ephemeralInFlight = new Map<string, {
-    readonly identity: EphemeralChatIdentity
-    readonly promise: Promise<EphemeralChatResult>
-    readonly attachCaller: (signal: AbortSignal) => () => void
-  }>()
   private readonly recentInteractions = new Map<string, { kind: string; summary: string; at: number }>()
+  private readonly ephemeralFlight: EphemeralChatFlightCoordinator
 
   private noteRecentInteraction(petId: PetId | string, kind: string): void {
     const summaryMap: Readonly<Record<string, string>> = {
@@ -194,6 +172,13 @@ export class PetUiRemote extends TypertRemoteService {
     private readonly onDesktopInteractionChanged?: () => void,
   ) {
     super(ctx, 'avenloPetUi', { namespace: 'avenloPet' })
+    this.ephemeralFlight = new EphemeralChatFlightCoordinator({
+      store,
+      todos,
+      proactiveEngine,
+      resolvePetId: rawPetId => this.defaultPetId(rawPetId),
+      readRecentInteraction: petKey => this.recentInteractions.get(petKey),
+    })
     void todos.refreshCache(lifetime).catch((error: unknown) => {
       if (error instanceof TypeError || error instanceof ReferenceError || error instanceof SyntaxError) {
         ctx.logger.warn('pet: unexpected todos refreshCache fault (%s)', error.name)
@@ -203,7 +188,25 @@ export class PetUiRemote extends TypertRemoteService {
       return []
     })
     ctx.effect(() => store.subscribe(() => { this.version++; for (const notify of this.observers) notify() }))
+    ctx.on('avenlo/memory-changed', (detail?: { readonly kind?: string }) => {
+      const memCtx = ctx.get('avenloMemoryContext') as {
+        isTombstoned?: (text: string, scope?: string, options?: { readonly sessionId?: string }) => boolean
+      } | undefined
+      if (typeof memCtx?.isTombstoned === 'function') {
+        try {
+          this.ephemeralFlight.purgeTombstoned((text, sid) => (
+            memCtx.isTombstoned?.(text, undefined, sid ? { sessionId: sid } : undefined) === true
+          ))
+        } catch (error: unknown) {
+          debugPetOptionalError(ctx, 'ephemeral-tombstone-purge', error)
+          if (detail?.kind === 'forget' || detail?.kind === 'revert') this.ephemeralFlight.clearHistoryAndResults()
+        }
+      } else if (detail?.kind === 'forget' || detail?.kind === 'revert') {
+        this.ephemeralFlight.clearHistoryAndResults()
+      }
+    }, { global: true })
     ctx.effect(() => () => {
+      this.ephemeralFlight.dispose()
       this.fallbackOrganizer?.close()
       this.fallbackOrganizer = undefined
     })
@@ -310,6 +313,12 @@ export class PetUiRemote extends TypertRemoteService {
     return out
   }
 
+  /**
+   * 汇总当前桌宠待办、搭子约定与记忆约定的每日简报条目。
+   * @param request - 可选会话过滤标识与最大条目数上限。
+   * @param signal - 当前界面请求取消信号。
+   * @returns 统一排序后的只读每日简报条目列表。
+   */
   @Remote
   async getDailyBriefing(
     request: { readonly sessionId?: string; readonly maxItems?: number } | undefined,
@@ -377,17 +386,17 @@ export class PetUiRemote extends TypertRemoteService {
   async removeTodo(id: string, expectedUpdatedAt: number, signal: AbortSignal): Promise<number> {
     return this.todos.remove(id, expectedUpdatedAt, this.owner(signal))
   }
-  /**
-   * 争抢当前版本的有限期提醒租约。
-   * @param version 待办身份与版本。
-   * @param durationMs 租约时长。
-   * @param signal 当前界面请求取消信号。
-   * @returns 租约；已有其他租约时为 null。
-   */
   private requireLeases(): TodoReminderLeases {
     if (!this.reminderLeases) throw new Error('pet: reminder lease unavailable')
     return this.reminderLeases
   }
+  /**
+   * 争抢当前版本的有限期提醒租约。
+   * @param version - 待办身份与版本。
+   * @param durationMs - 租约时长。
+   * @param signal - 当前界面请求取消信号。
+   * @returns 租约；已有其他租约时为 null。
+   */
   @Remote
   async acquireTodoReminder(version: ReminderVersion, durationMs: number, signal: AbortSignal): Promise<ReminderLease | null> {
     const combined = this.owner(signal)
@@ -1477,7 +1486,12 @@ export class PetUiRemote extends TypertRemoteService {
     return { warehouseDir: await this.resolveOrganizer().resolveWarehouseRootAsync(opts.warehouseDir, signal), rules: opts.rules, signal }
   }
 
-  /** Build a structured R1 exact-undo preview plan without creating folders or moving files on disk. */
+  /**
+   * Build a structured R1 exact-undo preview plan without creating folders or moving files on disk.
+   * @param request - Target pet identifier, candidate absolute paths, and optional warehouse or rule overrides.
+   * @param signal - Request cancellation signal.
+   * @returns Structured dry-run file organization preview plan.
+   */
   @Remote
   async previewOrganizePlan(
     request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules },
@@ -1769,154 +1783,10 @@ export class PetUiRemote extends TypertRemoteService {
     error?: string
   }> {
     const callerCombined = this.owner(signal)
-    validateText(request.text, 4096); validateText(request.requestId)
-    const incognitoAtEntry = isIncognitoPetSession(this.ctx, request.sessionId)
-    const identity: EphemeralChatIdentity = { text: request.text, petId: request.petId, sessionId: request.sessionId }
-    const cached = this.ephemeralResults.get(request.requestId)
-    if (cached !== undefined) {
-      if (!sameEphemeralChatIdentity(cached.identity, identity)) throw new Error('pet: ephemeral chat request identity mismatch')
-      return cached.result
-    }
-    const awaitWithCallerAbort = (entry: {
-      readonly promise: Promise<EphemeralChatResult>
-      readonly attachCaller: (callerSig: AbortSignal) => () => void
-    }): Promise<EphemeralChatResult> => {
-      const detach = entry.attachCaller(callerCombined)
-      if (callerCombined.aborted) {
-        detach()
-        return Promise.reject(callerCombined.reason instanceof Error ? callerCombined.reason : new Error('Aborted'))
-      }
-      return new Promise<EphemeralChatResult>((resolve, reject) => {
-        const onAbort = (): void => { reject(callerCombined.reason instanceof Error ? callerCombined.reason : new Error('Aborted')) }
-        callerCombined.addEventListener('abort', onAbort, { once: true })
-        void entry.promise.then(
-          (val) => { callerCombined.removeEventListener('abort', onAbort); detach(); resolve(val) },
-          (err: unknown) => {
-            callerCombined.removeEventListener('abort', onAbort); detach()
-            reject(err instanceof Error ? err : new Error(String(err)))
-          },
-        )
-      })
-    }
-    const existingFlight = this.ephemeralInFlight.get(request.requestId)
-    if (existingFlight !== undefined) {
-      if (!sameEphemeralChatIdentity(existingFlight.identity, identity)) throw new Error('pet: ephemeral chat request identity mismatch')
-      return awaitWithCallerAbort(existingFlight)
-    }
-    const sharedAbort = new AbortController(), combined = this.owner(sharedAbort.signal)
-    let activeCallers = 0
-    const attachCaller = (callerSig: AbortSignal): (() => void) => {
-      activeCallers += 1; let released = false
-      const release = (): void => {
-        if (released) return
-        released = true; callerSig.removeEventListener('abort', onCallerAbort)
-        if ((activeCallers = Math.max(0, activeCallers - 1)) === 0) sharedAbort.abort()
-      }
-      const onCallerAbort = (): void => { release() }
-      if (callerSig.aborted) release(); else callerSig.addEventListener('abort', onCallerAbort, { once: true })
-      return release
-    }
-    const runExecution = async (): Promise<EphemeralChatResult> => {
-      const userText = request.text.trim(), targetId = this.defaultPetId(request.petId), petKey = String(targetId)
-      const view = this.store.viewFor(targetId), now = Date.now()
-      const commitTurn = (replyText: string): EphemeralChatResult => {
-        const recordedUserText = request.synthetic === true ? (request.displayUserText?.trim() || '（和桌宠互动了一下）') : userText
-        this.proactiveEngine?.recordUserActivity()
-        if (request.synthetic !== true && !incognitoAtEntry && !isIncognitoPetSession(this.ctx, request.sessionId)) {
-          recordOptionalEphemeralMemoryCue(this.ctx, {
-            petId: petKey, userText: recordedUserText, replyText, ...pickDefined({ sessionId: request.sessionId || undefined }), at: now,
-          })
-        }
-        this.store.publishChatReply({
-          requestId: request.requestId, ...pickDefined({ sessionId: request.sessionId || undefined }), turn: 0, text: replyText,
-        })
-        const response = { ok: true, reply: replyText }
-        lruSet(this.ephemeralResults, request.requestId, { identity, result: response }, 64)
-        return response
-      }
-
-      const posture = readCompanionPosture(this.ctx, request.sessionId)
-      const personaContext = incognitoAtEntry ? undefined : readCompanionPersonaContext(this.ctx, request.sessionId, now)
-      const ambient = incognitoAtEntry ? undefined : readCompanionAmbient(this.ctx, request.sessionId)
-      const digest = incognitoAtEntry ? undefined : readMemoryDigestSummary(this.ctx, now)
-      const recentLearning = incognitoAtEntry ? undefined : readCompanionLearningSignal(this.ctx, request.sessionId, now)
-      const interaction = this.recentInteractions.get(petKey)
-      const recentTactile = interaction !== undefined && now - interaction.at <= 10 * 60_000 ? interaction.summary : undefined
-      const upcomingTodos = this.todos.cachedUpcoming(2).map(todo => todo.text).filter(Boolean)
-      const systemPrompt = buildEphemeralChatSystemPrompt({
-        petName: view.profile.name,
-        nowMs: now,
-        ...pickDefined({
-          personaContext,
-          moodLabel: posture.moodLabel,
-          recentTactile,
-          recentLearning,
-          ambientSummary: ambient?.summary,
-          digest,
-        }),
-        upcomingTodos,
-      })
-
-      const ephemeralPrompt = [systemPrompt, `用户：${userText}`, `${view.profile.name}：`].join('\n')
-      const roots = this.ctx.get('agents')?.roots() ?? []
-      const preferredAgent = (request.sessionId ? roots.find(agent => agent.session.id === request.sessionId) : undefined)
-        ?? roots.find(agent => fallbackStillEligible(agent, combined))
-        ?? roots[0]
-      const cleanReply = (raw: string): string | undefined => extractPetChatReplyText(raw) ?? trimBounded(stripToolCallMarkup(raw), 140)
-
-      let result: { kind: 'text'; text: string } | { kind: 'unavailable'; reason?: string } = { kind: 'unavailable' }
-      let primaryErrorReason: string | undefined
-      if (preferredAgent !== undefined && fallbackStillEligible(preferredAgent, combined)) {
-        try {
-          const ephemeralResult = await preferredAgent.tryGenerateEphemeral({
-            prompt: ephemeralPrompt,
-            includeSystemContext: false,
-            signal: combined,
-          })
-          if (ephemeralResult.kind === 'text') {
-            const cleanPrimary = cleanReply(ephemeralResult.text)
-            if (cleanPrimary !== undefined) result = { kind: 'text', text: cleanPrimary }
-          }
-        } catch (error) {
-          if (!isAbortFailure(error, combined)) {
-            primaryErrorReason = sanitizeModelFailureReason(error instanceof Error ? error.message : String(error))
-          }
-        }
-      }
-
-      if (result.kind === 'unavailable') {
-        result = await generateFallbackEphemeralChat(
-          this.ctx,
-          preferredAgent,
-          systemPrompt,
-          userText,
-          combined,
-          view.profile.name,
-        )
-        if (result.kind === 'unavailable' && result.reason === undefined && primaryErrorReason !== undefined) {
-          result = { kind: 'unavailable', reason: primaryErrorReason }
-        }
-      }
-
-      if (combined.aborted) combined.throwIfAborted()
-
-      const concise = result.kind === 'text' ? cleanReply(result.text) : undefined
-      if (concise === undefined || concise.length === 0) {
-        return { ok: false, error: (result.kind === 'unavailable' && result.reason) || '当前暂时无法回应，请稍后再试试～' }
-      }
-      return commitTurn(concise)
-    }
-
-    const entry = {
-      identity,
-      promise: runExecution().finally(() => {
-        if (this.ephemeralInFlight.get(request.requestId) === entry) {
-          this.ephemeralInFlight.delete(request.requestId)
-        }
-      }),
-      attachCaller,
-    }
-    this.ephemeralInFlight.set(request.requestId, entry)
-    return awaitWithCallerAbort(entry)
+    return this.ephemeralFlight.execute(request, callerCombined, {
+      ctx: this.ctx,
+      readPosture: sessionId => readCompanionPosture(this.ctx, sessionId),
+      combineWithLifetime: sig => this.owner(sig),
+    })
   }
 }

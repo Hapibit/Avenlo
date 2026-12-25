@@ -67,6 +67,13 @@ export const QWEN_OMNI_VOICES: readonly OmniVoice[] = [
   { value: 'Emilien', name: '埃米尔安', description: '浪漫的法国大哥哥' },
 ]
 
+/** Aliyun Model Studio service region (browser-safe constant union). */
+export type AliyunRegion = 'beijing' | 'singapore'
+/** Aliyun Beijing region default API base URL (browser-safe constant). */
+export const ALIYUN_BEIJING_BASE_URL = 'https://dashscope.aliyuncs.com'
+/** Aliyun Singapore region default API base URL (browser-safe constant). */
+export const ALIYUN_SINGAPORE_BASE_URL = 'https://dashscope-intl.aliyuncs.com'
+
 /** 内置鲸鱼娘（大肥鱼）默认音色标识（用于客户端本地试听与默认选中语义）。 */
 export const BUILTIN_WHALE_VOICE_ID = 'builtin-whale'
 
@@ -75,13 +82,13 @@ export const ALIYUN_TTS_SYSTEM_VOICES = ['longanhuan_v3', 'longanyang', 'longhuh
 export const ALIYUN_TTS_DEFAULT_VOICE = ALIYUN_TTS_SYSTEM_VOICES[0]
 
 /** Whether a narration voice can be used in the selected Model Studio region. */
-export function isTtsVoiceAvailableInRegion(voice: string, region: 'beijing' | 'singapore' | undefined): boolean {
+export function isTtsVoiceAvailableInRegion(voice: string, region: AliyunRegion | undefined): boolean {
   // Bailian lists Dragon Anhuan V3 in Beijing only. Classic is a separate, cross-region system voice.
   return region !== 'singapore' || voice !== 'longanhuan_v3'
 }
 
 /** Resolve the effective narration voice without changing the saved selection. */
-export function resolveTtsVoiceInRegion(region: 'beijing' | 'singapore' | undefined, selected?: string): string {
+export function resolveTtsVoiceInRegion(region: AliyunRegion | undefined, selected?: string): string {
   const voice = selected?.trim()
   if (voice && isTtsVoiceAvailableInRegion(voice, region)) return voice
   return region === 'singapore' ? 'longanhuan' : ALIYUN_TTS_DEFAULT_VOICE

@@ -105,17 +105,37 @@ export class AliyunSessionVoiceProvider implements VoiceProvider {
     input: VoiceProviderStart,
     events: VoiceProviderEvents,
   ): Promise<VoiceProviderSession> {
+    let openAsrSegmentId: string | undefined
+    let startupAborted = false
     const recognition = await this.options.recognition?.start(input, {
       onEvent(event) {
+        if (startupAborted) return
+        if (event.type === 'user.speech.started' && event.itemId !== undefined) openAsrSegmentId = event.itemId
         if (event.type === 'session.started' || event.type === 'session.updated'
           || event.type === 'user.speech.started' || event.type === 'error'
           || (event.type === 'input_transcript.added' && event.item.snapshot === true)) events.onEvent(event)
       },
-      onClose(reason) { events.onClose(reason) },
-      onSpeechStopped(itemId) { events.onSpeechStopped?.(itemId) },
-      onSpeechProgress(itemId) { events.onSpeechProgress?.(itemId) },
-      onFinalTranscript(id, text) { events.onFinalTranscript?.(id, text) },
+      onClose(reason) { if (!startupAborted) events.onClose(reason) },
+      onSpeechStopped(itemId) {
+        if (startupAborted) return
+        if (itemId === undefined || openAsrSegmentId === itemId) openAsrSegmentId = undefined
+        events.onSpeechStopped?.(itemId)
+      },
+      onSpeechProgress(itemId) { if (!startupAborted) events.onSpeechProgress?.(itemId) },
+      onFinalTranscript(id, text) {
+        if (startupAborted) return
+        if (openAsrSegmentId === id) openAsrSegmentId = undefined
+        events.onFinalTranscript?.(id, text)
+      },
     })
+    if (input.signal.aborted) {
+      startupAborted = true
+      await recognition?.close().catch((error: unknown) => {
+        console.warn('[avenlo-voice] recognition close failed after startup abort', briefErrorMessage(error))
+      })
+      input.signal.throwIfAborted()
+      throw new Error('Voice session aborted')
+    }
     let closed = false
     let closing = false
     let generation = 0
@@ -178,6 +198,11 @@ export class AliyunSessionVoiceProvider implements VoiceProvider {
       retireCurrentAsrInstance?.(); retireCurrentAsrInstance = undefined
       const prev = asr; asr = undefined
       if (prev !== undefined) trackRetiringAsr(prev)
+      const openSegmentId = openAsrSegmentId
+      if (openSegmentId !== undefined) {
+        openAsrSegmentId = undefined
+        if (!isTerminated()) events.onSpeechStopped?.(openSegmentId)
+      }
     }
 
     const report = (error: Error): void => {
@@ -210,7 +235,7 @@ export class AliyunSessionVoiceProvider implements VoiceProvider {
 
     const close = (): Promise<void> => {
       if (closePromise) return closePromise
-      closing = true; closed = true; asrReconnecting = false
+      closing = true; closed = true; asrReconnecting = false; openAsrSegmentId = undefined
       clearReconnectAudioBuffer()
       clearTimeout(asrReconnectTimer); asrReconnectTimer = undefined
       retireCurrentAsrInstance?.(); retireCurrentAsrInstance = undefined
@@ -421,7 +446,7 @@ export class AliyunSessionVoiceProvider implements VoiceProvider {
           const attempt = asrReconnectAttempt
           asrReconnecting = false
           asrReconnectAttempt = 0
-          console.log(
+          console.warn(
             `[avenlo-voice] trace call=${shortCallTag(input.realtimeSessionId)} mode=session `
             + `stage=asr_reconnected attempt=${attempt} ts=${Date.now()}`,
           )
@@ -445,7 +470,10 @@ export class AliyunSessionVoiceProvider implements VoiceProvider {
           }
         },
         onSpeechStart: (segmentId) => {
-          if (isCurrentInstance()) events.onEvent({ type: 'user.speech.started', itemId: segmentId })
+          if (isCurrentInstance()) {
+            openAsrSegmentId = segmentId
+            events.onEvent({ type: 'user.speech.started', itemId: segmentId })
+          }
         },
         onSpeechProgress: (segmentId) => {
           if (isCurrentInstance()) events.onSpeechProgress?.(segmentId)
@@ -456,7 +484,10 @@ export class AliyunSessionVoiceProvider implements VoiceProvider {
           }
         },
         onFinal: (text, segmentId) => {
-          if (isCurrentInstance()) events.onFinalTranscript?.(segmentId, text)
+          if (isCurrentInstance()) {
+            if (openAsrSegmentId === segmentId) openAsrSegmentId = undefined
+            events.onFinalTranscript?.(segmentId, text)
+          }
         },
         onFinished: () => {
           if (!isCurrentInstance()) return

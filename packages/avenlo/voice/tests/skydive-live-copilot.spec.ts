@@ -281,8 +281,31 @@ describe('Voice Skydive real-time barge-in halt & automatic live vision co-pilot
     }
   })
 
-  it('rejects a transcription-only fallback returned by a provider', async () => {
-    await expect(createLiveCopilotFixture({ skydive: true, sessionOwned: true }))
+  it('accepts Aliyun single-model sessionOwned Skydive and rejects non-Aliyun providers', async () => {
+    const f = await createLiveCopilotFixture({ skydive: true, sessionOwned: true })
+    try {
+      f.events.onEvent({ type: 'session.started', session: { id: 'single-model-sky' } })
+      f.events.onFinalTranscript?.('sm-1', '打开记事本')
+      await flushMicrotasks()
+      expect(f.followup).toHaveBeenCalledTimes(1)
+      expect(f.followup.mock.calls[0]?.[0].source).toMatchObject({ kind: 'user', form: 'voice-final', skydive: true })
+    } finally {
+      await f.call.close()
+    }
+    const { agent } = createTestAgent('non-aliyun-sky')
+    const nonAliyunRegistry = new LiveCallRegistry(() => agent, {
+      prepareDial: async () => ({
+        voice: 'alloy',
+        sessionOwned: true,
+        provider: {
+          kind: 'openai-compatible',
+          sessionOwned: true,
+          status: async () => ({ kind: 'openai-compatible', ready: true, hasKey: true, voices: [] }),
+          start: async () => { throw new Error('must not start') },
+        },
+      }),
+    })
+    await expect(nonAliyunRegistry.start({ sessionId: 'non-aliyun-sky', skydive: true }))
       .rejects.toMatchObject({ code: 'SKYDIVE_REALTIME_REQUIRED' })
   })
 
@@ -306,8 +329,9 @@ describe('Voice Skydive real-time barge-in halt & automatic live vision co-pilot
   })
 
   it('also halts in-flight desktop control on push-to-talk press and never throws if interruptForRedirect rejects or throws', async () => {
-    const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => {})
+    const stdoutDebugSpy = vi.spyOn(console, 'debug').mockImplementation(() => {})
     const hostCtxReject = new Context()
+    const loggerDebugSpy = vi.spyOn(hostCtxReject.logger, 'debug').mockImplementation(() => {})
     const pulseReject = attachFakeDesktopPulse(hostCtxReject, {
       liveVision: true,
       interruptImpl: async () => { throw new Error('driver offline') },
@@ -317,7 +341,8 @@ describe('Voice Skydive real-time barge-in halt & automatic live vision co-pilot
       expect(() => f.call.setPushToTalk?.(true)).not.toThrow()
       expect(pulseReject.interruptForRedirect).toHaveBeenCalledExactlyOnceWith('barge-reject', 'voice_barge_in')
       await flushMicrotasks()
-      expect(debugSpy).toHaveBeenCalled()
+      expect(loggerDebugSpy).toHaveBeenCalled()
+      expect(stdoutDebugSpy).not.toHaveBeenCalled()
     } finally {
       await f.call.close()
     }
@@ -328,7 +353,7 @@ describe('Voice Skydive real-time barge-in halt & automatic live vision co-pilot
       interruptImpl: () => { throw new Error('sync boom') },
     })
     expect(() => { interruptDesktopControlForVoice(hostCtxThrow, 'barge-sync') }).not.toThrow()
-    debugSpy.mockRestore()
+    stdoutDebugSpy.mockRestore()
   })
 
   it('automatically attaches hot live watch frames for non-deixis utterances when isLiveVisionActive is true, and skips when false', async () => {

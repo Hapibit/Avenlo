@@ -6,20 +6,8 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  app,
-  BrowserWindow,
-  dialog,
-  ipcMain,
-  Menu,
-  nativeImage,
-  powerMonitor,
-  nativeTheme,
-  net,
-  protocol,
-  session,
-  shell,
-  type IpcMainInvokeEvent,
-  type MenuItemConstructorOptions,
+  app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, powerMonitor, nativeTheme, net, protocol, session, shell,
+  type IpcMainInvokeEvent, type MenuItemConstructorOptions,
 } from 'electron'
 import { resolveDesktopPaths } from './paths.ts'
 import { DesktopProjectManager } from './project-manager.ts'
@@ -29,7 +17,7 @@ import { installDesktopDirectoryPicker } from './directory-picker.ts'
 import { installDisplayMediaPermissions, installMicrophonePermissions, type WebRtcStreamViewport } from './microphone-permissions.ts'
 import { installSkydiveWindow } from './skydive-window.ts'
 import { DesktopBackendController } from './backend-controller.ts'
-import { DESKTOP_IPC, SCHEME, assertDesktopSender, type DesktopUpdateState } from './ipc.ts'
+import { DESKTOP_IPC, PET_DOCUMENT_URL, SCHEME, assertDesktopSender, isOwnedMainFrame, syncPetWindowLocale, syncPetWindowsLocale, type DesktopPetLocaleId, type DesktopUpdateState } from './ipc.ts'
 import { readDeviceInfo } from './device-info.ts'
 import { desktopUpdateReadyConfirmation, formatDesktopMessage, resolveDesktopLocale, resolveDesktopStartupLocale } from './locale.ts'
 import { claimDesktopSingleInstance } from './single-instance.ts'
@@ -59,7 +47,7 @@ import { DesktopUpdateOverlays } from './update-overlay.ts'
 import { DesktopQuitConfirmation } from './quit-confirmation.ts'
 import { createDesktopLoginItemController } from './login-item.ts'
 import { DesktopTray } from './tray.ts'
-import { installDesktopPet } from './pet-desktop.ts'
+import { installDesktopPet, PET_IPC } from './pet-desktop.ts'
 import {
   buildEditMenuItems,
   createVoiceHotkeyController,
@@ -630,6 +618,8 @@ async function main(): Promise<void> {
   const petRef: { current?: ReturnType<typeof installDesktopPet> } = {}
   let skydiveActive = false
   let lastControlState: 'off' | 'idle' | 'executing' | 'paused' | 'revoked' | undefined
+  const petLocale = (): DesktopPetLocaleId => (locale.id === 'zh-CN' ? 'zh' : 'en')
+  const syncPetLocales = (): void => { syncPetWindowsLocale(BrowserWindow.getAllWindows(), PET_IPC.message, petLocale()) }
   const syncPetSkydiveState = (): void => {
     const passive = skydiveActive && shouldPetBeSkydivePassive(lastControlState)
     petRef.current?.setSkydivePassive(passive)
@@ -639,7 +629,7 @@ async function main(): Promise<void> {
     primary: currentMainWindow,
     assertProductSender,
     blocked: () => quitting || sessionEnding || isMandatory() || shellInstallerOwnsQuit,
-    locale: () => locale.id === 'zh-CN' ? 'zh' : 'en',
+    locale: petLocale,
     preload: fileURLToPath(new URL('./preload-skydive.cjs', import.meta.url)),
     onActiveChange: (active) => {
       skydiveActive = active
@@ -753,25 +743,31 @@ async function main(): Promise<void> {
   })
   ipcMain.handle(PLATFORM_IPC.close, (event) => { assertMainApplication(event); platformView.close() })
   ipcMain.on(DESKTOP_IPC.nativeThemeSet, (event, source: unknown) => {
-    if (mainWindow !== undefined && event.sender === mainWindow.webContents
-      && event.senderFrame === mainWindow.webContents.mainFrame
+    if (isOwnedMainFrame(mainWindow, event) !== undefined
       && (source === 'light' || source === 'dark' || source === 'system')) nativeTheme.themeSource = source
   })
   ipcMain.handle(DESKTOP_IPC.localeBootstrap, async (event) => {
-    if (event.sender !== mainWindow?.webContents || event.senderFrame !== mainWindow.webContents.mainFrame
-      || new URL(event.senderFrame.url).origin !== new URL(applicationUrl).origin) {
-      throw new Error('desktop welcome: rejected locale request from an unowned frame')
-    }
+    const rejectLocale = (): never => { throw new Error('desktop welcome: rejected locale request from an unowned frame') }
+    const frame = event.senderFrame
+    if (isOwnedMainFrame(mainWindow, event) === undefined || frame === null) return rejectLocale()
+    let senderOrigin = ''
+    try { senderOrigin = new URL(frame.url).origin } catch { return rejectLocale() }
+    if (senderOrigin !== new URL(applicationUrl).origin) return rejectLocale()
     if (welcomeBackend === undefined) throw new Error('desktop welcome: backend unavailable')
     return { languages: systemLanguages, preference: await welcomeBackend.readLocalePreference() }
   })
   ipcMain.on(DESKTOP_IPC.localeChanged, (event, next: unknown) => {
-    const window = mainWindow
-    if (window === undefined || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame
-      || typeof next !== 'string') return
+    if (isOwnedMainFrame(mainWindow, event) === undefined || typeof next !== 'string') return
     const current = resolveDesktopStartupLocale(next, systemLanguages)
     if (current.id === locale.id) return
-    locale = current; platformView.notifyLocaleChanged(); windowsLanguage = locale.id; refreshApplicationMenu()
+    locale = current; platformView.notifyLocaleChanged(); windowsLanguage = locale.id; refreshApplicationMenu(); syncPetLocales()
+  })
+  ipcMain.on(DESKTOP_IPC.petLocaleSync, (e) => {
+    if (e.senderFrame !== null && !e.sender.isDestroyed() && e.senderFrame === e.sender.mainFrame
+      && e.senderFrame.url === PET_DOCUMENT_URL) syncPetWindowLocale(e.sender, PET_IPC.message, petLocale())
+  })
+  app.on('browser-window-created', (_e, win) => {
+    win.webContents.on('did-finish-load', () => { if (!win.isDestroyed()) syncPetWindowLocale(win.webContents, PET_IPC.message, petLocale()) })
   })
   ipcMain.on(DESKTOP_IPC.onboardingActive, (event, active: unknown) => {
     const window = mainWindow
@@ -1007,11 +1003,12 @@ async function main(): Promise<void> {
       })
     })
     ipcMain.on(DESKTOP_IPC.windowsAppearance, (event, language: unknown, color: unknown, symbolColor: unknown) => {
-      if (mainWindow === undefined || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame
+      const window = isOwnedMainFrame(mainWindow, event)
+      if (window === undefined || event.senderFrame === null
         || !event.senderFrame.url.startsWith(`${SCHEME}://app/`)) return
       if (typeof language === 'string' && /^[a-zA-Z]+(?:-[a-zA-Z0-9]+)*$/u.test(language)) windowsLanguage = language
       const validColor = (v: unknown): v is string => typeof v === 'string' && /^(?:#[\da-f]{3,8}|rgba?\([\d.,%\s]+\))$/iu.test(v)
-      if (validColor(color) && validColor(symbolColor)) mainWindow.setTitleBarOverlay({ color, symbolColor })
+      if (validColor(color) && validColor(symbolColor) && !window.isDestroyed()) window.setTitleBarOverlay({ color, symbolColor })
     })
   }
 
@@ -1100,6 +1097,7 @@ async function main(): Promise<void> {
     locale = resolveDesktopStartupLocale(localePreference, systemLanguages)
     windowsLanguage = locale.id
     refreshApplicationMenu()
+    syncPetLocales()
     await enterWorkspace()
     if (!reportedStartupTiming && enteredWorkspace && !isQuitting()) {
       reportedStartupTiming = true

@@ -148,12 +148,14 @@ export class DesktopMandatoryUpdateWindow {
     if (this.embedded) {
       const parent = this.options.parent()
       if (parent !== this.embeddedParent) {
-        if (this.embeddedParent !== undefined && !this.embeddedParent.isDestroyed()) {
+        if (this.embeddedParent !== undefined && !this.embeddedParent.isDestroyed() && !this.embeddedParent.webContents.isDestroyed()) {
           this.embeddedParent.webContents.off('did-finish-load', this.publishEmbedded)
         }
         this.embeddedBlocking = false
         this.embeddedParent = parent
-        if (parent !== undefined && !parent.isDestroyed()) parent.webContents.on('did-finish-load', this.publishEmbedded)
+        if (parent !== undefined && !parent.isDestroyed() && !parent.webContents.isDestroyed()) {
+          parent.webContents.on('did-finish-load', this.publishEmbedded)
+        }
       }
       if (parent === undefined || parent.isDestroyed()) return
     }
@@ -165,17 +167,17 @@ export class DesktopMandatoryUpdateWindow {
       this.deferred = false
       if (this.window !== undefined && this.closing === undefined) {
         const window = this.window
-        window.webContents.send(MANDATORY_IPC.state, this.view())
+        this.sendState(window, this.view())
         this.closing = setTimeout(() => {
           this.closing = undefined
           if (this.window === window) this.window = undefined
-          window.destroy()
+          if (!window.isDestroyed()) window.destroy()
         }, 150)
       }
       this.error = undefined
       if (this.embedded && this.embeddedBlocking) {
         this.embeddedBlocking = false
-        this.embeddedParent?.webContents.send(MANDATORY_IPC.state, this.view())
+        this.sendState(this.embeddedParent, this.view())
       }
       return
     }
@@ -185,7 +187,7 @@ export class DesktopMandatoryUpdateWindow {
     if (this.options.update().phase === 'error') this.restart = undefined
     if (this.embedded) {
       this.embeddedBlocking = true
-      this.embeddedParent?.webContents.send(MANDATORY_IPC.state, this.view())
+      this.sendState(this.embeddedParent, this.view())
       return
     }
     if (this.window === undefined) {
@@ -209,7 +211,7 @@ export class DesktopMandatoryUpdateWindow {
         if (!window.isDestroyed()) window.setTitle(this.options.locale.messages.mandatoryActionFailed)
       })
     }
-    this.window.webContents.send(MANDATORY_IPC.state, this.view())
+    this.sendState(this.window, this.view())
   }
 
   /** Focus the block instead of opening ordinary product or plugin interactions. */
@@ -220,8 +222,10 @@ export class DesktopMandatoryUpdateWindow {
     if (parent?.isMinimized()) parent.restore()
     parent?.show()
     if (this.embedded) parent?.focus()
-    this.window?.show()
-    this.window?.focus()
+    if (this.window !== undefined && !this.window.isDestroyed()) {
+      this.window.show()
+      this.window.focus()
+    }
   }
 
   /** Detach IPC and release the modal during shutdown, including after the main window closes. */
@@ -234,12 +238,18 @@ export class DesktopMandatoryUpdateWindow {
     this.clearNavigation()
     ipcMain.removeHandler(MANDATORY_IPC.status)
     ipcMain.removeHandler(MANDATORY_IPC.action)
-    if (this.embeddedParent !== undefined && !this.embeddedParent.isDestroyed()) {
+    if (this.embeddedParent !== undefined && !this.embeddedParent.isDestroyed() && !this.embeddedParent.webContents.isDestroyed()) {
       this.embeddedParent.webContents.off('did-finish-load', this.publishEmbedded)
-      this.embeddedParent.webContents.send(MANDATORY_IPC.state, { ...this.view(), policy: { blocking: false, checking: false } })
+      this.sendState(this.embeddedParent, { ...this.view(), policy: { blocking: false, checking: false } })
     }
-    this.window?.destroy()
+    if (this.window !== undefined && !this.window.isDestroyed()) this.window.destroy()
     this.window = undefined
+  }
+
+  private sendState(window: BrowserWindow | undefined, state: MandatoryUpdateView): void {
+    if (window !== undefined && !window.isDestroyed() && !window.webContents.isDestroyed()) {
+      window.webContents.send(MANDATORY_IPC.state, state)
+    }
   }
 
   private view(): MandatoryUpdateView {

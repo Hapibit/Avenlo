@@ -53,7 +53,7 @@ export interface LiveCallProviderOptions {
     readonly provider?: VoiceProvider
   }>
   /** Builds the voice-model instructions for one session (persona/mood/mode etc.). */
-  readonly instructions?: (sessionId: string, options?: VoiceCallIntent) => string | Promise<string>
+  readonly instructions?: (sessionId: string, options?: VoiceCallIntent & { readonly refresh?: boolean }) => string | Promise<string>
   /** Host context for the call's disposable session-scoped `avenlo-voice` plugin state domain. */
   readonly ctx?: Context
   /** Optional `pluginState` service or accessor for callers without a full Cordis `Context`. */
@@ -103,13 +103,12 @@ export interface LiveCallSessionOptions {
 /** 按宿主 logger 可用性安全输出语音控制器日志。 */
 export function logVoiceController(ctx: Context | undefined, level: 'info' | 'warn' | 'debug', message: string, detail?: unknown): void {
   if (ctx !== undefined) {
-    const fmt = detail === undefined ? message : `${message} %s`
-    ctx.logger[level](fmt, detail)
+    if (detail === undefined) ctx.logger[level](message)
+    else ctx.logger[level](`${message} %s`, detail)
     return
   }
   const args = detail === undefined ? [] : [detail]
-  if (level === 'warn') console.warn(message, ...args)
-  else if (level === 'info') console.log(message, ...args)
+  if (level === 'warn' || level === 'info') console.warn(message, ...args)
 }
 
 /** 挂接后台异步任务并在拒绝时记录简要错误信息。 */

@@ -9,6 +9,11 @@ import {
   type SelectMenuOption,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
+import {
+  ALIYUN_BEIJING_BASE_URL,
+  ALIYUN_SINGAPORE_BASE_URL,
+  type AliyunRegion,
+} from '../aliyun/voices-catalog.js'
 import { LIVE_SETTINGS_ROUTE } from '../ids.js'
 import {
   isLiveClientErrorCode,
@@ -17,7 +22,7 @@ import {
   type LiveConnectionCode,
   type VoiceProviderKind,
 } from '../kinds.js'
-import { linkAbortSignal, logAudioFallback } from './audio-utils.js'
+import { fetchWithTimeout as sharedFetchWithTimeout, logAudioFallback } from './audio-utils.js'
 import {
   LiveLocalDiscoveryBox,
   type LocalVoiceDiscoveryCandidate,
@@ -29,7 +34,7 @@ import css from './LiveSettings.module.css'
 export type VoiceTranslateFn = PropsLocale<'liveVoice'>['t']
 
 /** 阿里云百炼接入地域枚举。 */
-export type AliyunRegion = 'beijing' | 'singapore'
+export type { AliyunRegion }
 /** 实时语音传输链路模式。 */
 export type TransportMode = 'omni' | 'asr-tts'
 /** CosyVoice 自定义音色审核状态。 */
@@ -42,9 +47,9 @@ export const ALIYUN_TTS_MODEL = 'cosyvoice-v3-flash'
 /** 旧版 TTS 模型标识，用于从 Omni 自定义列表中过滤。 */
 export const LEGACY_TTS_MODEL = 'qwen-audio-3.1-tts-flash'
 /** 阿里云北京地域默认 API 基址。 */
-export const BEIJING_BASE_URL = 'https://dashscope.aliyuncs.com'
+export const BEIJING_BASE_URL = ALIYUN_BEIJING_BASE_URL
 /** 阿里云新加坡地域默认 API 基址。 */
-export const SINGAPORE_BASE_URL = 'https://dashscope-intl.aliyuncs.com'
+export const SINGAPORE_BASE_URL = ALIYUN_SINGAPORE_BASE_URL
 /** 声音设计自定义前缀正则约束（最多 10 位字母或数字）。 */
 export const DESIGN_PREFIX_PATTERN = /^[A-Za-z0-9]{0,10}$/u
 /** 设置读写及状态查询请求的超时时间（毫秒）。 */
@@ -271,35 +276,17 @@ export function formatMessage(
  * @param unmountSignal - 组件卸载时触发的中止信号。
  * @returns 底层 `Response` 对象。
  */
-export async function fetchWithTimeout(
+export function fetchWithTimeout(
   url: string,
   init: RequestInit | undefined,
   timeoutMs: number,
   unmountSignal?: AbortSignal,
 ): Promise<Response> {
-  const abort = new AbortController()
-  const state = { timedOut: false, abortedByUnmount: false }
-  const detachCaller = linkAbortSignal(init?.signal ?? undefined, () => { abort.abort() })
-  const detachUnmount = linkAbortSignal(unmountSignal, () => {
-    state.abortedByUnmount = true
-    abort.abort()
+  return sharedFetchWithTimeout(url, init, {
+    timeoutMs,
+    ...(unmountSignal === undefined ? {} : { secondarySignal: unmountSignal }),
+    createTimeoutError: () => new SettingsTimeoutError('Settings request timed out'),
   })
-  const timer = globalThis.setTimeout(() => {
-    state.timedOut = true
-    abort.abort()
-  }, timeoutMs)
-  try {
-    return await fetch(url, { credentials: 'same-origin', ...init, signal: abort.signal })
-  } catch (error) {
-    if (state.timedOut && !state.abortedByUnmount) {
-      throw new SettingsTimeoutError('Settings request timed out')
-    }
-    throw error
-  } finally {
-    globalThis.clearTimeout(timer)
-    detachCaller()
-    detachUnmount()
-  }
 }
 
 function ttsReviewCacheKey(settings: LiveProviderSettings): string {

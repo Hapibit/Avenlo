@@ -444,9 +444,10 @@ describe('Skydive speed & anti-loop root-cause fixes', () => {
     expect(prompt).toContain('严禁紧接着调用 avenlo_observe_screen')
     expect(prompt).toContain('绝不盲目重复点击同一位置')
 
-    // Natural information-value reply rules (no rigid 15-char choke)
+    // Natural information-value reply rules (no rigid 15-char choke; canonical ≤150 字 lives in INSTRUCTIONS)
     expect(prompt).toContain('只回“好了”')
     expect(prompt).toContain('1–2 句自然简明的纯口语')
+    expect(prompt).toContain('≤150 字')
     expect(prompt).not.toContain('15 个汉字')
     expect(prompt).toContain('禁用 Markdown')
 
@@ -470,6 +471,6 @@ describe('Skydive speed & anti-loop root-cause fixes', () => {
     expect(overrideMsgText).toContain('仅本轮 Skydive')
     expect(overrideMsgText).toContain('操作后勿重复看屏')
     expect(overrideMsgText).toContain('只回“好了”')
-    expect(overrideMsgText).toContain('≤15 字')
+    expect(overrideMsgText).toContain('≤150 字')
   })
 })

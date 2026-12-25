@@ -599,7 +599,7 @@ class AliyunVoiceSession implements VoiceProviderSession {
         return
       }
       case 'input_audio_buffer.speech_started': {
-        console.log(`[avenlo-voice] +${Date.now() - this.#t0}ms speech_started`)
+        console.warn(`[avenlo-voice] +${Date.now() - this.#t0}ms speech_started`)
         const startedId = stringField(payload, 'item_id')
         this.#speechSeq += 1
         this.#speechItemId = startedId; this.#latestVerifiedTranscript = undefined
@@ -623,7 +623,7 @@ class AliyunVoiceSession implements VoiceProviderSession {
         this.#speechItemId ??= itemId
         if (this.input.skydive && itemId) addBoundedSetEntry(this.#pendingSpeechItems, itemId, 4)
         this.#audioTurn++
-        console.log(`[avenlo-voice] +${Date.now() - this.#t0}ms speech_stopped`)
+        console.warn(`[avenlo-voice] +${Date.now() - this.#t0}ms speech_stopped`)
         this.#responses.allowUnsolicitedCreates()
         this.events.onSpeechStopped?.(itemId)
         return
@@ -710,7 +710,7 @@ class AliyunVoiceSession implements VoiceProviderSession {
         }
         const message = wireErrorMessage(payload)
         if (isBenignCancelError(providerCode, message)) {
-          console.log(`[avenlo-voice] aliyun benign cancel error ${tags}`)
+          console.warn(`[avenlo-voice] aliyun benign cancel error ${tags}`)
           if (this.#responses.handleBenignCancelError()) this.#flushPendingSpeakable()
           return
         }

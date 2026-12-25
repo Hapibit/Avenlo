@@ -288,8 +288,8 @@ function isSameElementAtPoint(
   freshTree: UiTreeSnapshot,
   freshNode: UiElementNode,
 ): boolean {
-  if (originalTree.pid > 0 && freshTree.pid > 0 && originalTree.pid !== freshTree.pid) return false
-  if (originalTree.windowId && freshTree.windowId && originalTree.windowId !== freshTree.windowId) return false
+  if (originalTree.pid > 0 && freshTree.pid !== originalTree.pid) return false
+  if (originalTree.windowId && freshTree.windowId !== originalTree.windowId) return false
   if (normalizeRole(freshNode.role) !== normalizeRole(originalNode.role)) return false
   if (normalizeTargetName(freshNode.name) !== normalizeTargetName(originalNode.name)) return false
   if (
@@ -571,7 +571,7 @@ export async function runSkydiveNamedTarget(
     return dispatch(
       { kind, target: 'screen', x: center.x, y: center.y, button: 'left', coordinateSpace: 'screen' },
       verifyElementUnchanged,
-      true,
+      false,
       targetWindowHandle,
     )
   }
@@ -661,7 +661,7 @@ export async function runSkydiveNamedTarget(
       if (isStopped()) return { ok: false, reason: 'control_stopped' }
       return isStartSearchWindow(fg) ? { ok: true } : { ok: false, reason: 'unconfirmed_input' }
     }
-    const typed = await dispatch({ kind: 'type_text', target: 'screen', text: alias.search }, startStillForeground, true)
+    const typed = await dispatch({ kind: 'type_text', target: 'screen', text: alias.search }, startStillForeground, false)
     if (!typed.handled) return typed
     if (!await waitMs(START_SEARCH_WAIT_MS, flowSignal)) return { handled: false, reason: 'control_stopped' }
     const enter = await dispatch({ kind: 'press_key', target: 'screen', key: 'Enter' }, startStillForeground)

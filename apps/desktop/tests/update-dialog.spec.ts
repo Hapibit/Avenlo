@@ -12,6 +12,7 @@ const fixture = await vi.hoisted(async () => {
     destroyed = false
     readonly webContents = Object.assign(new EventEmitter(), {
       send: vi.fn(),
+      isDestroyed: () => this.destroyed,
       mainFrame: { url: 'dsh-app://shell/update-dialog.html' },
       setWindowOpenHandler: vi.fn(),
       insertCSS: vi.fn(async () => 'blur'),
@@ -231,4 +232,20 @@ it('reads the current locale for each presentation', async () => {
     dialogs!.cancel()
     await pending
   }
+})
+
+it('D3 L4: guards webContents.send on dialog replacement and dismissal when webContents is destroyed', async () => {
+  const f = setup()
+  const first = f.show()
+  const window = fixture.windows.at(-1)!
+  window.webContents.send.mockClear()
+
+  vi.spyOn(window.webContents, 'isDestroyed').mockReturnValue(true)
+  const second = f.show()
+  expect((await first).response).toBe(1)
+  expect(window.webContents.send).not.toHaveBeenCalled()
+
+  dialogs!.cancel()
+  expect((await second).response).toBe(1)
+  expect(window.webContents.send).not.toHaveBeenCalled()
 })

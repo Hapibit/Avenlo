@@ -1,7 +1,86 @@
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+const fsControl = vi.hoisted(() => ({
+  linkSyncImpl: undefined as ((
+    actual: typeof import('node:fs').linkSync,
+    ...args: Parameters<typeof import('node:fs').linkSync>
+  ) => ReturnType<typeof import('node:fs').linkSync>) | undefined,
+  renameSyncImpl: undefined as ((
+    actual: typeof import('node:fs').renameSync,
+    ...args: Parameters<typeof import('node:fs').renameSync>
+  ) => ReturnType<typeof import('node:fs').renameSync>) | undefined,
+  openSyncImpl: undefined as ((
+    actual: typeof import('node:fs').openSync,
+    ...args: Parameters<typeof import('node:fs').openSync>
+  ) => ReturnType<typeof import('node:fs').openSync>) | undefined,
+  writeSyncImpl: undefined as ((
+    actual: typeof import('node:fs').writeSync,
+    ...args: Parameters<typeof import('node:fs').writeSync>
+  ) => ReturnType<typeof import('node:fs').writeSync>) | undefined,
+  fsyncSyncImpl: undefined as ((
+    actual: typeof import('node:fs').fsyncSync,
+    ...args: Parameters<typeof import('node:fs').fsyncSync>
+  ) => ReturnType<typeof import('node:fs').fsyncSync>) | undefined,
+  closeSyncImpl: undefined as ((
+    actual: typeof import('node:fs').closeSync,
+    ...args: Parameters<typeof import('node:fs').closeSync>
+  ) => ReturnType<typeof import('node:fs').closeSync>) | undefined,
+  readFileSyncImpl: undefined as ((
+    actual: typeof import('node:fs').readFileSync,
+    ...args: Parameters<typeof import('node:fs').readFileSync>
+  ) => ReturnType<typeof import('node:fs').readFileSync>) | undefined,
+}))
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>()
+  return {
+    ...actual,
+    linkSync(...args: Parameters<typeof actual.linkSync>): void {
+      if (fsControl.linkSyncImpl !== undefined) {
+        fsControl.linkSyncImpl(actual.linkSync, ...args)
+        return
+      }
+      actual.linkSync(...args)
+    },
+    renameSync(...args: Parameters<typeof actual.renameSync>): void {
+      if (fsControl.renameSyncImpl !== undefined) {
+        fsControl.renameSyncImpl(actual.renameSync, ...args)
+        return
+      }
+      actual.renameSync(...args)
+    },
+    openSync(...args: Parameters<typeof actual.openSync>): ReturnType<typeof actual.openSync> {
+      if (fsControl.openSyncImpl !== undefined) return fsControl.openSyncImpl(actual.openSync, ...args)
+      return actual.openSync(...args)
+    },
+    writeSync(...args: Parameters<typeof actual.writeSync>): ReturnType<typeof actual.writeSync> {
+      if (fsControl.writeSyncImpl !== undefined) return fsControl.writeSyncImpl(actual.writeSync, ...args)
+      return actual.writeSync(...args)
+    },
+    fsyncSync(...args: Parameters<typeof actual.fsyncSync>): void {
+      if (fsControl.fsyncSyncImpl !== undefined) {
+        fsControl.fsyncSyncImpl(actual.fsyncSync, ...args)
+        return
+      }
+      actual.fsyncSync(...args)
+    },
+    closeSync(...args: Parameters<typeof actual.closeSync>): void {
+      if (fsControl.closeSyncImpl !== undefined) {
+        fsControl.closeSyncImpl(actual.closeSync, ...args)
+        return
+      }
+      actual.closeSync(...args)
+    },
+    readFileSync(...args: Parameters<typeof actual.readFileSync>): ReturnType<typeof actual.readFileSync> {
+      if (fsControl.readFileSyncImpl !== undefined) return fsControl.readFileSyncImpl(actual.readFileSync, ...args)
+      return actual.readFileSync(...args)
+    },
+  }
+})
+
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
 import { resolveDesktopPaths } from '../src/paths.ts'
 import { DesktopProjectManager } from '../src/project-manager.ts'
 import { composeEntries, loadProfileDirectory, readProfileManifest, readProfilePlugins } from '@deepseek-ai/dsh-app-boot'
@@ -39,6 +118,14 @@ function setup(): { root: string; manager: DesktopProjectManager } {
   return { root, manager: new DesktopProjectManager(resolveDesktopPaths(join(root, '.dsh')), { dsh }) }
 }
 afterEach(() => {
+  fsControl.linkSyncImpl = undefined
+  fsControl.renameSyncImpl = undefined
+  fsControl.openSyncImpl = undefined
+  fsControl.writeSyncImpl = undefined
+  fsControl.fsyncSyncImpl = undefined
+  fsControl.closeSyncImpl = undefined
+  fsControl.readFileSyncImpl = undefined
+  vi.restoreAllMocks()
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
 
@@ -314,6 +401,18 @@ describe.each(['applyRelease', 'disableAllPlugins'] as const)('desktop profile l
     writeFileSync(manager.paths.lock, owner)
     await expect(manager[operation]()).rejects.toThrow('another profile operation is active')
     expect(readFileSync(manager.paths.lock, 'utf8')).toBe(owner)
+    expect(readdirSync(manager.paths.profile)).toEqual(['lock'])
+  })
+
+  it.each(['', 'corrupt-lock'])('self-heals an aged (>5s) 0-byte or unparseable lock (%j) without bricking startup', async (content) => {
+    const { manager } = setup()
+    mkdirSync(manager.paths.profile, { recursive: true })
+    writeFileSync(manager.paths.lock, content)
+    const staleAt = new Date(Date.now() - 10_000)
+    utimesSync(manager.paths.lock, staleAt, staleAt)
+    await expect(manager[operation]()).resolves.toBeUndefined()
+    expect(existsSync(manager.paths.lock)).toBe(false)
+    expect(readdirSync(manager.paths.profile).filter(name => name.startsWith('.lock-'))).toEqual([])
   })
 
   it('rejects a directory at the lock path', async () => {
@@ -359,4 +458,160 @@ describe('desktop link-backend projections', () => {
     expect(lstatSync(join(profile, 'node_modules', 'bridge'), { throwIfNoEntry: false })).toBeUndefined()
     expect(existsSync(join(target, 'package.json'))).toBe(true)
   })
+})
+
+describe('desktop profile lock atomic stale recovery, ownership verification, and fallback cleanup', () => {
+  it('writes pid:nonce owner token during operation, refuses to delete another owner lock in finally, and never masks operation errors with ENOENT', async () => {
+    const { manager } = setup()
+    let observedLockPayload: string | undefined
+
+    fsControl.readFileSyncImpl = (actualRead, targetPath, ...rest) => {
+      if (String(targetPath).endsWith('desktop-runtime.json') && observedLockPayload === undefined) {
+        observedLockPayload = actualRead(manager.paths.lock, 'utf8')
+      }
+      return actualRead(targetPath, ...rest)
+    }
+    await expect(manager.applyRelease()).resolves.toBeUndefined()
+    expect(observedLockPayload).toMatch(new RegExp(`^${String(process.pid)}:[0-9a-f]{16}\\n$`, 'u'))
+    expect(existsSync(manager.paths.lock)).toBe(false)
+
+    // Replace lock with another owner's live token while operation() is running -> finally MUST keep other owner's lock intact.
+    const otherOwnerPayload = '999999:deadbeefcafebabe\n'
+    let swapped = false
+    fsControl.readFileSyncImpl = (actualRead, targetPath, ...rest) => {
+      if (String(targetPath).endsWith('desktop-runtime.json') && !swapped) {
+        swapped = true
+        writeFileSync(manager.paths.lock, otherOwnerPayload)
+      }
+      return actualRead(targetPath, ...rest)
+    }
+    await expect(manager.applyRelease()).resolves.toBeUndefined()
+    expect(existsSync(manager.paths.lock)).toBe(true)
+    expect(readFileSync(manager.paths.lock, 'utf8')).toBe(otherOwnerPayload)
+    rmSync(manager.paths.lock, { force: true })
+
+    // If lock disappears before finally while operation() throws -> original runtime error is preserved (not masked by ENOENT).
+    writeFileSync(join(manager.runtime.dsh, 'desktop-runtime.json'), '{broken')
+    let unlinkedDuringOp = false
+    fsControl.readFileSyncImpl = (actualRead, targetPath, ...rest) => {
+      if (String(targetPath).endsWith('desktop-runtime.json') && !unlinkedDuringOp) {
+        unlinkedDuringOp = true
+        rmSync(manager.paths.lock, { force: true })
+      }
+      return actualRead(targetPath, ...rest)
+    }
+    await expect(manager.applyRelease()).rejects.toThrow(/JSON|Unexpected|property|runtime/iu)
+    expect(existsSync(manager.paths.lock)).toBe(false)
+  })
+
+  it('allows only one winner during concurrent stale-lock recovery without deleting the winner lock', async () => {
+    const { manager } = setup()
+    const contender = new DesktopProjectManager(manager.paths, manager.runtime)
+    mkdirSync(manager.paths.profile, { recursive: true })
+    writeFileSync(manager.paths.lock, '')
+    const staleAt = new Date(Date.now() - 10_000)
+    utimesSync(manager.paths.lock, staleAt, staleAt)
+
+    const results = await Promise.allSettled([manager.applyRelease(), contender.applyRelease()])
+    const fulfilled = results.filter(r => r.status === 'fulfilled')
+    const rejected = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+    expect(fulfilled).toHaveLength(1)
+    expect(rejected).toHaveLength(1)
+    expect(String(rejected[0]?.reason)).toContain('another profile operation is active')
+    expect(existsSync(manager.paths.lock)).toBe(false)
+    expect(readdirSync(manager.paths.profile).filter(name => name.startsWith('.lock-'))).toEqual([])
+  })
+
+  it.each(['ENOENT', 'EEXIST', 'EPERM', 'EACCES'] as const)(
+    'treats renameSync %s during stale-lock reclaim as concurrent contention without deleting the winner lock',
+    async (raceCode) => {
+      const { manager } = setup()
+      mkdirSync(manager.paths.profile, { recursive: true })
+      writeFileSync(manager.paths.lock, '424242:0000111122223333\n')
+      vi.spyOn(process, 'kill').mockImplementation(() => {
+        throw Object.assign(new Error('process absent'), { code: 'ESRCH' })
+      })
+      const winnerLock = `${String(process.pid)}:aaaaaaaaaaaaaaaa\n`
+      fsControl.renameSyncImpl = (_actualRename, oldPath) => {
+        if (String(oldPath).endsWith('lock')) {
+          writeFileSync(manager.paths.lock, winnerLock)
+          throw Object.assign(new Error(`race: ${raceCode}`), { code: raceCode })
+        }
+        throw new Error('unexpected renameSync call')
+      }
+
+      await expect(manager.applyRelease()).rejects.toThrow('another profile operation is active')
+      expect(readFileSync(manager.paths.lock, 'utf8')).toBe(winnerLock)
+      expect(readdirSync(manager.paths.profile).filter(name => name.startsWith('.lock-'))).toEqual([])
+    },
+  )
+
+  it('restores a newly installed live lock and aborts cleanly if another contender already replaced the stale lock before renameSync', async () => {
+    const { manager } = setup()
+    mkdirSync(manager.paths.profile, { recursive: true })
+    writeFileSync(manager.paths.lock, 'stale-corrupt')
+    const staleAt = new Date(Date.now() - 10_000)
+    utimesSync(manager.paths.lock, staleAt, staleAt)
+
+    const winnerLock = `${String(process.pid)}:bbbbbbbbbbbbbbbb\n`
+    fsControl.renameSyncImpl = (actualRename, oldPath, newPath) => {
+      if (String(oldPath).endsWith('lock')) {
+        // Simulate contender A finishing reclaim and installing its live lock just before B's renameSync executes.
+        writeFileSync(manager.paths.lock, winnerLock)
+      }
+      actualRename(oldPath, newPath)
+    }
+
+    await expect(manager.applyRelease()).rejects.toThrow('another profile operation is active')
+    expect(existsSync(manager.paths.lock)).toBe(true)
+    expect(readFileSync(manager.paths.lock, 'utf8')).toBe(winnerLock)
+    expect(readdirSync(manager.paths.profile).filter(name => name.startsWith('.lock-'))).toEqual([])
+  })
+
+  it.each(['writeSync', 'fsyncSync'] as const)(
+    'closes fd and removes partial lock file when non-hardlink fallback %s throws (zero 0-byte orphan)',
+    async (failingCall) => {
+      const { manager } = setup()
+      let lockFallbackFd: number | undefined
+      const closedFds: number[] = []
+
+      fsControl.linkSyncImpl = () => {
+        throw Object.assign(new Error('cross-device hardlink unsupported'), { code: 'EXDEV' })
+      }
+      fsControl.openSyncImpl = (actualOpen, path, flags, mode) => {
+        const fd = actualOpen(path, flags, mode)
+        if (String(path).endsWith('lock') && flags === 'wx') {
+          lockFallbackFd = fd
+        }
+        return fd
+      }
+      if (failingCall === 'writeSync') {
+        fsControl.writeSyncImpl = (actualWrite, fd, ...rest) => {
+          if (lockFallbackFd !== undefined && fd === lockFallbackFd) {
+            throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+          }
+          return actualWrite(fd, ...(rest as [string]))
+        }
+      } else {
+        fsControl.fsyncSyncImpl = (actualFsync, fd) => {
+          if (lockFallbackFd !== undefined && fd === lockFallbackFd) {
+            throw Object.assign(new Error('disk I/O error'), { code: 'EIO' })
+          }
+          actualFsync(fd)
+        }
+      }
+      fsControl.closeSyncImpl = (actualClose, fd) => {
+        closedFds.push(fd)
+        actualClose(fd)
+      }
+
+      await expect(manager.applyRelease()).rejects.toMatchObject({
+        code: failingCall === 'writeSync' ? 'ENOSPC' : 'EIO',
+      })
+      expect(lockFallbackFd).toBeDefined()
+      expect(closedFds).toContain(lockFallbackFd)
+      expect(existsSync(manager.paths.lock)).toBe(false)
+      expect(readdirSync(manager.paths.profile).filter(name => name.startsWith('.lock-'))).toEqual([])
+    },
+  )
 })

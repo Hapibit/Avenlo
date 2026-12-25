@@ -1023,7 +1023,7 @@ export class PetStore {
     return !this.disposed && !this.closing && recordRuntimePetInteraction(this.runtimes, petId, action)
   }
   /**
-   * Persist a new `PetVibePreset` on the selected pet's `pet.json` profile without touching `persona.json`.
+   * Persist a new `PetVibePreset` on the selected pet's `avenlo-core.sqlite` `pet_state` record without touching companion persona state.
    * @param petId - Optional target pet identifier.
    * @param vibePreset - Desired vibe preset tier.
    * @param signal - Request cancellation signal.
@@ -1033,7 +1033,7 @@ export class PetStore {
     return this.updateProactiveSettings({ ...pickDefined({ petId }), vibePreset }, signal)
   }
   /**
-   * Atomically update proactive chat & L0 ambient sight settings in `pet.json` under file lock without CAS races.
+   * Atomically update proactive chat & L0 ambient sight settings in `avenlo-core.sqlite` `pet_state` under lock without CAS races.
    * @param request - Partial proactive chat and ambient sight settings.
    * @param signal - Request cancellation signal.
    * @returns Updated `PetView`.

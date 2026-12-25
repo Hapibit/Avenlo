@@ -445,9 +445,8 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
         return
       case 'session.updated': {
         const vad = summarizeSessionUpdatedConfig(payload)
-        const msg = `[avenlo-voice] webrtc session.updated vad=${vad.vadType} silenceMs=${vad.silenceDurationMs ?? 'unknown'}`
-        if (this.input.skydive && vad.downgradedFromEc) console.warn(msg)
-        else console.info(msg)
+        const downgraded = this.input.skydive && vad.downgradedFromEc ? ' downgradedFromEc=true' : ''
+        console.warn(`[avenlo-voice] webrtc session.updated vad=${vad.vadType} silenceMs=${vad.silenceDurationMs ?? 'unknown'}${downgraded}`)
         this.#confirmSession()
         return
       }
@@ -521,7 +520,7 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
         return
       }
       case 'input_audio_buffer.speech_started': {
-        console.log(`[avenlo-voice] +${Date.now() - this.#t0}ms webrtc speech_started`)
+        console.warn(`[avenlo-voice] +${Date.now() - this.#t0}ms webrtc speech_started`)
         const startedId = stringField(payload, 'item_id')
         this.#speechSeq += 1
         this.#speechItemId = startedId; this.#latestVerifiedTranscript = undefined
@@ -547,7 +546,7 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
           && itemId !== this.#speechItemId && !this.#pendingSpeechItems.has(itemId)) return
         this.#speechItemId ??= itemId
         if (this.input.skydive && itemId) addBoundedSetEntry(this.#pendingSpeechItems, itemId, 4)
-        console.log(`[avenlo-voice] +${Date.now() - this.#t0}ms webrtc speech_stopped`)
+        console.warn(`[avenlo-voice] +${Date.now() - this.#t0}ms webrtc speech_stopped`)
         this.#responses.allowUnsolicitedCreates()
         this.events.onSpeechStopped?.(itemId)
         return

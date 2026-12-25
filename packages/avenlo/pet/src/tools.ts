@@ -45,26 +45,53 @@ export function registerPetTools(owner: Context, agent: Agent, store: PetStore, 
       throw new ToolArgsError([`pet (${toolName}): 不支持的参数字段 ${unknown.join(', ')}（可用：${canonical.join(', ')}）`])
     }
   }
+  const normalizePetAliasRecord = (
+    rawArgs: unknown,
+    aliases: Readonly<Record<string, string>>,
+    toolName: string,
+    strictConflict: boolean,
+  ): unknown => {
+    if (typeof rawArgs !== 'object' || rawArgs === null || Array.isArray(rawArgs)) return rawArgs
+    const next: Record<string, unknown> = { ...(rawArgs as Record<string, unknown>) }
+    for (const [alias, canonical] of Object.entries(aliases)) {
+      if (!Object.hasOwn(next, alias) || next[alias] === undefined) continue
+      if (Object.hasOwn(next, canonical) && next[canonical] !== undefined) {
+        if (strictConflict) {
+          throw new ToolArgsError([`pet (${toolName}): 请勿同时传入 ${canonical} 与别名 ${alias}`])
+        }
+        continue
+      }
+      next[canonical] = next[alias]
+      Reflect.deleteProperty(next, alias)
+    }
+    return next
+  }
   const withPetKeyAliases = (
     tool: ToolDefinition,
     aliases: Readonly<Record<string, string>>,
     toolName: string,
   ): ToolDefinition => ({
     ...tool,
+    ...(typeof tool.planAccess === 'function'
+      ? {
+        planAccess(rawArgs) {
+          return typeof tool.planAccess === 'function'
+            ? tool.planAccess(normalizePetAliasRecord(rawArgs, aliases, toolName, false))
+            : undefined
+        },
+      }
+      : {}),
+    ...(typeof tool.isConcurrencySafe === 'function'
+      ? {
+        isConcurrencySafe(rawArgs) {
+          return typeof tool.isConcurrencySafe === 'function'
+            ? tool.isConcurrencySafe(normalizePetAliasRecord(rawArgs, aliases, toolName, false))
+            : false
+        },
+      }
+      : {}),
     execute(rawArgs, exec) {
-      if (typeof rawArgs !== 'object' || rawArgs === null || Array.isArray(rawArgs)) {
-        return tool.execute(rawArgs, exec)
-      }
-      const next: Record<string, unknown> = { ...(rawArgs as Record<string, unknown>) }
-      for (const [alias, canonical] of Object.entries(aliases)) {
-        if (!Object.hasOwn(next, alias) || next[alias] === undefined) continue
-        if (Object.hasOwn(next, canonical) && next[canonical] !== undefined) {
-          throw new ToolArgsError([`pet (${toolName}): 请勿同时传入 ${canonical} 与别名 ${alias}`])
-        }
-        next[canonical] = next[alias]
-        Reflect.deleteProperty(next, alias)
-      }
-      return tool.execute(next, exec)
+      return tool.execute(normalizePetAliasRecord(rawArgs, aliases, toolName, true), exec)
     },
   })
   const petParameter = { type: 'string', description: '目标桌宠 ID（多宠或原桌宠已删除时必填，可先由 avenlo_pet_get 返回的 petId 确认）。' } as const
@@ -92,7 +119,7 @@ export function registerPetTools(owner: Context, agent: Agent, store: PetStore, 
         })
         return Promise.resolve({ result: JSON.stringify({ petId, ...store.catalogFor(petId, appearance.id, appearance.version) }) })
       } }), { petId: 'pet_id' }, 'avenlo_pet_catalog'),
-    withPetKeyAliases(defineTool({ name: 'avenlo_pet_action', description: '要求指定桌宠执行当前形象的动作；调用前请先用 avenlo_pet_get 获取 appearance_revision 并用 avenlo_pet_catalog 获取合法动作名 name。新请求会替换当前动作，只有渲染回执能报告实际结果。',
+    withPetKeyAliases(defineTool({ name: 'avenlo_pet_action', description: '仅控制桌面宠物动画与动作；操控电脑软件窗口改用 avenlo_observe_act，改搭子称呼/性格/风格改用 avenlo_companion_profile_set。要求指定桌宠执行当前形象的动作；调用前请先用 avenlo_pet_get 获取 appearance_revision 并用 avenlo_pet_catalog 获取合法动作名 name。新请求会替换当前动作，只有渲染回执能报告实际结果。',
       parameters: {
         pet_id: petParameter,
         name: { type: 'string', required: true, examples: ['wave'], description: '目标动作名，须取自 avenlo_pet_catalog 返回的 actions 列表。' },

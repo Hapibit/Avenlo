@@ -1,6 +1,7 @@
 /**
- * Direct OpenAI-compatible `LlmAdapter` for Alibaba Cloud Model Studio `qwen3.8-omni-flash`,
- * powering the Skydive desktop-control backend Agent loop without DeepSeek API calls.
+ * Direct OpenAI-compatible `LlmAdapter` for Alibaba Cloud Model Studio `qwen3.8-omni-flash` (1M context),
+ * powering the single-model Skydive multimodal desktop-control Agent loop without DeepSeek API calls
+ * or a separate Omni Realtime LLM.
  */
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { ImageAttachmentRef, ImageRequestTarget } from '@deepseek-ai/dsh-attachment'
@@ -22,16 +23,17 @@ import type {
   TokenUsage,
   ToolCallId,
 } from '@deepseek-ai/dsh-llm'
-import { asPlainRecord } from '../host-utils.js'
+import { asPlainRecord, redactSecrets } from '../host-utils.js'
 import { aliyunWorkspaceHeaders, type AliyunConfig } from './config.js'
+import { ALIYUN_WORKSPACE_HOST_RE, LOOPBACK_HOSTS } from './protocol.js'
+
+export { redactSecrets }
 
 /** Registered `ctx.llm` provider route id for Skydive's Aliyun Omni HTTP executor. */
 export const SKYDIVE_OMNI_LLM_PROVIDER = 'avenlo-aliyun-omni'
 /** Default Aliyun multimodal model id executed by the Skydive backend Agent. */
 export const SKYDIVE_OMNI_LLM_DEFAULT_MODEL = 'qwen3.8-omni-flash'
 
-const WORKSPACE_HOST_RE = /^[a-z0-9][a-z0-9-]*\.(?:cn-beijing|ap-southeast-1)\.maas\.aliyuncs\.com$/iu
-const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
 const CHAT_COMPLETIONS_PATH = '/compatible-mode/v1/chat/completions'
 const ALLOWED_WORKSPACE_PATHS: ReadonlySet<string> = new Set([
   '/',
@@ -51,21 +53,7 @@ const QUOTA_EXCEEDED_RE = new RegExp(
   + '|quota[\\s_-]+(?:exceeded|exhausted)|out[\\s_-]+of[\\s_-]+credits?)',
   'iu',
 )
-const BEARER_SECRET_RE = /Bearer\s+\S+/giu
-const SK_SECRET_RE = /\bsk-[A-Za-z0-9_-]{8,}\b/gu
 const USER_AGENT_HEADER = 'deepseek-harness/0.2.1 (+https://github.com/deepseek-ai/deepseek-harness)'
-
-/** Scrub exact API keys, Bearer tokens, and `sk-*` keys from provider diagnostics before surfacing errors. */
-export function redactSecrets(text: string, apiKey?: string): string {
-  let scrubbed = text
-  const trimmedKey = apiKey?.trim()
-  if (trimmedKey !== undefined && trimmedKey.length > 0) {
-    scrubbed = scrubbed.replaceAll(trimmedKey, '[REDACTED]')
-  }
-  return scrubbed
-    .replaceAll(BEARER_SECRET_RE, 'Bearer [REDACTED]')
-    .replaceAll(SK_SECRET_RE, '[REDACTED]')
-}
 
 /** Minimal attachment store slice required to read image bytes for multimodal requests. */
 export interface SkydiveAttachmentReader {
@@ -164,7 +152,7 @@ export function aliyunWorkspaceChatCompletionsUrl(
     throw new SkydiveOmniLlmError('Invalid Aliyun workspace chat completions endpoint', 'INVALID_ENDPOINT')
   }
   const hostname = url.hostname.toLowerCase()
-  const isOfficialWorkspace = WORKSPACE_HOST_RE.test(hostname)
+  const isOfficialWorkspace = ALIYUN_WORKSPACE_HOST_RE.test(hostname)
   const isLoopback = options?.allowLoopback === true && LOOPBACK_HOSTS.has(hostname)
   if (!isOfficialWorkspace && !isLoopback) {
     throw new SkydiveOmniLlmError(
@@ -288,14 +276,13 @@ async function serializeMessages(
 ): Promise<WireMessage[]> {
   const conversation: WireMessage[] = []
   const imageCache = new Map<string, string>()
-  const systemParts: string[] = []
-  if (options.system !== undefined && options.system.length > 0) systemParts.push(options.system)
+  let latestHistorySystem = ''
   const messages: readonly RequestMessage[] = options.messages
   for (let i = 0; i < messages.length; i += 1) {
     const message = messages[i]
     if (message.role === 'system') {
       const text = collectPlainText(message.content)
-      if (text.length > 0) systemParts.push(text)
+      if (text.trim().length > 0) latestHistorySystem = text
       continue
     }
     if (message.role === 'developer') {
@@ -377,10 +364,16 @@ async function serializeMessages(
       })
     }
   }
-  const effectiveSystem = systemParts.join('\n\n')
+  const effectiveSystem = latestHistorySystem || options.system || ''
   return effectiveSystem.length > 0
     ? [{ role: 'system', content: effectiveSystem }, ...conversation]
     : conversation
+}
+
+function resolveEnableThinking(reasoningEffort: GenerateOptions['reasoningEffort']): boolean {
+  if (reasoningEffort === undefined) return false
+  const normalized = String(reasoningEffort).trim().toLowerCase()
+  return normalized.length > 0 && normalized !== 'off' && normalized !== 'none'
 }
 
 function buildRequestBody(
@@ -405,7 +398,7 @@ function buildRequestBody(
     modalities: ['text'],
     stream: true,
     stream_options: { include_usage: true },
-    ...(includeEnableThinking ? { enable_thinking: false } : {}),
+    ...(includeEnableThinking ? { enable_thinking: resolveEnableThinking(options.reasoningEffort) } : {}),
     ...(wireTools.length > 0 ? { tools: wireTools } : {}),
     ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
     ...(options.maxTokens === undefined ? {} : { max_tokens: options.maxTokens }),
@@ -763,8 +756,8 @@ export class SkydiveOmniLlmAdapter implements LlmAdapter {
       id: model,
       name: model === SKYDIVE_OMNI_LLM_DEFAULT_MODEL ? 'Qwen3.8 Omni Flash' : model,
       inputModalities: ['text', 'image'],
-      context: { contextWindow: 65_536 },
-      defaultMaxTokens: 4_096,
+      context: { contextWindow: 1_000_000 },
+      defaultMaxTokens: 16_384,
     })
   }
 

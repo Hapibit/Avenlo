@@ -1,17 +1,22 @@
-import { ALLOWED_SKYDIVE_QUICK_KEYS, MAX_SKYDIVE_TARGET_NAME_CHARS } from '../skydive-reflex.js'
+import { ALLOWED_SKYDIVE_QUICK_KEYS, MAX_SKYDIVE_STRUCTURED_TARGET_NAME_CHARS } from '../skydive-reflex.js'
+import {
+  ALIYUN_BEIJING_BASE_URL,
+  ALIYUN_SINGAPORE_BASE_URL,
+  type AliyunRegion,
+} from './voices-catalog.js'
 
-export const ALIYUN_BEIJING_BASE_URL = 'https://dashscope.aliyuncs.com'
-export const ALIYUN_SINGAPORE_BASE_URL = 'https://dashscope-intl.aliyuncs.com'
+export { ALIYUN_BEIJING_BASE_URL, ALIYUN_SINGAPORE_BASE_URL, type AliyunRegion }
 const ALIYUN_REALTIME_PATH = '/api-ws/v1/realtime'
 const ALIYUN_WEBRTC_REALTIME_PATH = '/api/v1/webrtc/realtime'
 export const ALIYUN_DEFAULT_MODEL = 'qwen3.8-omni-flash-realtime'
 export const ALIYUN_TOOL_NAME = 'voice_delegate_task'
-/** Realtime voice tool allowing the Skydive Omni model to run one safe non-destructive desktop step. */
+/**
+ * Legacy Omni Realtime tool for one safe non-destructive desktop step
+ * (single-model Skydive uses `qwen3.8-omni-flash` HTTP tools instead).
+ */
 export const ALIYUN_DESKTOP_ACTION_TOOL = 'desktop_quick_action'
-/** Realtime voice tool allowing the live model to end the active voice call when requested by the user. */
+/** Realtime voice tool for non-Skydive / legacy Omni Realtime models to end the active call. */
 export const ALIYUN_VOICE_END_CALL_TOOL = 'voice_end_call'
-
-export type AliyunRegion = 'beijing' | 'singapore'
 
 /**
  * Workspace-bound Model Studio origin. Qwen3.8-Omni realtime and voice
@@ -47,8 +52,10 @@ export interface AliyunSessionUpdateOptions {
 }
 
 const ALIYUN_SHARED_HOST_RE = /^dashscope(?:-intl)?\.aliyuncs\.com$/iu
-const ALIYUN_WORKSPACE_HOST_RE = /^[a-z0-9-]+\.(?:cn-beijing|ap-southeast-1)\.maas\.aliyuncs\.com$/iu
-const ALIYUN_LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
+/** Strict Model Studio workspace hostname matcher (rejects leading hyphens). */
+export const ALIYUN_WORKSPACE_HOST_RE = /^[a-z0-9][a-z0-9-]*\.(?:cn-beijing|ap-southeast-1)\.maas\.aliyuncs\.com$/iu
+/** Canonical loopback hostnames shared by host endpoint validators and local speech discovery. */
+export const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
 const ALIYUN_REALTIME_ALLOWED_PATHS: ReadonlySet<string> = new Set([
   '/',
   '/api-ws/v1/realtime',
@@ -90,7 +97,7 @@ export function aliyunRealtimeUrl(baseUrl: string, model: string, options?: Aliy
     throw new Error('Invalid Aliyun realtime endpoint')
   }
   const officialHost = isOfficialAliyunHost(url.hostname)
-  const loopbackHost = options?.allowLoopback === true && ALIYUN_LOOPBACK_HOSTS.has(url.hostname.toLowerCase())
+  const loopbackHost = options?.allowLoopback === true && LOOPBACK_HOSTS.has(url.hostname.toLowerCase())
   if (!officialHost && !loopbackHost) {
     throw new Error('Invalid Aliyun realtime endpoint')
   }
@@ -145,7 +152,7 @@ export function aliyunWebRtcRealtimeUrl(baseUrl: string, model: string, options?
     throw new Error('Invalid Aliyun WebRTC realtime endpoint')
   }
   const workspaceHost = ALIYUN_WORKSPACE_HOST_RE.test(url.hostname)
-  const loopbackHost = options?.allowLoopback === true && ALIYUN_LOOPBACK_HOSTS.has(url.hostname.toLowerCase())
+  const loopbackHost = options?.allowLoopback === true && LOOPBACK_HOSTS.has(url.hostname.toLowerCase())
   if (!workspaceHost && !loopbackHost) {
     throw new Error('Aliyun WebRTC realtime requires a Model Studio workspace endpoint')
   }
@@ -221,14 +228,18 @@ function desktopQuickActionToolDefinition(): Record<string, unknown> {
     type: 'function',
     function: {
       name: ALIYUN_DESKTOP_ACTION_TOOL,
-      description: 'Perform ONE safe, non-destructive desktop step immediately: arrow/page/Esc key, scroll, open an app by name, or click a uniquely named non-destructive control visible on screen. Never use for typing, Enter, sending, deleting, paying or multi-step goals.',
+      description:
+        'Perform ONE safe, non-destructive desktop step immediately: arrow/page/Esc key, scroll, open an app by name, or click a uniquely named non-destructive control visible on screen. '
+        + 'Required params by action: key -> key; scroll -> direction ("up"|"down"); open or click -> name. '
+        + 'Never use for typing, Enter, sending, deleting, paying or multi-step goals.',
       parameters: {
         type: 'object',
+        additionalProperties: false,
         properties: {
           action: { type: 'string', enum: ['key', 'scroll', 'open', 'click'] },
           key: { type: 'string', enum: [...ALLOWED_SKYDIVE_QUICK_KEYS] },
           direction: { type: 'string', enum: ['up', 'down'] },
-          name: { type: 'string', description: `Unique app or non-destructive control name (<=${String(MAX_SKYDIVE_TARGET_NAME_CHARS)} chars).` },
+          name: { type: 'string', description: `Unique app or non-destructive control name (<=${String(MAX_SKYDIVE_STRUCTURED_TARGET_NAME_CHARS)} chars).` },
         },
         required: ['action'],
       },

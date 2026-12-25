@@ -22,6 +22,7 @@ import type {
 import type { PetActionMeta, PetNoticeActionHint, PetSchedulerConfig, PetVibePreset, PlaybackIdentity } from '@deepseek-ai/dsh-avenlo-pet/types'
 import { TODO_TEXT_MAX } from '@deepseek-ai/dsh-avenlo-pet/todo-constraints'
 import type { PetR2ConfirmPayload } from './pet-ipc.ts'
+import { isPlainRecord } from './record-guard.ts'
 
 export const MAX_SEEN_REQUEST_IDS = 10_000
 export const ALLOWED_NOTICE_ACTION_HINTS: readonly PetNoticeActionHint[] = [
@@ -137,7 +138,7 @@ function decodeBase64(base64: unknown, maxBytes: number, errorSyntax: string): B
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  if (!isPlainRecord(value)) return false
   const proto: unknown = Object.getPrototypeOf(value)
   return proto === Object.prototype || proto === null
 }

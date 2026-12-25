@@ -249,6 +249,11 @@ export function sanitizeAndParameterizeRecipe(
       ...(textTemplate === undefined ? {} : { textTemplate }),
       ...(step.keys === undefined ? {} : { keys: [...step.keys] }),
       ...(step.coords === undefined ? {} : { coords: { x: Math.round(step.coords.x), y: Math.round(step.coords.y) } }),
+      ...(step.toCoords === undefined ? {} : { toCoords: { x: Math.round(step.toCoords.x), y: Math.round(step.toCoords.y) } }),
+      ...(step.button === undefined ? {} : { button: step.button }),
+      ...(step.deltaX === undefined ? {} : { deltaX: step.deltaX }),
+      ...(step.deltaY === undefined ? {} : { deltaY: step.deltaY }),
+      ...(step.durationMs === undefined ? {} : { durationMs: step.durationMs }),
       ...(step.expectedState === undefined ? {} : { expectedState: step.expectedState }),
     }
     return {

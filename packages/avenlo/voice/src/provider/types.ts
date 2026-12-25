@@ -33,7 +33,10 @@ export interface VoiceProviderStart {
   signal: AbortSignal
 }
 
-/** One Skydive realtime model tool call forwarded to the controller for verified-ASR admission. */
+/**
+ * One Omni Realtime model tool call (non-Skydive `voice_end_call` or legacy Omni Realtime Skydive;
+ * single-model Skydive uses `qwen3.8-omni-flash` HTTP tools instead).
+ */
 export interface SkydiveToolCallRequest {
   readonly callId: string
   readonly name: string
@@ -43,7 +46,7 @@ export interface SkydiveToolCallRequest {
   readonly signal?: AbortSignal
 }
 
-/** Result returned to the realtime provider after executing a Skydive tool call. */
+/** Result returned to the Omni Realtime provider after handling a non-Skydive or legacy Skydive tool call. */
 export interface SkydiveToolCallResult {
   readonly output: string
   readonly continue: boolean
@@ -67,7 +70,10 @@ export interface VoiceProviderEvents {
   onInputInvalidated?(itemId?: string): void
   /** Realtime voice model requested ending the active call after a brief spoken farewell. */
   onEndCallRequested?(callId: string, reason?: string): void
-  /** Realtime Skydive model invoked a desktop or delegation tool directly. */
+  /**
+   * Omni Realtime model invoked `voice_end_call` or a legacy Skydive desktop/delegation tool
+   * (single-model Skydive uses `qwen3.8-omni-flash` instead).
+   */
   onSkydiveToolCall?(call: SkydiveToolCallRequest): Promise<SkydiveToolCallResult>
 }
 

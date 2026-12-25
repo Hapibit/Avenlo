@@ -38,11 +38,6 @@ function bgScanKey(sessionId: SessionId, targetKey: string): string {
   return `${sessionId}\0${targetKey}`
 }
 
-/** Abort and drop any in-flight background UIA scans for `sessionId` (called on clicks or resets). */
-export function cancelBackgroundSecurityUiScans(guardStore: SkydiveSecurityGuardSink, sessionId: SessionId): void {
-  guardStore.cancelPendingBgUiScans?.(sessionId)
-}
-
 /** Minimal debug logger surface accepted by Skydive scan probes. */
 export interface SkydiveSecurityLogger {
   debug(message: string, ...args: unknown[]): void

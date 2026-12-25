@@ -217,4 +217,34 @@ describe('builtin Whale Girl silent auto-enrollment and default playback resolut
     expect(await ensureBuiltinWhaleTtsVoice(failedConfig, {}, { forceRetry: true }))
       .toBe('cosyvoice-v3-flash-whaletts-recovered')
   })
+
+  it('A9 regression: reports state=failed (never ready) in describeBuiltinWhaleTtsState when runtimeState is failed for a bound voice', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (_url: string | URL, init?: RequestInit) => {
+      const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as {
+        input?: { action?: string }
+      }
+      if (body.input?.action === 'query_voice') {
+        return new Response(JSON.stringify({
+          output: { target_model: 'cosyvoice-v3-flash', status: 'UNDEPLOYED' },
+        }), { status: 200 })
+      }
+      return new Response('{}', { status: 500 })
+    }))
+
+    await writeProviderConfig({
+      builtinWhale: {
+        ttsVoiceId: 'cosyvoice-v3-flash-whaletts-undeployed',
+        region: 'beijing',
+        workspaceId: 'ws-whale-01',
+        keyHash: builtinWhaleKeyHash(baseConfig.apiKey),
+      },
+    })
+    const staleSnapshot = await readStoredProviderConfig()
+    expect(await resolveBuiltinWhaleTtsVoiceForPlayback(baseConfig, staleSnapshot)).toBeUndefined()
+    // Even with a stale bound snapshot (or cloned whale voice), failed runtimeState must not report ready.
+    expect(describeBuiltinWhaleTtsState(baseConfig, staleSnapshot)).toEqual({ bound: true, state: 'failed' })
+    expect(describeBuiltinWhaleTtsState(baseConfig, {
+      customVoices: [{ id: 'cosyvoice-v3-flash-whaletts-custom', name: '鲸鱼娘测试', targetModel: 'cosyvoice-v3-flash' }],
+    })).toEqual({ bound: true, state: 'failed' })
+  })
 })

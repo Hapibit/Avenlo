@@ -1,7 +1,9 @@
 /**
- * Skydive safety-brake classifier (`play_control`) and non-destructive `desktop_quick_action`
- * validator/dispatcher. Production ASR only auto-executes `play_control` brakes; directional,
- * scroll, open, and click actions are driven by the Omni realtime model via tool calls.
+ * Skydive safety-brake classifier (`play_control`), instant directional/scroll reflex classifier,
+ * and non-destructive `desktop_quick_action` validator/dispatcher. Single-model Skydive
+ * (`qwen3.8-omni-flash` over HTTP + ASR/TTS) runs local `play_control` brakes and instant
+ * directional/page/scroll/Esc keys while handing desktop tasks to the backend Agent loop;
+ * `desktop_quick_action` tool validation remains for legacy Omni Realtime tool-call paths.
  */
 import type { Context } from '@deepseek-ai/cordis'
 
@@ -214,8 +216,11 @@ export const KEY_REFLEX_RULES: ReadonlyArray<readonly [RegExp, string, string]> 
   [/^(?:按\s*esc|escape|esc)$/iu, 'Escape', 'Esc'],
 ]
 
-/** Maximum character length for a quick-action open/click target name. */
+/** Maximum character length for a quick-action open/click target name from raw ASR text. */
 export const MAX_SKYDIVE_TARGET_NAME_CHARS = 16
+
+/** Maximum character length for a structured `desktop_quick_action` tool target name. */
+export const MAX_SKYDIVE_STRUCTURED_TARGET_NAME_CHARS = 48
 
 /** Non-destructive key enum derived directly from `KEY_REFLEX_RULES` (single source of truth). */
 export const ALLOWED_SKYDIVE_QUICK_KEYS: readonly string[] = KEY_REFLEX_RULES.map(([, key]) => key)
@@ -256,6 +261,7 @@ const ROUTINE_ACTION_CONFIRM_RE = new RegExp(
 
 const NAMED_TARGET_RE = /^(?:帮我|请)?(打开|启动|运行|点击|点一下|单击|点)\s*(.{1,16})$/u
 const NAMED_TARGET_REJECT_RE = /(?:第.|这|那|它|上面|下面|左边|右边|中间|这里|那里|一下$|^一下|我的|你的|然后|并且|玩|输入|查找|^浏览器$|^\d+$|.+\s*搜索|搜索\s*.+)/u
+const STRUCTURED_TARGET_REJECT_RE = /^(?:这|这个|那|那个|它|这里|那里|上面|下面|左边|右边|中间|一下|浏览器|\d+)$/u
 const MULTI_CLAUSE_TASK_RE = /(?:发消息|写字|发给|告诉|查一下)/u
 const DESTRUCTIVE_NORMALIZED_RE = new RegExp(
   '(?:发送|删除|清空|付款|支付|提交|卸载|注销|关机|重启|格式化|确认|确定|允许|同意|授权|购买|下单|转账|发布|关闭|退出'
@@ -588,9 +594,24 @@ export function classifySkydiveVoiceReflex(rawText: string): SkydiveVoiceReflex 
   return undefined
 }
 
-const ALLOWED_REFLEX_KEYS: ReadonlyMap<string, string> = new Map(
-  KEY_REFLEX_RULES.map(([, key, label]) => [key, label]),
+const ALLOWED_REFLEX_KEYS_LOWER: ReadonlyMap<string, { readonly key: string; readonly label: string }> = new Map(
+  KEY_REFLEX_RULES.map(([, key, label]) => [key.toLowerCase(), { key, label }]),
 )
+
+/**
+ * Return `true` when `rawArgs` is a JSON `open`/`click` quick-action call targeting a non-destructive name
+ * (safe to escalate to the full desktop Agent when quick-action eligibility rules reject it).
+ */
+export function isNonDestructiveQuickActionTarget(rawArgs: string): boolean {
+  let parsed: unknown
+  try { parsed = JSON.parse(rawArgs) } catch { return false }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return false
+  const obj = parsed as Record<string, unknown>
+  if (obj.action !== 'open' && obj.action !== 'click') return false
+  if (typeof obj.name !== 'string') return false
+  const name = obj.name.replace(NAMED_TARGET_HEAD_RE, '').replace(NAMED_TARGET_TRAIL_RE, '').trim()
+  return name.length > 0 && !isDestructiveQuickTarget(name)
+}
 
 /**
  * Parse and validate an Omni `desktop_quick_action` JSON payload against non-destructive
@@ -604,8 +625,8 @@ export function toSkydiveQuickActionReflex(rawArgs: string): SkydiveVoiceReflex 
   const action = obj.action
   if (action === 'key') {
     const key = typeof obj.key === 'string' ? obj.key.trim() : ''
-    const label = ALLOWED_REFLEX_KEYS.get(key)
-    return label === undefined ? undefined : { kind: 'key', key, label }
+    const matched = ALLOWED_REFLEX_KEYS_LOWER.get(key.toLowerCase())
+    return matched === undefined ? undefined : { kind: 'key', key: matched.key, label: matched.label }
   }
   if (action === 'scroll') {
     if (obj.direction === 'up') return { kind: 'scroll', deltaY: 4, label: '向上滚动' }
@@ -615,10 +636,9 @@ export function toSkydiveQuickActionReflex(rawArgs: string): SkydiveVoiceReflex 
   if (action === 'open' || action === 'click') {
     if (typeof obj.name !== 'string') return undefined
     const name = obj.name.replace(NAMED_TARGET_HEAD_RE, '').replace(NAMED_TARGET_TRAIL_RE, '').trim()
-    if (name.length === 0 || name.length > MAX_SKYDIVE_TARGET_NAME_CHARS) return undefined
-    if (MULTI_CLAUSE_TASK_RE.test(name) || NAMED_TARGET_REJECT_RE.test(name)) return undefined
+    if (name.length === 0 || name.length > MAX_SKYDIVE_STRUCTURED_TARGET_NAME_CHARS) return undefined
+    if (MULTI_CLAUSE_TASK_RE.test(name) || STRUCTURED_TARGET_REJECT_RE.test(name)) return undefined
     if (isDestructiveQuickTarget(name)) return undefined
-    if (action === 'click' && BARE_DIAN_COMPOUND_RE.test(`点${name}`)) return undefined
     return { kind: action, name, label: name }
   }
   return undefined

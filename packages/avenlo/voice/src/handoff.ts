@@ -43,8 +43,7 @@ export const WORKER_HANDOFF_PREFACE =
   + 'open with <spoken>1-3 plain spoken sentences stating the core conclusion and, for knowledge-base answers, only the '
   + 'short document basename plus physical page number or sheet name (never read .avenlo/knowledge/ prefixes, file '
   + 'extensions, sha256, revisionId, row/column/line numbers, Markdown headings, lists, tables, code, or URLs)</spoken>, '
-  + 'then keep full Markdown details, tables, code, and PDF presentationMeta citations outside </spoken>. '
-  + '口播知识库结论时只报“核心结论+简短文档基名+物理页码或工作表名”，禁念 `.avenlo/knowledge/` 前缀、扩展名、`sha256`、`revisionId` 与行列号。'
+  + 'then keep full Markdown details, tables, code, and PDF presentationMeta citations outside </spoken>.'
 
 /** Skydive 桌面控屏模式的精简语音交接说明（不含 `<spoken>` 或知识库引用格式）。 */
 export const SKYDIVE_WORKER_HANDOFF_PREFACE =

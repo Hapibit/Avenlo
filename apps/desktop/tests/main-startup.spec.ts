@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import type { MenuItemConstructorOptions, MessageBoxOptions } from 'electron'
-import { DESKTOP_IPC, type DesktopUpdateState } from '../src/ipc.ts'
+import { DESKTOP_IPC, PET_DOCUMENT_URL, type DesktopUpdateState } from '../src/ipc.ts'
 import { MANDATORY_IPC } from '../src/mandatory-update-ipc.ts'
 import { DesktopHostFatalError, DesktopHostUncleanExitError } from '../src/host-process.ts'
 import { en, zh } from '../src/locale.ts'
@@ -2525,4 +2525,122 @@ it('P2-Desktop-2: strips credentials & handles malformed/rejecting openExternal,
   expect(harness.nativeTheme.themeSource).toBe('system')
   themeListener!({ sender: window.webContents, senderFrame: window.webContents.mainFrame }, 'dark')
   expect(harness.nativeTheme.themeSource).toBe('dark')
+})
+
+it('P2: guards petLocaleSync IPC against null senderFrame, destroyed sender, subframes, and non-pet URLs', async () => {
+  await import('../src/main.ts')
+  await harness.preparing.promise
+  harness.prepared.resolve()
+  await harness.hostStarted.promise
+  harness.hosts[0]!.ready.resolve()
+  await harness.navigated.promise
+
+  const petLocaleSyncListener = harness.ipcOn.mock.calls.find(([channel]) => channel === DESKTOP_IPC.petLocaleSync)?.[1]
+  expect(petLocaleSyncListener).toBeDefined()
+
+  const send = vi.fn()
+  // 1. Null senderFrame (e.g. detached frame while mainFrame is also null) must not throw or send
+  expect(() => {
+    petLocaleSyncListener!({
+      sender: { mainFrame: null, isDestroyed: () => false, send },
+      senderFrame: null,
+    })
+  }).not.toThrow()
+  expect(send).not.toHaveBeenCalled()
+
+  // 2. Destroyed sender must short-circuit before touching sender.mainFrame
+  const destroyedSender = {
+    get mainFrame(): never { throw new Error('mainFrame accessed on destroyed WebContents') },
+    isDestroyed: () => true,
+    send,
+  }
+  expect(() => {
+    petLocaleSyncListener!({
+      sender: destroyedSender,
+      senderFrame: { url: PET_DOCUMENT_URL },
+    })
+  }).not.toThrow()
+  expect(send).not.toHaveBeenCalled()
+
+  // 3. Subframe with PET_DOCUMENT_URL and mainFrame with non-pet URL are rejected
+  const petMainFrame = { url: PET_DOCUMENT_URL }
+  petLocaleSyncListener!({
+    sender: { mainFrame: petMainFrame, isDestroyed: () => false, send },
+    senderFrame: { url: PET_DOCUMENT_URL },
+  })
+  const appMainFrame = { url: 'dsh-app://app/' }
+  petLocaleSyncListener!({
+    sender: { mainFrame: appMainFrame, isDestroyed: () => false, send },
+    senderFrame: appMainFrame,
+  })
+  expect(send).not.toHaveBeenCalled()
+
+  // 4. Trusted non-destroyed pet mainFrame receives locale sync
+  petLocaleSyncListener!({
+    sender: { mainFrame: petMainFrame, isDestroyed: () => false, send },
+    senderFrame: petMainFrame,
+  })
+  expect(send).toHaveBeenCalledExactlyOnceWith(PET_IPC.message, { type: 'locale', locale: 'en' })
+})
+
+it('D2 L4: guards nativeThemeSet, localeBootstrap, localeChanged, and windowsAppearance against null senderFrame and destroyed window/webContents', async () => {
+  await import('../src/main.ts')
+  await harness.preparing.promise
+  harness.prepared.resolve()
+  await harness.hostStarted.promise
+  harness.hosts[0]!.ready.resolve()
+  await harness.navigated.promise
+
+  const window = harness.windows[0]!
+  const nativeThemeSet = harness.ipcOn.mock.calls.find(([channel]) => channel === DESKTOP_IPC.nativeThemeSet)![1]
+  const localeChanged = harness.ipcOn.mock.calls.find(([channel]) => channel === DESKTOP_IPC.localeChanged)![1]
+  const windowsAppearance = harness.ipcOn.mock.calls.find(([channel]) => channel === DESKTOP_IPC.windowsAppearance)![1]
+  const localeBootstrap = harness.handlers.get(DESKTOP_IPC.localeBootstrap)!
+
+  // 1. Null senderFrame (even when mainFrame is also null during detach) must not throw or apply changes
+  const origMainFrame = window.webContents.mainFrame
+  Object.defineProperty(window.webContents, 'mainFrame', { configurable: true, value: null })
+  const nullEvent = { sender: window.webContents, senderFrame: null }
+  harness.nativeTheme.themeSource = 'system'
+  window.setTitleBarOverlay.mockClear()
+  const menuCountBefore = harness.menu.setApplicationMenu.mock.calls.length
+  expect(() => { nativeThemeSet(nullEvent, 'dark') }).not.toThrow()
+  expect(() => { localeChanged(nullEvent, 'zh') }).not.toThrow()
+  expect(() => { windowsAppearance(nullEvent, 'zh-CN', '#ffffff', '#000000') }).not.toThrow()
+  await expect(Promise.resolve().then(() => localeBootstrap(nullEvent as never))).rejects.toThrow(/unowned frame/)
+  expect(harness.nativeTheme.themeSource).toBe('system')
+  expect(window.setTitleBarOverlay).not.toHaveBeenCalled()
+  expect(harness.menu.setApplicationMenu).toHaveBeenCalledTimes(menuCountBefore)
+  Object.defineProperty(window.webContents, 'mainFrame', { configurable: true, value: origMainFrame })
+
+  // 2. Destroyed webContents must short-circuit BEFORE reading mainFrame
+  const validEvent = { sender: window.webContents, senderFrame: origMainFrame }
+  const isContentsDestroyed = vi.spyOn(window.webContents, 'isDestroyed').mockReturnValue(true)
+  Object.defineProperty(window.webContents, 'mainFrame', {
+    configurable: true,
+    get(): never { throw new Error('mainFrame accessed on destroyed webContents') },
+  })
+  expect(() => { nativeThemeSet(validEvent, 'dark') }).not.toThrow()
+  expect(() => { localeChanged(validEvent, 'zh') }).not.toThrow()
+  expect(() => { windowsAppearance(validEvent, 'zh-CN', '#ffffff', '#000000') }).not.toThrow()
+  await expect(Promise.resolve().then(() => localeBootstrap(validEvent as never))).rejects.toThrow(/unowned frame/)
+  expect(harness.nativeTheme.themeSource).toBe('system')
+  expect(window.setTitleBarOverlay).not.toHaveBeenCalled()
+  Object.defineProperty(window.webContents, 'mainFrame', { configurable: true, value: origMainFrame })
+  isContentsDestroyed.mockRestore()
+
+  // 3. Destroyed BrowserWindow must short-circuit BEFORE touching webContents or setTitleBarOverlay
+  vi.spyOn(window, 'isDestroyed').mockReturnValue(true)
+  const origWebContents = window.webContents
+  Object.defineProperty(window, 'webContents', {
+    configurable: true,
+    get(): never { throw new Error('webContents accessed on destroyed BrowserWindow') },
+  })
+  expect(() => { nativeThemeSet(validEvent, 'dark') }).not.toThrow()
+  expect(() => { localeChanged(validEvent, 'zh') }).not.toThrow()
+  expect(() => { windowsAppearance(validEvent, 'zh-CN', '#ffffff', '#000000') }).not.toThrow()
+  await expect(Promise.resolve().then(() => localeBootstrap(validEvent as never))).rejects.toThrow(/unowned frame/)
+  expect(harness.nativeTheme.themeSource).toBe('system')
+  expect(window.setTitleBarOverlay).not.toHaveBeenCalled()
+  Object.defineProperty(window, 'webContents', { configurable: true, value: origWebContents })
 })

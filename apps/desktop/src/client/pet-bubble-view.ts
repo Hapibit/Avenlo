@@ -21,6 +21,12 @@ export interface PetBubbleInteractiveMeta {
   priority?: 'normal' | 'interactive'
   imageName?: string
   capsule?: PetBubbleCapsule
+  ephemeral?: boolean
+}
+
+export interface PetBubbleShowOptions {
+  readonly source?: PetBubbleHistorySource
+  readonly ephemeral?: boolean
 }
 
 const REFILE_CATEGORIES = [
@@ -84,7 +90,8 @@ export interface PetBubbleViewHost {
 export interface PetBubbleViewController {
   readonly setStatus: (
     text: string, ttl?: number, image?: string, detail?: string,
-    interactiveMeta?: PetBubbleInteractiveMeta, source?: PetBubbleHistorySource,
+    interactiveMeta?: PetBubbleInteractiveMeta,
+    sourceOrOptions?: PetBubbleHistorySource | PetBubbleShowOptions,
   ) => void
   readonly clearHistory: () => void
   readonly getRecentHistory: () => readonly PetBubbleHistoryEntry[]
@@ -171,7 +178,7 @@ export function createPetBubbleViewController(host: PetBubbleViewHost): PetBubbl
       const releaseGeneration = curGen > 0 ? curGen : startedGeneration
       if (emitRelease && !isDisposed() && releaseGeneration > 0) {
         report({ type: 'ptt-voice', generation: releaseGeneration, active: false })
-        if (!isPttFailureNoticeActive()) setStatusInternal('正在识别发送…', 5000)
+        if (!isPttFailureNoticeActive()) setStatusInternal('正在识别发送…', 5000, undefined, undefined, undefined, false, undefined, true)
       }
     }
     finishRef = finishChipPtt
@@ -218,6 +225,7 @@ export function createPetBubbleViewController(host: PetBubbleViewHost): PetBubbl
     interactiveMeta?: PetBubbleInteractiveMeta,
     isRecallSwap = false,
     source?: PetBubbleHistorySource,
+    ephemeral?: boolean,
   ): void => {
     if (text === '') clearHistory()
     else if (!isRecallSwap && currentBubble !== undefined && currentBubble.text !== text && isImportantSnapshot(currentBubble)) {
@@ -244,7 +252,7 @@ export function createPetBubbleViewController(host: PetBubbleViewHost): PetBubbl
     currentBubble = activeSnap
     if (!isRecallSwap) {
       const recorded = recentHistory.record(pickDefined({
-        text, timestamp: nowShown, source, ttl, detail, image, interactiveMeta,
+        text, timestamp: nowShown, source, ttl, detail, image, interactiveMeta, ephemeral,
       }))
       if (recorded !== undefined) onHistoryChanged?.()
     }
@@ -411,8 +419,11 @@ export function createPetBubbleViewController(host: PetBubbleViewHost): PetBubbl
   }
 
   return {
-    setStatus: (text, ttl = 4500, image, detail, interactiveMeta, source) => {
-      setStatusInternal(text, ttl, image, detail, interactiveMeta, false, source)
+    setStatus: (text, ttl = 4500, image, detail, interactiveMeta, sourceOrOptions) => {
+      const source = typeof sourceOrOptions === 'string' ? sourceOrOptions : sourceOrOptions?.source
+      const ephemeral = (typeof sourceOrOptions === 'object' ? sourceOrOptions.ephemeral : undefined)
+        ?? interactiveMeta?.ephemeral
+      setStatusInternal(text, ttl, image, detail, interactiveMeta, false, source, ephemeral)
     },
     clearHistory,
     getRecentHistory: () => recentHistory.list(),

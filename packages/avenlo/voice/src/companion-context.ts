@@ -39,6 +39,7 @@ interface CompanionApi {
   teachingStyle?(): unknown
   learningSignalFor?(sessionId: string, now?: number): unknown
   learningTrailFor?(sessionId: string, now?: number): unknown
+  getSessionLens?(sessionId: string): unknown
 }
 
 const TEACHING_STYLE_HINTS: Readonly<Record<string, string>> = {
@@ -58,9 +59,15 @@ function text(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
 }
 
-/** User-authored persona text must not break the <companion> section. */
+/** User-authored persona text must not break XML prompt sections. */
 function clean(value: unknown, max: number): string {
-  return text(value).replaceAll(/<\/?companion>/giu, '').replaceAll(/\s+/gu, ' ').trim().slice(0, max)
+  return text(value)
+    .replaceAll(/<\/?companion>/giu, '')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll(/\s+/gu, ' ')
+    .trim()
+    .slice(0, max)
 }
 
 const USER_ADDRESS_SCENE_LABELS: Readonly<Record<string, string>> = {
@@ -98,26 +105,43 @@ function formatUserAddresses(raw: unknown): string {
   return formatted.join('、')
 }
 
-function styleLine(style: CompanionStyleLike | undefined): string {
-  if (style === undefined) return ''
+const CUSTOM_STYLE_PRECEDENCE_LINE = 'Spoken format limits and zero-stage-direction rules strictly override any custom style above.'
+
+function isSessionIncognito(ctx: Context | undefined, sessionId: string): boolean {
+  if (ctx === undefined || typeof ctx.get !== 'function') return false
+  try {
+    const api = ctx.get('avenloCompanion') as CompanionApi | undefined
+    if (typeof api?.getSessionLens !== 'function') return false
+    return api.getSessionLens(sessionId) === 'incognito'
+  } catch (error) {
+    logCompanionFallback(ctx, 'getSessionLens failed closed to incognito', error)
+    return true
+  }
+}
+
+function styleLine(
+  style: CompanionStyleLike | undefined,
+  options?: { readonly incognito?: boolean },
+): { readonly line: string; readonly hasCustom: boolean } {
+  if (style === undefined) return { line: '', hasCustom: false }
+  const incognito = options?.incognito === true
   const parts: string[] = []
   const length = clean(style.length, 24)
-  if (length.length > 0) parts.push(`length=${length}`)
+  if (length.length > 0 && length !== 'long') parts.push(`length=${length}`)
   if (typeof style.sass === 'number' && Number.isFinite(style.sass)) parts.push(`sass=${style.sass}`)
   if (typeof style.playfulness === 'number' && Number.isFinite(style.playfulness)) {
     parts.push(`playfulness=${style.playfulness}`)
   }
   if (typeof style.cute === 'number' && Number.isFinite(style.cute)) parts.push(`cute=${style.cute}`)
-  if (typeof style.action === 'number' && Number.isFinite(style.action)) parts.push(`action=${style.action}`)
   const swearLevel = clean(style.swearLevel, 24)
   if (swearLevel.length > 0 && swearLevel !== 'off') parts.push(`swearLevel=${swearLevel}`)
   if (style.filler === true) parts.push('filler=on')
   if (style.selfMock === true) parts.push('self-mock=on')
-  const custom = clean(style.custom, 200)
+  const custom = incognito ? '' : clean(style.custom, 200)
   if (custom.length > 0) parts.push(`custom=${custom}`)
-  const userAddresses = formatUserAddresses(style.userAddresses)
+  const userAddresses = incognito ? '' : formatUserAddresses(style.userAddresses)
   if (userAddresses.length > 0) parts.push(`userAddresses=${userAddresses}`)
-  return parts.join('; ')
+  return { line: parts.join('; '), hasCustom: custom.length > 0 }
 }
 
 function logCompanionFallback(ctx: Context | undefined, scope: string, error: unknown): void {
@@ -280,6 +304,53 @@ export function isCompanionMuted(ctx: Context | undefined, sessionId?: string): 
   return hasCompanionPostureFlag(ctx, sessionId, false)
 }
 
+/** Bucket normalized `[0, 1]` mood scalars into coarse tiers so minor drift does not bust prefix cache. */
+function moodTier(value: number): 'low' | 'mid' | 'high' {
+  if (value < 0.35) return 'low'
+  if (value >= 0.65) return 'high'
+  return 'mid'
+}
+
+const HH_MM_RE = /^(\d{1,2}):(\d{2})$/u
+
+/** Parse `HH:MM` into total minutes since midnight, or `undefined` if non-clock text. */
+function parseClockMinutes(raw: string): number | undefined {
+  const match = HH_MM_RE.exec(raw)
+  if (match === null) return undefined
+  const hour = Number(match[1])
+  const minute = Number(match[2])
+  if (!Number.isInteger(hour) || !Number.isInteger(minute) || hour < 0 || hour > 24 || minute < 0 || minute > 59) {
+    return undefined
+  }
+  if (hour === 24 && minute !== 0) return undefined
+  return hour * 60 + minute
+}
+
+function formatClockMinutes(totalMinutes: number): string {
+  const clamped = Math.max(0, Math.min(24 * 60, totalMinutes))
+  const hour = Math.floor(clamped / 60)
+  const minute = clamped % 60
+  return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`
+}
+
+/** Bucket `ambientNow` start/end strings onto 30-minute boundaries so `session.update` stops thrashing KV-cache. */
+function bucketAmbientWindow(startRaw: string, endRaw: string): { readonly start: string; readonly end: string } {
+  const startMin = parseClockMinutes(startRaw)
+  const endMin = parseClockMinutes(endRaw)
+  if (startMin === undefined || endMin === undefined) {
+    return { start: startRaw, end: endRaw }
+  }
+  const bucketedStart = Math.floor(startMin / 30) * 30
+  let bucketedEnd = Math.ceil(endMin / 30) * 30
+  if (endMin > startMin && bucketedEnd <= bucketedStart) {
+    bucketedEnd = Math.min(24 * 60, bucketedStart + 30)
+  }
+  return {
+    start: formatClockMinutes(bucketedStart),
+    end: formatClockMinutes(bucketedEnd),
+  }
+}
+
 /**
  * Compact read-only projection of the companion's persona/mood/vitals for the
  * voice model. The voice never owns or writes this state.
@@ -298,14 +369,16 @@ export function renderCompanionContext(ctx: Context, sessionId: string): string 
     return ''
   }
   if (asPlainRecord(raw) === undefined) return ''
+  const incognito = isSessionIncognito(ctx, sessionId)
   const snapshot = raw as CompanionSnapshotLike
   const lines: string[] = []
   const name = clean(snapshot.persona?.name, 80)
   if (name.length > 0) lines.push(`Name: ${name}`)
   const description = clean(snapshot.persona?.description, 400)
   if (description.length > 0) lines.push(`Persona: ${description}`)
-  const style = styleLine(snapshot.persona?.style)
+  const { line: style, hasCustom } = styleLine(snapshot.persona?.style, { incognito })
   if (style.length > 0) lines.push(`Tone: ${style}`)
+  if (hasCustom) lines.push(CUSTOM_STYLE_PRECEDENCE_LINE)
   const growth = (snapshot.growth ?? [])
     .filter(trait => trait.enabled !== false && text(trait.text).length > 0)
     .sort((left, right) => Number(right.pinned === true) - Number(left.pinned === true))
@@ -320,7 +393,7 @@ export function renderCompanionContext(ctx: Context, sessionId: string): string 
     const dims = (['energy', 'warmth', 'calm'] as const)
       .flatMap((key) => {
         const value = values[key]
-        return typeof value === 'number' && Number.isFinite(value) ? [`${key}=${value.toFixed(2)}`] : []
+        return typeof value === 'number' && Number.isFinite(value) ? [`${key}=${moodTier(value)}`] : []
       })
     lines.push(`Mood (simulated, expression only): ${moodLabel}${dims.length > 0 ? ` (${dims.join(', ')})` : ''}`)
   }
@@ -331,10 +404,12 @@ export function renderCompanionContext(ctx: Context, sessionId: string): string 
   }
   const posture = clean(snapshot.posture?.label, 120)
   if (posture.length > 0) lines.push(`Current posture: ${posture}`)
-  const relationship = renderRelationshipLine(api, ctx)
-  if (relationship.length > 0) lines.push(relationship)
-  const recentPetMoment = renderRecentPetMomentLine(api, ctx)
-  if (recentPetMoment.length > 0) lines.push(recentPetMoment)
+  if (!incognito) {
+    const relationship = renderRelationshipLine(api, ctx)
+    if (relationship.length > 0) lines.push(relationship)
+    const recentPetMoment = renderRecentPetMomentLine(api, ctx)
+    if (recentPetMoment.length > 0) lines.push(recentPetMoment)
+  }
   const teachingStyle = renderTeachingStyleLine(api, ctx)
   if (teachingStyle.length > 0) lines.push(teachingStyle)
   const learning = renderLearningLine(api, sessionId, ctx)
@@ -344,8 +419,11 @@ export function renderCompanionContext(ctx: Context, sessionId: string): string 
     if (ambient !== undefined && text(ambient.activity).length > 0) {
       const activity = clean(ambient.activity, 60)
       const location = clean(ambient.location, 30)
-      const start = clean(ambient.start, 10)
-      const end = clean(ambient.end, 10)
+      const rawStart = clean(ambient.start, 10)
+      const rawEnd = clean(ambient.end, 10)
+      const { start, end } = rawStart && rawEnd
+        ? bucketAmbientWindow(rawStart, rawEnd)
+        : { start: rawStart, end: rawEnd }
       const resting = ambient.resting === 'nap' || ambient.resting === 'sleep' ? `, ${ambient.resting}` : ''
       const promises = Array.isArray(ambient.duePromises)
         ? (ambient.duePromises as readonly unknown[])
@@ -381,20 +459,23 @@ export function renderSkydiveCompanionPersona(ctx: Context, sessionId: string): 
     return ''
   }
   if (asPlainRecord(raw) === undefined) return ''
+  const incognito = isSessionIncognito(ctx, sessionId)
   const snapshot = raw as CompanionSnapshotLike
   const lines: string[] = []
   const name = clean(snapshot.persona?.name, 80)
   if (name.length > 0) lines.push(`Name: ${name}`)
   const description = clean(snapshot.persona?.description, 240)
   if (description.length > 0) lines.push(`Persona: ${description}`)
-  const style = styleLine(snapshot.persona?.style)
+  const { line: style, hasCustom } = styleLine(snapshot.persona?.style, { incognito })
   if (style.length > 0) lines.push(`Tone: ${style}`)
+  if (hasCustom) lines.push(CUSTOM_STYLE_PRECEDENCE_LINE)
   if (lines.length === 0) return ''
   return `<companion>\n${lines.join('\n')}\nKeep this natural tone when speaking, without mentioning simulated cabin routines.\n</companion>`
 }
 
 interface MemoryContextApi {
   renderForSession?(sessionId: string): string
+  isTombstoned?(text: string, scope?: string, options?: { readonly sessionId?: string; readonly workspaceId?: string }): boolean
 }
 
 /**
@@ -411,7 +492,12 @@ export function renderMemoryContext(ctx: Context, sessionId: string): string {
     return typeof api?.renderForSession === 'function' ? api.renderForSession(sessionId) : ''
   })
   if (raw.length === 0) return ''
-  const body = raw.replaceAll(/<\/?memory>/giu, '').trim().slice(0, 1200)
+  const body = raw
+    .replaceAll(/<\/?memory>/giu, '')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .trim()
+    .slice(0, 1200)
   if (!body) return ''
   return [
     '<memory>',
@@ -422,7 +508,13 @@ export function renderMemoryContext(ctx: Context, sessionId: string): string {
 }
 
 function summarizeTurnText(value: string): string {
-  return value.replaceAll(/<\/?recent_conversation>/giu, '').replaceAll(/\s+/gu, ' ').trim().slice(0, 160)
+  return value
+    .replaceAll(/<\/?recent_conversation>/giu, '')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll(/\s+/gu, ' ')
+    .trim()
+    .slice(0, 160)
 }
 
 function isUserFacingVoiceSource(source: unknown): boolean {
@@ -432,7 +524,7 @@ function isUserFacingVoiceSource(source: unknown): boolean {
   return Reflect.get(source, 'principal') === undefined
 }
 
-function extractTurnLine(message: Message): string | undefined {
+function extractTurnText(message: Message): { readonly role: 'User' | 'Assistant'; readonly text: string } | undefined {
   if (message.role === 'user') {
     if (!isUserFacingVoiceSource(message.source)) return undefined
     const raw = textFromBlocks(message.content)
@@ -440,12 +532,12 @@ function extractTurnLine(message: Message): string | undefined {
     const envelopeIdx = raw.indexOf('<realtime_delegation>')
     const delegated = envelopeIdx >= 0 ? parseRealtimeDelegation(raw.slice(envelopeIdx)) : undefined
     const textValue = summarizeTurnText(delegated?.input ?? raw)
-    return textValue ? `User: ${textValue}` : undefined
+    return textValue ? { role: 'User', text: textValue } : undefined
   }
   if (message.role === 'assistant') {
     if (hasToolCalls(message.content)) return undefined
     const textValue = summarizeTurnText(textFromBlocks(message.content))
-    return textValue ? `Assistant: ${textValue}` : undefined
+    return textValue ? { role: 'Assistant', text: textValue } : undefined
   }
   return undefined
 }
@@ -459,6 +551,10 @@ function extractTurnLine(message: Message): string | undefined {
  */
 export function renderRecentConversationContext(ctx: Context, sessionId: string): string {
   if (typeof ctx.get !== 'function') return ''
+  if (isSessionIncognito(ctx, sessionId)) return ''
+  const memoryApi = tryCompanionRead<MemoryContextApi | undefined>(ctx, 'memory tombstone api read skipped', undefined, () => (
+    ctx.get('avenloMemoryContext') as MemoryContextApi | undefined
+  ))
   const messages = tryCompanionRead(ctx, 'renderRecentConversationContext read skipped', [] as readonly Message[], () => {
     const agent = ctx.get('agents')?.roots().find(candidate => candidate.session.id === sessionId)
     return agent === undefined ? [] : agent.session.deriveMessages()
@@ -468,8 +564,15 @@ export function renderRecentConversationContext(ctx: Context, sessionId: string)
   let total = 0
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
-    const line = extractTurnLine(message)
-    if (line === undefined) continue
+    const entry = extractTurnText(message)
+    if (entry === undefined) continue
+    if (typeof memoryApi?.isTombstoned === 'function') {
+      const tombstoned = tryCompanionRead(ctx, 'tombstone check skipped', false, () => (
+        memoryApi.isTombstoned?.(entry.text, undefined, { sessionId }) === true
+      ))
+      if (tombstoned) continue
+    }
+    const line = `${entry.role}: ${entry.text}`
     const sep = selected.length > 0 ? 1 : 0
     const nextTotal = total + sep + line.length
     if (nextTotal > 900) {
@@ -485,4 +588,25 @@ export function renderRecentConversationContext(ctx: Context, sessionId: string)
   if (selected.length === 0) return ''
   selected.reverse()
   return `<recent_conversation>\nRecent turns in this bound chat session:\n${selected.join('\n')}\n</recent_conversation>`
+}
+
+/** Per-plugin cache snapshotting recent chat turns once at dial time so mid-call refreshes preserve KV-cache. */
+export function createRecentConversationSnapshotCache(ctx: Context): {
+  readonly read: (sessionId: string, refresh?: boolean) => string
+  readonly delete: (sessionId: string) => void
+} {
+  const snapshots = new Map<string, string>()
+  return {
+    read(sessionId, refresh) {
+      if (refresh === true && snapshots.has(sessionId)) return snapshots.get(sessionId) ?? ''
+      const value = renderRecentConversationContext(ctx, sessionId)
+      if (!snapshots.has(sessionId) && snapshots.size >= 64) {
+        const oldest = snapshots.keys().next().value
+        if (oldest !== undefined) snapshots.delete(oldest)
+      }
+      snapshots.set(sessionId, value)
+      return value
+    },
+    delete(sessionId) { snapshots.delete(sessionId) },
+  }
 }

@@ -25,13 +25,13 @@ import {
   inferProactiveKindFromNoticeId, pickProactiveMemeImage, roundFeedbackMultiplier, runProactiveAmbientReplan,
   type StoredLocalCalibration,
 } from './proactive-replan-bridge.ts'
-import { addBoundedSet, collapseWhitespace, localDayKey, lruSet, pickDefined } from './shared.ts'
+import { addBoundedSet, localDayKey, lruSet, pickDefined } from './shared.ts'
 import {
   buildUnifiedProspectiveIntents, formatProspectiveIntentNote, isNearDuplicateIntent, type ProspectiveIntentItem,
 } from './prospective-intents.ts'
 import {
-  buildProactiveQuickChatDraft, buildTierBPrompt, DIGEST_HOOK_COOLDOWN_MS, getAmbientCheckinFallbackLines,
-  pickDigestHook, quickChatPair, resolveProactiveActionHint,
+  buildProactiveQuickChatDraft, buildTierBPrompt, getAmbientCheckinFallbackLines,
+  isDigestHookCooling, pickDigestHook, quickChatPair, resolveProactiveActionHint,
   type CompanionVoiceTier, type PickedDigestHook, type ProactiveDigestItem,
   type ProactiveLearningHighlight, type ProactiveMoment,
 } from './proactive-prompts.ts'
@@ -167,7 +167,10 @@ export interface ProactiveEngineOptions {
     readonly activity?: string
     readonly summary?: string
     readonly resting?: string
-    readonly duePromises?: readonly (string | { readonly id?: string; readonly text: string; readonly targetDate?: string })[]
+    readonly duePromises?: readonly (
+      | string
+      | { readonly id?: string; readonly text: string; readonly targetDate?: string; readonly dueAt?: number }
+    )[]
   } | undefined
   /** Optional reader returning upcoming owner todos (`<= 2` items). */
   readonly readUpcomingTodos?: () => readonly { readonly id?: string; readonly text: string; readonly dueAt: number | null }[]
@@ -457,19 +460,17 @@ export class ProactiveEngine {
     const ambient = this.readAmbientNow()
     const digest = this.readMemoryDigest(sessionId)
     const surfaced = this.surfacedDigestMap(nowMs)
-    const isDigestCooling = (rawId: string | undefined, rawText: string): boolean => {
-      const bounded = Array.from(collapseWhitespace(rawText)).slice(0, 36).join('')
-      const key = typeof rawId === 'string' && rawId.trim().length > 0 ? rawId.trim() : `legacy:${bounded}`
-      const surfacedAt = Object.hasOwn(surfaced, key) ? surfaced[key] : undefined
-      return surfacedAt !== undefined && Number.isFinite(surfacedAt) && nowMs - surfacedAt < DIGEST_HOOK_COOLDOWN_MS
-    }
     const memoryPromises: { id?: string; text: string }[] = []
     if (digest?.items !== undefined && digest.items.length > 0) {
       for (const item of digest.items) {
-        if (item.kind === 'promise' && !isDigestCooling(item.id, item.text)) memoryPromises.push({ id: item.id, text: item.text })
+        if (item.kind === 'promise' && !isDigestHookCooling(item.id, item.text, surfaced, nowMs)) {
+          memoryPromises.push({ id: item.id, text: item.text })
+        }
       }
     } else if (digest?.promises !== undefined) {
-      for (const text of digest.promises) if (!isDigestCooling(undefined, text)) memoryPromises.push({ text })
+      for (const text of digest.promises) {
+        if (!isDigestHookCooling(undefined, text, surfaced, nowMs)) memoryPromises.push({ text })
+      }
     }
     return buildUnifiedProspectiveIntents({
       ...pickDefined({ companionPromises: ambient?.duePromises }),
@@ -1257,7 +1258,7 @@ export class ProactiveEngine {
     const unifiedIntents = this.getUnifiedProspectiveIntents(agent?.session.id, nowMs)
     const nonDuplicateIntents = digestSelection === undefined ? unifiedIntents
       : unifiedIntents.filter(intent => intent.id !== `mem:${digestSelection.id}` && !isNearDuplicateIntent(intent.text, digestSelection.text))
-    const primaryIntent = nonDuplicateIntents[0] ?? unifiedIntents[0]
+    const primaryIntent = nonDuplicateIntents[0]
     const prospectiveIntentNote = nonDuplicateIntents.length > 0 ? formatProspectiveIntentNote(nonDuplicateIntents, 2) : undefined
     const learningHighlights = moment === 'next-day-continuation' || moment === 'afk-welcome' || moment === 'ambient-checkin'
       ? this.safeReadLearningHighlights(agent?.session.id, nowMs) : []
@@ -1371,9 +1372,10 @@ export class ProactiveEngine {
         surfaced = awayOnly ? false : this.pushNotice(agent?.session.id ?? null, line, this.noticeTtlMs, noticeOpts)
       }
       if (!surfaced) { this.markAttemptAt(moment, completedAt); return 'skipped' }
+      const attachedIntentId = prospectiveIntentNote !== undefined ? primaryIntent?.id : undefined
       this.recordEmittedNotice({
         noticeId, kind: moment, emittedAt: completedAt, expiresAt: completedAt + this.noticeTtlMs,
-        ...pickDefined({ intentId: primaryIntent?.id }), resolved: false, tentativeIgnored: false,
+        ...pickDefined({ intentId: attachedIntentId }), resolved: false, tentativeIgnored: false,
       }, completedAt, 'B', { skipArbiterRecord, trackDesktopFeedback: deliveredOnDesktop })
       this.recentTierBLines.push(line)
       if (this.recentTierBLines.length > 5) this.recentTierBLines.shift()

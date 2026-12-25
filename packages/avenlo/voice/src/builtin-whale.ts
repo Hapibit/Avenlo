@@ -140,7 +140,7 @@ function scheduleWarmupReadinessPoll(config: AliyunConfig, voiceId: string, step
       if (status === 'UNDEPLOYED') {
         runtimeTtsStates.set(key, 'failed')
         void clearStaleBuiltinWhaleTtsId(config, voiceId).catch((error: unknown) => {
-          console.debug('[avenlo-voice] stale builtin-whale TTS id cleanup skipped:', error instanceof Error ? error.message : error)
+          console.warn('[avenlo-voice] stale builtin-whale TTS id cleanup skipped:', briefErrorMessage(error))
         })
       }
     }).catch(() => {
@@ -277,7 +277,7 @@ export async function ensureBuiltinWhaleTtsVoice(
         return existing.voiceId
       }
     } catch (error: unknown) {
-      console.debug('[avenlo-voice] builtin-whale TTS voice list unavailable, falling back to clone:', error instanceof Error ? error.message : error)
+      console.warn('[avenlo-voice] builtin-whale TTS voice list unavailable, falling back to clone:', briefErrorMessage(error))
     }
     const created = await createAliyunTtsVoice(config, {
       kind: 'clone',
@@ -346,7 +346,7 @@ async function waitForTtsVoiceReady(
       if (status === 'UNDEPLOYED') {
         runtimeTtsStates.set(key, 'failed')
         void clearStaleBuiltinWhaleTtsId(config, voiceId).catch((error: unknown) => {
-          console.debug('[avenlo-voice] stale builtin-whale TTS id cleanup skipped:', error instanceof Error ? error.message : error)
+          console.warn('[avenlo-voice] stale builtin-whale TTS id cleanup skipped:', briefErrorMessage(error))
         })
         return false
       }
@@ -423,10 +423,16 @@ export function describeBuiltinWhaleTtsState(
   const boundVoiceId = resolveBoundOrClonedWhaleVoice('tts', config, stored)
   const runtimeState = runtimeTtsStates.get(key)
   if (boundVoiceId !== undefined) {
-    if (isAliyunTtsVoiceKnownReady(config, boundVoiceId) || runtimeState !== 'deploying') {
+    if (isAliyunTtsVoiceKnownReady(config, boundVoiceId)) {
       return { bound: true, state: 'ready' }
     }
-    return { bound: true, state: 'deploying' }
+    if (runtimeState === 'failed') {
+      return { bound: true, state: 'failed' }
+    }
+    if (runtimeState === 'deploying') {
+      return { bound: true, state: 'deploying' }
+    }
+    return { bound: true, state: 'ready' }
   }
   if (inflightEnrollments.has(key) || runtimeState === 'deploying') {
     return { bound: false, state: 'deploying' }

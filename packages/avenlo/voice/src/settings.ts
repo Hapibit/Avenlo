@@ -9,9 +9,9 @@ import { inferenceUrl } from './aliyun/asr.js'
 import { ALIYUN_TTS_SYSTEM_VOICES, aliyunCustomizationUrl } from './aliyun/voices.js'
 import { ALIYUN_TTS_VOICE_MODEL } from './aliyun/voices.js'
 import { aliyunEndpointRegion, aliyunInferenceBaseUrl, requiresOmniWorkspace, resolveAliyunConfig, type AliyunConfig } from './aliyun/config.js'
-import { aliyunWorkspaceBaseUrl, type AliyunRegion } from './aliyun/protocol.js'
+import { aliyunWorkspaceBaseUrl, LOOPBACK_HOSTS, type AliyunRegion } from './aliyun/protocol.js'
 import { voiceConnectionError, LiveVoiceError } from './failure.js'
-import { asPlainRecord, pickDefined, setBoundedMapEntry } from './host-utils.js'
+import { asPlainRecord, delayMs, errorCode, pickDefined, setBoundedMapEntry } from './host-utils.js'
 import { PLUGIN_ID } from './ids.js'
 import {
   DEFAULT_OPENAI_ASR_MODEL,
@@ -106,7 +106,6 @@ const PROVIDER_CONFIG_FILE = 'config.json'
 const MAX_OPENAI_BASE_URL_LENGTH = 2_048
 const MAX_OPENAI_MODEL_OR_VOICE_LENGTH = 128
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u
-const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['localhost', '127.0.0.1', '[::1]'])
 
 /**
  * 校验并归一化播报语速倍率（0.75..1.5，保留两位小数）。
@@ -437,7 +436,7 @@ const EXPECTED_FS_CLEANUP_CODES: ReadonlySet<string> = new Set(['ENOENT', 'ENOTD
 
 function ignoreExpectedFsCleanup(scope: string) {
   return (error: unknown): void => {
-    const code = (error as NodeJS.ErrnoException | null)?.code
+    const code = errorCode(error)
     if (code !== undefined && EXPECTED_FS_CLEANUP_CODES.has(code)) return
     console.warn(`[avenlo-voice] ${scope}:`, error)
   }
@@ -447,12 +446,6 @@ const LOCK_RETRY_MAX_MS = 200
 const LOCK_WAIT_MS = 10_000
 const providerConfigQueues = new Map<string, Promise<void>>()
 
-const sleepMs = (ms: number): Promise<void> => new Promise<void>(resolveSleep => setTimeout(resolveSleep, ms))
-
-function errnoCode(error: unknown): string | undefined {
-  return (error as NodeJS.ErrnoException | null)?.code
-}
-
 async function renameWithWindowsRetry(temp: string, file: string): Promise<void> {
   let delay = 20
   for (let retries = 0;; retries += 1) {
@@ -460,18 +453,18 @@ async function renameWithWindowsRetry(temp: string, file: string): Promise<void>
       await rename(temp, file)
       return
     } catch (error) {
-      const code = errnoCode(error) ?? ''
+      const code = errorCode(error) ?? ''
       if (process.platform !== 'win32' || !WINDOWS_TRANSIENT_RENAME_ERRORS.has(code) || retries >= 8) {
         throw error
       }
     }
-    await sleepMs(delay)
+    await delayMs(delay)
     delay = Math.min(delay * 2, 200)
   }
 }
 
 async function isConfigLockContention(error: unknown, lockPath: string): Promise<boolean> {
-  const code = errnoCode(error)
+  const code = errorCode(error)
   if (code === 'EEXIST') return true
   if (code !== 'EPERM') return false
   try { await lstat(lockPath); return true } catch { return false }
@@ -481,7 +474,7 @@ function lockHolderExited(record: string): boolean {
   if (!/^\d+\n$/u.test(record)) return false
   const pid = Number(record.trim())
   if (pid === 0 || pid > 0x7fffffff || pid === process.pid) return false
-  try { process.kill(pid, 0); return false } catch (error) { return errnoCode(error) === 'ESRCH' }
+  try { process.kill(pid, 0); return false } catch (error) { return errorCode(error) === 'ESRCH' }
 }
 
 async function takeOverExitedConfigLock(lockPath: string): Promise<boolean> {
@@ -492,7 +485,7 @@ async function takeOverExitedConfigLock(lockPath: string): Promise<boolean> {
   try {
     await writeFile(claim, `${String(process.pid)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
   } catch (error) {
-    const code = errnoCode(error)
+    const code = errorCode(error)
     if (code === 'EEXIST' || code === 'EPERM') return false
     throw error
   }
@@ -517,14 +510,14 @@ async function withProviderConfigLock<T>(file: string, operation: () => Promise<
       break
     } catch (error) {
       if (!await isConfigLockContention(error, lockPath)) {
-        if (process.platform !== 'win32' || errnoCode(error) !== 'EPERM' || retriedUnconfirmedEperm) throw error
+        if (process.platform !== 'win32' || errorCode(error) !== 'EPERM' || retriedUnconfirmedEperm) throw error
         retriedUnconfirmedEperm = true
       } else if (await takeOverExitedConfigLock(lockPath)) {
         continue
       }
     }
     if (Date.now() >= deadline) throw new Error(`Timed out waiting for voice settings lock at ${lockPath}`)
-    await sleepMs(delay)
+    await delayMs(delay)
     delay = Math.min(delay * 2, LOCK_RETRY_MAX_MS)
   }
   try { return await operation() } finally {

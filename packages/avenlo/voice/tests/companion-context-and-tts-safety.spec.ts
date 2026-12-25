@@ -5,30 +5,40 @@ import { renderCompanionContext } from '../src/companion-context.ts'
 import { LiveCallRegistry } from '../src/controller.ts'
 import { createFakeAliyunProvider, createTestAgent } from './test-doubles.ts'
 
-it('formats mood values to two decimals and appends bounded simulated ambient state', () => {
-  const ctx = new Context()
-  ctx.provide('avenloCompanion', {
-    snapshot: () => ({
-      persona: { name: '大肥鱼', description: '温和认真', style: { length: 'short', sass: 1, proactivity: 60 } },
-      growthEnabled: true,
-      growth: [],
-      moodEnabled: true,
-      mood: { label: '平静', current: { energy: 0.514, warmth: 0.3, calm: 0.678 } },
-      posture: { label: '专注' },
-    }),
-    ambientNow: () => ({
-      simulated: true,
-      activity: '听歌看书',
-      location: '虚拟小屋',
-      start: '14:00',
-      end: '16:00',
-      resting: 'awake',
-      duePromises: [{ id: 'p-1', text: '晚饭后检查构建', targetDate: '2026-11-22' }],
-    }),
-  })
-  const rendered = renderCompanionContext(ctx, 's-1')
-  expect(rendered).toContain('energy=0.51, warmth=0.30, calm=0.68')
-  expect(rendered).toContain('Now (simulated): 听歌看书 @ 虚拟小屋 (14:00-16:00); due: 晚饭后检查构建')
+it('buckets mood scalars into coarse low/mid/high tiers and ambientNow start/end to 30-min boundaries for KV-cache stability', () => {
+  const renderWith = (mood: { energy: number; warmth: number; calm: number }, start: string, end: string): string => {
+    const ctx = new Context()
+    ctx.provide('avenloCompanion', {
+      snapshot: () => ({
+        persona: { name: '大肥鱼', description: '温和认真', style: { length: 'short', sass: 1, proactivity: 60 } },
+        growthEnabled: true,
+        growth: [],
+        moodEnabled: true,
+        mood: { label: '平静', current: mood },
+        posture: { label: '专注' },
+      }),
+      ambientNow: () => ({
+        simulated: true,
+        activity: '听歌看书',
+        location: '虚拟小屋',
+        start,
+        end,
+        resting: 'awake',
+        duePromises: [{ id: 'p-1', text: '晚饭后检查构建', targetDate: '2026-11-22' }],
+      }),
+    })
+    return renderCompanionContext(ctx, 's-1')
+  }
+
+  const renderedA = renderWith({ energy: 0.514, warmth: 0.3, calm: 0.678 }, '14:07', '16:12')
+  const renderedB = renderWith({ energy: 0.589, warmth: 0.21, calm: 0.742 }, '14:28', '16:29')
+  expect(renderedA).toContain('energy=mid, warmth=low, calm=high')
+  expect(renderedA).not.toMatch(/energy=\d+\.\d+/u)
+  expect(renderedA).toContain('Now (simulated): 听歌看书 @ 虚拟小屋 (14:00-16:30); due: 晚饭后检查构建')
+  expect(renderedB).toBe(renderedA)
+
+  const shortWindow = renderWith({ energy: 0.5, warmth: 0.5, calm: 0.5 }, '14:05', '14:20')
+  expect(shortWindow).toContain('Now (simulated): 听歌看书 @ 虚拟小屋 (14:00-14:30); due: 晚饭后检查构建')
 })
 
 it('redacts or blocks sensitive credentials before outbound TTS synthesis', async () => {

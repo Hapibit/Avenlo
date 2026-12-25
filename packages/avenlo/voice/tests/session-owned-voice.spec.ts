@@ -1242,4 +1242,127 @@ describe('voice goal prompt admission', () => {
       await f.call.close()
     }
   })
+
+  it('delivers single-model Skydive barge-in reply and TTS when msg1 is retired and msg2 is steered into the same turn, while blocking foreign manual input', async () => {
+    const built = createTestAgent('skydive-barge-session', [])
+    const { agent, ctx, session, followup, steer } = built
+    let status: AgentStatus = 'idle'
+    Object.defineProperty(agent, 'status', { get: () => status, configurable: true })
+
+    let providerEvents!: VoiceProviderEvents
+    const speak = vi.fn(async (_text: string, _id: string) => {})
+    const provider: VoiceProvider = {
+      kind: 'aliyun',
+      sessionOwned: true,
+      status: async () => ({ kind: 'aliyun', ready: true, hasKey: true, voices: [] }),
+      start: async (_input, events) => {
+        providerEvents = events
+        return {
+          kind: 'aliyun',
+          callId: 'skydive-barge-call',
+          transport: 'aliyun-websocket',
+          sessionOwned: true,
+          speak,
+          cancelSpeech: vi.fn(async () => {}),
+          connect: async () => {},
+          send: vi.fn(async () => {}),
+          sendAudio: vi.fn(async () => {}),
+          close: async () => {},
+        }
+      },
+    }
+    const registry = new LiveCallRegistry(() => agent, { aliyun: provider, turnSettleMs: 0 })
+    const call = await registry.start({ sessionId: 'skydive-barge-session', skydive: true })
+    const ui: LiveUiEvent[] = []
+    call.subscribe(event => ui.push(event))
+
+    const emitTurnStart = (turn: number, seq: number) => {
+      session.append('turn/start', { turn })
+      ctx.emit('session/event', session, { type: 'turn/start', seq: SessionSeq(seq), time: seq, data: { turn } })
+    }
+    const emitReply = (turn: number, text: string, seq: number) => {
+      ctx.emit('session/event', session, {
+        type: 'assistant/message',
+        seq: SessionSeq(seq),
+        time: seq,
+        surfaceOp: 'append',
+        data: {
+          turn,
+          step: 1,
+          stream: [],
+          message: createAssistantMessage({
+            content: [{ type: 'text', text }],
+            source: { provider: 'fake', model: 'fake' },
+          }),
+        },
+      })
+    }
+    const emitTurnEnd = (turn: number, seq: number) => {
+      session.append('turn/end', { turn, reason: { kind: 'completed' } })
+      ctx.emit('session/event', session, {
+        type: 'turn/end',
+        seq: SessionSeq(seq),
+        time: seq,
+        data: { turn, reason: { kind: 'completed' } },
+      })
+    }
+
+    try {
+      // 1. Utterance 1 enters Turn 1 via followup and is claimed.
+      providerEvents.onEvent({ type: 'user.speech.started', itemId: 'sd-u1' })
+      providerEvents.onFinalTranscript?.('sd-u1', '打开记事本')
+      await vi.waitFor(() => { expect(followup).toHaveBeenCalledTimes(1) })
+      const msg1 = followup.mock.calls[0]?.[0]
+      if (!msg1) throw new Error('expected msg1')
+      status = 'running'
+      emitTurnStart(1, 1)
+      ctx.emit('agent/inbox/claimed', { agent, message: msg1, turn: 1 })
+
+      // 2. User barges in during Turn 1: msg1 is retired via retireSkydiveCommand() and msg2 is steered into SAME Turn 1!
+      providerEvents.onEvent({ type: 'user.speech.started', itemId: 'sd-u2' })
+      providerEvents.onFinalTranscript?.('sd-u2', '改成打开计算器')
+      await vi.waitFor(() => { expect(steer).toHaveBeenCalledTimes(1) })
+      const msg2 = steer.mock.calls[0]?.[0]
+      if (!msg2) throw new Error('expected msg2')
+      ctx.emit('agent/inbox/claimed', { agent, message: msg2, turn: 1 })
+
+      // 3. Turn 1 finishes -> msg2's finalText & TTS MUST be delivered (not dropped).
+      emitReply(1, '好的，已经打开计算器。', 2)
+      emitTurnEnd(1, 3)
+      await settle()
+      expect(speak).toHaveBeenCalledExactlyOnceWith('好的，已经打开计算器。', expect.any(String))
+      expect(ui).toContainEqual({
+        type: 'transcript',
+        transcript: { role: 'assistant', text: '好的，已经打开计算器。', turn: 1, final: true },
+      })
+
+      // 4. Turn 2: barge-in PLUS a foreign/manual desktop message claimed in Turn 2 MUST still block attribution!
+      status = 'idle'
+      speak.mockClear()
+      providerEvents.onEvent({ type: 'user.speech.started', itemId: 'sd-u3' })
+      providerEvents.onFinalTranscript?.('sd-u3', '打开浏览器')
+      await vi.waitFor(() => { expect(followup).toHaveBeenCalledTimes(2) })
+      const msg3 = followup.mock.calls[1]?.[0]
+      if (!msg3) throw new Error('expected msg3')
+      status = 'running'
+      emitTurnStart(2, 10)
+      ctx.emit('agent/inbox/claimed', { agent, message: msg3, turn: 2 })
+
+      providerEvents.onEvent({ type: 'user.speech.started', itemId: 'sd-u4' })
+      providerEvents.onFinalTranscript?.('sd-u4', '改成打开设置')
+      await vi.waitFor(() => { expect(steer).toHaveBeenCalledTimes(2) })
+      const msg4 = steer.mock.calls[1]?.[0]
+      if (!msg4) throw new Error('expected msg4')
+      ctx.emit('agent/inbox/claimed', { agent, message: msg4, turn: 2 })
+      const foreignManual = createUserMessage({ content: [{ type: 'text', text: '手动桌面消息' }], source: { kind: 'user' } })
+      ctx.emit('agent/inbox/claimed', { agent, message: foreignManual, turn: 2 })
+
+      emitReply(2, '不该播报的混合回复', 11)
+      emitTurnEnd(2, 12)
+      await settle()
+      expect(speak).not.toHaveBeenCalled()
+    } finally {
+      await call.close()
+    }
+  })
 })

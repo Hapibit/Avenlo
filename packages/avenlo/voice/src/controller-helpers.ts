@@ -10,16 +10,17 @@ import type WebSocket from 'ws'
 import type { Duplex } from 'node:stream'
 import { skydiveToolRejectedJson } from './aliyun/skydive-tool-calls.js'
 import { isCompanionMuted } from './companion-context.js'
+import { logVoiceController } from './controller-call-helpers.js'
 import type { LiveUiEvent } from './events.js'
 import { briefLiveDelegation, isPureFarewell, type TranscriptLine } from './handoff.js'
 import { PLUGIN_ID } from './ids.js'
-import { VOICE_SESSION_SUMMARY_GUIDANCE } from './prompts.js'
+import { SKYDIVE_VOICE_SESSION_GUIDANCE, VOICE_SESSION_SUMMARY_GUIDANCE } from './prompts.js'
 import type { LivePhase, LiveServerEvent, LiveUsageMetric, LiveUsageSource } from './protocol.js'
 import type { SkydiveToolCallRequest, SkydiveToolCallResult, VoiceProviderEvents, VoiceProviderKind } from './provider/types.js'
 import type { LiveTaskReceipt } from './receipts.js'
 import type { LiveTranscript } from './transcript.js'
 import { liveWorkRoute } from './work.js'
-import { addBoundedSetEntry, asPlainRecord, briefErrorMessage, setBoundedMapEntry } from './host-utils.js'
+import { asPlainRecord, briefErrorMessage } from './host-utils.js'
 import { parseVoiceWebRtcStreamViewport, type VoiceWebRtcStreamViewport } from './utterance-lifecycle.js'
 export { setWebRtcViewportForVoice, type VoiceWebRtcStreamViewport } from './utterance-lifecycle.js'
 export {
@@ -152,16 +153,6 @@ export interface VoiceGoalLookupContext {
   get?(name: 'goals'): VoiceGoalAdmissionLookup | undefined
 }
 
-/** 会话对象构造完成前缓存在内存中的提供方事件。 */
-export type PendingProviderEvent =
-  | { readonly type: 'event'; readonly event: LiveServerEvent }
-  | { readonly type: 'close'; readonly reason: string }
-  | { readonly type: 'audio'; readonly pcm16: Buffer; readonly responseId?: string }
-  | { readonly type: 'speech-finished'; readonly responseId: string }
-  | { readonly type: 'speech-stopped'; readonly itemId: string | undefined }
-  | { readonly type: 'speech-progress'; readonly itemId: string }
-  | { readonly type: 'final'; readonly id: string; readonly text: string }
-
 /** 可接入前置缓冲事件桥的通话会话最小控制面。 */
 export interface PendingProviderEventTarget {
   handleLiveEvent(event: LiveServerEvent): void
@@ -205,7 +196,7 @@ function isLiveDesktopVisionActive(hostCtx: Context | undefined, sessionId: stri
   try {
     return pulseService.isLiveVisionActive(sessionId)
   } catch (error: unknown) {
-    console.debug('[avenlo-voice] live vision state check skipped:', briefErrorMessage(error))
+    logVoiceController(hostCtx, 'debug', '[avenlo-voice] live vision state check skipped:', briefErrorMessage(error))
     return false
   }
 }
@@ -246,11 +237,11 @@ export function interruptDesktopControlForVoice(
     const result = pulseService.interruptForRedirect(sessionId, 'voice_barge_in')
     if (typeof result !== 'boolean') {
       void Promise.resolve(result).catch((error: unknown) => {
-        console.debug('[avenlo-voice] desktop control redirect interrupt skipped:', briefErrorMessage(error))
+        logVoiceController(hostCtx, 'debug', '[avenlo-voice] desktop control redirect interrupt skipped:', briefErrorMessage(error))
       })
     }
   } catch (error: unknown) {
-    console.debug('[avenlo-voice] desktop control redirect interrupt failed:', briefErrorMessage(error))
+    logVoiceController(hostCtx, 'debug', '[avenlo-voice] desktop control redirect interrupt failed:', briefErrorMessage(error))
   }
 }
 
@@ -270,23 +261,6 @@ export function joinVoiceSegments(previous: string, next: string): string {
   const separator = /[\p{Script=Han}，。！？、；：]$/u.test(previous) || /^[\p{Script=Han}\p{Punctuation}]/u.test(next) ? '' : ' '
   return `${previous}${separator}${next}`
 }
-
-/**
- * 按插入顺序向 Set 写入元素并在超出上限时淘汰最早条目。
- * @param set - 目标有界集合。
- * @param value - 待写入的值。
- * @param maxSize - 最大容量上限。
- */
-export const addToBoundedSet: <T>(set: Set<T>, value: T, maxSize: number) => void = addBoundedSetEntry
-
-/**
- * 按插入顺序向 Map 写入键值并在超出上限时淘汰最早条目。
- * @param map - 目标有界映射。
- * @param key - 待写入的键。
- * @param value - 待写入的值。
- * @param maxSize - 最大容量上限。
- */
-export const setInBoundedMap: <K, V>(map: Map<K, V>, key: K, value: V, maxSize: number) => void = setBoundedMapEntry
 
 /**
  * 当 FIFO 队列长度超过上限时从队首淘汰多余条目并触发可选回调。
@@ -403,11 +377,11 @@ export function startSkydiveInitialFramePrefetch(input: {
   try {
     return Promise.resolve(pulseService.captureSkydiveInitialFrame(input.sessionId, input.signal, input.traceId))
       .catch((error: unknown) => {
-        console.debug('[avenlo-voice] skydive initial-frame capture failed:', briefErrorMessage(error))
+        logVoiceController(input.hostCtx, 'debug', '[avenlo-voice] skydive initial-frame capture failed:', briefErrorMessage(error))
         return undefined
       })
   } catch (error: unknown) {
-    console.debug('[avenlo-voice] skydive initial-frame capture skipped:', briefErrorMessage(error))
+    logVoiceController(input.hostCtx, 'debug', '[avenlo-voice] skydive initial-frame capture skipped:', briefErrorMessage(error))
     return undefined
   }
 }
@@ -435,7 +409,7 @@ export function dispatchWithOptionalSkydiveFrame(input: {
     }
     input.dispatch(frame)
   }).catch((error: unknown) => {
-    console.debug('[avenlo-voice] skydive initial-frame capture failed:', briefErrorMessage(error))
+    logVoiceController(input.hostCtx, 'debug', '[avenlo-voice] skydive initial-frame capture failed:', briefErrorMessage(error))
     if (input.isStillCurrent()) input.dispatch(undefined)
     else input.onDropped?.()
   })
@@ -464,7 +438,7 @@ export function attachConsentedWatchFramesAsync(input: {
       ? Promise.resolve(peeked)
       : (pulseService.captureWatchFrame?.({ sessionId: input.sessionId, signal: input.signal }) ?? Promise.resolve([]))
   } catch (error: unknown) {
-    console.debug('[avenlo-voice] optional watch-frame load skipped:', briefErrorMessage(error))
+    logVoiceController(input.hostCtx, 'debug', '[avenlo-voice] optional watch-frame load skipped:', briefErrorMessage(error))
     return
   }
   const canAttach = (): boolean => input.isAttachable() && !input.signal.aborted
@@ -496,7 +470,7 @@ export function attachConsentedWatchFramesAsync(input: {
       input.agent.inject(ctxMsg)
     }
   }).catch((error: unknown) => {
-    console.debug('[avenlo-voice] optional watch-frame attachment skipped:', error instanceof Error ? error.message : error)
+    logVoiceController(input.hostCtx, 'debug', '[avenlo-voice] optional watch-frame attachment skipped:', briefErrorMessage(error))
   })
 }
 
@@ -536,7 +510,7 @@ export function createPendingProviderEvents(): {
   }
 }
 
-function createDomainBinding(handle: DomainHandle, onDispose: () => Promise<void>): VoiceDomainBinding {
+function createDomainBinding(handle: DomainHandle, onDispose: () => Promise<void>, hostCtx?: Context): VoiceDomainBinding {
   let released = false
   return {
     write(value) {
@@ -544,7 +518,7 @@ function createDomainBinding(handle: DomainHandle, onDispose: () => Promise<void
       try {
         handle.write({ ...value })
       } catch (error: unknown) {
-        console.debug('[avenlo-voice] pluginState handle.write skipped:', briefErrorMessage(error))
+        logVoiceController(hostCtx, 'debug', '[avenlo-voice] pluginState handle.write skipped:', briefErrorMessage(error))
       }
     },
     async clearAndDispose() {
@@ -553,7 +527,7 @@ function createDomainBinding(handle: DomainHandle, onDispose: () => Promise<void
       try {
         handle.clear()
       } catch (error: unknown) {
-        console.debug('[avenlo-voice] pluginState handle.clear skipped:', briefErrorMessage(error))
+        logVoiceController(hostCtx, 'debug', '[avenlo-voice] pluginState handle.clear skipped:', briefErrorMessage(error))
       }
       await onDispose()
     },
@@ -587,7 +561,7 @@ export async function openVoiceDomain(input: {
       await fiber.dispose()
       return undefined
     }
-    return createDomainBinding(handle, () => fiber.dispose())
+    return createDomainBinding(handle, () => fiber.dispose(), input.hostCtx)
   }
   const directApi = rootApi ?? (typeof input.pluginState === 'function' ? input.pluginState() : input.pluginState)
   if (directApi === undefined) return undefined
@@ -595,7 +569,7 @@ export async function openVoiceDomain(input: {
   return createDomainBinding(handle, async () => {
     const maybeDisposable: DomainHandle & { dispose?(): void | Promise<void> } = handle
     if (typeof maybeDisposable.dispose === 'function') await maybeDisposable.dispose()
-  })
+  }, input.hostCtx)
 }
 
 /**
@@ -730,10 +704,10 @@ export function audioBuffer(data: unknown): Buffer | undefined {
 }
 
 /**
- * 解析浏览器端通过 `/audio` WebSocket 发送的 `playback-drained` JSON 控制帧。
+ * 解析浏览器端通过 `/audio` WebSocket 发送的 JSON 控制帧（`skydive-input` 布尔静音态或 `playback-drained` 响应 ID）。
  * @param data - 入站 WebSocket 帧数据。
  * @param isBinary - `ws` 传入的二进制标记。
- * @returns 提取到的非空 `responseId`；非有效控制帧时返回 `undefined`。
+ * @returns 提取到的静音态或非空 `responseId`；非有效控制帧时返回 `undefined`。
  */
 function parseAudioControl(data: unknown, isBinary?: boolean): string | boolean | undefined {
   let raw: string | undefined
@@ -749,11 +723,6 @@ function parseAudioControl(data: unknown, isBinary?: boolean): string | boolean 
   if (record?.type === 'skydive-input' && typeof record.muted === 'boolean') return record.muted
   if (record?.type !== 'playback-drained') return undefined
   return typeof record.responseId === 'string' && record.responseId.trim().length > 0 ? record.responseId.trim() : undefined
-}
-
-export function parsePlaybackDrainedFrame(data: unknown, isBinary?: boolean): string | undefined {
-  const control = parseAudioControl(data, isBinary)
-  return typeof control === 'string' ? control : undefined
 }
 
 /** 剥离实时语音字幕展示文本首段 `<spoken>...</spoken>` 协议标签，保留自然文本与正文段落。 */
@@ -776,18 +745,14 @@ export function buildVoiceDomainState(input: {
   readonly phase: LivePhase
   readonly sessionId: string
   readonly sessionOwned: boolean
+  readonly skydive?: boolean
   readonly hasActiveWork?: boolean
 }): VoiceDomainState {
-  const domainPhase: VoiceDomainPhase = input.phase === 'connecting' || input.phase === 'error'
-    ? input.phase
-    : 'active'
+  const domainPhase: VoiceDomainPhase = input.phase === 'connecting' || input.phase === 'error' ? input.phase : 'active'
   return {
-    active: true,
-    provider: input.provider,
-    phase: domainPhase,
-    sessionId: input.sessionId,
+    active: true, provider: input.provider, phase: domainPhase, sessionId: input.sessionId,
     ...(input.sessionOwned
-      ? { mode: 'session-owned' as const, spokenGuidance: VOICE_SESSION_SUMMARY_GUIDANCE }
+      ? { mode: 'session-owned' as const, spokenGuidance: input.skydive ? SKYDIVE_VOICE_SESSION_GUIDANCE : VOICE_SESSION_SUMMARY_GUIDANCE }
       : {}),
   }
 }
@@ -876,17 +841,7 @@ export function attachWebRtcControlBridge(input: {
   const eventName = typeof transport.send === 'function' ? 'message' : 'data'
   const onData = (data: unknown, isBinary?: boolean): void => {
     if (isBinary === true) return
-    const raw = typeof data === 'string'
-      ? data
-      : Buffer.isBuffer(data)
-        ? data.toString('utf8')
-        : Array.isArray(data)
-          ? Buffer.concat(data.filter((chunk): chunk is Buffer => Buffer.isBuffer(chunk))).toString('utf8')
-          : data instanceof ArrayBuffer
-            ? Buffer.from(data).toString('utf8')
-            : ArrayBuffer.isView(data)
-              ? Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('utf8')
-              : ''
+    const raw = typeof data === 'string' ? data : audioBuffer(data)?.toString('utf8') ?? ''
     if (!raw) return
     let parsed: unknown
     try {
@@ -894,17 +849,17 @@ export function attachWebRtcControlBridge(input: {
     } catch {
       return
     }
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return
-    const msg = parsed as Record<string, unknown>
+    const msg = asPlainRecord(parsed)
+    if (msg === undefined) return
     switch (msg.type) {
       case 'webrtc-open':
         input.onOpen()
         return
-      case 'webrtc-event':
-        if (typeof msg.payload === 'object' && msg.payload !== null && !Array.isArray(msg.payload)) {
-          input.onEvent(msg.payload as Record<string, unknown>)
-        }
+      case 'webrtc-event': {
+        const payload = asPlainRecord(msg.payload)
+        if (payload !== undefined) input.onEvent(payload)
         return
+      }
       case 'webrtc-closed':
         input.onBridgeClosed?.(typeof msg.reason === 'string' && msg.reason.trim() ? msg.reason.trim() : 'WebRTC realtime channel closed.')
         return
@@ -931,7 +886,7 @@ export function attachWebRtcControlBridge(input: {
       try {
         transport.send(JSON.stringify({ type: 'webrtc-send', payload }))
       } catch (error) {
-        console.debug('[avenlo-voice] webrtc control bridge send skipped:', briefErrorMessage(error))
+        console.warn('[avenlo-voice] webrtc control bridge send skipped:', briefErrorMessage(error))
       }
     },
     detach() {
@@ -989,7 +944,7 @@ export class InstructionRefreshCoordinator {
         this.lastSent = next
         this.options.sendUpdate(next)
       }).catch((error: unknown) => {
-        console.debug('[avenlo-voice] instruction refresh skipped:', error instanceof Error ? error.message : error)
+        console.warn('[avenlo-voice] instruction refresh skipped:', briefErrorMessage(error))
       }).finally(() => { currentPending?.resolve() })
     }, INSTRUCTION_REFRESH_DEBOUNCE_MS)
     this.timer.unref()

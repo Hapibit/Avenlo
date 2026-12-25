@@ -121,14 +121,16 @@ function isBlockedByCausalWatermarkInTx(
 export class TodoStore {
   private readonly db: PetCoreDb
   private readonly ownsDb: boolean
+  private readonly now: () => number
   private readonly listeners = new Set<() => void>()
   private readonly unsubscribeDomain: () => void
   private cached: TodoRecord[] = []
 
   constructor(
     targetPathOrDb: string | AvenloCoreDbPort | PetCoreDb,
-    private readonly now: () => number = Date.now,
+    now: () => number = Date.now,
   ) {
+    this.now = now
     this.ownsDb = !(targetPathOrDb instanceof PetCoreDb) && typeof targetPathOrDb === 'string'
     this.db = openPetCoreDb(targetPathOrDb)
     this.unsubscribeDomain = this.db.subscribeDomainChanged((event) => {

@@ -1,6 +1,6 @@
 import { isPlainRecord, pickDefined } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { LiveUiEvent } from '../events.js'
-import { linkAbortSignal } from './audio-utils.js'
+import { fetchWithTimeout as sharedFetchWithTimeout } from './audio-utils.js'
 import {
   LIVE_CALLS_ROUTE,
   LIVE_EVENTS_ROUTE,
@@ -196,38 +196,14 @@ export async function fetchVoicePreview(input: {
   return response.blob()
 }
 
-async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
-  const abort = new AbortController()
-  const state = { timedOut: false, abortedByCaller: false }
-  const callerSignal = init.signal
-  if (callerSignal?.aborted === true) {
-    throw new LiveCallError('Live voice request was cancelled.', 'network', undefined, undefined, undefined, true)
-  }
-  const detachCallerAbort = linkAbortSignal(callerSignal ?? undefined, () => {
-    state.abortedByCaller = true
-    abort.abort()
+function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  const { credentials: _ignored, ...rest } = init
+  return sharedFetchWithTimeout(url, rest, {
+    timeoutMs,
+    failFastOnCallerAbort: true,
+    createTimeoutError: ms => new LiveCallError(`Live voice request timed out after ${Math.round(ms / 1000)}s`, 'network'),
+    createCallerAbortError: () => new LiveCallError('Live voice request was cancelled.', 'network', undefined, undefined, undefined, true),
   })
-  const timer = globalThis.setTimeout(() => {
-    state.timedOut = true
-    abort.abort()
-  }, timeoutMs)
-  try {
-    return await fetch(url, { ...init, signal: abort.signal, credentials: 'same-origin' })
-  } catch (error) {
-    if (state.timedOut) {
-      throw new LiveCallError(
-        `Live voice request timed out after ${Math.round(timeoutMs / 1000)}s`,
-        'network',
-      )
-    }
-    if (state.abortedByCaller) {
-      throw new LiveCallError('Live voice request was cancelled.', 'network', undefined, undefined, undefined, true)
-    }
-    throw error
-  } finally {
-    globalThis.clearTimeout(timer)
-    detachCallerAbort()
-  }
 }
 
 async function postJson<T = unknown>(

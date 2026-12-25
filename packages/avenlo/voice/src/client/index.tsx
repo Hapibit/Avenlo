@@ -5,7 +5,6 @@ import type { ComposerVoiceControls } from '@deepseek-ai/dsh-client-ui-conversat
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
-import { LIVE_HEAR_COMMAND, LIVE_SAY_COMMAND } from '../ids.js'
 import { LiveChip } from './LiveChip.js'
 import { LiveVoiceSettings } from './LiveSettings.js'
 import { LiveHear } from './LiveHear.js'
@@ -194,15 +193,14 @@ function safeProvide(ctx: ClientContext, key: 'avenloVoice' | 'composerVoiceCont
 
 function safeSlotInject(
   slots: ClientSlotServicePort,
-  spec: Record<string, unknown>,
-  component: unknown,
+  slotName: string,
+  register: () => unknown,
   ctx?: ClientContext,
 ): void {
-  const slotName = typeof spec.name === 'string' ? spec.name : ''
   try {
     slots.inject(
       slotName,
-      () => runDisposerSafely(ctx, `slot cell register failed (${slotName})`, () => slots.register(spec, component)),
+      () => runDisposerSafely(ctx, `slot cell register failed (${slotName})`, register),
     )
   } catch (error) {
     // Isolate missing or duplicate slot registrations so client boot never enters FAILED.
@@ -363,32 +361,35 @@ export function apply(ctx: ClientContext): void {
 
   const slots: unknown = Reflect.get(ctx, 'slots')
   if (isClientSlotServicePort(slots)) {
-    const slotEntries: readonly (readonly [Record<string, unknown>, unknown])[] = [
-      [{
-        name: 'settings.section',
-        id: 'avenlo-voice',
-        order: 35,
-        label: () => translateLabel('settings.page.nav'),
-        locale: NS,
-      }, LiveVoiceSettings],
-      [{
-        name: 'conversation.input.right',
-        id: 'live',
-        order: 30,
-        label: () => translateLabel('chip'),
-        locale: NS,
-        inject: () => ({
-          liveOf: sessionOf,
-          subscribeActivity: (listener: () => void) => owner.subscribeActivity(listener),
-          isSkydiveActive: () => owner.hasActiveSkydiveCall(),
-        }),
-      }, LiveChip],
-      [{ name: 'conversation.chat.commandview', key: LIVE_SAY_COMMAND, locale: NS }, LiveSay],
-      [{ name: 'conversation.chat.commandview', key: LIVE_HEAR_COMMAND, locale: NS }, LiveHear],
-    ]
-    for (const [spec, component] of slotEntries) {
-      safeSlotInject(slots, spec, component, ctx)
-    }
+    safeSlotInject(slots, 'settings.section', () => slots.register({
+      name: 'settings.section',
+      id: 'avenlo-voice',
+      order: 35,
+      label: () => translateLabel('settings.page.nav'),
+      locale: NS,
+    }, LiveVoiceSettings), ctx)
+    safeSlotInject(slots, 'conversation.input.right', () => slots.register({
+      name: 'conversation.input.right',
+      id: 'live',
+      order: 30,
+      label: () => translateLabel('chip'),
+      locale: NS,
+      inject: () => ({
+        liveOf: sessionOf,
+        subscribeActivity: (listener: () => void) => owner.subscribeActivity(listener),
+        isSkydiveActive: () => owner.hasActiveSkydiveCall(),
+      }),
+    }, LiveChip), ctx)
+    safeSlotInject(slots, 'conversation.chat.commandview', () => slots.register({
+      name: 'conversation.chat.commandview',
+      key: 'avenlo-voice',
+      locale: NS,
+    }, LiveSay), ctx)
+    safeSlotInject(slots, 'conversation.chat.commandview', () => slots.register({
+      name: 'conversation.chat.commandview',
+      key: 'avenlo-voice-hear',
+      locale: NS,
+    }, LiveHear), ctx)
   }
 
   // Bare `/live` (menu pick, bare Enter, or Cmd/Ctrl+K palette) directly toggles the active voice call;

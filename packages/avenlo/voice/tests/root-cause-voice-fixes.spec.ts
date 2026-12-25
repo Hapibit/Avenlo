@@ -356,7 +356,7 @@ describe('Root-cause Voice & WebRTC fixes (kept invariants)', () => {
       call_id: 'call-end',
       arguments: JSON.stringify({ reason: 'user_said_bye' }),
     })
-    expect(endCalls).toEqual([{ callId: 'call-end', reason: JSON.stringify({ reason: 'user_said_bye' }) }])
+    expect(endCalls).toEqual([{ callId: 'call-end', reason: 'user_said_bye' }])
   })
 
   it('keeps "喂" greeting consistency and omits skydive_fast_action in both audio-only and screen-shared prompts', () => {

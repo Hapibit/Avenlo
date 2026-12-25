@@ -101,14 +101,19 @@ export class DesktopUpdateDialog {
         this.active = undefined
         options.signal?.removeEventListener('abort', abort)
         if (!retain && !window.isDestroyed()) {
-          window.webContents.send(UPDATE_DIALOG_IPC.changed, null)
+          if (!window.webContents.isDestroyed()) window.webContents.send(UPDATE_DIALOG_IPC.changed, null)
           this.closing = setTimeout(() => { this.close() }, 150)
         }
         resolve({ response, checkboxChecked: false })
       }
       this.active = { window, view, finish }
       options.signal?.addEventListener('abort', abort, { once: true })
-      if (existing !== undefined) { window.webContents.send(UPDATE_DIALOG_IPC.changed, view); return }
+      if (existing !== undefined) {
+        if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+          window.webContents.send(UPDATE_DIALOG_IPC.changed, view)
+        }
+        return
+      }
       const failed = (): void => { if (this.window === window) { this.cancel(); this.close() } }
       window.once('closed', failed)
       window.webContents.on('will-navigate', (event, url) => { if (url !== page) event.preventDefault() })

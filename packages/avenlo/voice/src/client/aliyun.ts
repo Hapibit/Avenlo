@@ -5,14 +5,15 @@ import {
   addWorkletModule,
   closeSocketQuietly,
   createMonoWorkletNode,
+  createScriptProcessorCapture,
   detachWorkletPort,
   disconnectAudioNode,
   linkAbortSignal,
   logAudioFallback,
-  Pcm16CaptureResampler,
   shortTraceCallId,
   stopAudioNode,
   stopMediaStream,
+  type ScriptProcessorCaptureHandle,
 } from './audio-utils.js'
 import {
   addBoundedSet,
@@ -26,8 +27,6 @@ import {
 import { rmsFromAnalyser, rmsFromPcm16, smoothLevel } from './levels.js'
 import { captureMicrophone } from './microphone.js'
 
-/** 阿里云实时语音输入：16 kHz 单声道 PCM16。 */
-export const ALIYUN_INPUT_SAMPLE_RATE = 16_000
 /** 阿里云实时语音输出：24 kHz 单声道 PCM16。 */
 export const ALIYUN_OUTPUT_SAMPLE_RATE = 24_000
 
@@ -197,8 +196,7 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
   let socket: WebSocket | undefined
   let detachSocketListeners: (() => void) | undefined
   let captureNode: AudioWorkletNode | undefined
-  /* oxlint-disable-next-line typescript/no-deprecated -- Legacy Web Audio fallback when AudioWorklet is unavailable. */
-  let processor: ScriptProcessorNode | undefined
+  let processor: ScriptProcessorCaptureHandle | undefined
   let sourceNode: MediaStreamAudioSourceNode | undefined
   let sinkNode: GainNode | undefined
   let playbackGain: GainNode | undefined
@@ -501,9 +499,8 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
       captureNode.disconnect()
     }
     if (processor !== undefined) {
-      /* oxlint-disable-next-line typescript/no-deprecated -- Legacy Web Audio fallback when AudioWorklet is unavailable. */
-      processor.onaudioprocess = null
-      processor.disconnect()
+      processor.detach()
+      processor.node.disconnect()
     }
     sourceNode?.disconnect()
     sinkNode?.disconnect()
@@ -914,7 +911,7 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
         captureNode = await raceWithAbort(workletPromise, peerAbort.signal)
       } catch (error) {
         if (peerAbort.signal.aborted || isDisposed()) throw error
-        processor = createScriptProcessorCapture(context, handleInputFrame, () => captureEpoch)
+        processor = createScriptProcessorCapture(context, handleInputFrame, { getEpoch: () => captureEpoch })
       }
     })().catch(recordSetupError)
 
@@ -940,7 +937,7 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
     }
     if (options.skydive) readyTrack.enabled = !muted
     sourceNode = context.createMediaStreamSource(readyStream)
-    const activeCapture = captureNode ?? processor
+    const activeCapture = captureNode ?? processor?.node
     if (activeCapture === undefined || sinkNode === undefined) {
       throw new Error('Audio capture graph unavailable')
     }
@@ -999,27 +996,6 @@ async function createWorkletCapture(
     else if (typeof event.data === 'number') onReset(event.data)
   })
 }
-
-/* oxlint-disable typescript/no-deprecated -- Legacy Web Audio fallback when AudioWorklet is unavailable. */
-function createScriptProcessorCapture(
-  context: AudioContext,
-  emit: (frame: ArrayBuffer) => void,
-  getEpoch: () => number,
-): ScriptProcessorNode {
-  const node = context.createScriptProcessor(4096, 1, 1)
-  let resampler = new Pcm16CaptureResampler(context.sampleRate, emit)
-  let epoch = getEpoch()
-  node.onaudioprocess = (event) => {
-    if (epoch !== getEpoch()) {
-      epoch = getEpoch()
-      resampler = new Pcm16CaptureResampler(context.sampleRate, emit)
-      return
-    }
-    resampler.push(event.inputBuffer.getChannelData(0))
-  }
-  return node
-}
-/* oxlint-enable typescript/no-deprecated */
 
 function recordPlaybackTrace(
   audioCtx: AudioContext,

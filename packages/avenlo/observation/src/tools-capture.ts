@@ -52,7 +52,6 @@ import type {
   OcrProvider,
   OcrTextLine,
   ScreenInspectionResult,
-  UiElementNode,
   UiTreeSnapshot,
   VisionGrounderProvider,
   VisionGrounderResult,
@@ -105,22 +104,6 @@ function compactObservedWindows(windows: readonly ObservedWindow[] | undefined):
  */
 export function isExtendedBackend(backend: ObservationBackend): backend is ExtendedObservationBackend {
   return 'performExtendedAction' in backend || 'zoomRegion' in backend || 'verifyState' in backend
-}
-
-/**
- * Convert an OCR text line into a synthetic {@link UiElementNode} for guard and fusion indexing.
- * @param line - Recognized OCR text line with bounding box and center coordinates.
- * @returns Synthetic read-only `text` element node.
- */
-export function ocrLineToUiElement(line: OcrTextLine): UiElementNode {
-  return {
-    id: line.id,
-    role: 'text',
-    name: line.text,
-    bounds: line.bounds,
-    center: line.center,
-    enabled: true,
-  }
 }
 
 /**

@@ -2270,7 +2270,7 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
         { name: 'avenlo_observe_ptc', args: { code: 'return await gui.act({ target: "wps", action: "click", x: 10, y: 10 })' } },
         {
           name: 'avenlo_observe_save_skill',
-          args: { id: 's25-sk', name: 'S25', description: 'desc', steps: [{ stepIndex: 0, action: 'wait', riskTier: 'R0' }] },
+          args: { id: 's25-sk', name: 'S25', description: 'desc', steps: [{ action: 'wait', riskTier: 'R0' }] },
         },
         { name: 'avenlo_observe_replay_skill', args: { skill_id: 's25-sk' } },
         { name: 'avenlo_observe_l1', args: { connector: 'wincom', operation: 'write_range', params: { app: 'excel', range: 'A1', values: [[1]] } } },

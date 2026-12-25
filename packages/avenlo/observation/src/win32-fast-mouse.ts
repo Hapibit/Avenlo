@@ -290,16 +290,13 @@ function buildScrollSpecs(step: Extract<FastMouseStep, { readonly kind: 'scroll'
     return [{ dx: 0, dy: 0, mouseData: spec.sign * ticks, dwFlags: spec.dwFlags }]
   }
   const specs: Win32MouseEventSpec[] = []
-  const dy = step.deltaY ?? 0
-  const dx = step.deltaX ?? 0
+  const dy = Math.round(step.deltaY ?? 0)
+  const dx = Math.round(step.deltaX ?? 0)
   if (dy !== 0) {
-    specs.push({ dx: 0, dy: 0, mouseData: Math.round(dy) * WIN32_WHEEL_DELTA, dwFlags: MOUSEEVENTF_WHEEL })
+    specs.push({ dx: 0, dy: 0, mouseData: dy * WIN32_WHEEL_DELTA, dwFlags: MOUSEEVENTF_WHEEL })
   }
   if (dx !== 0) {
-    specs.push({ dx: 0, dy: 0, mouseData: Math.round(dx) * WIN32_WHEEL_DELTA, dwFlags: MOUSEEVENTF_HWHEEL })
-  }
-  if (specs.length === 0) {
-    specs.push({ dx: 0, dy: 0, mouseData: WIN32_WHEEL_DELTA, dwFlags: MOUSEEVENTF_HWHEEL })
+    specs.push({ dx: 0, dy: 0, mouseData: dx * WIN32_WHEEL_DELTA, dwFlags: MOUSEEVENTF_HWHEEL })
   }
   return specs
 }
@@ -356,6 +353,7 @@ export async function executeFastMouseBatch(
 
   const initialCursor = ffi.getCursorPos()
   let lastKnownPos: FastMousePoint = initialCursor ?? { x: virtualBounds.left, y: virtualBounds.top }
+  let expectedAiPos: FastMousePoint | undefined
   let lastSyncFailed = false
   let dispatchedEvents = 0
   let executedSteps = 0
@@ -401,7 +399,14 @@ export async function executeFastMouseBatch(
       return killSwitch.snapshot()
     }
     const curPos = ffi.getCursorPos()
-    if (curPos !== null) lastKnownPos = curPos
+    if (curPos !== null) {
+      lastKnownPos = curPos
+      const snap = killSwitch.checkCursor(curPos, expectedAiPos)
+      if (snap.tripped) {
+        releaseHeldButtons()
+        return snap
+      }
+    }
     return killSwitch.snapshot()
   }
 
@@ -478,7 +483,9 @@ export async function executeFastMouseBatch(
   }
 
   const recordTargetPos = (norm: NormalizedVirtualCoord, _priorPos: FastMousePoint): void => {
-    lastKnownPos = { x: norm.clampedX, y: norm.clampedY }
+    const pos: FastMousePoint = { x: norm.clampedX, y: norm.clampedY }
+    lastKnownPos = pos
+    if (!dryRun) expectedAiPos = pos
   }
 
   const moveAlongTrajectory = async (
@@ -505,6 +512,18 @@ export async function executeFastMouseBatch(
   const hasClickDownSpec = (specs: readonly Win32MouseEventSpec[]): boolean =>
     specs.some(s => (s.dwFlags & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_MIDDLEDOWN)) !== 0)
 
+  const assertActualCursorHit = (
+    actual: FastMousePoint | null,
+    hitOpts?: { readonly allowCrossPid?: boolean },
+    expectedNorm?: NormalizedVirtualCoord,
+  ): void => {
+    if (!options.assertHit) return
+    if (!actual || (expectedNorm !== undefined && !within1Px(actual, expectedNorm))) {
+      throw new ObservationError('CONTROL_DENIED', '鼠标未到达预期位置，已取消操作。')
+    }
+    options.assertHit(actual, hitOpts)
+  }
+
   const moveAndDispatch = async (
     x: number,
     y: number,
@@ -515,8 +534,8 @@ export async function executeFastMouseBatch(
   ): Promise<KillSwitchSnapshot | null> => {
     const hitOpts = allowCrossPid ? { allowCrossPid: true } : undefined
     const willClickDown = hasClickDownSpec(extraSpecs)
+    const norm = normalizeVirtualDesktopCoord(x, y, virtualBounds)
     if (options.assertHit) {
-      const norm = normalizeVirtualDesktopCoord(x, y, virtualBounds)
       if (norm.clampedX !== Math.round(x) || norm.clampedY !== Math.round(y)) {
         throw new ObservationError('INVALID_TARGET', '鼠标目标超出当前桌面。')
       }
@@ -538,12 +557,11 @@ export async function executeFastMouseBatch(
         const preClickSafety = checkSafety()
         if (preClickSafety.tripped) return preClickSafety
         const actual = ffi.getCursorPos()
-        if (actual && options.assertHit) options.assertHit(actual, hitOpts)
-        await options.onBeforeClickDown(actual ?? { x: Math.round(x), y: Math.round(y) })
+        assertActualCursorHit(actual, hitOpts, norm)
+        await options.onBeforeClickDown(actual ?? { x: norm.clampedX, y: norm.clampedY })
       }
     }
     const priorPos = lastKnownPos
-    const norm = normalizeVirtualDesktopCoord(x, y, virtualBounds)
     if (profile === 'instant') {
       const positioned = syncCursorToPhysicalPos(norm)
       recordTargetPos(norm, priorPos)
@@ -555,7 +573,7 @@ export async function executeFastMouseBatch(
           const actual = options.assertHit || (willClickDown && options.onBeforeClickDown !== undefined)
             ? ffi.getCursorPos()
             : null
-          if (options.assertHit && actual) options.assertHit(actual, hitOpts)
+          assertActualCursorHit(actual, hitOpts, norm)
           if (willClickDown && options.onBeforeClickDown !== undefined) {
             await options.onBeforeClickDown(actual ?? { x: norm.clampedX, y: norm.clampedY })
           }
@@ -569,11 +587,9 @@ export async function executeFastMouseBatch(
         await sleepMs(6, options.signal)
         const postMoveSafety = checkSafety()
         if (postMoveSafety.tripped) return postMoveSafety
-        if (options.assertHit) {
-          const actual = ffi.getCursorPos()
-          if (actual) options.assertHit(actual, hitOpts)
-        }
-        await options.onBeforeClickDown({ x: norm.clampedX, y: norm.clampedY })
+        const actual = ffi.getCursorPos()
+        assertActualCursorHit(actual, hitOpts, norm)
+        await options.onBeforeClickDown(actual ?? { x: norm.clampedX, y: norm.clampedY })
         const mappedAfterHover = extraSpecs.map(s => ({ ...s, dx: norm.dx, dy: norm.dy }))
         if (holdButton !== undefined) heldButtons.add(holdButton)
         sendSpecs(mappedAfterHover)
@@ -637,12 +653,12 @@ export async function executeFastMouseBatch(
       }
       case 'scroll': {
         const wheelSpecs = buildScrollSpecs(step)
+        if (wheelSpecs.length === 0) return null
         if (step.x !== undefined && step.y !== undefined) {
           return moveAndDispatch(step.x, step.y, profile, wheelSpecs)
         }
         options.assertHit?.()
-        const cursorPos = ffi.getCursorPos()
-        if (cursorPos) options.assertHit?.(cursorPos)
+        assertActualCursorHit(ffi.getCursorPos())
         sendSpecs(wheelSpecs)
         return null
       }
@@ -658,6 +674,13 @@ export async function executeFastMouseBatch(
     if (killSwitch.isTripped()) {
       releaseHeldButtons()
       return makeAbortedResult(killSwitch.snapshot())
+    }
+    if (initialCursor !== null) {
+      const entrySnap = killSwitch.checkCursor(initialCursor, expectedAiPos)
+      if (entrySnap.tripped) {
+        releaseHeldButtons()
+        return makeAbortedResult(entrySnap)
+      }
     }
 
     for (let stepIdx = 0; stepIdx < steps.length; stepIdx += 1) {

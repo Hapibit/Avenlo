@@ -5,6 +5,7 @@ import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { WebSocketServer, type RawData, type WebSocket } from 'ws'
 import { createAliyunAsr, type AliyunAsrEvents } from './aliyun/asr.js'
+import { rawDataToString } from './aliyun/client-wire-helpers.js'
 import { audioBuffer, joinVoiceSegments } from './controller-helpers.js'
 import { LiveVoiceError } from './failure.js'
 import { asPlainRecord, pickDefined } from './host-utils.js'
@@ -91,15 +92,8 @@ async function defaultResolveConfig(ctx: Context): Promise<AsrStreamConfigResolu
 
 function parseClientControl(data: RawData, isBinary: boolean): { readonly type?: string } | undefined {
   if (isBinary) return undefined
-  const raw = typeof data === 'string'
-    ? data
-    : Buffer.isBuffer(data)
-      ? data.toString('utf8')
-      : Array.isArray(data)
-        ? Buffer.concat(data).toString('utf8')
-        : Buffer.from(data).toString('utf8')
   try {
-    const parsed: unknown = JSON.parse(raw)
+    const parsed: unknown = JSON.parse(rawDataToString(data))
     const record = asPlainRecord(parsed)
     return record === undefined ? undefined : { ...(typeof record.type === 'string' ? { type: record.type } : {}) }
   } catch {

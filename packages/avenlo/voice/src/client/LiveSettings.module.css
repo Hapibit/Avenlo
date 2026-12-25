@@ -192,35 +192,6 @@
 .charCount { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .charCount[data-invalid] { color: var(--dsw-alias-state-error-primary); font-weight: 500; }
 .fieldErrorHint { margin: 0; color: var(--dsw-alias-state-error-primary); font-size: 12px; line-height: 18px; }
-.selectMenuWrap { display: flex; width: 100%; min-width: 0; }
-
-.selectMenuTrigger {
-  box-sizing: border-box;
-  display: inline-flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex: 1 1 auto;
-  width: 100%;
-  min-width: 0;
-  height: 34px;
-  padding: 0 11px;
-  border: 0.5px solid var(--dsw-alias-settings-input-stroke);
-  border-radius: var(--dsw-radius-sm);
-  background: var(--dsw-alias-settings-input-fill);
-  color: var(--dsw-alias-label-primary);
-  font: inherit;
-  font-size: 13px;
-  line-height: 20px;
-  text-align: left;
-  cursor: pointer;
-  transition: border-color 140ms ease-out, background-color 140ms ease-out, opacity 120ms ease-out, transform 100ms ease-out;
-}
-
-.selectMenuTrigger:disabled { opacity: 0.6; cursor: default; }
-.selectMenuValue { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.selectMenuChevron { width: 14px; height: 14px; flex: none; color: var(--dsw-alias-label-tertiary); transition: transform 140ms ease-out; }
-.selectMenuTrigger[aria-expanded='true'] .selectMenuChevron { transform: rotate(180deg); }
 
 .voiceGrid {
   display: grid;
@@ -676,7 +647,6 @@
   transition: border-color 140ms ease-out, background-color 140ms ease-out, color 140ms ease-out, transform 100ms ease-out;
 }
 
-.selectMenuTrigger:active:not(:disabled),
 .voiceIconBtn:active:not(:disabled),
 .studioDrawer > summary:active,
 .filePick:active,
@@ -689,7 +659,6 @@
 
 .discoveryPill:active:not(:disabled) { transform: scale(0.98); }
 
-.selectMenuTrigger:focus-visible,
 .designTextarea:focus-visible,
 .customRename:focus-within {
   outline: none;
@@ -710,7 +679,6 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .selectMenuTrigger:hover:not(:disabled),
   .inlineInputRow .inlineInputBtn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
 
   .voiceCard:hover:not(:disabled):not([data-selected]) {
@@ -783,11 +751,9 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .selectMenuChevron,
   .studioDrawer > summary::before,
   .realtimeDrawerSummaryLead::before { transition: none; }
 
-  .selectMenuTrigger,
   .voiceCard,
   .voiceIconBtn,
   .customCard,
@@ -804,7 +770,6 @@
     transition: background-color 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out, opacity 120ms ease-out;
   }
 
-  .selectMenuTrigger:active:not(:disabled),
   .voiceCard:active:not(:disabled),
   .customSelect:active:not(:disabled),
   .voiceIconBtn:active:not(:disabled),

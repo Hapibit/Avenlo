@@ -11,10 +11,10 @@ import type { AliyunConfig } from './aliyun/config.js'
 import {
   aliyunWorkspaceChatCompletionsUrl,
   canUseSkydiveOmniLlmConfig,
-  redactSecrets,
   SKYDIVE_OMNI_LLM_DEFAULT_MODEL,
   SKYDIVE_OMNI_LLM_PROVIDER,
 } from './aliyun/skydive-omni-llm-adapter.js'
+import { redactSecrets } from './host-utils.js'
 import { resolveAliyunConfigFor } from './settings.js'
 
 const LOW_VOICE_REASONING_EFFORTS = ['low', 'minimal', 'off', 'none'] as const
@@ -67,6 +67,37 @@ export function matchesBaselineHeader(
 /** Safely read the latest request header from an Agent session when supported. */
 export function readRequestHeader(agent: Agent): ReturnType<Session['requestHeader']> {
   return typeof agent.session.requestHeader === 'function' ? agent.session.requestHeader() : undefined
+}
+
+function buildReasoningBaselineSnapshot(
+  agent: Agent,
+  config: { readonly provider: string; readonly model: string; readonly reasoningEffort?: ReasoningEffortId | undefined },
+  override: {
+    readonly loweredEffort: ReasoningEffortId | undefined
+    readonly defaultEffort?: ReasoningEffortId | undefined
+    readonly activeProvider?: string
+    readonly activeModel?: string
+  },
+): DowngradedReasoningBaseline {
+  const priorHeader = readRequestHeader(agent)
+  const priorMatchesRoute = priorHeader !== undefined
+    && priorHeader.config.provider === config.provider && priorHeader.config.model === config.model
+  const explicitEffort = config.reasoningEffort !== undefined
+    ? config.reasoningEffort
+    : priorMatchesRoute && priorHeader.adapterDefaults?.reasoningEffort !== true
+      ? priorHeader.config.reasoningEffort
+      : undefined
+  const priorEffort = priorMatchesRoute ? priorHeader.config.reasoningEffort : undefined
+  return {
+    provider: config.provider,
+    model: config.model,
+    explicitEffort,
+    effectiveEffort: explicitEffort ?? priorEffort ?? override.defaultEffort,
+    loweredEffort: override.loweredEffort,
+    ...(override.activeProvider === undefined ? {} : { activeProvider: override.activeProvider }),
+    ...(override.activeModel === undefined ? {} : { activeModel: override.activeModel }),
+    headerRewritten: false,
+  }
 }
 
 /** Update call-scoped reasoning downgrade baseline on `model/selection` or `request/header` session events. */
@@ -136,25 +167,11 @@ export async function resolveCallReasoningDowngrade(options: {
             || config.model !== targetModel
             || config.reasoningEffort !== undefined)
         ) {
-          const priorHeader = readRequestHeader(options.agent)
-          const priorMatchesRoute = priorHeader !== undefined
-            && priorHeader.config.provider === config.provider && priorHeader.config.model === config.model
-          const explicitEffort = config.reasoningEffort !== undefined
-            ? config.reasoningEffort
-            : priorMatchesRoute && priorHeader.adapterDefaults?.reasoningEffort !== true
-              ? priorHeader.config.reasoningEffort
-              : undefined
-          const priorEffort = priorMatchesRoute ? priorHeader.config.reasoningEffort : undefined
-          options.setBaseline({
-            provider: config.provider,
-            model: config.model,
-            explicitEffort,
-            effectiveEffort: explicitEffort ?? priorEffort,
-            loweredEffort: undefined,
-            activeProvider: SKYDIVE_OMNI_LLM_PROVIDER,
-            activeModel: targetModel,
-            headerRewritten: false,
-          })
+          options.setBaseline(buildReasoningBaselineSnapshot(
+            options.agent,
+            { provider: config.provider, model: config.model, reasoningEffort: config.reasoningEffort },
+            { loweredEffort: undefined, activeProvider: SKYDIVE_OMNI_LLM_PROVIDER, activeModel: targetModel },
+          ))
         }
         const { reasoningEffort: _droppedEffort, ...withoutEffort } = config
         return { ...withoutEffort, provider: SKYDIVE_OMNI_LLM_PROVIDER, model: targetModel }
@@ -198,23 +215,11 @@ export async function resolveCallReasoningDowngrade(options: {
       }
     }
     if (!options.userChanged() && options.getBaseline() === undefined) {
-      const priorHeader = readRequestHeader(options.agent)
-      const priorMatchesRoute = priorHeader !== undefined
-        && priorHeader.config.provider === config.provider && priorHeader.config.model === config.model
-      const explicitEffort = config.reasoningEffort !== undefined
-        ? config.reasoningEffort
-        : priorMatchesRoute && priorHeader.adapterDefaults?.reasoningEffort !== true
-          ? priorHeader.config.reasoningEffort
-          : undefined
-      const priorEffort = priorMatchesRoute ? priorHeader.config.reasoningEffort : undefined
-      options.setBaseline({
-        provider: config.provider,
-        model: config.model,
-        explicitEffort,
-        effectiveEffort: explicitEffort ?? priorEffort ?? modelInfo.reasoning?.defaultEffort,
-        loweredEffort: match,
-        headerRewritten: false,
-      })
+      options.setBaseline(buildReasoningBaselineSnapshot(
+        options.agent,
+        { provider: config.provider, model: config.model, reasoningEffort: config.reasoningEffort },
+        { loweredEffort: match, defaultEffort: modelInfo.reasoning?.defaultEffort },
+      ))
     }
     return { ...config, reasoningEffort: match }
   } catch {

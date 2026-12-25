@@ -15,15 +15,24 @@ import type { ExtendedObservationBackend } from './backend.ts'
 import { CDP_BROWSER_TOOL_NAMES } from './browser-lane.ts'
 import { assertLiveRootAgent, normalizeObservationTarget } from './consent.ts'
 import type { ObservationConsentManager } from './consent.ts'
-import { asFiniteNumber, asNonEmptyString, clampInt, pickDefined } from './internal-utils.ts'
+import { asNonEmptyString, clampInt, pickDefined } from './internal-utils.ts'
 import { isReadOnlyL1Operation, peekObservationToolDeferral } from './tools-schemas.ts'
-import { assertNoUnknownObsKeys, normalizeActToolArgs, sanitizeZoomInstruction } from './tools-schemas-parse.ts'
+import { assertNoUnknownObsKeys, normalizeActToolArgs } from './tools-schemas-parse.ts'
+import { normalizeAnnotateArgs } from './skydive-annotations.ts'
+import {
+  normalizePtcBrowserArgs,
+  normalizePtcL1Args,
+  normalizePtcObserveScreenArgs,
+  normalizePtcOcrArgs,
+  normalizePtcReplaySkillArgs,
+  normalizePtcVerifyStateArgs,
+  normalizePtcZoomArgs,
+} from './ptc-gui-normalize.ts'
 import type { ObservationController, RawActionInput } from './tools.ts'
 import { ObservationError, toAbortedObservationError } from './types.ts'
 import type {
   BrowserLaneProvider,
   BrowserLaneRequest,
-  L1ConnectorAction,
   ObservationBackend,
   OcrProvider,
   VisionGrounderProvider,
@@ -290,8 +299,6 @@ function isExtendedBackend(backend: ObservationBackend | undefined): backend is 
   return backend !== undefined && ('verifyState' in backend || 'zoomRegion' in backend || 'browserTool' in backend)
 }
 
-const asOptionalBool = (value: unknown): boolean | undefined => typeof value === 'boolean' ? value : undefined
-
 /**
  * Create the guarded `gui` PTC binding namespace (`observeWindows`, `observeScreen`, `zoom`, `act`,
  * `verifyState`, `ocr`, `browser`) enforcing synchronous `controlGeneration`, `AbortSignal`,
@@ -359,22 +366,23 @@ export function createPtcGuiBindings(options: PtcGuiBindingsOptions): PtcGuiBind
   }
 
   const observeWindows = (rawArgs: unknown = {}) =>
-    runGuarded(() => ({ tier: 'observe', methodName: 'observeWindows' }), 'observeWindows', rawArgs, (_args, s) =>
-      controller.observeWindows(agent, s),
-    )
+    runGuarded(() => ({ tier: 'observe', methodName: 'observeWindows' }), 'observeWindows', rawArgs, (args, s) => {
+      assertNoUnknownObsKeys(args, [], [], 'gui.observeWindows')
+      return controller.observeWindows(agent, s)
+    })
 
   const observeScreen = (rawArgs: unknown = {}) =>
     runGuarded(() => ({ tier: 'observe', methodName: 'observeScreen' }), 'observeScreen', rawArgs, async (args, s) => {
-      const rawDetail = asNonEmptyString(args.detail)
+      const norm = normalizePtcObserveScreenArgs(args)
       const res = await controller.observeScreenWithAttachment(
         agent,
-        asNonEmptyString(args.target),
-        asOptionalBool(args.include_screenshot ?? args.includeScreenshot),
+        norm.target,
+        norm.includeScreenshot,
         s,
-        asOptionalBool(args.include_ui_tree ?? args.includeUiTree),
-        rawDetail === 'high' || rawDetail === 'standard' ? rawDetail : undefined,
-        asNonEmptyString(args.ui_query ?? args.uiQuery),
-        asOptionalBool(args.annotate_som ?? args.annotateSom),
+        norm.includeUiTree,
+        norm.detail,
+        norm.uiQuery,
+        norm.annotateSom,
         { persistScreenshot: false },
       )
       return {
@@ -393,29 +401,7 @@ export function createPtcGuiBindings(options: PtcGuiBindingsOptions): PtcGuiBind
 
   const zoom = (rawArgs: unknown) =>
     runGuarded(() => ({ tier: 'observe', methodName: 'zoom' }), 'zoom', rawArgs, async (args, s) => {
-      const x1 = asFiniteNumber(args.x1)
-      const y1 = asFiniteNumber(args.y1)
-      const x2 = asFiniteNumber(args.x2)
-      const y2 = asFiniteNumber(args.y2)
-      if (x1 === undefined || y1 === undefined || x2 === undefined || y2 === undefined) {
-        throw new ObservationError('INVALID_ACTION', 'observation: gui.zoom 需要数值参数 x1, y1, x2, y2')
-      }
-      const zoomOut = await controller.zoomScreen(
-        agent,
-        {
-          x1,
-          y1,
-          x2,
-          y2,
-          ...pickDefined({
-            target: asNonEmptyString(args.target),
-            fromZoom: asOptionalBool(args.from_zoom ?? args.fromZoom),
-            description: sanitizeZoomInstruction([args.instruction, args.description, args.query]),
-          }),
-          persistScreenshot: false,
-        },
-        s,
-      )
+      const zoomOut = await controller.zoomScreen(agent, normalizePtcZoomArgs(args), s)
       return {
         zoomId: zoomOut.zoomId,
         target: zoomOut.target,
@@ -428,54 +414,57 @@ export function createPtcGuiBindings(options: PtcGuiBindingsOptions): PtcGuiBind
     })
 
   const act = (rawArgs: unknown) =>
-    runGuarded(() => ({ tier: 'control', methodName: 'act' }), 'act', rawArgs, (args, s) => {
-      const actionName = asNonEmptyString(args.action)
-      if (actionName === undefined) {
-        throw new ObservationError('INVALID_ACTION', 'observation: gui.act 必须提供非空 action 字段')
-      }
-      const normalized = normalizeActToolArgs({ ...(args as Omit<RawActionInput, 'action'>), action: actionName })
-      return controller.performControlAction(agent, normalized, s)
-    })
+    runGuarded(
+      (args) => {
+        const actionName = asNonEmptyString(args.action)
+        return { tier: actionName === 'annotate' ? 'observe' : 'control', methodName: 'act' }
+      },
+      'act',
+      rawArgs,
+      (args, s) => {
+        const actionName = asNonEmptyString(args.action)
+        if (actionName === undefined) {
+          throw new ObservationError('INVALID_ACTION', 'observation: gui.act 必须提供非空 action 字段')
+        }
+        if (actionName === 'annotate') {
+          const normalizedAnnotate = normalizeAnnotateArgs(args)
+          return Promise.resolve(controller.publishVisualAnnotation(agent, normalizedAnnotate))
+        }
+        const normalized = normalizeActToolArgs({ ...(args as Omit<RawActionInput, 'action'>), action: actionName })
+        return controller.performControlAction(agent, normalized, s)
+      },
+    )
 
   const verifyState = (rawArgs: unknown) =>
     runGuarded(() => ({ tier: 'observe', methodName: 'verifyState' }), 'verifyState', rawArgs, async (args, s) => {
-      const rawTarget = asNonEmptyString(args.target)
-      const expectList = Array.isArray(args.expect)
-        ? args.expect.filter((item): item is Readonly<Record<string, unknown>> => isPlainObject(item))
-        : []
-      if (expectList.length === 0) {
-        throw new ObservationError('INVALID_ACTION', 'observation: gui.verifyState 必须提供非空 expect 条件数组')
-      }
-      await consent.authorize(agent, 'observe', normalizeObservationTarget(rawTarget).label, s, { riskInput: { driverOp: 'observe' } })
+      const norm = normalizePtcVerifyStateArgs(args)
+      await consent.authorize(agent, 'observe', normalizeObservationTarget(norm.rawTarget).label, s, { riskInput: { driverOp: 'observe' } })
       assertSyncGuards('observe', 'verifyState')
 
       const backend = options.resolveBackend?.()
       if (!isExtendedBackend(backend) || backend.verifyState === undefined) {
         throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', 'observation: 当前后端不支持 verifyState')
       }
-      let pid = asFiniteNumber(args.pid)
-      let windowId = asNonEmptyString(args.windowId ?? args.window_id)
+      let { pid, windowId } = norm
       if (pid === undefined || windowId === undefined) {
         const windows = await backend.listWindows(s)
         assertSyncGuards('observe', 'verifyState')
-        const matched = rawTarget !== undefined
-          ? filterTargetWindows(windows, rawTarget)[0]
+        const matched = norm.rawTarget !== undefined
+          ? filterTargetWindows(windows, norm.rawTarget)[0]
           : (windows.find(w => w.isForeground === true) ?? windows[0])
         if (matched?.windowId === undefined) return { ok: false, status: 2, stable: false, reason: 'target_window_not_found' }
         pid = matched.id
         windowId = matched.windowId
       }
-      const timeoutMs = asFiniteNumber(args.timeoutMs ?? args.timeout_ms)
-      const stableSamples = asFiniteNumber(args.stableSamples ?? args.stable_samples)
       return backend.verifyState(
         {
           pid: Math.trunc(pid),
           windowId,
-          expect: expectList,
+          expect: norm.expectList,
           ...pickDefined({
-            timeoutMs: timeoutMs === undefined ? undefined : Math.trunc(timeoutMs),
-            stableSamples: stableSamples === undefined ? undefined : Math.trunc(stableSamples),
-            includeScreenshot: asOptionalBool(args.includeScreenshot ?? args.include_screenshot),
+            timeoutMs: norm.timeoutMs === undefined ? undefined : Math.trunc(norm.timeoutMs),
+            stableSamples: norm.stableSamples === undefined ? undefined : Math.trunc(norm.stableSamples),
+            includeScreenshot: norm.includeScreenshot,
           }),
         },
         s,
@@ -484,9 +473,10 @@ export function createPtcGuiBindings(options: PtcGuiBindingsOptions): PtcGuiBind
 
   const ocr = (rawArgs: unknown = {}) =>
     runGuarded(() => ({ tier: 'observe', methodName: 'ocr' }), 'ocr', rawArgs, async (args, s) => {
+      const { target } = normalizePtcOcrArgs(args)
       const ocrProvider = options.ocrProvider ?? controller.getExtensions()?.getOcrProvider()
       if (ocrProvider === undefined) return { ok: false, elapsedMs: 0, fullText: '', lines: [], reason: 'ocr_provider_unavailable' }
-      const normalizedTarget = normalizeObservationTarget(asNonEmptyString(args.target))
+      const normalizedTarget = normalizeObservationTarget(target)
       await consent.authorize(agent, 'observe', normalizedTarget.label, s, { riskInput: { driverOp: 'observe' } })
       assertSyncGuards('observe', 'ocr')
 
@@ -515,17 +505,11 @@ export function createPtcGuiBindings(options: PtcGuiBindingsOptions): PtcGuiBind
       rawArgs,
       (args, s) => {
         const toolName = asNonEmptyString(args.toolName ?? args.tool_name) as BrowserLaneRequest['toolName']
+        const nestedArgs = normalizePtcBrowserArgs(args, toolName)
         const browserLane = options.browserLane ?? controller.getExtensions()?.getBrowserLane()
         if (browserLane === undefined) {
           throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', 'observation: 当前未挂载 CDP browserLane 驱动')
         }
-        const nestedArgs = isPlainObject(args.args)
-          ? args.args
-          : Object.fromEntries(
-            Object.entries(args).filter(
-              ([k]) => k !== 'toolName' && k !== 'tool_name' && k !== 'profileAttachConfirmed' && k !== 'profile_attach_confirmed',
-            ),
-          )
         return browserLane.execute({ toolName, args: nestedArgs, sessionId }, s)
       },
     )
@@ -542,32 +526,13 @@ export function createPtcGuiBindings(options: PtcGuiBindingsOptions): PtcGuiBind
       },
       'l1',
       rawArgs,
-      (args, s) => {
-        const connector = asNonEmptyString(args.connector) as L1ConnectorAction['connector']
-        const operation = asNonEmptyString(args.operation) ?? ''
-        const action: L1ConnectorAction = {
-          connector,
-          operation,
-          ...pickDefined({ target: asNonEmptyString(args.target) }),
-          params: isPlainObject(args.params) ? args.params : {},
-        }
-        return controller.executeL1Connector(agent, action, s)
-      },
+      (args, s) => controller.executeL1Connector(agent, normalizePtcL1Args(args), s),
     )
 
   const replaySkill = (rawArgs: unknown) =>
-    runGuarded(() => ({ tier: 'control', methodName: 'replaySkill' }), 'replaySkill', rawArgs, (args, s) => {
-      const skillId = asNonEmptyString(args.skillId ?? args.skill_id)
-      if (skillId === undefined) {
-        throw new ObservationError('INVALID_ACTION', 'observation: gui.replaySkill 必须提供 skillId 字段')
-      }
-      const rawParams = isPlainObject(args.params) ? args.params : {}
-      const stringParams: Record<string, string> = {}
-      for (const [k, v] of Object.entries(rawParams)) {
-        if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') stringParams[k] = String(v)
-      }
-      return controller.replayDesktopSkill(agent, { skillId, params: stringParams }, s)
-    })
+    runGuarded(() => ({ tier: 'control', methodName: 'replaySkill' }), 'replaySkill', rawArgs, (args, s) => (
+      controller.replayDesktopSkill(agent, normalizePtcReplaySkillArgs(args), s)
+    ))
 
   const functions: Record<string, PtcGuiBindingFunction> = Object.create(null) as Record<string, PtcGuiBindingFunction>
   const entries: ReadonlyArray<readonly [string, PtcGuiBindingFunction]> = [
@@ -713,10 +678,18 @@ export function registerPtcGuiTool(
   const definition = defineTool({
     name: PTC_GUI_TOOL_NAME,
     description:
-      '在单轮 PTC 沙箱中执行 TypeScript 异步 GUI 折叠脚本（支持顶层 await 与 return），'
-      + '通过 `await gui.observeWindows({})`、`await gui.observeScreen(...)`、`await gui.zoom(...)`、`await gui.ocr(...)`、'
-      + '`await gui.act(...)`、`await gui.verifyState(...)`、`await gui.browser(...)`、`await gui.l1(...)`、`await gui.replaySkill(...)` 将多步“观察->L1/技能->点击->输入->状态校验->浏览器”'
-      + '折叠为单次模型回合；每次绑定调用实时核验 controlGeneration、AbortSignal 与 R0/R1/R2 授权（遇 WM_INPUT 或静默立即中止）。',
+      '仅用于需循环/条件判断的多步 GUI 编排；单步或 1–6 步简单点击用 avenlo_observe_act，本地文件/命令直接用 read/edit/pwsh（纯本地只读检索/聚合改用 avenlo_readonly_ptc）。'
+      + '在单轮 PTC 沙箱中执行 TypeScript 异步桌面 GUI/浏览器多步折叠脚本（支持顶层 await 与 return）。'
+      + '所有 `gui.*` 方法均接受单个 JSON 对象参数并实时核验 controlGeneration、AbortSignal 与授权：'
+      + 'gui.observeWindows({})；'
+      + 'gui.observeScreen({target?,include_screenshot?,include_ui_tree?,detail?,ui_query?,annotate_som?})；'
+      + 'gui.zoom({x1,y1,x2,y2,target?,from_zoom?,description?})；'
+      + 'gui.ocr({target?})；'
+      + 'gui.act({action,target?,element_id?,x?,y?,text?,key?,keys?,steps?,...})；'
+      + 'gui.verifyState({expect:[{window?:{exists?:boolean},element_token?:string,name?:string,role?:string}],target?,pid?,windowId?,timeoutMs?,stableSamples?,includeScreenshot?})；'
+      + 'gui.browser({toolName,args?})；'
+      + 'gui.l1({connector:"wincom"|"win11_mcp",operation,target?,params?})；'
+      + 'gui.replaySkill({skillId,params?})。',
     timeoutMs,
     parameters: {
       code: {

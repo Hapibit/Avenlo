@@ -143,7 +143,7 @@ it('rejects unsafe or ambiguous realtime addresses before creating a socket', ()
 it('reconnects unexpected ASR drops with bounded backoff (250ms, 1000ms, 3000ms) and logs stage=asr_reconnected', async () => {
   vi.useFakeTimers()
   const logs: string[] = []
-  vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+  vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
     logs.push(args.map(item => String(item)).join(' '))
   })
   try {

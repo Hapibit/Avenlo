@@ -128,7 +128,7 @@ export async function exchangeAliyunWebRtcSdp(input: AliyunWebRtcSdpExchangeInpu
       throw new LiveVoiceError('signaling', 502, 'Aliyun returned an invalid WebRTC Answer SDP.')
     }
     const inspected = inspectAnswerSdp(answer)
-    console.info(
+    console.warn(
       `[avenlo-voice] webrtc answer video=${inspected.hasVideo} h264=${inspected.hasH264Video} `
       + `dir=${inspected.videoDirection} dc=${inspected.hasDataChannel}`,
     )

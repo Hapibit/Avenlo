@@ -3,10 +3,11 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import WebSocket from 'ws'
 import { aliyunProviderFailure, aliyunSocketFailure, LiveVoiceError } from '../failure.js'
-import { ensureHmacCacheKey, isMissingFileError, writeBoundedCacheFile } from '../host-utils.js'
+import { encodePcm16ToWav, ensureHmacCacheKey, isMissingFileError, writeBoundedCacheFile } from '../host-utils.js'
 import { closeWebSocket } from '../socket-close.js'
 import { dshHomeDir, parseBaseUrl } from '../settings.js'
 import { inferenceUrl } from './asr.js'
+import { rawDataToString } from './client-wire-helpers.js'
 import { aliyunEndpointRegion, aliyunWorkspaceHeaders, requiresOmniWorkspace, type AliyunConfig } from './config.js'
 import {
   ALIYUN_DEFAULT_MODEL,
@@ -77,25 +78,7 @@ export function parseVoicePreviewInput(kind: unknown, voiceId: unknown): VoicePr
  * @returns 可由浏览器 `<audio>` 直接播放的完整 WAV 数据。
  */
 export function wrapPcm16AsWav(pcm16: Buffer, sampleRate = SAMPLE_RATE): Buffer {
-  const channels = 1
-  const bitsPerSample = 16
-  const byteRate = sampleRate * channels * (bitsPerSample / 8)
-  const blockAlign = channels * (bitsPerSample / 8)
-  const header = Buffer.alloc(44)
-  header.write('RIFF', 0, 'ascii')
-  header.writeUInt32LE(36 + pcm16.length, 4)
-  header.write('WAVE', 8, 'ascii')
-  header.write('fmt ', 12, 'ascii')
-  header.writeUInt32LE(16, 16)
-  header.writeUInt16LE(1, 20)
-  header.writeUInt16LE(channels, 22)
-  header.writeUInt32LE(sampleRate, 24)
-  header.writeUInt32LE(byteRate, 28)
-  header.writeUInt16LE(blockAlign, 32)
-  header.writeUInt16LE(bitsPerSample, 34)
-  header.write('data', 36, 'ascii')
-  header.writeUInt32LE(pcm16.length, 40)
-  return Buffer.concat([header, pcm16])
+  return encodePcm16ToWav(pcm16, sampleRate)
 }
 
 function createPreviewCollector(
@@ -118,12 +101,14 @@ function createPreviewCollector(
       return
     }
     const pcm = Buffer.concat(chunks)
-    if (pcm.length === 0) rejectAudio(new VoicePreviewError(502, 'PREVIEW_EMPTY', emptyMessage))
-    else resolveAudio(wrapPcm16AsWav(pcm))
+    const evenLen = pcm.length - (pcm.length % 2)
+    if (evenLen === 0) rejectAudio(new VoicePreviewError(502, 'PREVIEW_EMPTY', emptyMessage))
+    else resolveAudio(encodePcm16ToWav(evenLen === pcm.length ? pcm : pcm.subarray(0, evenLen), SAMPLE_RATE))
   }
   const timer = setTimeout(() => {
     settle(new VoicePreviewError(504, 'PREVIEW_TIMEOUT', timeoutMessage), true)
   }, PREVIEW_TIMEOUT_MS)
+  timer.unref()
   return {
     isSettled: (): boolean => settled,
     pushChunk: (chunk: Buffer, shouldClose: boolean): boolean => {
@@ -142,27 +127,33 @@ function createPreviewCollector(
 
 async function synthesizeTtsPreview(config: AliyunConfig, voiceId: string): Promise<Buffer> {
   return new Promise<Buffer>((resolveAudio, rejectAudio) => {
+    let tts: ReturnType<typeof createAliyunTts> | undefined
     const collector = createPreviewCollector(
       'TTS preview timed out',
       'TTS preview returned empty audio',
-      () => { void tts.close().catch(reportPreviewCloseFailure) },
+      () => {
+        if (tts !== undefined) void tts.close().catch(reportPreviewCloseFailure)
+      },
       resolveAudio,
       rejectAudio,
     )
-    const tts = createAliyunTts({
-      baseUrl: config.inferenceBaseUrl ?? config.baseUrl,
-      apiKey: config.apiKey,
-      voice: voiceId,
-      ...(ALIYUN_TTS_SYSTEM_VOICES.some(voice => voice === voiceId) ? {} : { workspaceId: config.workspaceId }),
-      onAudio: (chunk) => { collector.pushChunk(chunk, true) },
-      onFinished: () => { collector.settle() },
-      onError: (error) => { collector.settle(previewProviderFailure(error, 'TTS preview failed')) },
-    })
     try {
+      tts = createAliyunTts({
+        baseUrl: config.inferenceBaseUrl ?? config.baseUrl,
+        apiKey: config.apiKey,
+        voice: voiceId,
+        ...(ALIYUN_TTS_SYSTEM_VOICES.some(voice => voice === voiceId) ? {} : { workspaceId: config.workspaceId }),
+        onAudio: (chunk) => { collector.pushChunk(chunk, true) },
+        onFinished: () => { collector.settle() },
+        onError: (error) => { collector.settle(previewProviderFailure(error, 'TTS preview failed')) },
+      })
       tts.speak(TTS_PREVIEW_SAMPLE)
       tts.finish()
-    } catch {
-      collector.settle(new VoicePreviewError(502, 'PREVIEW_FAILED', 'Could not start TTS preview'), true)
+    } catch (error) {
+      const failure = error instanceof Error
+        ? previewProviderFailure(error, 'Could not start TTS preview')
+        : new VoicePreviewError(502, 'PREVIEW_FAILED', 'Could not start TTS preview')
+      collector.settle(failure, tts !== undefined)
     }
   })
 }
@@ -189,12 +180,7 @@ async function synthesizeOmniPreview(config: AliyunConfig, voiceId: string): Pro
       if (collector.isSettled()) return
       let raw: unknown
       try {
-        const text = typeof data === 'string'
-          ? data
-          : Buffer.isBuffer(data)
-            ? data.toString('utf8')
-            : Buffer.concat(Array.isArray(data) ? data : [Buffer.from(data)]).toString('utf8')
-        raw = JSON.parse(text)
+        raw = JSON.parse(rawDataToString(data))
       } catch {
         return
       }

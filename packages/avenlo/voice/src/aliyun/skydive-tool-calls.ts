@@ -1,7 +1,7 @@
 /**
- * Shared realtime tool-call tracker and dispatcher for Alibaba Cloud Model Studio
- * WebRTC and WebSocket transports (tool-name recovery across `output_item.added`/`.done`,
- * finished-response guarding, Skydive Omni direct tool execution, and fail-closed flushing).
+ * Shared Omni Realtime tool-call tracker and dispatcher for Alibaba Cloud Model Studio
+ * WebRTC and WebSocket transports (non-Skydive `voice_delegate_task`/`voice_end_call` and
+ * legacy Omni Realtime Skydive tool-call paths; single-model Skydive uses `qwen3.8-omni-flash`).
  */
 import { addBoundedSetEntry, asPlainRecord, setBoundedMapEntry } from '../host-utils.js'
 import type { SkydiveToolCallResult, VoiceProviderEvents } from '../provider/types.js'
@@ -21,7 +21,7 @@ const MAX_TRACKED_MAP_SIZE = 256
 const MAX_DEDUP_SET_SIZE = 128
 const NON_SKYDIVE_HANGUP_REJECT_HINT = 'The user did not ask to hang up; keep the call active and respond normally.'
 
-/** Typed rejection reasons returned to the realtime model for Skydive tool calls. */
+/** Typed rejection reasons returned to Omni Realtime models for `voice_end_call` or legacy Skydive tool calls. */
 export type SkydiveToolRejectReason =
   | 'input_inactive'
   | 'no_user_speech'
@@ -56,6 +56,26 @@ function rawFunctionCallArgs(value: unknown): string {
   if (typeof value === 'string') return value
   if (value === undefined || value === null) return '{}'
   try { return JSON.stringify(value) } catch { return '{}' }
+}
+
+function parseVoiceEndCallReason(rawArgs: unknown): string {
+  if (typeof rawArgs === 'object' && rawArgs !== null && !Array.isArray(rawArgs)) {
+    const reason = (rawArgs as Record<string, unknown>).reason
+    return typeof reason === 'string' && reason.trim().length > 0 ? reason.trim() : 'user_requested'
+  }
+  if (typeof rawArgs === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(rawArgs)
+      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+        const reason = (parsed as Record<string, unknown>).reason
+        return typeof reason === 'string' && reason.trim().length > 0 ? reason.trim() : 'user_requested'
+      }
+    } catch {
+      const trimmed = rawArgs.trim()
+      if (trimmed.length > 0) return trimmed
+    }
+  }
+  return 'user_requested'
 }
 
 function safeSendFrame(
@@ -400,7 +420,7 @@ export class AliyunToolCallTracker {
         host.requestResponseCreate()
         return
       }
-      host.events.onEndCallRequested?.(callId, functionCallText(payload.arguments) || 'user_requested')
+      host.events.onEndCallRequested?.(callId, parseVoiceEndCallReason(payload.arguments))
       safeSendFrame(host.send, buildAliyunFunctionCallOutput(callId, '{"status":"hanging_up"}'), host.warnLabel, 'end-call output')
       return
     }

@@ -381,7 +381,7 @@ export class VoiceTraceTracker {
   mark(label: string): void {
     if (this.marks.has(label)) return
     this.marks.add(label)
-    console.log(`[avenlo-voice] +${Date.now() - this.meta.t0}ms ${label}`)
+    console.warn(`[avenlo-voice] +${Date.now() - this.meta.t0}ms ${label}`)
   }
 
   recordSpeechOnset(itemId: string | undefined, startedAt: number, controlEpoch?: number): void {

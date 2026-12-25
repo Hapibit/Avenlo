@@ -376,40 +376,14 @@ const SEND_KEY_MODIFIERS = new Map<string, string>([
 ])
 
 const SEND_KEY_NAMED = new Map<string, string>([
-  ['enter', '{ENTER}'],
-  ['return', '{ENTER}'],
-  ['esc', '{ESC}'],
-  ['escape', '{ESC}'],
-  ['tab', '{TAB}'],
-  ['backspace', '{BACKSPACE}'],
-  ['bksp', '{BACKSPACE}'],
-  ['bs', '{BACKSPACE}'],
-  ['space', ' '],
-  ['spacebar', ' '],
-  ['delete', '{DELETE}'],
-  ['del', '{DELETE}'],
-  ['insert', '{INSERT}'],
-  ['ins', '{INSERT}'],
-  ['home', '{HOME}'],
-  ['end', '{END}'],
-  ['pageup', '{PGUP}'],
-  ['pgup', '{PGUP}'],
-  ['pagedown', '{PGDN}'],
-  ['pgdn', '{PGDN}'],
-  ['up', '{UP}'],
-  ['arrowup', '{UP}'],
-  ['down', '{DOWN}'],
-  ['arrowdown', '{DOWN}'],
-  ['left', '{LEFT}'],
-  ['arrowleft', '{LEFT}'],
-  ['right', '{RIGHT}'],
-  ['arrowright', '{RIGHT}'],
-  ['capslock', '{CAPSLOCK}'],
-  ['numlock', '{NUMLOCK}'],
-  ['scrolllock', '{SCROLLLOCK}'],
-  ['printscreen', '{PRTSC}'],
-  ['prtsc', '{PRTSC}'],
-  ['help', '{HELP}'],
+  ['enter', '{ENTER}'], ['return', '{ENTER}'], ['esc', '{ESC}'], ['escape', '{ESC}'], ['tab', '{TAB}'],
+  ['backspace', '{BACKSPACE}'], ['bksp', '{BACKSPACE}'], ['bs', '{BACKSPACE}'], ['space', ' '], ['spacebar', ' '],
+  ['delete', '{DELETE}'], ['del', '{DELETE}'], ['insert', '{INSERT}'], ['ins', '{INSERT}'],
+  ['home', '{HOME}'], ['end', '{END}'], ['pageup', '{PGUP}'], ['pgup', '{PGUP}'], ['pagedown', '{PGDN}'], ['pgdn', '{PGDN}'],
+  ['up', '{UP}'], ['arrowup', '{UP}'], ['down', '{DOWN}'], ['arrowdown', '{DOWN}'],
+  ['left', '{LEFT}'], ['arrowleft', '{LEFT}'], ['right', '{RIGHT}'], ['arrowright', '{RIGHT}'],
+  ['capslock', '{CAPSLOCK}'], ['numlock', '{NUMLOCK}'], ['scrolllock', '{SCROLLLOCK}'],
+  ['printscreen', '{PRTSC}'], ['prtsc', '{PRTSC}'], ['help', '{HELP}'],
 ])
 
 const MAX_SEND_KEY_REPEAT = 10
@@ -485,67 +459,28 @@ export function normalizeWindowsSendKey(key: string): string {
 }
 
 const HOTKEY_NAMED_VKS = new Map<string, HotkeyVirtualKey>([
-  ['ctrl', { vk: 0x11, extended: false }],
-  ['control', { vk: 0x11, extended: false }],
-  ['lctrl', { vk: 0x11, extended: false }],
-  ['rctrl', { vk: 0xa3, extended: true }],
-  ['shift', { vk: 0x10, extended: false }],
-  ['lshift', { vk: 0x10, extended: false }],
-  ['rshift', { vk: 0xa1, extended: false }],
-  ['alt', { vk: 0x12, extended: false }],
-  ['menu', { vk: 0x12, extended: false }],
-  ['option', { vk: 0x12, extended: false }],
-  ['lalt', { vk: 0x12, extended: false }],
-  ['ralt', { vk: 0xa5, extended: true }],
-  ['win', { vk: 0x5b, extended: true }],
-  ['windows', { vk: 0x5b, extended: true }],
-  ['meta', { vk: 0x5b, extended: true }],
-  ['super', { vk: 0x5b, extended: true }],
-  ['cmd', { vk: 0x5b, extended: true }],
-  ['lwin', { vk: 0x5b, extended: true }],
-  ['rwin', { vk: 0x5c, extended: true }],
-  ['enter', { vk: 0x0d, extended: false }],
-  ['return', { vk: 0x0d, extended: false }],
-  ['tab', { vk: 0x09, extended: false }],
-  ['esc', { vk: 0x1b, extended: false }],
-  ['escape', { vk: 0x1b, extended: false }],
-  ['space', { vk: 0x20, extended: false }],
-  ['spacebar', { vk: 0x20, extended: false }],
-  ['backspace', { vk: 0x08, extended: false }],
-  ['bksp', { vk: 0x08, extended: false }],
-  ['bs', { vk: 0x08, extended: false }],
-  ['insert', { vk: 0x2d, extended: true }],
-  ['ins', { vk: 0x2d, extended: true }],
-  ['delete', { vk: 0x2e, extended: true }],
-  ['del', { vk: 0x2e, extended: true }],
-  ['home', { vk: 0x24, extended: true }],
-  ['end', { vk: 0x23, extended: true }],
-  ['pgup', { vk: 0x21, extended: true }],
-  ['pageup', { vk: 0x21, extended: true }],
-  ['pgdn', { vk: 0x22, extended: true }],
-  ['pagedown', { vk: 0x22, extended: true }],
-  ['left', { vk: 0x25, extended: true }],
-  ['arrowleft', { vk: 0x25, extended: true }],
-  ['up', { vk: 0x26, extended: true }],
-  ['arrowup', { vk: 0x26, extended: true }],
-  ['right', { vk: 0x27, extended: true }],
-  ['arrowright', { vk: 0x27, extended: true }],
-  ['down', { vk: 0x28, extended: true }],
-  ['arrowdown', { vk: 0x28, extended: true }],
-  ['plus', { vk: 0xbb, extended: false }],
-  ['=', { vk: 0xbb, extended: false }],
-  ['+', { vk: 0xbb, extended: false }],
-  ['minus', { vk: 0xbd, extended: false }],
-  ['-', { vk: 0xbd, extended: false }],
-  [',', { vk: 0xbc, extended: false }],
-  ['.', { vk: 0xbe, extended: false }],
-  ['/', { vk: 0xbf, extended: false }],
-  [';', { vk: 0xba, extended: false }],
-  ["'", { vk: 0xde, extended: false }],
-  ['[', { vk: 0xdb, extended: false }],
-  [']', { vk: 0xdd, extended: false }],
-  ['\\', { vk: 0xdc, extended: false }],
-  ['`', { vk: 0xc0, extended: false }],
+  ['ctrl', { vk: 0x11, extended: false }], ['control', { vk: 0x11, extended: false }], ['lctrl', { vk: 0x11, extended: false }], ['rctrl', { vk: 0xa3, extended: true }],
+  ['shift', { vk: 0x10, extended: false }], ['lshift', { vk: 0x10, extended: false }], ['rshift', { vk: 0xa1, extended: false }],
+  ['alt', { vk: 0x12, extended: false }], ['menu', { vk: 0x12, extended: false }], ['option', { vk: 0x12, extended: false }], ['lalt', { vk: 0x12, extended: false }], ['ralt', { vk: 0xa5, extended: true }],
+  ['win', { vk: 0x5b, extended: true }], ['windows', { vk: 0x5b, extended: true }], ['meta', { vk: 0x5b, extended: true }], ['super', { vk: 0x5b, extended: true }], ['cmd', { vk: 0x5b, extended: true }], ['lwin', { vk: 0x5b, extended: true }], ['rwin', { vk: 0x5c, extended: true }],
+  ['enter', { vk: 0x0d, extended: false }], ['return', { vk: 0x0d, extended: false }], ['tab', { vk: 0x09, extended: false }],
+  ['esc', { vk: 0x1b, extended: false }], ['escape', { vk: 0x1b, extended: false }],
+  ['space', { vk: 0x20, extended: false }], ['spacebar', { vk: 0x20, extended: false }],
+  ['backspace', { vk: 0x08, extended: false }], ['bksp', { vk: 0x08, extended: false }], ['bs', { vk: 0x08, extended: false }],
+  ['insert', { vk: 0x2d, extended: true }], ['ins', { vk: 0x2d, extended: true }],
+  ['delete', { vk: 0x2e, extended: true }], ['del', { vk: 0x2e, extended: true }],
+  ['home', { vk: 0x24, extended: true }], ['end', { vk: 0x23, extended: true }],
+  ['pgup', { vk: 0x21, extended: true }], ['pageup', { vk: 0x21, extended: true }],
+  ['pgdn', { vk: 0x22, extended: true }], ['pagedown', { vk: 0x22, extended: true }],
+  ['left', { vk: 0x25, extended: true }], ['arrowleft', { vk: 0x25, extended: true }],
+  ['up', { vk: 0x26, extended: true }], ['arrowup', { vk: 0x26, extended: true }],
+  ['right', { vk: 0x27, extended: true }], ['arrowright', { vk: 0x27, extended: true }],
+  ['down', { vk: 0x28, extended: true }], ['arrowdown', { vk: 0x28, extended: true }],
+  ['plus', { vk: 0xbb, extended: false }], ['=', { vk: 0xbb, extended: false }], ['+', { vk: 0xbb, extended: false }],
+  ['minus', { vk: 0xbd, extended: false }], ['-', { vk: 0xbd, extended: false }],
+  [',', { vk: 0xbc, extended: false }], ['.', { vk: 0xbe, extended: false }], ['/', { vk: 0xbf, extended: false }],
+  [';', { vk: 0xba, extended: false }], ["'", { vk: 0xde, extended: false }], ['[', { vk: 0xdb, extended: false }],
+  [']', { vk: 0xdd, extended: false }], ['\\', { vk: 0xdc, extended: false }], ['`', { vk: 0xc0, extended: false }],
 ])
 
 const SINGLE_PRESS_ALLOWED_BRACED = new Set<string>([
@@ -562,6 +497,54 @@ const FORBIDDEN_SINGLE_PRESS_NAMES = new Set<string>([
   'ctrl', 'control', 'lctrl', 'rctrl', 'alt', 'menu', 'option', 'lalt', 'ralt', 'shift', 'lshift', 'rshift',
 ])
 
+const CANONICAL_PRESS_KEYS = [
+  'Enter', 'Escape', 'Tab', 'Backspace', 'Space', 'Delete', 'Insert', 'Home', 'End',
+  'PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+  'CapsLock', 'NumLock', 'ScrollLock', 'PrintScreen', 'Help',
+  'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12', 'F13', 'F14', 'F15', 'F16',
+] as const
+const PRESS_KEY_SUMMARY = 'Enter/Escape/Tab/Space/Backspace/Delete/PageUp/PageDown/Arrow*/F1–F16'
+const SEND_KEY_TO_CANONICAL = new Map<string, string>([
+  ['{ENTER}', 'Enter'], ['{ESC}', 'Escape'], ['{TAB}', 'Tab'], ['{BACKSPACE}', 'Backspace'], [' ', 'Space'],
+  ['{DELETE}', 'Delete'], ['{INSERT}', 'Insert'], ['{HOME}', 'Home'], ['{END}', 'End'],
+  ['{PGUP}', 'PageUp'], ['{PGDN}', 'PageDown'], ['{UP}', 'ArrowUp'], ['{DOWN}', 'ArrowDown'],
+  ['{LEFT}', 'ArrowLeft'], ['{RIGHT}', 'ArrowRight'], ['{CAPSLOCK}', 'CapsLock'],
+  ['{NUMLOCK}', 'NumLock'], ['{SCROLLLOCK}', 'ScrollLock'], ['{PRTSC}', 'PrintScreen'], ['{HELP}', 'Help'],
+])
+
+function keyEditDistance(a: string, b: string): number {
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j)
+  for (let i = 1; i <= a.length; i += 1) {
+    const curr = [i]
+    for (let j = 1; j <= b.length; j += 1) {
+      curr[j] = a[i - 1] === b[j - 1] ? (prev[j - 1] ?? 0) : 1 + Math.min(prev[j] ?? 0, curr[j - 1] ?? 0, prev[j - 1] ?? 0)
+    }
+    prev = curr
+  }
+  return prev[b.length] ?? Math.max(a.length, b.length)
+}
+
+function formatClosePressKeyHint(raw: string): string {
+  const norm = raw.replace(/[{}[\]\s_-]+/gu, '').toLowerCase()
+  const ranked: Array<{ readonly key: string; readonly score: number }> = []
+  const direct = SEND_KEY_NAMED.get(norm)
+  const directCanonical = direct === undefined ? undefined : SEND_KEY_TO_CANONICAL.get(direct)
+  if (directCanonical !== undefined) ranked.push({ key: directCanonical, score: 0 })
+  for (const key of CANONICAL_PRESS_KEYS) {
+    if (key === directCanonical) continue
+    const kl = key.toLowerCase()
+    if (norm.length >= 2 && (kl.startsWith(norm) || norm.startsWith(kl) || kl.includes(norm) || norm.includes(kl))) {
+      ranked.push({ key, score: 1 })
+    } else if (norm.length >= 3) {
+      const d = keyEditDistance(norm, kl)
+      if (d <= 2) ranked.push({ key, score: 1 + d })
+    }
+  }
+  ranked.sort((a, b) => a.score - b.score || Math.abs(a.key.length - norm.length) - Math.abs(b.key.length - norm.length))
+  const close = ranked.slice(0, 4).map(r => r.key)
+  return close.length > 0 ? `相近可用单键：${close.join(', ')}；常用：${PRESS_KEY_SUMMARY}` : `常用单键：${PRESS_KEY_SUMMARY}`
+}
+
 /**
  * Strictly validate and normalize a single-key input for `press_key`.
  * Rejects modifier chords (such as `Ctrl+S`, `Alt+Tab`, `^{TAB}`, `%{F4}`), arbitrary multi-character text,
@@ -573,28 +556,28 @@ export function normalizeSinglePressKey(key: string): string {
   if (key === ' ') return ' '
   const trimmed = key.trim()
   if (trimmed.length === 0) {
-    throw new ObservationError('INVALID_ACTION', 'observation: press_key 动作必须提供非空单键名称')
+    throw new ObservationError('INVALID_ACTION', `observation: press_key 动作必须提供非空单键名称（常用单键：${PRESS_KEY_SUMMARY}）`)
   }
   if (/[\p{Cc}]/u.test(trimmed)) {
     throw new ObservationError('INVALID_ACTION', 'observation: press_key 不能包含控制字符')
   }
   const lower = trimmed.toLowerCase()
   if (FORBIDDEN_SINGLE_PRESS_NAMES.has(lower)) {
-    throw new ObservationError('INVALID_ACTION', `observation: press_key 不允许单独发送修饰键或系统键 "${trimmed}"`)
+    throw new ObservationError('INVALID_ACTION', `observation: press_key 不允许单独发送修饰键或系统键 "${trimmed}"（组合键请使用 hotkey；常用单键：${PRESS_KEY_SUMMARY}）`)
   }
   if (/^\{[^}]+\}$/u.test(trimmed)) {
     const validated = validateBracedSendKey(trimmed)
     const tokenName = validated.slice(1, -1).split(/\s+/u)[0]?.toUpperCase() ?? ''
     if (!SINGLE_PRESS_ALLOWED_BRACED.has(tokenName)) {
-      throw new ObservationError('INVALID_ACTION', `observation: press_key 不支持的花括号按键 "${trimmed}"`)
+      throw new ObservationError('INVALID_ACTION', `observation: press_key 不支持的花括号按键 "${trimmed}"（${formatClosePressKeyHint(tokenName)}）`)
     }
     return validated
   }
   if (/^[+^%~].+/u.test(trimmed)) {
-    throw new ObservationError('INVALID_ACTION', `observation: press_key 禁止使用 SendKeys 修饰符组合 "${trimmed}"`)
+    throw new ObservationError('INVALID_ACTION', `observation: press_key 禁止使用 SendKeys 修饰符组合 "${trimmed}"（组合键请使用 hotkey；常用单键：${PRESS_KEY_SUMMARY}）`)
   }
   if (trimmed.length > 1 && trimmed.includes('+')) {
-    throw new ObservationError('INVALID_ACTION', `observation: press_key 仅支持单键，组合键请使用 hotkey（收到 "${trimmed}"）`)
+    throw new ObservationError('INVALID_ACTION', `observation: press_key 仅支持单键，组合键请使用 hotkey（收到 "${trimmed}"；常用单键：${PRESS_KEY_SUMMARY}）`)
   }
   const named = SEND_KEY_NAMED.get(lower)
   if (named !== undefined) {
@@ -614,7 +597,7 @@ export function normalizeSinglePressKey(key: string): string {
   }
   throw new ObservationError(
     'INVALID_ACTION',
-    `observation: press_key 仅接受合法单键，禁止多字符文本或修饰符组合 "${trimmed}"（文本输入请使用 type_text，组合键请使用 hotkey）`,
+    `observation: press_key 仅接受合法单键，禁止多字符文本或修饰符组合 "${trimmed}"（文本输入请使用 type_text，组合键请使用 hotkey；${formatClosePressKeyHint(trimmed)}）`,
   )
 }
 

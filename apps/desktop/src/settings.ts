@@ -1,16 +1,13 @@
 /** Local Electron shell settings, loaded once per process independently of the Host. */
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { isPlainRecord } from './record-guard.ts'
 
 /** Resolved shell preferences; absent fields use the defaults without rewriting existing files. */
 export interface DesktopSettings {
   readonly updates: {
     readonly allowTestAuthPopupWindow: boolean
   }
-}
-
-function record(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 /**
@@ -34,7 +31,7 @@ export function readDesktopSettings(userData: string): DesktopSettings {
       raw = readFileSync(path, 'utf8')
     }
     const value: unknown = JSON.parse(raw)
-    if (!record(value) || (value.updates !== undefined && !record(value.updates))) {
+    if (!isPlainRecord(value) || (value.updates !== undefined && !isPlainRecord(value.updates))) {
       throw new Error('expected a JSON object with an optional updates object')
     }
     const allow = value.updates?.allowTestAuthPopupWindow

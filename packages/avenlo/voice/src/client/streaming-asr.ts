@@ -6,11 +6,11 @@ import {
   closeAudioContext,
   closeSocketQuietly,
   createMonoWorkletNode,
+  createScriptProcessorCapture,
   detachWorkletPort,
   disconnectAudioNode,
   linkAbortSignal,
   logAudioFallback,
-  Pcm16CaptureResampler,
   stopMediaStream,
 } from './audio-utils.js'
 import { rmsFromAnalyser, rmsFromPcm16 } from './levels.js'
@@ -153,7 +153,7 @@ export async function startStreamingAsrSession(
   let analyserBuffer: Uint8Array<ArrayBuffer> | undefined
   let captureNode: AudioNode | undefined
   let sinkNode: GainNode | undefined
-  let resampler: Pcm16CaptureResampler | undefined
+  let flushFallbackCapture: (() => void) | undefined
   let workletPort: MessagePort | undefined
   let detachCaptureHandlers: (() => void) | undefined
   let detachSocketHandlers: (() => void) | undefined
@@ -466,17 +466,10 @@ export async function startStreamingAsrSession(
       }
     }
     if (captureNode === undefined) {
-      /* oxlint-disable typescript/no-deprecated -- Legacy Web Audio fallback when AudioWorklet is unavailable. */
-      const scriptNode = ctx.createScriptProcessor(4096, 1, 1)
-      resampler = new Pcm16CaptureResampler(ctx.sampleRate, sendPcmFrame)
-      scriptNode.onaudioprocess = (event) => {
-        resampler?.push(event.inputBuffer.getChannelData(0))
-      }
-      detachCaptureHandlers = () => {
-        scriptNode.onaudioprocess = null
-      }
-      captureNode = scriptNode
-      /* oxlint-enable typescript/no-deprecated */
+      const fallback = createScriptProcessorCapture(ctx, sendPcmFrame)
+      flushFallbackCapture = fallback.flushPartial
+      detachCaptureHandlers = fallback.detach
+      captureNode = fallback.node
     }
     sourceNode.connect(captureNode)
     captureNode.connect(sinkNode)
@@ -507,7 +500,7 @@ export async function startStreamingAsrSession(
       state.stopped = true
       if (autoTimer !== undefined) { clearTimeout(autoTimer); autoTimer = undefined }
       stopPromise = (async (): Promise<string> => {
-        resampler?.flushPartial()
+        flushFallbackCapture?.()
         if (workletPort !== undefined) {
           const port = workletPort
           workletPort = undefined

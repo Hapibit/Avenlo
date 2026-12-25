@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto'
-import { link, mkdir, open, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { constants as fsConstants } from 'node:fs'
+import { link, lstat, mkdir, open, readdir, rename, stat, unlink, writeFile, type FileHandle } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
 /**
@@ -60,6 +61,53 @@ export function addBoundedSetEntry<V>(set: Set<V>, value: V, maxEntries: number)
 /** Format an unknown thrown value into a concise message string. */
 export function briefErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+const BEARER_SECRET_RE = /Bearer\s+\S+/giu
+const SK_SECRET_RE = /\bsk-[A-Za-z0-9_-]{8,}\b/gu
+
+/** Scrub exact API keys, Bearer tokens, and `sk-*` keys from provider diagnostics before surfacing errors. */
+export function redactSecrets(text: string, apiKey?: string): string {
+  let scrubbed = text
+  const trimmedKey = apiKey?.trim()
+  if (trimmedKey !== undefined && trimmedKey.length > 0) {
+    scrubbed = scrubbed.replaceAll(trimmedKey, '[REDACTED]')
+  }
+  return scrubbed
+    .replaceAll(BEARER_SECRET_RE, 'Bearer [REDACTED]')
+    .replaceAll(SK_SECRET_RE, '[REDACTED]')
+}
+
+/**
+ * Wrap mono signed 16-bit little-endian PCM bytes in a standard 44-byte RIFF/WAVE header.
+ * @param pcm16 - Even-length mono s16le PCM buffer.
+ * @param sampleRate - Sample rate in Hz (`1..192000`, defaults to `16000`).
+ * @returns Complete RIFF/WAVE buffer containing the 44-byte header and PCM payload.
+ */
+export function encodePcm16ToWav(pcm16: Buffer, sampleRate = 16_000): Buffer {
+  if (!Buffer.isBuffer(pcm16) || pcm16.length % 2 !== 0) {
+    throw new Error('PCM16 audio must be an even-length Buffer')
+  }
+  if (!Number.isInteger(sampleRate) || sampleRate <= 0 || sampleRate > 192_000) {
+    throw new Error('Invalid WAV sample rate')
+  }
+  const dataLength = pcm16.length
+  const wav = Buffer.allocUnsafe(44 + dataLength)
+  wav.write('RIFF', 0, 'ascii')
+  wav.writeUInt32LE(36 + dataLength, 4)
+  wav.write('WAVE', 8, 'ascii')
+  wav.write('fmt ', 12, 'ascii')
+  wav.writeUInt32LE(16, 16)
+  wav.writeUInt16LE(1, 20)
+  wav.writeUInt16LE(1, 22)
+  wav.writeUInt32LE(sampleRate, 24)
+  wav.writeUInt32LE(sampleRate * 2, 28)
+  wav.writeUInt16LE(2, 32)
+  wav.writeUInt16LE(16, 34)
+  wav.write('data', 36, 'ascii')
+  wav.writeUInt32LE(dataLength, 40)
+  pcm16.copy(wav, 44)
+  return wav
 }
 
 /** Bounded FIFO async queue draining one item at a time without blocking enqueue callers. */
@@ -185,6 +233,20 @@ export async function readBoundedStreamBytes(
 }
 
 const HMAC_CACHE_KEY_BYTES = 32
+const HARDLINK_UNSUPPORTED_CODES: ReadonlySet<string> = new Set(['EPERM', 'EXDEV', 'ENOSYS', 'ENOTSUP'])
+const TRANSIENT_READ_RETRY_CODES: ReadonlySet<string> = new Set(['EBUSY', 'EACCES', 'EPERM'])
+const KEY_READ_ATTEMPTS = 4
+
+/** Extract a string `.code` field from an error or errno-like object, if present. */
+export function errorCode(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null || !('code' in error)) return undefined
+  return typeof error.code === 'string' ? error.code : undefined
+}
+
+/** Delay asynchronously for `ms` milliseconds. */
+export function delayMs(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
 
 /** Check whether a filesystem error indicates a missing file (`ENOENT`). */
 export function isMissingFileError(error: unknown): boolean {
@@ -201,15 +263,27 @@ export async function unlinkIfPresent(path: string): Promise<void> {
 }
 
 async function readHmacCacheKey(file: string, scopeLabel: string): Promise<Buffer> {
-  const handle = await open(file, 'r')
-  try {
-    const key = Buffer.alloc(HMAC_CACHE_KEY_BYTES + 1)
-    const { bytesRead } = await handle.read(key)
-    if (bytesRead !== HMAC_CACHE_KEY_BYTES) throw new Error(`Invalid ${scopeLabel} key length`)
-    return key.subarray(0, bytesRead)
-  } finally {
-    await handle.close()
+  for (let attempt = 0; attempt < KEY_READ_ATTEMPTS; attempt += 1) {
+    let handle: FileHandle | undefined
+    try {
+      handle = await open(file, 'r')
+      const key = Buffer.alloc(HMAC_CACHE_KEY_BYTES + 1)
+      const { bytesRead } = await handle.read(key)
+      if (bytesRead === HMAC_CACHE_KEY_BYTES) return key.subarray(0, bytesRead)
+      if (bytesRead > HMAC_CACHE_KEY_BYTES || attempt + 1 >= KEY_READ_ATTEMPTS) {
+        throw new Error(`Invalid ${scopeLabel} key length`)
+      }
+    } catch (error) {
+      const code = errorCode(error)
+      if (code === undefined || !TRANSIENT_READ_RETRY_CODES.has(code) || attempt + 1 >= KEY_READ_ATTEMPTS) {
+        throw error
+      }
+    } finally {
+      if (handle !== undefined) await handle.close()
+    }
+    await delayMs(15 + attempt * 5)
   }
+  throw new Error(`Invalid ${scopeLabel} key length`)
 }
 
 /** Load or atomically initialize a 32-byte per-host HMAC cache key inside `dir`. */
@@ -221,13 +295,46 @@ export async function ensureHmacCacheKey(dir: string, scopeLabel: string): Promi
     if (!isMissingFileError(error)) throw error
   }
   await mkdir(dir, { recursive: true, mode: 0o700 })
+  const key = randomBytes(HMAC_CACHE_KEY_BYTES)
   const temp = `${file}.${randomUUID()}.tmp`
   try {
-    await writeFile(temp, randomBytes(HMAC_CACHE_KEY_BYTES), { flag: 'wx', mode: 0o600 })
+    await writeFile(temp, key, { flag: 'wx', mode: 0o600 })
     try {
       await link(temp, file)
     } catch (error) {
-      if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error
+      const code = errorCode(error)
+      if (code !== 'EEXIST') {
+        if (code === undefined || !HARDLINK_UNSUPPORTED_CODES.has(code)) throw error
+        let handle: FileHandle | undefined
+        try {
+          handle = await open(file, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600)
+        } catch (openError) {
+          if (errorCode(openError) !== 'EEXIST') throw openError
+        }
+        if (handle !== undefined) {
+          try {
+            await handle.writeFile(key)
+            await handle.sync()
+            await handle.close()
+            handle = undefined
+          } catch (writeError) {
+            if (handle !== undefined) {
+              try { await handle.close() } catch {
+                console.warn(`[avenlo-voice] unable to close partial ${scopeLabel} key handle`)
+              }
+            }
+            try {
+              const partial = await lstat(file)
+              if (!partial.isSymbolicLink() && partial.isFile()) await unlinkIfPresent(file)
+            } catch (cleanupError) {
+              if (!isMissingFileError(cleanupError)) {
+                console.warn(`[avenlo-voice] unable to remove partial ${scopeLabel} key`)
+              }
+            }
+            throw writeError
+          }
+        }
+      }
     }
     return await readHmacCacheKey(file, scopeLabel)
   } finally {

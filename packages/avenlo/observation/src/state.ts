@@ -34,11 +34,15 @@ function sanitizeWindow(item: ObservedWindow): ObservedWindow {
   }
 }
 
+function escapeXmlAngleBrackets(text: string): string {
+  return text.replace(/</gu, '&lt;').replace(/>/gu, '&gt;')
+}
+
 function windowToJson(item: ObservedWindow): DomainJsonValue {
   return {
     id: item.id,
     processName: item.processName,
-    title: item.title,
+    title: escapeXmlAngleBrackets(item.title),
   }
 }
 
@@ -58,9 +62,6 @@ function snapshotToJson(snapshot: ObservationSnapshot): DomainJsonValue {
   }
   if (snapshot.elementsSummary !== undefined) {
     record.elementsSummary = snapshot.elementsSummary
-  }
-  if (snapshot.screenshotAttachmentId !== undefined) {
-    record.screenshotAttachmentId = snapshot.screenshotAttachmentId
   }
   return record
 }

@@ -176,17 +176,49 @@ describe('Plan A Skydive fast architecture (observation)', () => {
 
   it('strictly validates public https:// URLs for open_url and blocks unsafe protocols/hosts', async () => {
     expect(validateSafeHttpsUrl('https://www.bing.com/search?q=2048').hostname).toBe('www.bing.com')
+    expect(validateSafeHttpsUrl('https://1.1.1.1/').hostname).toBe('1.1.1.1')
+    expect(validateSafeHttpsUrl('https://100.63.255.254/').hostname).toBe('100.63.255.254')
+    expect(validateSafeHttpsUrl('https://100.128.0.1/').hostname).toBe('100.128.0.1')
+    expect(validateSafeHttpsUrl('https://198.20.0.1/').hostname).toBe('198.20.0.1')
+    expect(validateSafeHttpsUrl('https://[2001:4860:4860::8888]/').hostname).toBe('[2001:4860:4860::8888]')
+    expect(validateSafeHttpsUrl('https://[::ffff:8.8.8.8]/').hostname).toBe('[::ffff:808:808]')
     for (const bad of [
       '',
       'http://example.com',
       'file:///C:/Windows/System32/cmd.exe',
       'javascript:alert(1)',
       'https://localhost:8080/admin',
+      'https://localhost./admin',
+      'https://sub.localhost/admin',
       'https://127.0.0.1/secret',
       'https://192.168.1.1/',
+      'https://100.64.0.1/',
+      'https://100.127.255.254/',
+      'https://198.18.0.1/',
+      'https://198.19.255.254/',
+      'https://[::ffff:127.0.0.1]/admin',
+      'https://[::ffff:7f00:1]/admin',
+      'https://[::ffff:10.0.0.1]/',
+      'https://[::ffff:169.254.169.254]/latest/meta-data/',
+      'https://[::ffff:172.16.0.1]/',
+      'https://[::ffff:192.168.1.1]/',
+      'https://[::ffff:100.64.0.1]/',
+      'https://[::ffff:198.18.0.1]/',
+      'https://[::ffff:0:127.0.0.1]/',
+      'https://[::127.0.0.1]/',
+      'https://[64:ff9b::127.0.0.1]/',
+      'https://[64:ff9b::10.0.0.1]/',
+      'https://[64:ff9b::8.8.8.8]/',
+      'https://[64:ff9b:1::1]/',
+      'https://[2002:7f00:1::1]/',
+      'https://[2002:c0a8:101::1]/',
+      'https://[2002:0808:0808::1]/',
+      'https://[fe90::1]/',
+      'https://[fec0::1]/',
+      'https://[ff02::1]/',
       'https://user:pass@example.com/',
     ]) {
-      expect(() => validateSafeHttpsUrl(bad)).toThrow()
+      expect(() => validateSafeHttpsUrl(bad), bad).toThrow()
     }
 
     const launched: string[] = []

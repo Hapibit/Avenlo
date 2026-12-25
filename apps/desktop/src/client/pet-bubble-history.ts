@@ -5,6 +5,39 @@
 import type { PetBubbleInteractiveMeta } from './pet-bubble-view.ts'
 import { el, pickDefined, stopProp } from './pet-document-types.ts'
 
+/** Supported display locales for desktop pet auxiliary popovers. */
+export type DesktopPetLocale = 'zh' | 'en'
+
+function parseDesktopPetLocaleTag(tag: string | undefined): DesktopPetLocale | undefined {
+  const normalized = tag?.trim().toLowerCase() ?? ''
+  if (normalized.length === 0) return undefined
+  return normalized.startsWith('zh') ? 'zh' : 'en'
+}
+
+/**
+ * Resolve the active desktop pet UI locale (`zh` or `en`) from `<html lang>` first,
+ * falling back to `navigator.language` in real browsers (or when explicitly stubbed in tests)
+ * and defaulting to `'zh'` to match `pet.html`.
+ */
+export function resolveDesktopPetLocale(doc?: Document): DesktopPetLocale {
+  const targetDoc = doc ?? (typeof document !== 'undefined' ? document : undefined)
+  const fromDocument = parseDesktopPetLocaleTag(targetDoc?.documentElement.lang)
+  if (fromDocument !== undefined) return fromDocument
+
+  const nav = targetDoc?.defaultView?.navigator ?? (typeof navigator !== 'undefined' ? navigator : undefined)
+  if (nav !== undefined && typeof nav.language === 'string') {
+    const isSyntheticJsdomDefault =
+      typeof nav.userAgent === 'string'
+      && /jsdom/iu.test(nav.userAgent)
+      && !Object.hasOwn(nav, 'language')
+    if (!isSyntheticJsdomDefault) {
+      const fromNavigator = parseDesktopPetLocaleTag(nav.language)
+      if (fromNavigator !== undefined) return fromNavigator
+    }
+  }
+  return 'zh'
+}
+
 /** Logical producer category attached to a recorded desktop pet bubble. */
 export type PetBubbleHistorySource = 'proactive' | 'reply' | 'whisper' | 'reminder' | 'system'
 
@@ -29,6 +62,7 @@ export interface PetBubbleHistoryRecordInput {
   readonly detail?: string
   readonly image?: string
   readonly interactiveMeta?: PetBubbleInteractiveMeta
+  readonly ephemeral?: boolean
 }
 
 /** Bounded ring-buffer store retaining recent non-empty pet bubbles across auto-dismissal. */
@@ -56,6 +90,59 @@ export interface PetBubbleHistoryPanelOptions {
   readonly onClose: () => void
   readonly onAfterRefresh?: () => void
   readonly now?: () => number
+  readonly locale?: DesktopPetLocale
+}
+
+interface PetBubbleHistoryCopy {
+  readonly title: string
+  readonly titleWithCount: (count: number) => string
+  readonly clear: string
+  readonly clearAria: string
+  readonly closeAria: string
+  readonly dialogAria: string
+  readonly empty: string
+  readonly justNow: string
+  readonly minutesAgo: (minutes: number) => string
+  readonly sources: Readonly<Record<PetBubbleHistorySource, string>>
+}
+
+const BUBBLE_HISTORY_COPY: Readonly<Record<DesktopPetLocale, PetBubbleHistoryCopy>> = {
+  zh: {
+    title: '最近消息',
+    titleWithCount: count => `最近消息 (${String(count)})`,
+    clear: '清空',
+    clearAria: '清空最近消息',
+    closeAria: '关闭最近消息',
+    dialogAria: '最近消息',
+    empty: '最近还没有桌宠消息～',
+    justNow: '刚刚',
+    minutesAgo: minutes => `${String(minutes)} 分钟前`,
+    sources: {
+      proactive: '主动提醒',
+      reply: '对话回复',
+      whisper: '碎碎念',
+      reminder: '日程提醒',
+      system: '状态',
+    },
+  },
+  en: {
+    title: 'Recent messages',
+    titleWithCount: count => `Recent messages (${String(count)})`,
+    clear: 'Clear',
+    clearAria: 'Clear recent messages',
+    closeAria: 'Close recent messages',
+    dialogAria: 'Recent messages',
+    empty: 'No recent pet messages yet',
+    justNow: 'Just now',
+    minutesAgo: minutes => `${String(minutes)} min ago`,
+    sources: {
+      proactive: 'Reminder',
+      reply: 'Reply',
+      whisper: 'Whisper',
+      reminder: 'Schedule',
+      system: 'Status',
+    },
+  },
 }
 
 const DEFAULT_MAX_HISTORY = 20
@@ -72,14 +159,6 @@ const TRANSIENT_PLACEHOLDER_TEXTS = new Set([
   '已松开对讲，正在处理…',
   '我想想跟你说什么好…',
 ])
-
-const SOURCE_LABELS: Readonly<Record<PetBubbleHistorySource, string>> = {
-  proactive: '主动提醒',
-  reply: '对话回复',
-  whisper: '碎碎念',
-  reminder: '日程提醒',
-  system: '状态',
-}
 
 /** Infer a concise history source category from notice metadata when no explicit source was provided. */
 export function inferBubbleHistorySource(
@@ -101,10 +180,10 @@ export function inferBubbleHistorySource(
   return 'system'
 }
 
-function formatHistoryTime(timestamp: number, nowMs: number): string {
+function formatHistoryTime(timestamp: number, nowMs: number, copy: PetBubbleHistoryCopy): string {
   const diffMs = Math.max(0, nowMs - timestamp)
-  if (diffMs < 60_000) return '刚刚'
-  if (diffMs < 60 * 60_000) return `${String(Math.floor(diffMs / 60_000))} 分钟前`
+  if (diffMs < 60_000) return copy.justNow
+  if (diffMs < 60 * 60_000) return copy.minutesAgo(Math.floor(diffMs / 60_000))
   const date = new Date(timestamp)
   const hh = String(date.getHours()).padStart(2, '0')
   const mm = String(date.getMinutes()).padStart(2, '0')
@@ -125,6 +204,7 @@ export function createPetBubbleHistoryStore(
 
   return {
     record(input) {
+      if (input.ephemeral === true) return undefined
       const normalized = input.text.trim()
       if (normalized.length === 0 || TRANSIENT_PLACEHOLDER_TEXTS.has(normalized)) return undefined
       const timestamp = input.timestamp ?? now()
@@ -173,19 +253,21 @@ export function createPetBubbleHistoryStore(
 export function createPetBubbleHistoryPanel(options: PetBubbleHistoryPanelOptions): PetBubbleHistoryPanel {
   const { document: doc, getEntries, onSelect, onClear, onClose, onAfterRefresh } = options
   const now = options.now ?? Date.now
+  const activeCopy = (): PetBubbleHistoryCopy => BUBBLE_HISTORY_COPY[options.locale ?? resolveDesktopPetLocale(doc)]
+  const initialCopy = activeCopy()
 
-  const titleEl = el(doc, 'h3', { className: 'pet-history-title', text: '最近消息' })
+  const titleEl = el(doc, 'h3', { className: 'pet-history-title', text: initialCopy.title })
   const clearBtn = el(doc, 'button', {
     className: 'pet-history-action',
-    text: '清空',
+    text: initialCopy.clear,
     dataset: { petHistoryClear: '' },
-    attrs: { type: 'button', 'aria-label': '清空最近消息' },
+    attrs: { type: 'button', 'aria-label': initialCopy.clearAria },
   })
   const closeBtn = el(doc, 'button', {
     className: 'pet-history-close',
     text: '×',
     dataset: { petHistoryClose: '' },
-    attrs: { type: 'button', 'aria-label': '关闭最近消息' },
+    attrs: { type: 'button', 'aria-label': initialCopy.closeAria },
   })
   const head = el(doc, 'div', {
     className: 'pet-history-head',
@@ -198,7 +280,7 @@ export function createPetBubbleHistoryPanel(options: PetBubbleHistoryPanelOption
   const root = el(doc, 'div', {
     className: 'pet-history-panel',
     dataset: { petHistoryPanel: '' },
-    attrs: { role: 'dialog', 'aria-label': '最近消息' },
+    attrs: { role: 'dialog', 'aria-label': initialCopy.dialogAria },
     children: [head, body],
   })
 
@@ -215,12 +297,17 @@ export function createPetBubbleHistoryPanel(options: PetBubbleHistoryPanelOption
   })
 
   const renderEntries = (): void => {
+    const copy = activeCopy()
     const entries = getEntries()
     const nowMs = now()
-    titleEl.textContent = entries.length > 0 ? `最近消息 (${String(entries.length)})` : '最近消息'
+    titleEl.textContent = entries.length > 0 ? copy.titleWithCount(entries.length) : copy.title
+    clearBtn.textContent = copy.clear
+    clearBtn.setAttribute('aria-label', copy.clearAria)
+    closeBtn.setAttribute('aria-label', copy.closeAria)
+    root.setAttribute('aria-label', copy.dialogAria)
     clearBtn.hidden = entries.length === 0
     if (entries.length === 0) {
-      body.replaceChildren(el(doc, 'p', { className: 'pet-history-empty', text: '最近还没有桌宠消息～' }))
+      body.replaceChildren(el(doc, 'p', { className: 'pet-history-empty', text: copy.empty }))
       return
     }
     const list = el(doc, 'ul', { className: 'pet-history-list' })
@@ -230,9 +317,9 @@ export function createPetBubbleHistoryPanel(options: PetBubbleHistoryPanelOption
         children: [
           el(doc, 'span', {
             className: `pet-history-source is-source-${entry.source}`,
-            text: SOURCE_LABELS[entry.source],
+            text: copy.sources[entry.source],
           }),
-          el(doc, 'span', { className: 'pet-history-time', text: formatHistoryTime(entry.timestamp, nowMs) }),
+          el(doc, 'span', { className: 'pet-history-time', text: formatHistoryTime(entry.timestamp, nowMs, copy) }),
         ],
       })
       const textNode = el(doc, 'span', { className: 'pet-history-text', text: entry.text })

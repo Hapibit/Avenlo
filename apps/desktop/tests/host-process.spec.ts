@@ -1,8 +1,8 @@
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { DesktopHostFatalError, DesktopHostProcess, DesktopHostUncleanExitError, QUIT_INSPECTION_DEADLINE_MS } from '../src/host-process.ts'
+import { DesktopHostFatalError, DesktopHostProcess, DesktopHostUncleanExitError, killWindowsProcessTree, QUIT_INSPECTION_DEADLINE_MS } from '../src/host-process.ts'
 
 const roots: string[] = []
 const hosts: DesktopHostProcess[] = []
@@ -243,4 +243,99 @@ it.each([undefined, '', 7])('rejects malformed Platform account identity %s on p
   await expect(host.start()).rejects.toThrow('invalid IPC event')
   expect(changed.mock.calls).toEqual([[null]])
   await host.stop()
+})
+
+describe('forced Windows Host process-tree termination', () => {
+  it('invokes taskkill.exe /PID <pid> /T /F non-throwingly and reports success or failure cleanly', async () => {
+    const calls: Array<{ file: string; args: readonly string[] }> = []
+    const ok = await killWindowsProcessTree(43210, (file, args, _opts, cb) => {
+      calls.push({ file, args })
+      cb(null)
+    })
+    expect(ok).toBe(true)
+    expect(calls).toEqual([{ file: 'taskkill.exe', args: ['/PID', '43210', '/T', '/F'] }])
+
+    const failed = await killWindowsProcessTree(43210, (_file, _args, _opts, cb) => {
+      cb(new Error('Access denied'))
+    })
+    expect(failed).toBe(false)
+
+    const threw = await killWindowsProcessTree(43210, () => {
+      throw new Error('spawn ENOENT')
+    })
+    expect(threw).toBe(false)
+  })
+
+  it('calls killProcessTree on win32 past graceful deadline and falls back to SIGKILL when taskkill fails', async () => {
+    const runtime = projectWithHost(`
+      process.send({ type: 'ready', url: 'http://127.0.0.1:3080/' })
+      process.on('message', () => {})
+      setInterval(() => {}, 60_000)
+    `)
+    const treeKills: number[] = []
+    const host = new DesktopHostProcess(
+      process.execPath,
+      runtime,
+      runtime,
+      undefined,
+      process.env,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        platform: 'win32',
+        gracefulDeadlineMs: 80,
+        forceKillDeadlineMs: 3_000,
+        killProcessTree: async (pid) => {
+          treeKills.push(pid)
+          return false
+        },
+      },
+    )
+    hosts.push(host)
+    await host.start()
+    await host.stop()
+    expect(treeKills).toHaveLength(1)
+    expect(treeKills[0]).toBeGreaterThan(0)
+  })
+
+  it.skipIf(process.platform !== 'win32')('kills both a hung Host and its spawned grandchild on Windows via taskkill /T /F', async () => {
+    const runtime = projectWithHost(`
+      import { spawn } from 'node:child_process'
+      import { writeFileSync } from 'node:fs'
+      import { join } from 'node:path'
+      const grandchild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60_000)'], { stdio: 'ignore' })
+      writeFileSync(join(process.argv[3], 'grandchild.pid'), String(grandchild.pid))
+      process.send({ type: 'ready', url: 'http://127.0.0.1:3080/' })
+      process.on('message', () => {})
+      setInterval(() => {}, 60_000)
+    `)
+    const host = new DesktopHostProcess(
+      process.execPath,
+      runtime,
+      runtime,
+      undefined,
+      process.env,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { gracefulDeadlineMs: 80, forceKillDeadlineMs: 5_000 },
+    )
+    hosts.push(host)
+    await host.start()
+    const grandchildPid = Number(readFileSync(join(runtime, 'grandchild.pid'), 'utf8').trim())
+    expect(Number.isSafeInteger(grandchildPid) && grandchildPid > 0).toBe(true)
+    await host.stop()
+    // Verify grandchild PID is also dead after Windows process-tree termination.
+    await expect.poll(() => {
+      try {
+        process.kill(grandchildPid, 0)
+        return true
+      } catch {
+        return false
+      }
+    }, { timeout: 3_000 }).toBe(false)
+  })
 })

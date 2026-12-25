@@ -11,6 +11,8 @@ import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { ObservationConsentManager } from './consent.ts'
 import { pickDefined, runWithAbortSignal } from './internal-utils.ts'
 import {
+  executeCoDriveInterrupt,
+  runBooleanSettingToggle,
   sameCoDriveEventFrame,
   sameObservationSettingsView,
   sameObservationStatus,
@@ -104,7 +106,7 @@ export class ObservationUiRemote extends TypertRemoteService {
     return id
   }
 
-  private async toggleBooleanSetting(options: {
+  private toggleBooleanSetting(options: {
     readonly enabled: boolean
     readonly combined: AbortSignal
     readonly channel: 'control' | 'ambient'
@@ -115,49 +117,28 @@ export class ObservationUiRemote extends TypertRemoteService {
     readonly onEnableSync: () => void
     readonly rollbackLogPrefix: string
   }): Promise<void> {
-    const seq = options.nextSeq()
-    if (!options.enabled) {
-      options.onDisableSync()
-      this.notifySettingsChanged()
-      await this.enqueuePersist(options.channel, async () => {
-        if (seq !== options.readSeq()) return
-        await options.persist?.(false)
-      })
-      return
-    }
-    const persistedTrue = await this.enqueuePersist(options.channel, async () => {
-      if (seq !== options.readSeq() || options.combined.aborted) return false
-      await options.persist?.(true)
-      return true
+    return runBooleanSettingToggle({
+      ...options,
+      enqueuePersist: (channel, task) => this.enqueuePersist(channel, task),
+      notifySettingsChanged: () => { this.notifySettingsChanged() },
+      onRollbackError: (error) => { this.ctx.logger.debug(`${options.rollbackLogPrefix}: %s`, error) },
     })
-    if (options.combined.aborted) {
-      if (persistedTrue && seq === options.readSeq()) {
-        try {
-          await this.enqueuePersist(options.channel, async () => {
-            if (seq !== options.readSeq()) return
-            await options.persist?.(false)
-          })
-        } catch (rollbackError) {
-          this.ctx.logger.debug(`${options.rollbackLogPrefix}: %s`, rollbackError)
-        }
-      }
-      options.combined.throwIfAborted()
-    }
-    if (seq !== options.readSeq()) return
-    options.onEnableSync()
-    this.notifySettingsChanged()
   }
 
   private notifySettingsChanged(): void { for (const listener of [...this.settingsListeners]) listener() }
 
-  /** Drop session tracking metadata once a root session tears down. */
+  /** Drop session tracking metadata once a root session tears down.
+   * @param sessionId - Root session identifier to stop tracking.
+   */
   forgetSession(sessionId: SessionId): void {
     this.endCoDriveSession(sessionId)
     this.seenSessions.delete(sessionId)
     this.sessionStatusListeners.delete(sessionId)
   }
 
-  /** Wake active `watch(sessionId)` subscribers after runtime-only status transitions. */
+  /** Wake active `watch(sessionId)` subscribers after runtime-only status transitions.
+   * @param sessionId - Root session identifier whose status subscribers should wake.
+   */
   notifySessionStatus(sessionId: SessionId): void {
     const listeners = this.sessionStatusListeners.get(sessionId)
     if (listeners !== undefined) for (const listener of [...listeners]) listener()
@@ -192,7 +173,10 @@ export class ObservationUiRemote extends TypertRemoteService {
     this.notifyTakeoverChanged(sessionId)
   }
 
-  /** Synchronously read the active CoDrive takeover lease state for `sessionId` (zero I/O, zero wait). */
+  /** Synchronously read the active CoDrive takeover lease state for `sessionId` (zero I/O, zero wait).
+   * @param sessionId - Root session identifier whose takeover lease state to inspect.
+   * @returns Lease readiness state, requirement flag, and listener connectivity.
+   */
   getActiveTakeoverLease(sessionId: SessionId): {
     readonly leaseId?: string
     readonly armed: boolean
@@ -205,6 +189,10 @@ export class ObservationUiRemote extends TypertRemoteService {
     return { ...(lease ? { leaseId: lease.id } : {}), armed, required: this.desktopTakeoverRequired, listenersConnected }
   }
 
+  /** Subscribe to CoDrive takeover lease state changes.
+   * @param listener - Callback receiving the affected root session identifier.
+   * @returns Idempotent unsubscribe callback.
+   */
   subscribeTakeoverChanges(listener: (sessionId: SessionId) => void): () => void {
     this.takeoverChangeListeners.add(listener)
     return () => { this.takeoverChangeListeners.delete(listener) }
@@ -293,7 +281,9 @@ export class ObservationUiRemote extends TypertRemoteService {
     for (const listener of [...this.coDriveListeners]) listener()
   }
 
-  /** Release any active or paused CoDrive overlay / `Esc` watch bound to `sessionId` when its turn exits or closes. */
+  /** Release any active or paused CoDrive overlay / `Esc` watch bound to `sessionId` when its turn exits or closes.
+   * @param sessionId - Root session identifier whose CoDrive session is ending.
+   */
   endCoDriveSession(sessionId: SessionId): void {
     const wasExecuting = this.executingSessions.delete(sessionId)
     if (this.takeover?.sessionId === sessionId) this.retireTakeover()
@@ -415,14 +405,22 @@ export class ObservationUiRemote extends TypertRemoteService {
     }
   }
 
-  /** Read the current `observe` and `control` privacy status for a Session. */
+  /** Read the current `observe` and `control` privacy status for a Session.
+   * @param sessionId - Target root session identifier.
+   * @param signal - Request cancellation signal.
+   * @returns Current {@link ObservationUiStatus} snapshot.
+   */
   @Remote
   status(sessionId: string, signal: AbortSignal): ObservationUiStatus {
     this.control(signal)
     return this.buildStatus(sessionId)
   }
 
-  /** Stream real-time `observe` and `control` privacy status updates for a Session. */
+  /** Stream real-time `observe` and `control` privacy status updates for a Session.
+   * @param sessionId - Target root session identifier.
+   * @param signal - Stream cancellation signal.
+   * @returns Async iterable of distinct {@link ObservationUiStatus} snapshots.
+   */
   @Remote({ mode: 'stream' })
   watch(sessionId: string, signal: AbortSignal): AsyncIterable<ObservationUiStatus> {
     const combined = this.control(signal)
@@ -651,7 +649,11 @@ export class ObservationUiRemote extends TypertRemoteService {
     return this.applyFeatureOrFastControlPatch(sanitizedPatch, combined, hook)
   }
 
-  /** Immediately revoke all `observe` and `control` grants for a Session and clear its `pluginState`. */
+  /** Immediately revoke all `observe` and `control` grants for a Session and clear its `pluginState`.
+   * @param sessionId - Target root session identifier.
+   * @param signal - Request cancellation signal.
+   * @returns Updated {@link ObservationUiStatus} after revocation.
+   */
   @Remote
   revoke(sessionId: string, signal: AbortSignal): Promise<ObservationUiStatus> {
     return this.syncRemote(signal, () => {
@@ -662,7 +664,10 @@ export class ObservationUiRemote extends TypertRemoteService {
     })
   }
 
-  /** Owner-only global panic revocation clearing all permissions and states across every session. */
+  /** Owner-only global panic revocation clearing all permissions and states across every session.
+   * @param signal - Request cancellation signal.
+   * @returns Updated {@link ObservationSettingsView} after global revocation.
+   */
   @Remote
   revokeAllGlobal(signal: AbortSignal): Promise<ObservationSettingsView> {
     return this.syncRemote(signal, () => {
@@ -671,7 +676,9 @@ export class ObservationUiRemote extends TypertRemoteService {
     })
   }
 
-  /** Owner-only global panic revocation across all tracked sessions. */
+  /** Owner-only global panic revocation across all tracked sessions.
+   * @param signal - Request cancellation signal.
+   */
   @Remote
   revokeAll(signal: AbortSignal): Promise<void> {
     return this.syncRemote(signal, () => {
@@ -679,7 +686,11 @@ export class ObservationUiRemote extends TypertRemoteService {
     })
   }
 
-  /** Owner-only no-op stream retained for client/desktop RPC compatibility (R2 prompts removed). */
+  /** Owner-only no-op stream retained for client/desktop RPC compatibility (R2 prompts removed).
+   * @param sessionId - Target session identifier.
+   * @param signal - Stream cancellation signal.
+   * @returns Async iterable yielding `null`.
+   */
   @Remote({ mode: 'stream' })
   watchR2Prompt(sessionId: string, signal: AbortSignal): AsyncIterable<R2ConfirmationPreview | null> {
     const combined = this.control(signal)
@@ -692,7 +703,12 @@ export class ObservationUiRemote extends TypertRemoteService {
     )
   }
 
-  /** Owner-only lookup retained for client/desktop RPC compatibility (always returns `null`). */
+  /** Owner-only lookup retained for client/desktop RPC compatibility (always returns `null`).
+   * @param _sessionId - Unused session identifier retained for RPC compatibility.
+   * @param _token - Unused preview token retained for RPC compatibility.
+   * @param signal - Request cancellation signal.
+   * @returns Always `null`.
+   */
   @Remote
   getR2Preview(_sessionId: string, _token: string, signal: AbortSignal): R2ConfirmationPreview | null {
     this.control(signal)
@@ -779,51 +795,20 @@ export class ObservationUiRemote extends TypertRemoteService {
     return result
   }
 
-  private async applyInterrupt(input: CoDriveInterruptInput): Promise<CoDriveInterruptReceipt> {
-    const startedAt = performance.now()
-    const reason = input.reason ?? 'wm_input'
-    const targetSession = input.sessionId?.trim()
-    const targetSid = targetSession ? SessionId(targetSession) : undefined
-    const softYield = (reason === 'wm_input' || reason === 'esc') && targetSid !== undefined && input.mode !== 'hard_revoke'
-      && (input.mode === 'soft_yield' || this.options.shouldSoftYieldCoDrive?.(targetSid) === true)
-    if (!softYield && (!targetSid || targetSid === this.takeover?.sessionId)) this.retireTakeover()
-    let softYielded = false
-    if (softYield) {
-      try {
-        softYielded = this.options.onCoDriveSoftYield?.(targetSid) === true
-      } catch (error) {
-        this.ctx.logger.warn('observation: soft yield failed, revoking control: %s', error)
-      }
-    }
-    if (!softYielded) {
-      if (targetSid) this.consent.revokeControlSession(targetSid)
-      else {
-        const revoked = new Set(this.consent.revokeAllControlSessions())
-        for (const id of this.collectCandidateSessions()) {
-          if (!revoked.has(id)) this.consent.revokeControlSession(id)
-        }
-      }
-    }
-    this.publishCoDriveState({ active: false, sessionId: targetSession ?? this.coDriveState.sessionId, phase: 'paused', reason })
-    let modifierStatus: CoDriveInterruptReceipt['modifierStatus'] = 'unconfirmed'
-    if (this.options.onCoDriveInterrupt) {
-      try {
-        const release = await this.options.onCoDriveInterrupt({
-          ...pickDefined({ sessionId: targetSession }), reason, mode: softYielded ? 'soft_yield' : 'hard_revoke',
-        })
-        if (release === true) modifierStatus = 'confirmed'
-        else if (release === 'not_needed') modifierStatus = 'not_needed'
-      } catch (error) {
-        this.ctx.logger.warn('observation: onCoDriveInterrupt modifier release failed: %s', error)
-      }
-    }
-    return {
-      interrupted: true,
-      elapsedMs: Number((performance.now() - startedAt).toFixed(2)),
-      releasedModifiers: modifierStatus === 'confirmed',
-      modifierStatus,
-      ...pickDefined({ requestId: input.requestId, takeoverId: input.takeoverId, softYielded: softYielded || undefined }),
-    }
+  private applyInterrupt(input: CoDriveInterruptInput): Promise<CoDriveInterruptReceipt> {
+    return executeCoDriveInterrupt({
+      shouldSoftYieldCoDrive: this.options.shouldSoftYieldCoDrive,
+      onCoDriveSoftYield: this.options.onCoDriveSoftYield,
+      onCoDriveInterrupt: this.options.onCoDriveInterrupt,
+      currentTakeoverSessionId: () => this.takeover?.sessionId,
+      currentCoDriveSessionId: () => this.coDriveState.sessionId,
+      retireTakeover: () => { this.retireTakeover() },
+      revokeControlSession: (id) => { this.consent.revokeControlSession(id) },
+      revokeAllControlSessions: () => this.consent.revokeAllControlSessions(),
+      collectCandidateSessions: () => this.collectCandidateSessions(),
+      publishCoDriveState: (event) => { this.publishCoDriveState(event) },
+      logWarn: (message, error) => { this.ctx.logger.warn(message, error) },
+    }, input)
   }
 
   /**

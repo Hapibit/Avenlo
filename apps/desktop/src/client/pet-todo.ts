@@ -1,5 +1,6 @@
 /** 桌宠个人待办面板，数据由宿主回调提供。 */
 import { TODO_TEXT_MAX } from '@deepseek-ai/dsh-avenlo-pet/todo-constraints'
+import { resolveDesktopPetLocale, type DesktopPetLocale } from './pet-bubble-history.ts'
 
 export interface PetTodoItem { id: string; text: string; done: boolean; dueAt: number | null; updatedAt: number }
 /** 创建或修改待办的字段。 */
@@ -12,7 +13,94 @@ export interface PetTodoCallbacks {
   remove: (id: string, expectedUpdatedAt: number) => Promise<unknown>
 }
 /** 可挂载面板及其生命周期。 */
-export interface PetTodoPanel { el: HTMLElement; refresh: () => Promise<void>; dispose: () => void }
+export interface PetTodoPanel {
+  el: HTMLElement
+  refresh: () => Promise<void>
+  syncLocale: () => void
+  dispose: () => void
+}
+
+interface PetTodoCopy {
+  readonly heading: string
+  readonly textLabel: string
+  readonly textPlaceholder: string
+  readonly dueLabel: string
+  readonly add: string
+  readonly save: string
+  readonly cancelEdit: string
+  readonly rebase: string
+  readonly loading: string
+  readonly empty: string
+  readonly loadFailed: string
+  readonly operationFailed: string
+  readonly completeAria: (text: string) => string
+  readonly dueText: (formatted: string) => string
+  readonly confirmDelete: string
+  readonly cancelDelete: string
+  readonly edit: string
+  readonly remove: string
+  readonly refreshFailedSuffix: string
+  readonly textTooLong: (max: number) => string
+  readonly invalidDue: string
+  readonly reopenBeforeSave: string
+  readonly deletedKeepDraft: string
+  readonly versionRefreshed: string
+}
+
+const TODO_COPY: Readonly<Record<DesktopPetLocale, PetTodoCopy>> = {
+  zh: {
+    heading: '个人待办',
+    textLabel: '待办内容',
+    textPlaceholder: '添加一件待办',
+    dueLabel: '截止时间',
+    add: '添加',
+    save: '保存',
+    cancelEdit: '取消编辑',
+    rebase: '刷新版本，保留草稿',
+    loading: '加载中…',
+    empty: '还没有待办',
+    loadFailed: '加载失败',
+    operationFailed: '操作失败，请重试',
+    completeAria: text => `完成 ${text}`,
+    dueText: formatted => `截止：${formatted}`,
+    confirmDelete: '确认删除',
+    cancelDelete: '取消',
+    edit: '编辑',
+    remove: '删除',
+    refreshFailedSuffix: '刷新待办失败，列表可能已过期。',
+    textTooLong: max => `待办内容最多 ${String(max)} 个字符。`,
+    invalidDue: '截止时间无效',
+    reopenBeforeSave: '请重新打开这条待办再保存',
+    deletedKeepDraft: '待办已删除，请保留草稿并新建',
+    versionRefreshed: '已刷新版本，请核对列表与草稿后再保存。',
+  },
+  en: {
+    heading: 'Personal Todos',
+    textLabel: 'Todo text',
+    textPlaceholder: 'Add a todo',
+    dueLabel: 'Due time',
+    add: 'Add',
+    save: 'Save',
+    cancelEdit: 'Cancel edit',
+    rebase: 'Refresh version, keep draft',
+    loading: 'Loading…',
+    empty: 'No todos yet',
+    loadFailed: 'Failed to load',
+    operationFailed: 'Operation failed, please retry',
+    completeAria: text => `Complete ${text}`,
+    dueText: formatted => `Due: ${formatted}`,
+    confirmDelete: 'Confirm delete',
+    cancelDelete: 'Cancel',
+    edit: 'Edit',
+    remove: 'Delete',
+    refreshFailedSuffix: 'Failed to refresh todos; the list may be outdated.',
+    textTooLong: max => `Todo text can be at most ${String(max)} characters.`,
+    invalidDue: 'Invalid due time',
+    reopenBeforeSave: 'Please reopen this todo before saving',
+    deletedKeepDraft: 'This todo was deleted; keep your draft and create a new one',
+    versionRefreshed: 'Version refreshed. Review the list and your draft before saving.',
+  },
+}
 
 /** 创建个人待办面板；调用方挂载元素并在关闭时清理。
  * @param callbacks - 宿主待办读写方法。
@@ -21,46 +109,85 @@ export interface PetTodoPanel { el: HTMLElement; refresh: () => Promise<void>; d
 export function createPetTodoPanel(callbacks: PetTodoCallbacks): PetTodoPanel {
   const root = document.createElement('section')
   root.className = 'pet-todo-panel'
-  root.innerHTML = `
-    <h3>个人待办</h3>
-    <form>
-      <input name="text" aria-label="待办内容" placeholder="添加一件待办" required>
-      <input name="due" aria-label="截止时间" type="datetime-local">
-      <div class="actions">
-        <button type="submit">添加</button>
-        <button type="button" data-action="cancel" hidden>取消编辑</button>
-        <button type="button" data-action="rebase" hidden>刷新版本，保留草稿</button>
-      </div>
-    </form>
-    <p class="error" role="alert" hidden></p><p class="empty">加载中…</p><ul></ul>`
-  const form = root.querySelector('form')
-  const text = root.querySelector<HTMLInputElement>('[name=text]')
-  const due = root.querySelector<HTMLInputElement>('[name=due]')
-  const submit = root.querySelector<HTMLButtonElement>('[type=submit]')
-  const cancel = root.querySelector<HTMLButtonElement>('[data-action=cancel]')
-  const rebase = root.querySelector<HTMLButtonElement>('[data-action=rebase]')
-  const error = root.querySelector<HTMLElement>('.error')
-  const empty = root.querySelector<HTMLElement>('.empty')
-  const list = root.querySelector('ul')
-  if (!form || !text || !due || !submit || !cancel || !rebase || !error || !empty || !list) {
-    throw new Error('Pet todo panel markup is incomplete')
-  }
+  const activeLocale = (): DesktopPetLocale => resolveDesktopPetLocale(root.ownerDocument)
+  const activeCopy = (): PetTodoCopy => TODO_COPY[activeLocale()]
+
+  const heading = document.createElement('h3')
+  const form = document.createElement('form')
+  const text = document.createElement('input')
+  text.name = 'text'
+  text.required = true
+  const due = document.createElement('input')
+  due.name = 'due'
+  due.type = 'datetime-local'
+  const actions = document.createElement('div')
+  actions.className = 'actions'
+  const submit = document.createElement('button')
+  submit.type = 'submit'
+  const cancel = document.createElement('button')
+  cancel.type = 'button'
+  cancel.dataset.action = 'cancel'
+  cancel.hidden = true
+  const rebase = document.createElement('button')
+  rebase.type = 'button'
+  rebase.dataset.action = 'rebase'
+  rebase.hidden = true
+  actions.append(submit, cancel, rebase)
+  form.append(text, due, actions)
+  const error = document.createElement('p')
+  error.className = 'error'
+  error.setAttribute('role', 'alert')
+  error.hidden = true
+  const empty = document.createElement('p')
+  empty.className = 'empty'
+  const list = document.createElement('ul')
+  root.append(heading, form, error, empty, list)
+
   let editing: string | null = null
   let editingVersion: number | null = null
   let confirmingDeleteId: string | null = null
   let lastItems: readonly PetTodoItem[] = []
   let loaded = false
+  let loadFailed = false
+  let errorRenderer: ((copy: PetTodoCopy) => string) | null = null
   let disposed = false
   let busy = false
   let generation = 0
   let reads = 0
   const canRender = (readGeneration = generation): boolean => !disposed && readGeneration === generation
-  const showMessage = (message: string): void => {
-    error.textContent = message
+
+  const syncStaticCopy = (): PetTodoCopy => {
+    const copy = activeCopy()
+    heading.textContent = copy.heading
+    text.setAttribute('aria-label', copy.textLabel)
+    text.placeholder = copy.textPlaceholder
+    due.setAttribute('aria-label', copy.dueLabel)
+    submit.textContent = editing === null ? copy.add : copy.save
+    cancel.textContent = copy.cancelEdit
+    rebase.textContent = copy.rebase
+    if (!loaded) empty.textContent = loadFailed ? copy.loadFailed : copy.loading
+    else empty.textContent = copy.empty
+    if (!error.hidden && errorRenderer !== null) error.textContent = errorRenderer(copy)
+    return copy
+  }
+  syncStaticCopy()
+
+  const clearError = (): void => {
+    errorRenderer = null
+    error.hidden = true
+  }
+  const showLocalizedMessage = (resolveText: (copy: PetTodoCopy) => string): void => {
+    errorRenderer = resolveText
+    error.textContent = resolveText(activeCopy())
     error.hidden = false
   }
   const showError = (reason: unknown): void => {
-    showMessage(reason instanceof Error ? reason.message : '操作失败，请重试')
+    if (reason instanceof Error) {
+      const message = reason.message
+      showLocalizedMessage(() => message)
+    } else {
+      showLocalizedMessage(copy => copy.operationFailed)
+    }
   }
   const actBtn = (action: string, label: string, onClick: () => void): HTMLButtonElement => {
     const button = document.createElement('button')
@@ -70,29 +197,73 @@ export function createPetTodoPanel(callbacks: PetTodoCallbacks): PetTodoPanel {
     button.addEventListener('click', onClick)
     return button
   }
+
+  type TodoRowFocusTarget =
+    | { readonly id: string; readonly kind: 'checkbox' }
+    | { readonly id: string; readonly kind: 'action'; readonly action: string }
+
+  const captureListFocus = (): TodoRowFocusTarget | undefined => {
+    const active = root.ownerDocument.activeElement
+    if (active === null || !list.contains(active)) return undefined
+    const row = active.closest('li[data-todo-id]')
+    const id = row?.getAttribute('data-todo-id')
+    if (id === null || id === undefined) return undefined
+    if (active.tagName === 'INPUT' && active.getAttribute('type') === 'checkbox') {
+      return { id, kind: 'checkbox' }
+    }
+    const action = active.getAttribute('data-action')
+    return action !== null ? { id, kind: 'action', action } : undefined
+  }
+
+  const restoreListFocus = (target: TodoRowFocusTarget | undefined): void => {
+    if (target === undefined) return
+    const row = Array.from(list.children).find(node => node.getAttribute('data-todo-id') === target.id)
+    if (row === undefined) return
+    let nextFocus: Element | null = null
+    if (target.kind === 'checkbox') {
+      nextFocus = row.querySelector('input[type="checkbox"]')
+    } else {
+      const fallbackAction = target.action === 'delete'
+        ? 'confirm-delete'
+        : (target.action === 'cancel-delete' || target.action === 'confirm-delete')
+          ? 'delete'
+          : undefined
+      const byAction = (name: string): Element | null =>
+        Array.from(row.querySelectorAll('button[data-action]')).find(btn => btn.getAttribute('data-action') === name) ?? null
+      nextFocus = byAction(target.action) ?? (fallbackAction !== undefined ? byAction(fallbackAction) : null)
+    }
+    if (nextFocus !== null && 'focus' in nextFocus && typeof nextFocus.focus === 'function') {
+      ;(nextFocus as HTMLElement).focus({ preventScroll: true })
+    }
+  }
+
   const reset = (): void => {
     const hadConfirm = confirmingDeleteId !== null
     editing = null
     editingVersion = null
     confirmingDeleteId = null
     form.reset()
-    submit.textContent = '添加'
+    submit.textContent = activeCopy().add
     cancel.hidden = true
     rebase.hidden = true
     if (hadConfirm && loaded) render(lastItems)
   }
   const render = (items: readonly PetTodoItem[]): void => {
+    const focusBeforeRender = captureListFocus()
+    const locale = activeLocale()
     loaded = true
+    loadFailed = false
     lastItems = items
+    const copy = syncStaticCopy()
     list.replaceChildren()
     empty.hidden = items.length > 0
-    empty.textContent = '还没有待办'
     for (const item of items) {
       const row = document.createElement('li')
+      row.dataset.todoId = item.id
       const check = document.createElement('input')
       check.type = 'checkbox'
       check.checked = item.done
-      check.setAttribute('aria-label', `完成 ${item.text}`)
+      check.setAttribute('aria-label', copy.completeAria(item.text))
       check.addEventListener('change', () => {
         const done = check.checked
         check.checked = item.done
@@ -103,24 +274,24 @@ export function createPetTodoPanel(callbacks: PetTodoCallbacks): PetTodoPanel {
       content.textContent = item.text
       if (item.dueAt !== null) {
         const date = document.createElement('small')
-        date.textContent = `截止：${new Date(item.dueAt).toLocaleString()}`
+        date.textContent = copy.dueText(new Date(item.dueAt).toLocaleString(locale === 'zh' ? 'zh-CN' : 'en-US'))
         content.append(date)
       }
       if (confirmingDeleteId === item.id) {
         row.append(
           check,
           content,
-          actBtn('confirm-delete', '确认删除', () => {
+          actBtn('confirm-delete', copy.confirmDelete, () => {
             confirmingDeleteId = null
             void mutate(() => callbacks.remove(item.id, item.updatedAt), () => { if (editing === item.id) reset() })
           }),
-          actBtn('cancel-delete', '取消', () => { confirmingDeleteId = null; render(lastItems) }),
+          actBtn('cancel-delete', copy.cancelDelete, () => { confirmingDeleteId = null; render(lastItems) }),
         )
       } else {
         row.append(
           check,
           content,
-          actBtn('edit', '编辑', () => {
+          actBtn('edit', copy.edit, () => {
             const hadConfirm = confirmingDeleteId !== null
             generation++
             confirmingDeleteId = null
@@ -129,25 +300,36 @@ export function createPetTodoPanel(callbacks: PetTodoCallbacks): PetTodoPanel {
             rebase.hidden = true
             text.value = item.text
             due.value = item.dueAt === null ? '' : localDate(item.dueAt)
-            submit.textContent = '保存'
+            submit.textContent = activeCopy().save
             cancel.hidden = false
             if (hadConfirm && loaded) render(lastItems)
             text.focus()
           }),
-          actBtn('delete', '删除', () => { confirmingDeleteId = item.id; render(lastItems) }),
+          actBtn('delete', copy.remove, () => { confirmingDeleteId = item.id; render(lastItems) }),
         )
       }
       list.append(row)
     }
+    restoreListFocus(focusBeforeRender)
+  }
+  const syncLocale = (): void => {
+    if (disposed) return
+    if (loaded) render(lastItems)
+    else syncStaticCopy()
   }
   const refresh = async (): Promise<void> => {
+    syncStaticCopy()
     const current = ++generation
     reads++
     try {
       const items = await callbacks.list()
-      if (canRender(current)) { error.hidden = true; render(items) }
+      if (canRender(current)) { clearError(); render(items) }
     } catch (reason) {
-      if (canRender(current)) { empty.textContent = '加载失败'; showError(reason) }
+      if (canRender(current)) {
+        loadFailed = true
+        empty.textContent = activeCopy().loadFailed
+        showError(reason)
+      }
     } finally {
       reads--
     }
@@ -161,15 +343,20 @@ export function createPetTodoPanel(callbacks: PetTodoCallbacks): PetTodoPanel {
       const items = await callbacks.list()
       if (canRender(current)) render(items)
     } catch {
-      if (canRender(current)) showMessage(`${error.textContent} 刷新待办失败，列表可能已过期。`)
+      if (canRender(current)) {
+        const prevRenderer = errorRenderer
+        const prevText = error.textContent
+        showLocalizedMessage(copy => `${prevRenderer !== null ? prevRenderer(copy) : prevText} ${copy.refreshFailedSuffix}`)
+      }
     }
   }
   const mutate = async (operation: () => Promise<unknown>, success?: () => void): Promise<void> => {
     if (busy || disposed) return
+    const focusBeforeMutate = captureListFocus()
     generation++
     busy = true
     setControlsDisabled(true)
-    error.hidden = true
+    clearError()
     try {
       await operation()
       if (canRender()) { success?.(); await refresh() }
@@ -181,7 +368,13 @@ export function createPetTodoPanel(callbacks: PetTodoCallbacks): PetTodoPanel {
       }
     } finally {
       busy = false
-      if (canRender()) setControlsDisabled(false)
+      if (canRender()) {
+        setControlsDisabled(false)
+        const active = root.ownerDocument.activeElement
+        if (focusBeforeMutate !== undefined && (active === null || active === root.ownerDocument.body)) {
+          restoreListFocus(focusBeforeMutate)
+        }
+      }
     }
   }
   form.addEventListener('submit', (event) => {
@@ -189,18 +382,18 @@ export function createPetTodoPanel(callbacks: PetTodoCallbacks): PetTodoPanel {
     const value = text.value.trim()
     if (!value) { text.focus(); return }
     if (Array.from(value).length > TODO_TEXT_MAX) {
-      showMessage(`待办内容最多 ${TODO_TEXT_MAX} 个字符。`)
+      showLocalizedMessage(copy => copy.textTooLong(TODO_TEXT_MAX))
       text.focus()
       return
     }
     const timestamp = due.value ? new Date(due.value).getTime() : null
-    if (timestamp !== null && !Number.isFinite(timestamp)) { showMessage('截止时间无效'); return }
+    if (timestamp !== null && !Number.isFinite(timestamp)) { showLocalizedMessage(copy => copy.invalidDue); return }
     const draft = { text: value, dueAt: timestamp }
     if (editing === null) void mutate(() => callbacks.add(draft), reset)
     else if (editingVersion !== null) {
       const id = editing, version = editingVersion
       void mutate(() => callbacks.update(id, draft, version), reset)
-    } else showMessage('请重新打开这条待办再保存')
+    } else showLocalizedMessage(copy => copy.reopenBeforeSave)
   })
   rebase.addEventListener('click', () => {
     void (async () => {
@@ -211,12 +404,11 @@ export function createPetTodoPanel(callbacks: PetTodoCallbacks): PetTodoPanel {
         const items = await callbacks.list()
         if (!canRender(generationAtStart) || editing !== id) return
         const current = items.find(item => item.id === id)
-        if (!current) throw new Error('待办已删除，请保留草稿并新建')
+        if (!current) throw new Error(activeCopy().deletedKeepDraft)
         editingVersion = current.updatedAt
         render(items)
         rebase.hidden = true
-        error.textContent = '已刷新版本，请核对列表与草稿后再保存。'
-        error.hidden = false
+        showLocalizedMessage(copy => copy.versionRefreshed)
       } catch (reason) {
         if (canRender(generationAtStart) && editing === id) showError(reason)
       }
@@ -232,6 +424,7 @@ export function createPetTodoPanel(callbacks: PetTodoCallbacks): PetTodoPanel {
   return {
     el: root,
     refresh,
+    syncLocale,
     dispose: () => { disposed = true; generation++; clearInterval(timer); root.remove() },
   }
 }

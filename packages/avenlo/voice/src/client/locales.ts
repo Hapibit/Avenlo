@@ -423,7 +423,7 @@ export const zh = {
   'connection.error.REGION_MISMATCH': '请选择该百炼业务空间所属的地域。',
   'connection.error.VOICE_UNAVAILABLE': '此音色暂不可用，请刷新状态或更换音色。',
   'connection.error.INVALID_BASE_URL': '请输入百炼官方服务地址。',
-  'connection.error.SKYDIVE_REALTIME_REQUIRED': '控屏语音需要实时模型。请在「设置 → 语音通话」选择阿里云百炼，检查 API Key 和业务空间 ID。',
+  'connection.error.SKYDIVE_REALTIME_REQUIRED': '控屏语音需要阿里云百炼配置（Qwen3.8-Omni-Flash）。请在「设置 → 语音通话」选择阿里云百炼，检查 API Key 和业务空间 ID。',
   'connection.error.CALL_STOP_UNCONFIRMED': '上次语音通话启停状态尚未确认，请稍后再试。',
   'settings.connection.ready': '语音连接已配置',
   'settings.connection.unready': '语音连接待配置',

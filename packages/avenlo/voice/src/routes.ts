@@ -5,7 +5,8 @@ import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { WebSocketServer, type WebSocket } from 'ws'
 import { generateOrReadVoicePreview, parseVoicePreviewInput, VoicePreviewError } from './aliyun/preview.js'
-import { ALIYUN_DEFAULT_MODEL, supportsAliyunWebRtc } from './aliyun/protocol.js'
+import { ALIYUN_DEFAULT_MODEL } from './aliyun/protocol.js'
+import { canUseSkydiveOmniLlmConfig } from './aliyun/skydive-omni-llm-adapter.js'
 import { validateOfferSdp } from './aliyun/webrtc.js'
 import {
   ALIYUN_TTS_SYSTEM_VOICES,
@@ -328,14 +329,15 @@ export function registerLiveVoiceRoutes(
       const stored = await readStoredProviderConfig()
       const searchParams = new URL(req.url ?? '/', 'http://x').searchParams
       if (searchParams.get('skydive') === '1') {
-        // Check the exact dial mode locally. No microphone probe, endpoint, workspace or key metadata.
+        // Check single-model Skydive (`qwen3.8-omni-flash` + streaming ASR/TTS) prerequisites locally.
         const kind = stored.provider ?? 'aliyun'
         const resolvedAliyun = kind === 'aliyun' ? await resolveAliyunConfigFor(webCtx, process.env, stored) : undefined
         const issue = kind === 'aliyun' && resolvedAliyun !== undefined
-          ? aliyunConfigError(resolvedAliyun, 'omni')
+          ? (aliyunConfigError(resolvedAliyun, 'omni')
+            ?? (canUseSkydiveOmniLlmConfig(resolvedAliyun) ? undefined : voiceConnectionError('WORKSPACE_ID_REQUIRED')))
           : voiceConnectionError('SKYDIVE_REALTIME_REQUIRED')
         const ready = issue === undefined
-        const webrtc = ready && resolvedAliyun !== undefined && supportsAliyunWebRtc(resolvedAliyun.baseUrl, resolvedAliyun.model)
+        const webrtc = false
         json(res, 200, {
           skydive: true, ready, webrtc, voices: [], defaultVoice: QWEN_OMNI_DEFAULT_VOICE,
           provider: { kind, ready, error: issue?.message, errorCode: issue?.code },

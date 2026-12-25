@@ -712,4 +712,290 @@ describe('Win32 Fast Mouse Engine (SendInput binary layout, virtual desktop, tra
     expect(sendCalls[1]?.[0]).toMatchObject({ dx: 0, dy: 0, dwFlags: MOUSEEVENTF_LEFTUP })
     expect(sleeps).toEqual([6, 12])
   })
+
+  it('treats zero-delta scroll without direction as a strict no-op without fabricating MOUSEEVENTF_HWHEEL', async () => {
+    const mock = createMockWin32MouseFfi({ initialCursor: { x: 640, y: 480 } })
+    const res = await executeFastMouseBatch(
+      [
+        { kind: 'scroll', deltaX: 0, deltaY: 0 },
+        { kind: 'scroll' },
+        { kind: 'scroll', x: 500, y: 400, deltaX: 0, deltaY: 0 },
+      ],
+      mock.ffi,
+      { speedProfile: 'instant' },
+    )
+    expect(res).toMatchObject({
+      executedSteps: 3,
+      totalSteps: 3,
+      aborted: false,
+      dispatchedEvents: 0,
+    })
+    expect(mock.calls).toHaveLength(0)
+  })
+
+  it('fails closed with CONTROL_DENIED when GetCursorPos returns null in either instant-mode assertHit branch', async () => {
+    // Branch 1: instant mode with SetCursorPos (positioned === true) where GetCursorPos returns null after dwell.
+    let readCount = 0
+    let cursorPos: FastMousePoint = { x: 100, y: 100 }
+    const branch1Sent: number[] = []
+    const branch1Ffi: Win32MouseFfi = {
+      pointerSize: 8,
+      getVirtualScreenBounds: () => ({ left: 0, top: 0, width: 1920, height: 1080 }),
+      getCursorPos: () => {
+        readCount += 1
+        // 1: initialCursor, 2: syncCursorToPhysicalPos verification, 3+: null (e.g. secure desktop / lock screen)
+        return readCount <= 2 ? { ...cursorPos } : null
+      },
+      setCursorPos: (x, y) => { cursorPos = { x, y }; return true },
+      sendInput: (count, buf) => {
+        for (let i = 0; i < count; i += 1) branch1Sent.push(decodeWin32MouseInput(buf, i, 8).dwFlags)
+        return count
+      },
+    }
+    const hitSpy1 = vi.fn()
+    await expect(
+      executeFastMouseBatch(
+        [{ kind: 'click', x: 320, y: 240 }],
+        branch1Ffi,
+        { speedProfile: 'instant', sleepMs: async () => {}, assertHit: hitSpy1 },
+      ),
+    ).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
+    expect(branch1Sent).toEqual([])
+    expect(hitSpy1).toHaveBeenCalledTimes(1)
+
+    // Branch 2: instant mode without SetCursorPos (positioned === false) with onBeforeClickDown where GetCursorPos returns null.
+    const branch2Sent: number[] = []
+    const branch2Ffi: Win32MouseFfi = {
+      pointerSize: 8,
+      getVirtualScreenBounds: () => ({ left: 0, top: 0, width: 1920, height: 1080 }),
+      getCursorPos: () => null,
+      sendInput: (count, buf) => {
+        for (let i = 0; i < count; i += 1) branch2Sent.push(decodeWin32MouseInput(buf, i, 8).dwFlags)
+        return count
+      },
+    }
+    const hitSpy2 = vi.fn()
+    const beforeClickSpy = vi.fn()
+    await expect(
+      executeFastMouseBatch(
+        [{ kind: 'click', x: 320, y: 240 }],
+        branch2Ffi,
+        {
+          speedProfile: 'instant',
+          sleepMs: async () => {},
+          assertHit: hitSpy2,
+          onBeforeClickDown: beforeClickSpy,
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
+    expect(beforeClickSpy).not.toHaveBeenCalled()
+    expect(branch2Sent.some(f => (f & MOUSEEVENTF_LEFTDOWN) !== 0)).toBe(false)
+    expect(hitSpy2).toHaveBeenCalledTimes(1)
+  })
+
+  it('rejects >1px post-dwell cursor drift in instant mode and passes actual cursor pos to onBeforeClickDown when positioned is false', async () => {
+    // 1. positioned === true: cursor shifts >1px during 6ms dwell onto another control in the same window/PID
+    //    (assertHit itself succeeds for that window, yet executeFastMouseBatch MUST reject with CONTROL_DENIED).
+    let cursor1: FastMousePoint = { x: 100, y: 100 }
+    const sent1: number[] = []
+    const beforeClick1 = vi.fn()
+    const ffi1: Win32MouseFfi = {
+      pointerSize: 8,
+      getVirtualScreenBounds: () => ({ left: 0, top: 0, width: 1920, height: 1080 }),
+      getCursorPos: () => ({ ...cursor1 }),
+      setCursorPos: (x, y) => { cursor1 = { x, y }; return true },
+      sendInput: (count, buf) => {
+        for (let i = 0; i < count; i += 1) sent1.push(decodeWin32MouseInput(buf, i, 8).dwFlags)
+        return count
+      },
+    }
+    await expect(
+      executeFastMouseBatch(
+        [{ kind: 'click', x: 320, y: 240 }],
+        ffi1,
+        {
+          speedProfile: 'instant',
+          sleepMs: async () => {
+            // Simulate user/OS nudging cursor 25px onto another button during the 6ms settle.
+            cursor1 = { x: 345, y: 240 }
+          },
+          assertHit: () => {},
+          onBeforeClickDown: beforeClick1,
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
+    expect(beforeClick1).not.toHaveBeenCalled()
+    expect(sent1).toEqual([])
+
+    // 2. positioned === false (no setCursorPos) with onBeforeClickDown:
+    //    (a) when actual lands within 1px (321, 240), onBeforeClickDown receives actual (not planned 320, 240).
+    let cursor2: FastMousePoint = { x: 100, y: 100 }
+    const beforeClick2 = vi.fn()
+    const ffi2: Win32MouseFfi = {
+      pointerSize: 8,
+      getVirtualScreenBounds: () => ({ left: 0, top: 0, width: 1920, height: 1080 }),
+      getCursorPos: () => ({ ...cursor2 }),
+      sendInput: (count, buf) => {
+        for (let i = 0; i < count; i += 1) {
+          const ev = decodeWin32MouseInput(buf, i, 8)
+          if ((ev.dwFlags & MOUSEEVENTF_ABSOLUTE) !== 0) {
+            cursor2 = { x: 321, y: 240 }
+          }
+        }
+        return count
+      },
+    }
+    const okRes = await executeFastMouseBatch(
+      [{ kind: 'click', x: 320, y: 240 }],
+      ffi2,
+      {
+        speedProfile: 'instant',
+        sleepMs: async () => {},
+        assertHit: () => {},
+        onBeforeClickDown: beforeClick2,
+      },
+    )
+    expect(okRes.aborted).toBe(false)
+    expect(beforeClick2).toHaveBeenCalledTimes(1)
+    expect(beforeClick2).toHaveBeenCalledWith({ x: 321, y: 240 })
+
+    //    (b) when actual shifts >1px during 6ms dwell with assertHit, throws CONTROL_DENIED before onBeforeClickDown / LEFTDOWN.
+    let cursor3: FastMousePoint = { x: 100, y: 100 }
+    const sent3: number[] = []
+    const beforeClick3 = vi.fn()
+    const ffi3: Win32MouseFfi = {
+      pointerSize: 8,
+      getVirtualScreenBounds: () => ({ left: 0, top: 0, width: 1920, height: 1080 }),
+      getCursorPos: () => ({ ...cursor3 }),
+      sendInput: (count, buf) => {
+        for (let i = 0; i < count; i += 1) {
+          const ev = decodeWin32MouseInput(buf, i, 8)
+          sent3.push(ev.dwFlags)
+          if ((ev.dwFlags & MOUSEEVENTF_ABSOLUTE) !== 0) {
+            cursor3 = { x: 320, y: 240 }
+          }
+        }
+        return count
+      },
+    }
+    await expect(
+      executeFastMouseBatch(
+        [{ kind: 'click', x: 320, y: 240 }],
+        ffi3,
+        {
+          speedProfile: 'instant',
+          sleepMs: async () => {
+            cursor3 = { x: 345, y: 240 }
+          },
+          assertHit: () => {},
+          onBeforeClickDown: beforeClick3,
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
+    expect(beforeClick3).not.toHaveBeenCalled()
+    expect(sent3.some(f => (f & MOUSEEVENTF_LEFTDOWN) !== 0)).toBe(false)
+  })
+
+  it('trips physical kill-switch on corner_slam and human_mouse_takeover, releasing held buttons and aborting remaining steps', async () => {
+    // 1. corner_slam at entry aborts immediately before any SendInput when cornerFailSafe is enabled.
+    const entryCornerMock = createMockWin32MouseFfi({ initialCursor: { x: 1919, y: 0 } })
+    const entryCornerRes = await executeFastMouseBatch(
+      [{ kind: 'click', x: 500, y: 400 }],
+      entryCornerMock.ffi,
+      { speedProfile: 'instant', cornerFailSafe: true },
+    )
+    expect(entryCornerRes).toMatchObject({
+      aborted: true,
+      abortReason: 'corner_slam',
+      executedSteps: 0,
+      totalSteps: 1,
+      dispatchedEvents: 0,
+    })
+    expect(entryCornerMock.calls).toHaveLength(0)
+
+    // With cornerFailSafe disabled, starting in a corner does NOT trip corner_slam.
+    const disabledCornerRes = await executeFastMouseBatch(
+      [{ kind: 'click', x: 500, y: 400 }],
+      entryCornerMock.ffi,
+      { speedProfile: 'instant', cornerFailSafe: false },
+    )
+    expect(disabledCornerRes.aborted).toBe(false)
+    expect(disabledCornerRes.executedSteps).toBe(1)
+
+    // 2. corner_slam mid-drag releases held LEFT button immediately and aborts subsequent steps.
+    let slamInjected = false
+    const slamMock = createMockWin32MouseFfi({
+      initialCursor: { x: 300, y: 300 },
+      onSendInput: (_idx, events) => {
+        if (!slamInjected && events.some(e => (e.dwFlags & MOUSEEVENTF_LEFTDOWN) !== 0)) {
+          slamInjected = true
+          slamMock.setCursorPos({ x: 0, y: 0 })
+        }
+      },
+    })
+    const slamRes = await executeFastMouseBatch(
+      [
+        { kind: 'drag', x: 300, y: 300, toX: 700, toY: 500, button: 'left' },
+        { kind: 'click', x: 800, y: 500 },
+      ],
+      slamMock.ffi,
+      { speedProfile: 'instant', cornerFailSafe: true, sleepMs: async () => {} },
+    )
+    expect(slamRes).toMatchObject({
+      aborted: true,
+      abortReason: 'corner_slam',
+      executedSteps: 0,
+      totalSteps: 2,
+      finalPos: { x: 0, y: 0 },
+    })
+    expect(slamMock.calls.at(-1)?.events.some(e => (e.dwFlags & MOUSEEVENTF_LEFTUP) !== 0)).toBe(true)
+
+    // 3. human_mouse_takeover (>= 36px away from expectedAiPos) mid-drag releases held RIGHT button and aborts remaining steps.
+    let takeoverInjected = false
+    const takeoverMock = createMockWin32MouseFfi({
+      initialCursor: { x: 400, y: 400 },
+      onSendInput: (_idx, events) => {
+        if (!takeoverInjected && events.some(e => (e.dwFlags & MOUSEEVENTF_RIGHTDOWN) !== 0)) {
+          takeoverInjected = true
+          // Human yanks mouse 40px away (>= 36px threshold) from AI's drag origin (400, 400).
+          takeoverMock.setCursorPos({ x: 440, y: 400 })
+        }
+      },
+    })
+    const takeoverRes = await executeFastMouseBatch(
+      [
+        { kind: 'drag', x: 400, y: 400, toX: 700, toY: 500, button: 'right' },
+        { kind: 'click', x: 900, y: 500 },
+      ],
+      takeoverMock.ffi,
+      { speedProfile: 'instant', sleepMs: async () => {} },
+    )
+    expect(takeoverRes).toMatchObject({
+      aborted: true,
+      abortReason: 'human_mouse_takeover',
+      executedSteps: 0,
+      totalSteps: 2,
+      finalPos: { x: 440, y: 400 },
+    })
+    expect(takeoverMock.calls.at(-1)?.events.some(e => (e.dwFlags & MOUSEEVENTF_RIGHTUP) !== 0)).toBe(true)
+
+    // 4. Pre-move cursor far from step 0 target does NOT falsely trip human_mouse_takeover (expectedAiPos is undefined before AI moves),
+    //    and <36px jitter after AI moves does NOT trip human_mouse_takeover.
+    const jitterMock = createMockWin32MouseFfi({
+      initialCursor: { x: 100, y: 100 },
+      onSendInput: (idx) => {
+        if (idx === 0) jitterMock.setCursorPos({ x: 635, y: 400 }) // 35px from (600, 400) -> below 36px threshold
+      },
+    })
+    const jitterRes = await executeFastMouseBatch(
+      [
+        { kind: 'click', x: 600, y: 400 },
+        { kind: 'click', x: 650, y: 420 },
+      ],
+      jitterMock.ffi,
+      { speedProfile: 'instant' },
+    )
+    expect(jitterRes.aborted).toBe(false)
+    expect(jitterRes.executedSteps).toBe(2)
+  })
 })

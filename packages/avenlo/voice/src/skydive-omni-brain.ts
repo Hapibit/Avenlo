@@ -1,8 +1,9 @@
 /**
- * Omni-led Skydive brain: admits realtime model tool calls only against the currently
- * verified, non-superseded final user utterance (including merged-segment aliases),
- * serializes multi-step quick actions, enforces non-destructive validation, and delegates
- * complex goals with the raw ASR transcript (never the model's paraphrase).
+ * Realtime tool-call coordinator for non-Skydive Omni `voice_end_call` and legacy Omni Realtime
+ * Skydive tool calls (`desktop_quick_action` / `voice_delegate_task`): admits tool calls only
+ * against the verified, non-superseded final user utterance (including merged-segment aliases)
+ * and delegates with raw ASR text. Single-model Skydive (`qwen3.8-omni-flash`) routes directly
+ * through the HTTP `LlmAdapter` + ASR/TTS loop without Omni Realtime tool calls.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { ALIYUN_DESKTOP_ACTION_TOOL, ALIYUN_TOOL_NAME, ALIYUN_VOICE_END_CALL_TOOL } from './aliyun/protocol.js'
@@ -13,6 +14,7 @@ import {
   authorizeSkydiveQuickAction,
   executeSkydiveVoiceReflex,
   isExplicitVoiceHangupIntent,
+  isNonDestructiveQuickActionTarget,
   isSkydiveControlEpochStale,
   toSkydiveQuickActionReflex,
   type SkydiveVoiceReflexOutcome,
@@ -411,7 +413,12 @@ export class SkydiveOmniBrain {
       return reject('unknown_tool', true, DENIAL_EXPLAIN_HINT)
     }
     const reflex = toSkydiveQuickActionReflex(call.args)
-    if (reflex === undefined) return reject('unsafe_or_invalid', true, DENIAL_EXPLAIN_HINT)
+    if (reflex === undefined) {
+      if (admitted.mutatedOs !== true && isNonDestructiveQuickActionTarget(call.args)) {
+        return this.escalateToAgent(admitted, 'omni_quick_action_fallback', 'escalated', call.signal)
+      }
+      return reject('unsafe_or_invalid', true, DENIAL_EXPLAIN_HINT)
+    }
     const auth = authorizeSkydiveQuickAction(admitted.content, reflex)
     if (!auth.allowed) {
       if (auth.reason === 'user_negated_action') {

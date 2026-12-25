@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest'
+import { buildAliyunSessionUpdate } from '../src/aliyun/protocol.ts'
 import {
   AGENT_FINAL_MESSAGE_TEMPLATE,
   LIVE_INSTRUCTIONS_TEMPLATE,
+  SKYDIVE_BASE_INSTRUCTIONS_TEMPLATE,
   SKYDIVE_LIVE_INSTRUCTIONS,
+  SKYDIVE_VOICE_SESSION_GUIDANCE,
   renderAgentFinalMessage,
   renderLiveInstructions,
 } from '../src/prompts.ts'
@@ -79,5 +82,46 @@ describe('AGENT_FINAL_MESSAGE_TEMPLATE', () => {
     expect(shared).toContain('Use only recent frames actually received')
     expect(shared).not.toContain('Screen sharing with this voice model is off')
     expect(skydive).toMatch(/NEVER claim an action succeeded before receiving its tool result/u)
+  })
+
+  it('places volatile {{companion}} at the tail for KV-cache prefix reuse, lifts <task-routing> above <speaking>, drops RFC 2119 boilerplate, and documents desktop_quick_action params', () => {
+    expect(LIVE_INSTRUCTIONS_TEMPLATE).not.toContain('<system-conventions>')
+    expect(LIVE_INSTRUCTIONS_TEMPLATE).not.toContain('RFC 2119')
+    expect(LIVE_INSTRUCTIONS_TEMPLATE.indexOf('<task-routing>')).toBeGreaterThan(-1)
+    expect(LIVE_INSTRUCTIONS_TEMPLATE.indexOf('<speaking>')).toBeGreaterThan(-1)
+    expect(LIVE_INSTRUCTIONS_TEMPLATE.indexOf('<task-routing>')).toBeLessThan(LIVE_INSTRUCTIONS_TEMPLATE.indexOf('<speaking>'))
+    expect(LIVE_INSTRUCTIONS_TEMPLATE.trimEnd().endsWith('{{companion}}')).toBe(true)
+    expect(SKYDIVE_BASE_INSTRUCTIONS_TEMPLATE.trimEnd().endsWith('{{companion}}')).toBe(true)
+    expect(LIVE_INSTRUCTIONS_TEMPLATE).toContain('≤220')
+
+    const liveA = renderLiveInstructions('<companion>Mood: 开心</companion>')
+    const liveB = renderLiveInstructions('<companion>Mood: 专注</companion>')
+    const liveIdxA = liveA.indexOf('<companion>Mood: 开心</companion>')
+    const liveIdxB = liveB.indexOf('<companion>Mood: 专注</companion>')
+    expect(liveIdxA).toBeGreaterThan(3_000)
+    expect(liveIdxA).toBe(liveIdxB)
+    expect(liveA.slice(0, liveIdxA)).toBe(liveB.slice(0, liveIdxB))
+
+    const skyA = renderLiveInstructions('<companion>Name: 小鱼</companion>', { skydive: true, shareScreen: true })
+    const skyB = renderLiveInstructions('<companion>Name: 大鲸</companion>', { skydive: true, shareScreen: true })
+    const skyIdxA = skyA.indexOf('<companion>Name: 小鱼</companion>')
+    const skyIdxB = skyB.indexOf('<companion>Name: 大鲸</companion>')
+    expect(skyIdxA).toBeGreaterThan(skyA.indexOf('<skydive-desktop-control>'))
+    expect(skyIdxA).toBe(skyIdxB)
+    expect(skyA.slice(0, skyIdxA)).toBe(skyB.slice(0, skyIdxB))
+
+    expect(SKYDIVE_VOICE_SESSION_GUIDANCE).toContain('≤150字')
+    expect(SKYDIVE_VOICE_SESSION_GUIDANCE).toContain('avenlo_voice_hangup')
+    expect(SKYDIVE_VOICE_SESSION_GUIDANCE).toContain('好了')
+    expect(SKYDIVE_VOICE_SESSION_GUIDANCE.length).toBeLessThan(150)
+
+    const update = buildAliyunSessionUpdate({ skydive: true, instructions: 'test' }) as {
+      session: { tools: Array<{ function: { name: string; description: string } }> }
+    }
+    const quickTool = update.session.tools.find(t => t.function.name === 'desktop_quick_action')
+    expect(quickTool).toBeDefined()
+    expect(quickTool!.function.description).toMatch(/key\s*->\s*key/u)
+    expect(quickTool!.function.description).toMatch(/scroll\s*->\s*direction/u)
+    expect(quickTool!.function.description).toMatch(/open or click\s*->\s*name/u)
   })
 })

@@ -1,4 +1,6 @@
 /** The satellite is a view only. It has no Host transport or direct access to desktop input. */
+import { isPlainRecord } from './ghost-spotlight-protocol.ts'
+
 export const SKYDIVE_URL = 'dsh-app://shell/skydive.html'
 export const SKYDIVE_IPC = {
   sync: 'dsh-skydive:sync',
@@ -43,10 +45,6 @@ export interface SkydiveViewState extends SkydiveState {
   readonly shortcut: boolean
 }
 
-function record(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
 function sliceHeadSafe(value: string, maxUnits: number): string {
   if (value.length <= maxUnits) return value
   const sliced = value.slice(0, maxUnits)
@@ -63,7 +61,7 @@ function sliceTailSafe(value: string, maxUnits: number): string {
 
 /** Copy only display data across origins, never an entire renderer or service object. */
 export function skydiveState(raw: unknown): SkydiveState {
-  if (!record(raw) || typeof raw.enabled !== 'boolean' || (raw.sessionId != null && typeof raw.sessionId !== 'string')) {
+  if (!isPlainRecord(raw) || typeof raw.enabled !== 'boolean' || (raw.sessionId != null && typeof raw.sessionId !== 'string')) {
     throw new TypeError('Invalid desktop control state')
   }
   const sessionId = typeof raw.sessionId === 'string' ? raw.sessionId.trim() : ''
@@ -94,7 +92,7 @@ export function skydiveState(raw: unknown): SkydiveState {
 
 /** The microphone can only change the current call. No text, recording or screen-sharing options cross this boundary. */
 export function skydiveAction(raw: unknown, state: SkydiveState): SkydiveAction | undefined {
-  if (!record(raw) || !state.enabled) return
+  if (!isPlainRecord(raw) || !state.enabled) return
   if (raw.type === 'exit' || raw.type === 'emergency') {
     if (Object.keys(raw).length !== 1) return
     return { type: raw.type }

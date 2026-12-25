@@ -132,6 +132,47 @@ export function linkAbortSignal(signal: AbortSignal | undefined, onAbort: () => 
   return () => { signal.removeEventListener('abort', onAbort) }
 }
 
+/** Options controlling timeout, extra abort signal, and error factories for {@link fetchWithTimeout}. */
+export interface FetchWithTimeoutOptions {
+  readonly timeoutMs: number
+  readonly secondarySignal?: AbortSignal
+  readonly failFastOnCallerAbort?: boolean
+  readonly createTimeoutError?: (timeoutMs: number) => Error
+  readonly createCallerAbortError?: () => Error
+}
+
+/** Perform a same-origin `fetch` with bounded timeout and composed caller/secondary abort signals. */
+export async function fetchWithTimeout(
+  url: string,
+  init: RequestInit | undefined,
+  options: FetchWithTimeoutOptions,
+): Promise<Response> {
+  const callerSignal = init?.signal ?? undefined
+  if (options.failFastOnCallerAbort === true && callerSignal?.aborted === true) {
+    throw options.createCallerAbortError?.() ?? new DOMException('The operation was aborted.', 'AbortError')
+  }
+  const abort = new AbortController()
+  const state = { timedOut: false, abortedByCaller: false, abortedBySecondary: false }
+  const detachCaller = linkAbortSignal(callerSignal, () => { state.abortedByCaller = true; abort.abort() })
+  const detachSecondary = linkAbortSignal(options.secondarySignal, () => { state.abortedBySecondary = true; abort.abort() })
+  const timer = globalThis.setTimeout(() => { state.timedOut = true; abort.abort() }, options.timeoutMs)
+  try {
+    return await fetch(url, { credentials: 'same-origin', ...init, signal: abort.signal })
+  } catch (error) {
+    if (state.timedOut && !state.abortedBySecondary && options.createTimeoutError !== undefined) {
+      throw options.createTimeoutError(options.timeoutMs)
+    }
+    if (state.abortedByCaller && options.createCallerAbortError !== undefined) {
+      throw options.createCallerAbortError()
+    }
+    throw error
+  } finally {
+    globalThis.clearTimeout(timer)
+    detachCaller()
+    detachSecondary()
+  }
+}
+
 /**
  * Build an inline `AudioWorkletProcessor` script that resamples mono input to 16 kHz PCM16 frames.
  * @param processorName - Processor name passed to `registerProcessor`.
@@ -328,6 +369,40 @@ export class Pcm16CaptureResampler {
     this.offset = 0
   }
 }
+
+/** Handle wrapping the legacy `ScriptProcessorNode` PCM16 capture fallback. */
+export interface ScriptProcessorCaptureHandle {
+  readonly node: AudioNode
+  readonly flushPartial: () => void
+  readonly detach: () => void
+}
+
+/** Create a legacy `ScriptProcessorNode` fallback capturing mono Float32 input into 16 kHz PCM16 frames. */
+/* oxlint-disable typescript/no-deprecated -- Legacy Web Audio fallback when AudioWorklet is unavailable. */
+export function createScriptProcessorCapture(
+  context: AudioContext,
+  emit: (frame: ArrayBuffer) => void,
+  options?: { readonly getEpoch?: () => number },
+): ScriptProcessorCaptureHandle {
+  const node = context.createScriptProcessor(4096, 1, 1)
+  let resampler = new Pcm16CaptureResampler(context.sampleRate, emit)
+  const getEpoch = options?.getEpoch
+  let epoch = getEpoch?.()
+  node.onaudioprocess = (event) => {
+    if (getEpoch !== undefined && epoch !== getEpoch()) {
+      epoch = getEpoch()
+      resampler = new Pcm16CaptureResampler(context.sampleRate, emit)
+      return
+    }
+    resampler.push(event.inputBuffer.getChannelData(0))
+  }
+  return {
+    node,
+    flushPartial: () => { resampler.flushPartial() },
+    detach: () => { node.onaudioprocess = null },
+  }
+}
+/* oxlint-enable typescript/no-deprecated */
 
 /** Active WebRTC microphone uplink AudioWorklet DSP graph and cleanup handle. */
 export interface WebRtcMicDenoiserGraph {
