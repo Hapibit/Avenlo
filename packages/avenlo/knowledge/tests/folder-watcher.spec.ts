@@ -214,3 +214,82 @@ it('links/unlinks arbitrary folders via owner-only @Remote RPCs and purges unlin
   const postSearch = await ownerRemote.searchLibrary(lib.id, 'QUARTZ-808', undefined, undefined, AbortSignal.timeout(10_000))
   expect(postSearch.hits).toHaveLength(0)
 })
+
+it('skips ENOENT files vanishing before SHA-256 hashing without aborting the rest of the sync batch', async () => {
+  const { base, docs } = await withIsolatedTempHome('avenlo-folder-enoent-')
+  const storeDir = join(base, 'lib-store-enoent')
+  await mkdir(storeDir, { recursive: true })
+
+  const store = new RagliteWorkspaceStore(
+    '',
+    '22222222-2222-4222-8222-222222222222',
+    storeDir,
+    createNodeRagliteEngine(storeDir),
+    {
+      workspaceId: '22222222-2222-4222-8222-222222222222',
+      libraryId: '22222222-2222-4222-8222-222222222222',
+      libraryName: 'EnoentResilience',
+      allowCrossWorkspace: true,
+    },
+  )
+  onTestFinished(async () => { await store.close() })
+
+  const canonicalDocs = await validateLinkedFolderPath(docs)
+  const vanishingNew = join(canonicalDocs, 'a-vanish.md')
+  const surviving = join(canonicalDocs, 'b-keep.md')
+  await writeFile(vanishingNew, '# Ephemeral Draft\n\nTemporary file VANISH-1.\n', 'utf8')
+  await writeFile(surviving, '# Durable Note\n\nPersistent token SURVIVE-2.\n', 'utf8')
+
+  // Remove a-vanish.md deterministically AFTER scanLinkedFolderFiles completes and BEFORE computeFileSha256 runs.
+  let deleteOnIndexedRead = true
+  const wrappedStore: LinkedFolderStoreTarget['store'] = {
+    files: (offset, limit, signal) => store.files(offset, limit, signal),
+    indexedFileRefs: async (signal) => {
+      if (deleteOnIndexedRead) {
+        deleteOnIndexedRead = false
+        await rm(vanishingNew, { force: true })
+      }
+      return await store.indexedFileRefs(signal)
+    },
+    importOriginal: upload => store.importOriginal(upload),
+    removeOriginal: (path, expectedSha256, signal, validate, expectedRev) =>
+      store.removeOriginal(path, expectedSha256, signal, validate, expectedRev),
+  }
+
+  const target: LinkedFolderStoreTarget = {
+    libraryId: '22222222-2222-4222-8222-222222222222',
+    libraryDir: storeDir,
+    store: wrappedStore,
+  }
+
+  const first = await syncLinkedFolder(target, canonicalDocs, AbortSignal.timeout(10_000))
+  expect(first.added).toHaveLength(1)
+  expect(first.added[0]).toContain('b-keep.md')
+  expect(first.added.some(p => p.includes('a-vanish.md'))).toBe(false)
+
+  // Previously indexed file that gets modified then vanishes before hashing must NOT be added to seenPaths
+  // so it is cleanly removed while a sibling new file is still synced.
+  const newSibling = join(canonicalDocs, 'c-added.md')
+  await writeFile(surviving, '# Durable Note\n\nChanged right before deletion.\n', 'utf8')
+  await writeFile(newSibling, '# Sibling\n\nToken SIBLING-3.\n', 'utf8')
+  let deleteExistingOnRead = true
+  const targetSecond: LinkedFolderStoreTarget = {
+    ...target,
+    store: {
+      ...wrappedStore,
+      indexedFileRefs: async (signal) => {
+        if (deleteExistingOnRead) {
+          deleteExistingOnRead = false
+          await rm(surviving, { force: true })
+        }
+        return await store.indexedFileRefs(signal)
+      },
+    },
+  }
+
+  const second = await syncLinkedFolder(targetSecond, canonicalDocs, AbortSignal.timeout(10_000))
+  expect(second.added).toHaveLength(1)
+  expect(second.added[0]).toContain('c-added.md')
+  expect(second.removed).toHaveLength(1)
+  expect(second.removed[0]).toContain('b-keep.md')
+})

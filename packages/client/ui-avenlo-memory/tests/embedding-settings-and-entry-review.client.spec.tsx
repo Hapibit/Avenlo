@@ -30,7 +30,10 @@ function t(key: MemoryKey, params?: Readonly<Record<string, string | number>>): 
   return text
 }
 
-function createFakeConfigForm(initial: MemoryProfileConfig = {}): {
+function createFakeConfigForm(
+  initial: MemoryProfileConfig = {},
+  base: MemoryProfileConfig = {},
+): {
   readonly form: ConfigForm<MemoryProfileConfig>
   readonly mutations: Array<{ readonly ops: readonly SettingsPathOpView[] }>
 } {
@@ -43,8 +46,8 @@ function createFakeConfigForm(initial: MemoryProfileConfig = {}): {
     status: 'ready',
     writable: true,
     revision,
-    value: currentUser,
-    base: {},
+    value: { ...base, ...currentUser },
+    base,
     user: currentUser,
   })
 
@@ -291,5 +294,84 @@ describe('MemorySettingsPage remote embedding and MemoryEntry FSRS-6 / causal ro
       fireEvent.click(screen.getByRole('button', { name: zh.confirmCausalRollback }))
     })
     expect(rollbackCausalClosure).toHaveBeenCalledWith(studyRecord.id, expect.any(AbortSignal))
+  })
+
+  it('keeps cleared inputs empty without snapping back to base and blocks half-empty local/remote saves instead of silently dropping edits', async () => {
+    const baseConfig: MemoryProfileConfig = {
+      embeddingMode: 'lexical',
+      localEmbedding: { endpoint: 'http://127.0.0.1:11434/v1', model: 'base-local-model', dimensions: 512 },
+      remoteEmbedding: {
+        endpoint: 'https://base.example.com/v1',
+        model: 'base-remote-model',
+        apiKeyEnv: 'BASE_REMOTE_KEY',
+        dimensions: 1024,
+        authorizeGlobal: true,
+        authorizeSession: false,
+        workspaceIds: [],
+      },
+    }
+    const userConfig: MemoryProfileConfig = {
+      embeddingMode: 'lexical',
+      localEmbedding: { endpoint: 'http://127.0.0.1:8080/v1', model: 'user-local-model', dimensions: 768 },
+      remoteEmbedding: {
+        endpoint: 'https://user.example.com/v1',
+        model: 'user-remote-model',
+        apiKeyEnv: 'USER_REMOTE_KEY',
+        dimensions: 1536,
+        authorizeGlobal: true,
+        authorizeSession: false,
+        workspaceIds: [],
+      },
+    }
+    const { form, mutations } = createFakeConfigForm(userConfig, baseConfig)
+    const binding = createMemoryEmbeddingSettings(form)
+    disposers.push(() => { binding.dispose() })
+
+    // 1. Explicitly clearing endpoint must stay '' (never snap back to base 'http://127.0.0.1:11434/v1')
+    binding.actions.edit('endpoint', '')
+    expect(binding.store.getSnapshot().endpoint.text).toBe('')
+    // Half-empty localEmbedding (endpoint cleared while model/dimensions remain) must surface invalid and block save
+    expect(binding.store.getSnapshot().invalid).toBe(true)
+    binding.actions.save()
+    await Promise.resolve()
+    expect(mutations).toHaveLength(0)
+    expect(binding.store.getSnapshot().endpoint.text).toBe('')
+
+    // 2. Clearing all localEmbedding fields makes it cleanly unsettable on save
+    binding.actions.edit('model', '')
+    binding.actions.edit('dimensions', '')
+    expect(binding.store.getSnapshot().model.text).toBe('')
+    expect(binding.store.getSnapshot().dimensions.text).toBe('')
+    expect(binding.store.getSnapshot().invalid).toBe(false)
+    binding.actions.save()
+    await vi.waitFor(() => { expect(mutations).toHaveLength(1) })
+    expect(mutations[0]?.ops).toContainEqual({ op: 'unset', path: ['localEmbedding'] })
+
+    // 3. Clearing remoteApiKeyEnv keeps input empty (no snap-back to BASE_REMOTE_KEY) and saves cleanly while endpoint+model stay filled
+    binding.actions.edit('remoteApiKeyEnv', '')
+    expect(binding.store.getSnapshot().remoteApiKeyEnv.text).toBe('')
+    expect(binding.store.getSnapshot().invalid).toBe(false)
+    binding.actions.save()
+    await vi.waitFor(() => { expect(mutations).toHaveLength(2) })
+    expect(form.getSnapshot().user).toMatchObject({
+      remoteEmbedding: {
+        endpoint: 'https://user.example.com/v1',
+        model: 'user-remote-model',
+        dimensions: 1536,
+        authorizeGlobal: true,
+        authorizeSession: false,
+        workspaceIds: [],
+      },
+    })
+    expect((form.getSnapshot().user as MemoryProfileConfig).remoteEmbedding?.apiKeyEnv).toBeUndefined()
+
+    // 4. Clearing only remoteEndpoint (leaving remoteModel + consent) stays empty and blocks save instead of silently dropping
+    binding.actions.edit('remoteEndpoint', '')
+    expect(binding.store.getSnapshot().remoteEndpoint.text).toBe('')
+    expect(binding.store.getSnapshot().invalid).toBe(true)
+    binding.actions.save()
+    await Promise.resolve()
+    expect(mutations).toHaveLength(2)
+    expect(binding.store.getSnapshot().remoteEndpoint.text).toBe('')
   })
 })

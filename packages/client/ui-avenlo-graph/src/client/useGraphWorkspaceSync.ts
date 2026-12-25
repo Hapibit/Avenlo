@@ -25,8 +25,10 @@ import {
 } from './graph-tab-helpers.ts'
 import type { GraphKey } from './locales.ts'
 import { selectionResult, type GraphSelectionRemote } from './selection-remote.ts'
-import { reportOptionalGraphError } from './session-store-helpers.ts'
+import { reportOptionalGraphError, writeFileAtomicHandle } from './session-store-helpers.ts'
 import type { GraphSessionState, GraphSessionStore } from './session-store.ts'
+
+export { writeFileAtomicHandle }
 
 const isAborted = (signal: AbortSignal): boolean => signal.aborted
 
@@ -599,22 +601,21 @@ export function useGraphWorkspaceSync(params: UseGraphWorkspaceSyncParams): Grap
         if (store.getSaveGuard().documentEpoch !== saveGuard.documentEpoch) return
         if (diskText !== current.syncedText) {
           const outcome = store.receiveExternalGraph(diskText, { fileName: current.fileHandle.name })
-          if (outcome === 'conflict') return
+          if (outcome === 'conflict' || outcome === 'invalid') {
+            if (outcome === 'invalid') store.setStatus({ key: 'invalid' })
+            return
+          }
           const mergedState = store.getState()
           const mergedText = JSON.stringify(
             fromGraph(mergedState.nodes, mergedState.edges, mergedState.fileName, mergedState.documentMeta),
             null,
             2,
           )
-          const writable = await current.fileHandle.createWritable()
-          await writable.write(mergedText)
-          await writable.close()
+          await writeFileAtomicHandle(current.fileHandle, mergedText)
           store.recordSavedToHandle(mergedText, current.fileHandle, saveGuard)
           return
         }
-        const writable = await current.fileHandle.createWritable()
-        await writable.write(text)
-        await writable.close()
+        await writeFileAtomicHandle(current.fileHandle, text)
         store.recordSavedToHandle(text, current.fileHandle, saveGuard)
         return
       }
@@ -638,18 +639,17 @@ export function useGraphWorkspaceSync(params: UseGraphWorkspaceSyncParams): Grap
       if (store.getSaveGuard().documentEpoch !== saveGuard.documentEpoch) return
       if (diskText.length > 0 && diskText !== current.syncedText) {
         const outcome = store.receiveExternalGraph(diskText, { fileName: handle.name, fileHandle: handle })
-        if (outcome === 'conflict') return
+        if (outcome === 'conflict' || outcome === 'invalid') {
+          if (outcome === 'invalid') store.setStatus({ key: 'invalid' })
+          return
+        }
         const mergedState = store.getState()
         const mergedText = JSON.stringify(fromGraph(mergedState.nodes, mergedState.edges, handle.name, mergedState.documentMeta), null, 2)
-        const writable = await handle.createWritable()
-        await writable.write(mergedText)
-        await writable.close()
+        await writeFileAtomicHandle(handle, mergedText)
         store.recordSavedToHandle(mergedText, handle, saveGuard)
         return
       }
-      const writable = await handle.createWritable()
-      await writable.write(text)
-      await writable.close()
+      await writeFileAtomicHandle(handle, text)
       store.recordSavedToHandle(text, handle, saveGuard)
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') return

@@ -1,6 +1,6 @@
 /** 图工作台选区与写盘同步的官方 Remote；Host 拥有真源，客户端只提交摘要并按根会话订阅。 */
 import { randomUUID } from 'node:crypto'
-import { lstat, mkdir, readdir, readFile, unlink } from 'node:fs/promises'
+import { lstat, mkdir, readdir, readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentRegistry } from '@deepseek-ai/dsh-agent'
@@ -10,7 +10,18 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-query'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { z } from 'zod'
-import { isSafeRelativeSourcePath, prepareGraphObjectWrite } from './graph-file.ts'
+import { isSafeRelativeSourcePath } from './graph-file.ts'
+import {
+  DEFAULT_MOVE_GRAPH_FILE_FS,
+  MAX_CHILD_GRAPH_BYTES,
+  debugGraphFallback,
+  moveGraphFileAtomic,
+  parseValidatedMutableGraph,
+  rewriteRenamedGraphReferences,
+  serializeValidatedGraphText,
+  warnGraph,
+  type MoveGraphFileFs,
+} from './rename-helpers.ts'
 import {
   GRAPH_TYPES, MAX_GRAPH_ATTACHMENT_BYTES,
   type GraphAttachmentDownload, type GraphAttachmentRef, type GraphFileWriteEvent,
@@ -41,7 +52,6 @@ declare module '@deepseek-ai/cordis' {
 
 const MAX_LIST_DEPTH = 6
 const MAX_LIST_GRAPHS = 200
-const MAX_CHILD_GRAPH_BYTES = 2 * 1024 * 1024
 const MAX_SUMMARY_CACHE_ENTRIES = 512
 const MAX_READ_CACHE_ENTRIES = 128
 const GRAPH_SCAN_CONCURRENCY = 12
@@ -49,27 +59,7 @@ const SKIP_SCAN_DIRS = new Set(['.git', 'node_modules', 'dist', '.next', '.vite'
 const ALLOWED_GRAPH_TYPES: ReadonlySet<string> = new Set(GRAPH_TYPES)
 const RENAME_TITLE_SCHEMA = z.string().transform(s => s.trim()).refine(s => s.length > 0 && s.length <= 120, 'graph: 图名称不能为空且不能超过 120 个字符。')
 
-function parseValidatedMutableGraph(rawText: string): Record<string, unknown> {
-  let parsed: unknown
-  try { parsed = JSON.parse(rawText) } catch (error) {
-    throw new Error(`图文件不是合法 JSON：${error instanceof Error ? error.message : String(error)}`)
-  }
-  prepareGraphObjectWrite(parsed, { fillMissingCoordinates: false, originalText: rawText })
-  if (!isRecord(parsed)) throw new Error('图文件顶层必须是对象。')
-  return parsed
-}
-
-function serializeValidatedGraphText(parsed: Record<string, unknown>): string {
-  const text = `${JSON.stringify(parsed, null, 2)}\n`
-  prepareGraphObjectWrite(parsed, { fillMissingCoordinates: false, originalText: text })
-  return text
-}
-
-function debugGraphFallback(ctx: Context, message: string, error: unknown): void {
-  if (error instanceof SyntaxError || (error instanceof DOMException && error.name === 'AbortError')) return
-  const logger = Reflect.get(ctx, 'logger') as { debug?: (msg: string, ...args: unknown[]) => void } | undefined
-  logger?.debug?.(message, error instanceof Error ? error.name : typeof error)
-}
+export { moveGraphFileAtomic, type MoveGraphFileFs }
 
 const IMAGE_MAGIC_CHECKS: ReadonlyArray<{
   readonly exts: readonly string[]
@@ -148,7 +138,12 @@ export class GraphUiRemote extends TypertRemoteService {
   private readCacheMisses = 0
 
   /** @param ctx - 原 Host fiber。@param registry - 同一 Host 持有的会话级选区域。@param lifetime - 所属插件卸载时终止流和写入。 */
-  constructor(ctx: Context, private readonly registry: GraphSelectionRegistry, private readonly lifetime: AbortSignal) {
+  constructor(
+    ctx: Context,
+    private readonly registry: GraphSelectionRegistry,
+    private readonly lifetime: AbortSignal,
+    private readonly renameFs: MoveGraphFileFs = DEFAULT_MOVE_GRAPH_FILE_FS,
+  ) {
     super(ctx, 'avenloGraphUi', { namespace: 'avenloGraph' })
   }
 
@@ -712,10 +707,12 @@ export class GraphUiRemote extends TypertRemoteService {
       },
     })
     if (expectedHash !== undefined) this.advanceEditTicketHash(rootAgent.session, written.filePath, expectedHash, written.sha256)
-    const scope = await captureGraphWorkspace(cwdOfAgent(rootAgent)).catch(() => undefined)
-    if (scope !== undefined) {
-      const targetAbs = await resolveCanonicalInside(scope.directory, written.filePath).catch(() => undefined)
-      if (targetAbs !== undefined) this.invalidateCachedPath(targetAbs)
+    try {
+      const scope = await captureGraphWorkspace(cwdOfAgent(rootAgent))
+      const targetAbs = await resolveCanonicalInside(scope.directory, written.filePath)
+      this.invalidateCachedPath(targetAbs)
+    } catch (error: unknown) {
+      debugGraphFallback(this.ctx, 'graph: post-write cache invalidation skipped (%s)', error)
     }
     return written
   }
@@ -750,8 +747,14 @@ export class GraphUiRemote extends TypertRemoteService {
       const candidates = await this.listGraphs(sessionId, combined)
       const discoveredLinks = await mapWithConcurrency(candidates, GRAPH_SCAN_CONCURRENCY, async (candidateRel) => {
         if (candidateRel === currentRel || candidateRel === targetRel) return undefined
-        const candidateAbs = await resolveCanonicalInside(scope.directory, candidateRel).catch(() => undefined)
-        if (candidateAbs === undefined || candidateAbs === currentAbs || candidateAbs === targetAbs) return undefined
+        let candidateAbs: string
+        try {
+          candidateAbs = await resolveCanonicalInside(scope.directory, candidateRel)
+        } catch (error: unknown) {
+          debugGraphFallback(this.ctx, 'graph: skipped candidate path resolution during link discovery (%s)', error)
+          return undefined
+        }
+        if (candidateAbs === currentAbs || candidateAbs === targetAbs) return undefined
         const bytes = await tryReadRegularFileBytes(candidateAbs, MAX_CHILD_GRAPH_BYTES, combined)
         if (bytes === undefined) return undefined
         try {
@@ -793,6 +796,7 @@ export class GraphUiRemote extends TypertRemoteService {
       if (nextBytes.byteLength > MAX_CHILD_GRAPH_BYTES) throw new Error(`图文件 JSON 超过 2MB，拒绝写入：${targetRel}`)
       const nextSha = hashBytes(nextBytes)
 
+      let failedLinkedPaths: string[] = []
       if (targetAbs !== currentAbs) {
         const collision = await lstat(targetAbs).catch((error: unknown) => {
           if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') return undefined
@@ -803,54 +807,41 @@ export class GraphUiRemote extends TypertRemoteService {
         if ((await resolveCanonicalInside(scope.directory, targetRel)) !== targetAbs) {
           throw new Error('graph: 目标路径越过工作区边界或包含符号链接。')
         }
-        await writeFileAtomic(targetAbs, nextText, { mode: 0o644 })
-        await unlink(currentAbs)
+        await moveGraphFileAtomic(currentAbs, targetAbs, nextText, combined, this.renameFs, (phase, rollbackError) => {
+          debugGraphFallback(this.ctx, `graph: atomic move rollback (${phase}) failed (%s)`, rollbackError)
+        })
         this.invalidateCachedPath(currentAbs)
         this.invalidateCachedPath(targetAbs)
-        await this.rewriteRenamedGraphReferences(rootAgent.session, scope.directory, currentRel, targetRel, linkedTargets, combined)
+        this.rebindEditTicket(rootAgent.session, currentRel, oldHash, targetRel, nextSha)
+        failedLinkedPaths = await rewriteRenamedGraphReferences({
+          ctx: this.ctx,
+          workspaceDir: scope.directory,
+          currentRel,
+          targetRel,
+          linkedTargets,
+          signal: combined,
+          writeAtomic: this.renameFs.writeFileAtomic,
+          onUpdated: (absPath, relPath, oldLinkedSha, nextLinkedSha) => {
+            this.invalidateCachedPath(absPath)
+            this.advanceEditTicketHash(rootAgent.session, relPath, oldLinkedSha, nextLinkedSha)
+          },
+        })
       } else {
-        await writeFileAtomic(currentAbs, nextText, { mode: 0o644 })
+        await this.renameFs.writeFileAtomic(currentAbs, nextText, { mode: 0o644 })
         this.invalidateCachedPath(currentAbs)
+        this.rebindEditTicket(rootAgent.session, currentRel, oldHash, targetRel, nextSha)
       }
-      this.rebindEditTicket(rootAgent.session, currentRel, oldHash, targetRel, nextSha)
+      if (failedLinkedPaths.length > 0) {
+        warnGraph(
+          this.ctx,
+          'graph: rename %s -> %s completed with failed linked reference updates: %s',
+          currentRel,
+          targetRel,
+          failedLinkedPaths.join(', '),
+        )
+        throw new Error(`graph: 图文件已重命名为 ${targetRel}，但以下关联图的引用更新失败：${failedLinkedPaths.join(', ')}`)
+      }
       return { filePath: targetRel, previousPath: currentRel, text: nextText, sha256: nextSha, workspaceId: scope.id, name: trimmedName }
     }, combined)
-  }
-
-  private async rewriteRenamedGraphReferences(
-    session: Agent['session'], workspaceDir: string, currentRel: string, targetRel: string,
-    linkedTargets: ReadonlyArray<{ readonly abs: string; readonly rel: string }>, signal: AbortSignal,
-  ): Promise<void> {
-    for (const linked of linkedTargets) {
-      if ((await resolveCanonicalInside(workspaceDir, linked.rel).catch(() => undefined)) !== linked.abs) continue
-      const linkedBytes = await tryReadRegularFileBytes(linked.abs, MAX_CHILD_GRAPH_BYTES, signal)
-      if (linkedBytes === undefined) continue
-      const oldLinkedSha = hashBytes(linkedBytes)
-      try {
-        const linkedDoc = parseValidatedMutableGraph(linkedBytes.toString('utf8'))
-        let changed = false
-        if (typeof linkedDoc.parentGraph === 'string' && linkedDoc.parentGraph.trim() === currentRel) {
-          linkedDoc.parentGraph = targetRel
-          changed = true
-        }
-        if (Array.isArray(linkedDoc.nodes)) {
-          for (const node of linkedDoc.nodes) {
-            if (isRecord(node) && typeof node.childGraph === 'string' && node.childGraph.trim() === currentRel) {
-              node.childGraph = targetRel
-              changed = true
-            }
-          }
-        }
-        if (!changed) continue
-        const nextLinkedText = serializeValidatedGraphText(linkedDoc)
-        if (Buffer.byteLength(nextLinkedText, 'utf8') > MAX_CHILD_GRAPH_BYTES) continue
-        await writeFileAtomic(linked.abs, nextLinkedText, { mode: 0o644 })
-        this.invalidateCachedPath(linked.abs)
-        this.advanceEditTicketHash(session, linked.rel, oldLinkedSha, hashBytes(Buffer.from(nextLinkedText, 'utf8')))
-      } catch (error: unknown) {
-        // Skip files modified into an incompatible state between discovery and lock acquisition.
-        debugGraphFallback(this.ctx, 'graph: skipped linked graph update during rename (%s)', error)
-      }
-    }
   }
 }

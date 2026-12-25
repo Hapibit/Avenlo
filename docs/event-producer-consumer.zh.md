@@ -42,7 +42,7 @@
 | `avenlo/knowledge-revision-changed` | `emit` | [`packages/avenlo/practice/src/mandate.ts:35`](../packages/avenlo/practice/src/mandate.ts) | `knowledge` (`emit`) | `practice` |
 | `avenlo/memory-changed` | `emit` | [`packages/avenlo/companion/src/index.ts:155`](../packages/avenlo/companion/src/index.ts) | `memory` (`emit`) | `companion`, `pet`, `voice` |
 | `avenlo/memory-changed` | `emit` | [`packages/avenlo/memory/src/index.ts:108`](../packages/avenlo/memory/src/index.ts) | `memory` (`emit`) | `companion`, `pet`, `voice` |
-| `avenlo/memory-changed` | `emit` | [`packages/avenlo/pet/src/service-contracts.ts:163`](../packages/avenlo/pet/src/service-contracts.ts) | `memory` (`emit`) | `companion`, `pet`, `voice` |
+| `avenlo/memory-changed` | `emit` | [`packages/avenlo/pet/src/service-contracts.ts:165`](../packages/avenlo/pet/src/service-contracts.ts) | `memory` (`emit`) | `companion`, `pet`, `voice` |
 | `avenlo/memory-changed` | `emit` | [`packages/avenlo/voice/src/index.ts:165`](../packages/avenlo/voice/src/index.ts) | `memory` (`emit`) | `companion`, `pet`, `voice` |
 | `avenlo/memory-updated` | `emit` | [`packages/avenlo/companion/src/cross-surface-growth.ts:54`](../packages/avenlo/companion/src/cross-surface-growth.ts) | `memory` (`emit`) | `companion`, `voice` |
 | `avenlo/memory-updated` | `emit` | [`packages/avenlo/memory/src/index.ts:117`](../packages/avenlo/memory/src/index.ts) | `memory` (`emit`) | `companion`, `voice` |

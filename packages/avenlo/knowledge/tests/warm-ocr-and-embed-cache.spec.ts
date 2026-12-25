@@ -751,4 +751,127 @@ describe('QueryEmbeddingCache and knowledge store query caching', () => {
       await host.dispose()
     }
   })
+
+  it('waits for OS close in dispose() after handleWorkerError (with immediate ESRCH exit and bounded 2s fallback)', async () => {
+    // 1. dispose() must NOT resolve before OS 'close' fires after handleWorkerError
+    const factory = createFakeWorkerFactory({ autoCloseOnKill: false })
+    const host = new PersistentLocalPdfOcrHost({
+      idleTimeoutMs: 60_000,
+      requestTimeoutMs: 5_000,
+      spawnWorker: factory.spawnWorker,
+    })
+    const pending = host.recognize(configA, pdfBytes, [1])
+    await vi.waitFor(() => { expect(factory.workers).toHaveLength(1) })
+    const worker = factory.workers[0]!
+    worker.emitError(new Error('IPC broken pipe'))
+    await expect(pending).rejects.toThrow('Local PDF OCR failed.')
+    expect(worker.killSignals).toEqual(['SIGKILL'])
+
+    let disposed = false
+    const disposePromise = host.dispose().then(() => { disposed = true })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(disposed).toBe(false)
+
+    worker.emitClose(null)
+    await disposePromise
+    expect(disposed).toBe(true)
+
+    // 2. When kill() throws ESRCH (process already gone), dispose() resolves immediately without waiting for close
+    const esrchEmitter = new EventEmitter()
+    const esrchProc: LocalPdfOcrWorkerProcess = {
+      on(event, listener) { esrchEmitter.on(event, listener); return esrchProc },
+      once(event, listener) { esrchEmitter.once(event, listener); return esrchProc },
+      off(event, listener) { esrchEmitter.off(event, listener); return esrchProc },
+      send(_msg, cb) { cb?.(null); return true },
+      kill() { throw Object.assign(new Error('No such process'), { code: 'ESRCH' }) },
+      unref() {},
+      ref() {},
+    }
+    const esrchHost = new PersistentLocalPdfOcrHost({ spawnWorker: () => esrchProc })
+    const esrchJob = esrchHost.recognize(configA, pdfBytes, [1])
+    await Promise.resolve()
+    esrchEmitter.emit('error', new Error('spawn failed'))
+    await expect(esrchJob).rejects.toThrow('Local PDF OCR failed.')
+    await expect(esrchHost.dispose()).resolves.toBeUndefined()
+
+    // 3. Bounded 2000ms fallback resolves dispose() cleanly if OS 'close' never arrives
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const stuckFactory = createFakeWorkerFactory({ autoCloseOnKill: false })
+      const stuckHost = new PersistentLocalPdfOcrHost({ spawnWorker: stuckFactory.spawnWorker })
+      const stuckJob = stuckHost.recognize(configA, pdfBytes, [1])
+      await vi.waitFor(() => { expect(stuckFactory.workers).toHaveLength(1) })
+      stuckFactory.workers[0]!.emitError(new Error('hung child'))
+      await expect(stuckJob).rejects.toThrow('Local PDF OCR failed.')
+
+      let stuckDisposed = false
+      const stuckDispose = stuckHost.dispose().then(() => { stuckDisposed = true })
+      await vi.advanceTimersByTimeAsync(1_500)
+      expect(stuckDisposed).toBe(false)
+      await vi.advanceTimersByTimeAsync(500)
+      await stuckDispose
+      expect(stuckDisposed).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('re-refs armed errorCloseFallbackTimer inside dispose() while keeping it unref() outside dispose()', async () => {
+    const capturedFallbackTimers: ReturnType<typeof setTimeout>[] = []
+    const realSetTimeout = globalThis.setTimeout
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+      handler: (...args: unknown[]) => void,
+      timeout?: number,
+      ...args: unknown[]
+    ) => {
+      const handle = realSetTimeout(handler, timeout, ...args)
+      if (timeout === 2_000) capturedFallbackTimers.push(handle)
+      return handle
+    }) as typeof setTimeout)
+
+    try {
+      // 1. Error before dispose(): timer starts unref()'d so idle workers don't pin normal exit, then dispose() calls .ref()!
+      const factory = createFakeWorkerFactory({ autoCloseOnKill: false })
+      const host = new PersistentLocalPdfOcrHost({
+        idleTimeoutMs: 60_000,
+        requestTimeoutMs: 5_000,
+        spawnWorker: factory.spawnWorker,
+      })
+      const job = host.recognize(configA, pdfBytes, [1])
+      await vi.waitFor(() => { expect(factory.workers).toHaveLength(1) })
+      const worker = factory.workers[0]!
+      worker.emitError(new Error('hung child before dispose'))
+      await expect(job).rejects.toThrow('Local PDF OCR failed.')
+
+      expect(capturedFallbackTimers).toHaveLength(1)
+      const preDisposeTimer = capturedFallbackTimers[0]!
+      expect(preDisposeTimer.hasRef()).toBe(false)
+
+      const disposePromise = host.dispose()
+      expect(preDisposeTimer.hasRef()).toBe(true)
+      worker.emitClose(null)
+      await disposePromise
+
+      // 2. Error triggered while dispose() is already active stays ref()'d immediately
+      const factory2 = createFakeWorkerFactory({ autoCloseOnKill: false })
+      const host2 = new PersistentLocalPdfOcrHost({
+        idleTimeoutMs: 60_000,
+        requestTimeoutMs: 5_000,
+        spawnWorker: factory2.spawnWorker,
+      })
+      const job2 = host2.recognize(configA, pdfBytes, [1])
+      await vi.waitFor(() => { expect(factory2.workers).toHaveLength(1) })
+      const worker2 = factory2.workers[0]!
+      const disposePromise2 = host2.dispose()
+      worker2.emitError(new Error('error during dispose'))
+      await expect(job2).rejects.toThrow('Local PDF OCR host disposed.')
+      expect(capturedFallbackTimers).toHaveLength(2)
+      expect(capturedFallbackTimers[1]!.hasRef()).toBe(true)
+      worker2.emitClose(null)
+      await disposePromise2
+    } finally {
+      setTimeoutSpy.mockRestore()
+    }
+  })
 })

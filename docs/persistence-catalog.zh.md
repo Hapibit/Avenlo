@@ -6783,7 +6783,7 @@ SHA-256: `7dcb0b60930210d538a4ebcb5ccdf6594ed8a97923e5c9fab9846d541fa5be99`
 
 SHA-256: `2f073452d0a8caa0f06a9ca40d3c969f8807af4b77c2fc6e99c97e502d58112f`
 
-来源：[`packages/avenlo/pet/src/remote.ts:134`](../packages/avenlo/pet/src/remote.ts)
+来源：[`packages/avenlo/pet/src/remote.ts:135`](../packages/avenlo/pet/src/remote.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|

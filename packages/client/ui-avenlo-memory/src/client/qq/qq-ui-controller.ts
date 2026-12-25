@@ -422,8 +422,42 @@ function reconcileHostDraft(
   preserveDraft: boolean,
 ): QqSettingsDraft | null {
   if (!preserveDraft || !draft || !form) return form
-  const targetModified = baseline !== null && draft.activeDeliveryTarget !== baseline.activeDeliveryTarget
-  return targetModified ? draft : { ...draft, activeDeliveryTarget: form.activeDeliveryTarget }
+  if (baseline === null) return draft
+  const pick = <K extends keyof QqSettingsDraft>(key: K): QqSettingsDraft[K] => (
+    draft[key] !== baseline[key] ? draft[key] : form[key]
+  )
+  const clearOneBotToken = pick('clearOneBotToken')
+  const clearTtsApiKey = pick('clearTtsApiKey')
+  return {
+    wsUrl: pick('wsUrl'),
+    botQq: pick('botQq'),
+    ownerQq: pick('ownerQq'),
+    oneBotTokenInput: clearOneBotToken ? '' : pick('oneBotTokenInput'),
+    clearOneBotToken,
+    activeDeliveryTarget: pick('activeDeliveryTarget'),
+    ttsBackend: pick('ttsBackend'),
+    ttsVoiceId: pick('ttsVoiceId'),
+    ttsSpeechRate: pick('ttsSpeechRate'),
+    ttsApiKeyInput: clearTtsApiKey ? '' : pick('ttsApiKeyInput'),
+    clearTtsApiKey,
+    surfEnabled: pick('surfEnabled'),
+    surfFrameCount: pick('surfFrameCount'),
+    autoReplyEnabled: pick('autoReplyEnabled'),
+    groupReplyMode: pick('groupReplyMode'),
+    voiceReplyMode: pick('voiceReplyMode'),
+    allowStrangerPrivate: pick('allowStrangerPrivate'),
+    pokeBackEnabled: pick('pokeBackEnabled'),
+    biliShareToOwnerEnabled: pick('biliShareToOwnerEnabled'),
+    bubbleHumanizeEnabled: pick('bubbleHumanizeEnabled'),
+    proactiveReachoutEnabled: pick('proactiveReachoutEnabled'),
+    proactiveMinIntervalMinutes: pick('proactiveMinIntervalMinutes'),
+    proactiveQuietStartHour: pick('proactiveQuietStartHour'),
+    proactiveQuietEndHour: pick('proactiveQuietEndHour'),
+    proactiveThreshold: pick('proactiveThreshold'),
+    proactiveRate: pick('proactiveRate'),
+    ownerAgentMode: pick('ownerAgentMode'),
+    ownerAgentSessionId: pick('ownerAgentSessionId'),
+  }
 }
 
 function isStaleAvailableOverview(
@@ -488,6 +522,7 @@ export function reduceQqUiState(state: QqUiState, action: QqUiAction): QqUiState
       const unavailable = action.overview.availability === 'unavailable'
       const form = unavailable ? null : draftFromOverview(action.overview)
       const preserveDraft = !unavailable && isDraftDirty(state.baseline, state.draft)
+      const nextDraft = reconcileHostDraft(state.baseline, state.draft, form, preserveDraft)
       return {
         ...state,
         loading: false,
@@ -495,9 +530,9 @@ export function reduceQqUiState(state: QqUiState, action: QqUiAction): QqUiState
         unavailableReason: action.overview.unavailableReason ?? '',
         overview: action.overview,
         baseline: form,
-        draft: reconcileHostDraft(state.baseline, state.draft, form, preserveDraft),
-        fieldErrors: preserveDraft ? state.fieldErrors : {},
-        conflictRevision: preserveDraft ? state.conflictRevision : null,
+        draft: nextDraft,
+        fieldErrors: preserveDraft && nextDraft !== null ? validateQqDraft(nextDraft) : {},
+        conflictRevision: preserveDraft && isDraftDirty(form, nextDraft) ? state.conflictRevision : null,
         notice: nextNotice,
         stickers: action.stickers,
         surfItems: action.surfItems,
@@ -506,12 +541,20 @@ export function reduceQqUiState(state: QqUiState, action: QqUiAction): QqUiState
     }
     case 'RELOAD_HOST_BASELINE': {
       if (isStaleAvailableOverview(state.overview, action.overview)) return state
-      const freshBase = draftFromOverview(action.overview)
+      const unavailable = action.overview.availability === 'unavailable'
+      const freshBase = unavailable ? null : draftFromOverview(action.overview)
+      const preserveDraft = !unavailable
+        && state.draft !== null
+        && (state.baseline === null || isDraftDirty(state.baseline, state.draft))
+      const nextDraft = reconcileHostDraft(state.baseline, state.draft, freshBase, preserveDraft)
       return {
         ...state,
+        hostUnavailable: unavailable,
+        unavailableReason: action.overview.unavailableReason ?? '',
         overview: action.overview,
         baseline: freshBase,
-        draft: reconcileHostDraft(state.baseline, state.draft, freshBase, state.draft !== null),
+        draft: nextDraft,
+        fieldErrors: preserveDraft && nextDraft !== null ? validateQqDraft(nextDraft) : {},
         conflictRevision: null,
         notice: { kind: 'reloaded_baseline', revision: action.overview.revision },
       }
@@ -521,15 +564,16 @@ export function reduceQqUiState(state: QqUiState, action: QqUiAction): QqUiState
       const unavailable = action.overview.availability === 'unavailable'
       const form = unavailable ? null : draftFromOverview(action.overview)
       const preserveDraft = !unavailable && isDraftDirty(state.baseline, state.draft)
+      const nextDraft = reconcileHostDraft(state.baseline, state.draft, form, preserveDraft)
       return {
         ...state,
         hostUnavailable: unavailable,
         unavailableReason: action.overview.unavailableReason ?? '',
         overview: action.overview,
         baseline: form,
-        draft: reconcileHostDraft(state.baseline, state.draft, form, preserveDraft),
-        fieldErrors: preserveDraft ? state.fieldErrors : {},
-        conflictRevision: preserveDraft ? state.conflictRevision : null,
+        draft: nextDraft,
+        fieldErrors: preserveDraft && nextDraft !== null ? validateQqDraft(nextDraft) : {},
+        conflictRevision: preserveDraft && isDraftDirty(form, nextDraft) ? state.conflictRevision : null,
       }
     }
     case 'SYNC_LEDGER': {
@@ -544,15 +588,16 @@ export function reduceQqUiState(state: QqUiState, action: QqUiAction): QqUiState
       const unavailable = action.overview.availability === 'unavailable'
       const form = unavailable ? null : draftFromOverview(action.overview)
       const preserveDraft = !unavailable && isDraftDirty(state.baseline, state.draft)
+      const nextDraft = reconcileHostDraft(state.baseline, state.draft, form, preserveDraft)
       return {
         ...nextBaseState,
         hostUnavailable: unavailable,
         unavailableReason: action.overview.unavailableReason ?? '',
         overview: action.overview,
         baseline: form,
-        draft: reconcileHostDraft(state.baseline, state.draft, form, preserveDraft),
-        fieldErrors: preserveDraft ? state.fieldErrors : {},
-        conflictRevision: preserveDraft ? state.conflictRevision : null,
+        draft: nextDraft,
+        fieldErrors: preserveDraft && nextDraft !== null ? validateQqDraft(nextDraft) : {},
+        conflictRevision: preserveDraft && isDraftDirty(form, nextDraft) ? state.conflictRevision : null,
       }
     }
     case 'SYNC_OPTIMISTIC_SILENT': {

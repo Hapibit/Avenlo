@@ -22,6 +22,7 @@ import type { GraphSelectionRemote } from '../src/client/selection-remote.ts'
 import { SequenceEditor } from '../src/client/SequenceEditor.tsx'
 import { setSessionDrafter, setSessionSender } from '../src/client/session-send.ts'
 import { flushGraphSessionStore, getGraphSessionStore, resetGraphSessionStores } from '../src/client/session-store.ts'
+import { writeFileAtomicHandle } from '../src/client/useGraphWorkspaceSync.ts'
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean | undefined
@@ -1715,5 +1716,100 @@ describe('GraphReader, GraphTab, and GraphPanel UI behavior', () => {
     expect(saveButton).toBeDefined()
     act(() => { saveButton?.click() })
     expect(onSave).toHaveBeenCalledWith('Added notes for empty file')
+  })
+
+  it('blocks overwriting corrupted disk .graph.json on save and aborts swap writable on write/close failure', async () => {
+    const sid = 'corrupt-disk-and-swap-abort'
+    const store = getGraphSessionStore(sid, zh.fileName)
+    const initialJson = JSON.stringify({
+      format: 'avenlo-graph',
+      version: 1,
+      name: 'bound.graph.json',
+      nodes: [{ id: 'n1', label: 'Origin', x: 0, y: 0 }],
+      edges: [],
+    })
+    let disk = '{corrupted json on disk'
+    const createWritable = vi.fn(async () => ({
+      write: async (text: string) => { disk = text },
+      close: async () => {},
+      abort: vi.fn(async () => {}),
+    }))
+    const handle = {
+      name: 'bound.graph.json',
+      getFile: async () => Object.assign(new File([], 'bound.graph.json'), { text: async () => disk }),
+      createWritable,
+    }
+    store.loadSynchronizedText(initialJson, 'bound.graph.json', { fileHandle: handle, workspaceFilePath: undefined })
+    store.setNodes([{ id: 'n1', type: 'graph', position: { x: 0, y: 0 }, data: { label: 'Local edit' } }], { markDirty: true })
+
+    // 1. Existing handle save MUST refuse to overwrite corrupted disk file (outcome === 'invalid')
+    await act(async () => {
+      root?.render(
+        <ReactFlowProvider>
+          <GraphCanvas
+            t={key => zh[key]}
+            sessionId={sid}
+            useSessions={select => select(emptySessionList)}
+            useWorkspaces={select => select(emptyWorkspaces)}
+          />
+        </ReactFlowProvider>,
+      )
+    })
+    const saveBtn = container.querySelector<HTMLButtonElement>(`button[aria-label="${zh.save}"]`)
+    expect(saveBtn).not.toBeNull()
+    await act(async () => { saveBtn?.click() })
+    expect(createWritable).not.toHaveBeenCalled()
+    expect(disk).toBe('{corrupted json on disk')
+    expect(store.getState().status?.key).toBe('invalid')
+
+    // 2. Save As targeting a corrupted disk file MUST ALSO refuse to overwrite
+    const saveAsWritable = vi.fn(async () => ({
+      write: async () => {},
+      close: async () => {},
+      abort: vi.fn(async () => {}),
+    }))
+    const saveAsHandle = {
+      name: 'corrupt-target.graph.json',
+      getFile: async () => Object.assign(new File([], 'corrupt-target.graph.json'), { text: async () => '{broken target' }),
+      createWritable: saveAsWritable,
+    }
+    vi.stubGlobal('showSaveFilePicker', vi.fn(async () => saveAsHandle))
+    try {
+      act(() => { container.querySelector<HTMLButtonElement>(`button[aria-label="${zh.moreActions}"]`)?.click() })
+      const saveAsBtn = Array.from(document.body.querySelectorAll('button')).find(btn => btn.textContent === zh.saveAs)
+      expect(saveAsBtn).toBeDefined()
+      await act(async () => { saveAsBtn?.click() })
+      expect(saveAsWritable).not.toHaveBeenCalled()
+      expect(store.getState().status?.key).toBe('invalid')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+
+    // 3. writeFileAtomicHandle calls writable.abort() on write() error AND close() error before rethrowing
+    const abortOnWrite = vi.fn(async () => {})
+    const writeErrHandle = {
+      name: 'fail-write.graph.json',
+      getFile: async () => new File([], 'fail-write.graph.json'),
+      createWritable: async () => ({
+        write: async () => { throw new Error('disk full') },
+        close: async () => {},
+        abort: abortOnWrite,
+      }),
+    }
+    await expect(writeFileAtomicHandle(writeErrHandle, '{}')).rejects.toThrow('disk full')
+    expect(abortOnWrite).toHaveBeenCalledTimes(1)
+
+    const abortOnClose = vi.fn(async () => {})
+    const closeErrHandle = {
+      name: 'fail-close.graph.json',
+      getFile: async () => new File([], 'fail-close.graph.json'),
+      createWritable: async () => ({
+        write: async () => {},
+        close: async () => { throw new Error('EBUSY swap commit') },
+        abort: abortOnClose,
+      }),
+    }
+    await expect(writeFileAtomicHandle(closeErrHandle, '{}')).rejects.toThrow('EBUSY swap commit')
+    expect(abortOnClose).toHaveBeenCalledTimes(1)
   })
 })

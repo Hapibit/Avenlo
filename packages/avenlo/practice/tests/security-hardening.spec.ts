@@ -1,6 +1,6 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
@@ -770,5 +770,129 @@ describe('practice security hardening regressions', () => {
     }
     expect(isPureTestCommand('go test ./...')).toBe(true)
     expect(isPureTestCommand('go test -v ./...')).toBe(true)
+  })
+
+  it('encodes Windows illegal chars, reserved device names, .., trailing dots/spaces, and enc_ prefix collisions safely in PracticeBoundaryStore', async () => {
+    const dshHome = await mkdtemp(join(tmpdir(), 'avenlo-practice-stem-'))
+    cleanups.push(() => rm(dshHome, { recursive: true, force: true }))
+    const storeDir = practice.resolvePracticeStoreDir(dshHome)
+    const store = new practice.PracticeBoundaryStore(dshHome)
+
+    // Normal whitelisted IDs preserve clean human-readable stems
+    expect(basename(practice.resolvePracticeSessionFilePath(storeDir, SessionId('normal_session-123')))).toBe('normal_session-123.json')
+
+    const adversarialIds = [
+      'a:b*c?',
+      'CON',
+      'con',
+      'PRN',
+      'AUX',
+      'NUL.txt',
+      'COM0',
+      'COM1',
+      'COM\u00b9',
+      'LPT0',
+      'LPT\u00b2',
+      'LPT9',
+      'CONIN$',
+      'CONOUT$',
+      'CON .txt',
+      '..',
+      '.',
+      'trailing.',
+      'trailing ',
+      'trailing',
+      'enc_434f4e',
+      'a'.repeat(250),
+    ]
+
+    const seenLowerPaths = new Set<string>()
+    for (const rawId of adversarialIds) {
+      const sid = SessionId(rawId)
+      const filePath = store.filePathFor(sid)
+      expect(dirname(filePath)).toBe(storeDir)
+
+      const fileName = basename(filePath)
+      expect(fileName.endsWith('.json')).toBe(true)
+      const stem = fileName.slice(0, -'.json'.length)
+      expect(stem.length).toBeGreaterThan(0)
+      expect(stem.length).toBeLessThanOrEqual(200)
+      expect(stem).toMatch(/^[a-z0-9_-]+$/u)
+      expect(stem).not.toMatch(/^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])\s*(?:\.|$)/iu)
+      expect(stem).not.toContain('..')
+
+      // Must be collision-free even on case-insensitive Windows NTFS
+      const lowerKey = fileName.toLowerCase()
+      expect(seenLowerPaths.has(lowerKey), `collision for ${rawId} -> ${fileName}`).toBe(false)
+      seenLowerPaths.add(lowerKey)
+
+      // Real disk write + loadSync round-trip on the host OS
+      await store.write({
+        sessionId: sid,
+        mode: 'protected-core',
+        protectedGlobs: ['src/core/**'],
+        allowGlobs: ['tests/**'],
+      })
+      const loaded = store.loadSync(sid)
+      expect(loaded.corrupt).toBe(false)
+      expect(loaded.state.sessionId).toBe(sid)
+      expect(loaded.state.mode).toBe('protected-core')
+      expect(loaded.state.protectedGlobs).toEqual(['src/core/**'])
+    }
+  })
+
+  it('encodes uppercase session IDs losslessly to lowercase stems to prevent Windows NTFS case collisions and .corrupt quarantines', async () => {
+    const dshHome = await mkdtemp(join(tmpdir(), 'avenlo-practice-ntfs-case-'))
+    cleanups.push(() => rm(dshHome, { recursive: true, force: true }))
+    const storeDir = practice.resolvePracticeStoreDir(dshHome)
+    const store = new practice.PracticeBoundaryStore(dshHome)
+
+    const mixedId = SessionId('TeamSession')
+    const lowerId = SessionId('teamsession')
+    const mixedPath = store.filePathFor(mixedId)
+    const lowerPath = store.filePathFor(lowerId)
+
+    // Mixed-case ID encodes to strictly lowercase enc_<hex>, completely distinct from lowercase ID even on case-insensitive NTFS
+    expect(basename(mixedPath)).toMatch(/^enc_[0-9a-f]+\.json$/u)
+    expect(basename(lowerPath)).toBe('teamsession.json')
+    expect(basename(mixedPath).toLowerCase()).not.toBe(basename(lowerPath).toLowerCase())
+
+    await store.write({
+      sessionId: mixedId,
+      mode: 'protected-core',
+      protectedGlobs: ['src/core/**'],
+      allowGlobs: ['tests/**'],
+    })
+
+    // Reading the lowercase variant MUST treat it as ENOENT (free), NEVER misread TeamSession and quarantine it as .corrupt.*
+    const lowerLoaded = store.loadSync(lowerId)
+    expect(lowerLoaded.corrupt).toBe(false)
+    expect(lowerLoaded.backupPath).toBeUndefined()
+    expect(lowerLoaded.state).toEqual({
+      sessionId: lowerId,
+      mode: 'free',
+      protectedGlobs: [],
+      allowGlobs: [],
+    })
+
+    // Original mixed-case session remains intact with zero .corrupt.* files on disk
+    const mixedLoaded = store.loadSync(mixedId)
+    expect(mixedLoaded.corrupt).toBe(false)
+    expect(mixedLoaded.state.sessionId).toBe(mixedId)
+    expect(mixedLoaded.state.mode).toBe('protected-core')
+    expect(mixedLoaded.state.protectedGlobs).toEqual(['src/core/**'])
+
+    // Writing both yields exact two distinct files with zero .corrupt.* backups
+    await store.write({
+      sessionId: lowerId,
+      mode: 'protected-core',
+      protectedGlobs: ['docs/**'],
+      allowGlobs: [],
+    })
+    expect(store.loadSync(mixedId).state.protectedGlobs).toEqual(['src/core/**'])
+    expect(store.loadSync(lowerId).state.protectedGlobs).toEqual(['docs/**'])
+    const files = (await readdir(storeDir)).sort()
+    expect(files.some(name => name.includes('.corrupt.'))).toBe(false)
+    expect(files).toEqual([basename(mixedPath), basename(lowerPath)].sort())
   })
 })

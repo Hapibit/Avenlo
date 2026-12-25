@@ -735,6 +735,77 @@ describe('qq-ui-controller validation and reducer hygiene', () => {
     expect(afterHiddenUpload.stickers.map(s => s.id)).toEqual(['3', '1', '2'])
     expect(afterHiddenUpload.overview?.counts.stickersTotal).toBe(4)
   })
+
+  it('performs field-by-field 3-way merge across LOAD_SUCCESS, RELOAD_HOST_BASELINE, SYNC_HOST_OVERVIEW, and SYNC_LEDGER while recomputing fieldErrors', () => {
+    const initialOv = makeOverview({
+      revision: 3,
+      wsUrl: 'ws://127.0.0.1:3001',
+      autoReplyEnabled: true,
+      hasOneBotToken: false,
+      ttsConfig: { backend: 'edge-whale', voiceId: 'zh-CN-XiaoyiNeural', speechRate: 1, hasApiKey: false },
+    })
+    const loaded = reduceQqUiState(createInitialQqUiState(), {
+      type: 'LOAD_SUCCESS',
+      overview: initialOv,
+      stickers: makeStickers(),
+      surfItems: makeSurfItems(),
+      peerProfiles: makePeers(),
+    })
+
+    // User edits ttsSpeechRate only (leaves wsUrl and autoReplyEnabled untouched)
+    const dirty = reduceQqUiState(loaded, { type: 'PATCH_DRAFT', patch: { ttsSpeechRate: 1.25 } })
+
+    const updatedHostOv = makeOverview({
+      revision: 4,
+      wsUrl: 'ws://127.0.0.1:4099',
+      autoReplyEnabled: false,
+      hasOneBotToken: true,
+      ttsConfig: { backend: 'edge-whale', voiceId: 'zh-CN-XiaoyiNeural', speechRate: 1, hasApiKey: false },
+    })
+
+    const cases = [
+      reduceQqUiState(dirty, {
+        type: 'LOAD_SUCCESS',
+        overview: updatedHostOv,
+        stickers: makeStickers(),
+        surfItems: makeSurfItems(),
+        peerProfiles: makePeers(),
+      }),
+      reduceQqUiState(dirty, { type: 'RELOAD_HOST_BASELINE', overview: updatedHostOv }),
+      reduceQqUiState(dirty, { type: 'SYNC_HOST_OVERVIEW', overview: updatedHostOv }),
+      reduceQqUiState(dirty, {
+        type: 'SYNC_LEDGER',
+        surfItems: makeSurfItems(),
+        peerProfiles: makePeers(),
+        overview: updatedHostOv,
+      }),
+    ]
+
+    for (const merged of cases) {
+      expect(merged.baseline?.wsUrl).toBe('ws://127.0.0.1:4099')
+      expect(merged.baseline?.autoReplyEnabled).toBe(false)
+      expect(merged.draft?.ttsSpeechRate).toBe(1.25)
+      expect(merged.draft?.wsUrl).toBe('ws://127.0.0.1:4099')
+      expect(merged.draft?.autoReplyEnabled).toBe(false)
+      expect(merged.draft?.oneBotTokenInput).toBe('••••••••')
+      expect(merged.fieldErrors).toEqual({})
+      const saveReq = buildSaveRequest(merged.overview!.revision, merged.baseline!, merged.draft!)
+      expect(saveReq.expectedRevision).toBe(4)
+      expect(saveReq.ttsSpeechRate).toBe(1.25)
+      expect(saveReq.wsUrl).toBe('ws://127.0.0.1:4099')
+      expect(saveReq.autoReplyEnabled).toBe(false)
+    }
+
+    // Recomputes fieldErrors when user-edited invalid field survives sync OR when untouched invalid host field is fixed
+    const invalidDraft = reduceQqUiState(loaded, { type: 'PATCH_DRAFT', patch: { ttsSpeechRate: 2.5, clearOneBotToken: true, oneBotTokenInput: '' } })
+    expect(invalidDraft.fieldErrors.ttsSpeechRate).toBe('qq.err.speech_rate')
+    const afterReloadInvalid = reduceQqUiState(invalidDraft, { type: 'RELOAD_HOST_BASELINE', overview: updatedHostOv })
+    expect(afterReloadInvalid.draft?.ttsSpeechRate).toBe(2.5)
+    expect(afterReloadInvalid.draft?.wsUrl).toBe('ws://127.0.0.1:4099')
+    expect(afterReloadInvalid.draft?.clearOneBotToken).toBe(true)
+    expect(afterReloadInvalid.draft?.oneBotTokenInput).toBe('')
+    expect(afterReloadInvalid.fieldErrors.ttsSpeechRate).toBe('qq.err.speech_rate')
+  })
 })
 
 describe('QqCompanionPane', () => {
