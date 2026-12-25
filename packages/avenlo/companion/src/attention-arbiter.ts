@@ -63,6 +63,7 @@ const MAX_WAKEUP_DELAY_MS = 2_147_483_647
 const MIN_WAKEUP_REARM_FLOOR_MS = 1_000
 const GLOBAL_SESSION_BUCKET = '__global__'
 const REASONING_MODEL_ID_RE = /(?:reasoner|thinking|(?:^|[-:_/.])o[134](?=[-:_/.]|$)|(?:^|[-:_/.])r1(?=[-:_/.]|$)|\bqwq\b)/iu
+const RESERVATION_DAY_RE = /^bg-(\d{4}-\d{2}-\d{2})-/u
 const CODING_FLOW_CATEGORIES = new Set(['coding', 'terminal', 'docs'])
 const MIN_CALIBRATION_MULTIPLIER = 0.65
 const MAX_CALIBRATION_MULTIPLIER = 4.0
@@ -176,7 +177,12 @@ export class AttentionArbiter implements AttentionArbiterService {
   private backgroundDayKey: string | undefined
   private backgroundTokensToday = 0
   private backgroundCallsToday = 0
-  private readonly activeBackgroundReservations = new Map<string, { readonly estimatedTokens: number }>()
+  private readonly activeBackgroundReservations = new Map<string, {
+    readonly day: string
+    readonly estimatedTokens: number
+    readonly createdAt: number
+  }>()
+  private readonly settledBackgroundReservationIds = new Set<string>()
 
   private explicitFocusLevel: AttentionFocusLevel | undefined
   private desktopCategory: string | undefined
@@ -231,12 +237,24 @@ export class AttentionArbiter implements AttentionArbiterService {
     this.backgroundDayKey = key
     this.backgroundTokensToday = 0
     this.backgroundCallsToday = 0
-    this.activeBackgroundReservations.clear()
+    this.settledBackgroundReservationIds.clear()
+    const staleCutoff = nowMs - 48 * 60 * 60_000
+    for (const [id, entry] of this.activeBackgroundReservations) {
+      if (entry.day !== key && entry.createdAt < staleCutoff) {
+        this.activeBackgroundReservations.delete(id)
+      }
+    }
   }
-  private reservedBackgroundTokens(): number {
-    let total = 0
-    for (const entry of this.activeBackgroundReservations.values()) total += entry.estimatedTokens
-    return total
+  private currentDayReservedCounts(): { readonly calls: number; readonly tokens: number } {
+    const day = this.backgroundDayKey
+    let calls = 0
+    let tokens = 0
+    for (const entry of this.activeBackgroundReservations.values()) {
+      if (day !== undefined && entry.day !== day) continue
+      calls += 1
+      tokens += entry.estimatedTokens
+    }
+    return { calls, tokens }
   }
   private isEffectivelyPanicSilent(): boolean { return this.panicSilentFlag || this.isPanicSilentFn() }
   private isDesktopDnd(): boolean {
@@ -450,9 +468,11 @@ export class AttentionArbiter implements AttentionArbiterService {
   acquireBackgroundLlmPermit(request: BackgroundLlmPermitRequest): BackgroundLlmPermitDecision {
     const nowMs = request.nowMs ?? this.now()
     this.refreshBackgroundDay(nowMs)
+    const day = this.backgroundDayKey ?? localDay(nowMs)
     const focusLevel = this.getFocusLevel(nowMs)
-    const effectiveCalls = this.backgroundCallsToday + this.activeBackgroundReservations.size
-    const effectiveTokens = this.backgroundTokensToday + this.reservedBackgroundTokens()
+    const reserved = this.currentDayReservedCounts()
+    const effectiveCalls = this.backgroundCallsToday + reserved.calls
+    const effectiveTokens = this.backgroundTokensToday + reserved.tokens
     const remainingCalls = Math.max(0, this.maxDailyBackgroundCalls - effectiveCalls)
     const remainingTokens = Math.max(0, this.maxDailyBackgroundTokens - effectiveTokens)
     const deny = (reason: BackgroundLlmDenyReason): BackgroundLlmPermitDecision => ({
@@ -473,8 +493,8 @@ export class AttentionArbiter implements AttentionArbiterService {
     if (overTokenBudget) {
       return deny('daily_token_budget_exceeded')
     }
-    const reservationId = `bg-${randomUUID()}`
-    this.activeBackgroundReservations.set(reservationId, { estimatedTokens: estimated })
+    const reservationId = `bg-${day}-${randomUUID()}`
+    this.activeBackgroundReservations.set(reservationId, { day, estimatedTokens: estimated, createdAt: nowMs })
     return {
       allowed: true,
       focusLevel,
@@ -486,8 +506,19 @@ export class AttentionArbiter implements AttentionArbiterService {
 
   recordBackgroundLlmUsage(tokens: number, nowMs = this.now(), reservationId?: string): void {
     this.refreshBackgroundDay(nowMs)
+    const today = this.backgroundDayKey ?? localDay(nowMs)
     if (reservationId !== undefined) {
-      this.activeBackgroundReservations.delete(reservationId)
+      if (this.settledBackgroundReservationIds.has(reservationId)) return
+      const entry = this.activeBackgroundReservations.get(reservationId)
+      if (entry !== undefined) {
+        this.activeBackgroundReservations.delete(reservationId)
+        if (entry.day !== today) return
+        this.settledBackgroundReservationIds.add(reservationId)
+      } else {
+        const embeddedDay = RESERVATION_DAY_RE.exec(reservationId)?.[1]
+        if (embeddedDay !== undefined && embeddedDay !== today) return
+        this.settledBackgroundReservationIds.add(reservationId)
+      }
     }
     this.backgroundCallsToday += 1
     if (Number.isFinite(tokens) && tokens > 0) this.backgroundTokensToday += Math.trunc(tokens)
@@ -495,16 +526,22 @@ export class AttentionArbiter implements AttentionArbiterService {
 
   releaseBackgroundLlmPermit(reservationId: string, nowMs = this.now()): boolean {
     this.refreshBackgroundDay(nowMs)
-    return this.activeBackgroundReservations.delete(reservationId)
+    const today = this.backgroundDayKey ?? localDay(nowMs)
+    const entry = this.activeBackgroundReservations.get(reservationId)
+    const removed = entry !== undefined && this.activeBackgroundReservations.delete(reservationId)
+    const resDay = entry?.day ?? RESERVATION_DAY_RE.exec(reservationId)?.[1]
+    if (resDay === today) this.settledBackgroundReservationIds.add(reservationId)
+    return removed
   }
 
   getBackgroundLlmBudget(nowMs = this.now()): BackgroundLlmBudgetSnapshot {
     this.refreshBackgroundDay(nowMs)
+    const reserved = this.currentDayReservedCounts()
     return {
       day: this.backgroundDayKey ?? localDay(nowMs),
-      usedCalls: this.backgroundCallsToday + this.activeBackgroundReservations.size,
+      usedCalls: this.backgroundCallsToday + reserved.calls,
       maxCalls: this.maxDailyBackgroundCalls,
-      usedTokens: this.backgroundTokensToday + this.reservedBackgroundTokens(),
+      usedTokens: this.backgroundTokensToday + reserved.tokens,
       maxTokens: this.maxDailyBackgroundTokens,
     }
   }

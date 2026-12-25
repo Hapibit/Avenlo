@@ -1491,4 +1491,102 @@ describe('Memory architecture invariants (Plan redline, FSRS-6, causal closure, 
       store.close()
     }
   }, 15_000)
+
+  it('keeps archived historical rows byte-for-byte immutable during moveOrPromote so MemoryEvolution.guards and undo stay intact', async () => {
+    const dir = await makeTempDir('avenlo-move-guards-')
+    const store = await MemoryStore.open(dir)
+    const wsId = WorkspaceId('ws-move-guards')
+    const sid = SessionId('s-move-guards')
+    const view: MemoryView = { sessionId: sid, workspaceId: wsId }
+
+    try {
+      const pGood = (await store.remember({
+        category: 'user_fact',
+        text: '长期有效基础规则：数据库变更必须提供幂等回滚脚本',
+        domain: 'project',
+        kind: 'convention',
+        scope: { kind: 'workspace', workspaceId: wsId },
+        source: { sessionId: sid, seqs: [1], detail: 'good', nature: 'reported' },
+      }, view)).record!
+      const pBad = (await store.remember({
+        category: 'user_fact',
+        text: '错误前提背景：假设灰度集群只有单节点部署',
+        domain: 'project',
+        kind: 'reference',
+        scope: { kind: 'workspace', workspaceId: wsId },
+        source: { sessionId: sid, seqs: [2], detail: 'bad', nature: 'reported' },
+      }, view)).record!
+
+      // v1 depends on both pGood and pBad; then v2 replaces v1 (creating evo1 with guard on archived v1)
+      const v1 = (await store.remember({
+        category: 'user_fact',
+        text: '灰度发布脚本初版：同时校验回滚脚本和单节点灰度限制',
+        domain: 'project',
+        kind: 'convention',
+        scope: { kind: 'workspace', workspaceId: wsId },
+        derivedFrom: [pGood.id, pBad.id],
+        source: { sessionId: sid, seqs: [3], detail: 'v1', nature: 'reported' },
+      }, view)).record!
+      const v2 = (await store.correct({
+        category: 'user_fact',
+        text: '灰度发布脚本修订版：继续遵循回滚脚本校验约定',
+        domain: 'project',
+        kind: 'convention',
+        scope: { kind: 'workspace', workspaceId: wsId },
+        replaces: v1.id,
+        source: { sessionId: sid, seqs: [4], detail: 'v2', nature: 'reported' },
+      }, view)).record!
+
+      // Roll back pBad -> v2 becomes needs_reverify while archived v1 keeps derivedFrom=[pGood, pBad]
+      await store.rollbackCausalClosure(pBad.id, view)
+      expect(store.getForgettable(v2.id, view)?.status).toBe('needs_reverify')
+
+      // Re-verify / move v2 -> creates v3 (owner-move) with surviving derivedFrom=[pGood.id] ONLY on live v3
+      const v3 = await store.moveOrPromote(v2.id, { topic: 'deploy-safety' }, view)
+      expect(v3.status).toBe('active')
+      expect(v3.derivedFrom).toEqual([pGood.id])
+      expect(store.get(v3.id, view)?.id).toBe(v3.id)
+
+      // Inspect persisted SQLite document: archived v1 & v2 MUST match their MemoryEvolution.guards byte-for-byte!
+      const coreDb = openCoreDb(dir)
+      const rows = coreDb.withRead((_db, prepare) =>
+        prepare('SELECT id, payload_json FROM memories').all() as { id: string; payload_json: string }[], [])
+      const evoRows = coreDb.withRead((_db, prepare) =>
+        prepare('SELECT id, payload_json FROM memory_evolutions').all() as { id: string; payload_json: string }[], [])
+      const rowMap = new Map(rows.map(r => [r.id, JSON.parse(r.payload_json) as { id: string; derivedFrom?: string[] }]))
+      const evos = evoRows.map(r => JSON.parse(r.payload_json) as {
+        id: string
+        kind: string
+        oldIds: string[]
+        newIds: string[]
+        guards: { id: string; derivedFrom?: string[] }[]
+      })
+
+      const archivedV1 = rowMap.get(v1.id)
+      expect(archivedV1?.derivedFrom).toEqual([pGood.id, pBad.id])
+
+      const evo1 = evos.find(e => e.oldIds.includes(v1.id) && e.newIds.includes(v2.id))
+      expect(evo1).toBeDefined()
+      expect(evo1?.guards.find(g => g.id === v1.id)?.derivedFrom).toEqual([pGood.id, pBad.id])
+
+      const evoMove = evos.find(e => e.oldIds.includes(v2.id) && e.newIds.includes(v3.id))
+      expect(evoMove).toBeDefined()
+      expect(evoMove?.guards.find(g => g.id === v2.id)?.derivedFrom).toEqual(rowMap.get(v2.id)?.derivedFrom)
+
+      // Undoing the reverify moveOrPromote (evoMove) passes guards without throwing "原条目已变化，不能撤销"
+      const undoneReverify = await store.undo(evoMove!.id, view)
+      expect(undoneReverify).toHaveLength(1)
+
+      // Also verify moveOrPromote on an active record followed by undo succeeds cleanly (validTo/supersededAt & guards intact!)
+      const activeParentMove = await store.moveOrPromote(pGood.id, { topic: 'db-migrations' }, view)
+      expect(store.get(activeParentMove.id, view)?.topic).toBe('db-migrations')
+      const moveEvos = store.evolutions(view).filter(e => e.newIds.includes(activeParentMove.id))
+      expect(moveEvos).toHaveLength(1)
+      const restored = await store.undo(moveEvos[0]!.id, view)
+      expect(restored).toHaveLength(1)
+      expect(store.get(restored[0]!.id, view)?.text).toBe(pGood.text)
+    } finally {
+      store.close()
+    }
+  })
 })

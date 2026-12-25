@@ -71,6 +71,9 @@ export interface BudgetReserveResult {
   readonly reason?: string
 }
 
+const DEFAULT_SQLITE_RETRY_COOLDOWN_MS = 30_000
+const SQLITE_READ_FALLBACK = Symbol('budget-ledger-sqlite-read-fallback')
+
 /** 构造 `BudgetLedger` 的可选依赖。 */
 export interface BudgetLedgerOptions {
   /** 测试或调用方传入的已打开 `DatabaseSync` 实例（例如 `:memory:`）。 */
@@ -81,6 +84,10 @@ export interface BudgetLedgerOptions {
   readonly coreDb?: AvenloCoreDbService
   /** 显式强制禁用 SQLite，仅使用进程内内存账本。 */
   readonly inMemoryOnly?: boolean
+  /** 可选时钟注入（用于退避冷却恢复判定，默认 `Date.now`）。 */
+  readonly now?: () => number
+  /** 非争用型 SQLite 写故障（如 `EACCES`/`EPERM`/`SQLITE_READONLY`）的退避冷却毫秒数，默认 30_000ms。 */
+  readonly sqliteRetryCooldownMs?: number
 }
 
 function normalizePositiveInt(value: number): number | undefined {
@@ -118,10 +125,14 @@ function applyBudgetSchema(db: DatabaseSync): void {
 export class BudgetLedger {
   private readonly coreDb: AvenloCoreDbService | undefined
   private readonly inMemoryOnly: boolean
+  private readonly now: () => number
+  private readonly sqliteRetryCooldownMs: number
   private db: DatabaseSync | undefined
-  private sqliteDisabled: boolean
+  private sqliteRetryAfterMs = 0
   private memEpoch = 0
   private memGeneration = 0
+  private pendingFallbackEpochBumps = 0
+  private pendingFallbackGenerationBumps = 0
   private readonly memBudgets = new Map<string, { granted: number; used: number }>()
   private readonly memCredits = new Set<string>()
   private readonly explicitGrantedWindows = new Set<string>()
@@ -130,13 +141,22 @@ export class BudgetLedger {
   constructor(options: BudgetLedgerOptions = {}) {
     this.inMemoryOnly = options.inMemoryOnly === true
       || (options.db === undefined && options.directory === undefined && options.coreDb === undefined)
-    this.sqliteDisabled = options.inMemoryOnly === true
+    this.now = options.now ?? Date.now
+    this.sqliteRetryCooldownMs = options.sqliteRetryCooldownMs !== undefined
+      && Number.isFinite(options.sqliteRetryCooldownMs)
+      && options.sqliteRetryCooldownMs >= 0
+      ? Math.trunc(options.sqliteRetryCooldownMs)
+      : DEFAULT_SQLITE_RETRY_COOLDOWN_MS
     if (options.db !== undefined) {
       this.db = options.db
       applyBudgetSchema(this.db)
     } else if (!this.inMemoryOnly) {
       this.coreDb = options.coreDb ?? (options.directory !== undefined ? openCoreDb(options.directory) : undefined)
     }
+  }
+
+  private isSqliteCoolingDown(): boolean {
+    return this.sqliteRetryAfterMs > 0 && this.now() < this.sqliteRetryAfterMs
   }
 
   /** 判断指定窗口是否在本账本生命周期内被显式 `grant` 授信过。 */
@@ -156,23 +176,48 @@ export class BudgetLedger {
     return typeof row?.epoch === 'number' ? row.epoch : this.memEpoch + 1
   }
 
+  private syncEffectiveEpochState(
+    dbEpoch: number | undefined,
+    dbGeneration: number | undefined,
+  ): { readonly policyEpoch: number; readonly generation: number } {
+    const policyEpoch = typeof dbEpoch === 'number'
+      ? Math.max(dbEpoch + this.pendingFallbackEpochBumps, this.memEpoch)
+      : this.memEpoch
+    const generation = typeof dbGeneration === 'number'
+      ? Math.max(dbGeneration + this.pendingFallbackGenerationBumps, this.memGeneration)
+      : this.memGeneration
+    this.memEpoch = Math.max(this.memEpoch, policyEpoch)
+    this.memGeneration = Math.max(this.memGeneration, generation)
+    return { policyEpoch, generation }
+  }
+
   private withDb<T>(forWrite: boolean, fallback: () => T, fn: (db: DatabaseSync) => T): T {
-    if (this.closed || this.sqliteDisabled) return fallback()
+    if (this.closed || this.inMemoryOnly || this.isSqliteCoolingDown()) return fallback()
     if (this.db !== undefined) return fn(this.db)
     if (this.coreDb === undefined) return fallback()
     try {
       if (!forWrite) {
-        return this.coreDb.withRead((db, prepare) => {
+        const outcome = this.coreDb.withRead<T | typeof SQLITE_READ_FALLBACK>((db, prepare) => {
           if (prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'am_state'").get() === undefined) {
-            return fallback()
+            return SQLITE_READ_FALLBACK
           }
           return fn(db)
-        }, fallback())
+        }, SQLITE_READ_FALLBACK)
+        if (outcome === SQLITE_READ_FALLBACK) return fallback()
+        return outcome
       }
-      return this.coreDb.withImmediateTx((db) => {
-        if (this.memEpoch > 0 || this.memGeneration > 0) {
-          db.prepare('UPDATE am_state SET epoch = MAX(epoch, ?), generation = MAX(generation, ?) WHERE id = 1')
-            .run(this.memEpoch, this.memGeneration)
+      const outcome = this.coreDb.withImmediateTx((db) => {
+        const pendingEpoch = this.pendingFallbackEpochBumps
+        const pendingGen = this.pendingFallbackGenerationBumps
+        if (pendingEpoch > 0 || pendingGen > 0 || this.memEpoch > 0 || this.memGeneration > 0) {
+          db.prepare('INSERT OR IGNORE INTO am_state (id, epoch, generation) VALUES (1, 0, 0)').run()
+          if (pendingEpoch > 0 || pendingGen > 0) {
+            db.prepare('UPDATE am_state SET epoch = MAX(epoch + ?, ?), generation = MAX(generation + ?, ?) WHERE id = 1')
+              .run(pendingEpoch, this.memEpoch, pendingGen, this.memGeneration)
+          } else {
+            db.prepare('UPDATE am_state SET epoch = MAX(epoch, ?), generation = MAX(generation, ?) WHERE id = 1')
+              .run(this.memEpoch, this.memGeneration)
+          }
         }
         for (const [win, entry] of this.memBudgets) {
           db.prepare('INSERT OR IGNORE INTO am_budget (window, granted, used) VALUES (?, ?, ?)')
@@ -182,11 +227,25 @@ export class BudgetLedger {
           db.prepare('INSERT OR IGNORE INTO am_credit (id, created_at) VALUES (?, ?)')
             .run(creditId, new Date().toISOString())
         }
-        return fn(db)
+        const value = fn(db)
+        const stateRow = db.prepare('SELECT epoch, generation FROM am_state WHERE id = 1').get()
+        return {
+          value,
+          epoch: typeof stateRow?.epoch === 'number' ? stateRow.epoch : undefined,
+          generation: typeof stateRow?.generation === 'number' ? stateRow.generation : undefined,
+        }
       })
+      this.pendingFallbackEpochBumps = 0
+      this.pendingFallbackGenerationBumps = 0
+      this.sqliteRetryAfterMs = 0
+      if (outcome.epoch !== undefined) this.memEpoch = Math.max(this.memEpoch, outcome.epoch)
+      if (outcome.generation !== undefined) this.memGeneration = Math.max(this.memGeneration, outcome.generation)
+      return outcome.value
     } catch (error: unknown) {
       if (forWrite) {
-        if (!isTransientSqliteContentionError(error)) this.sqliteDisabled = true
+        if (!isTransientSqliteContentionError(error)) {
+          this.sqliteRetryAfterMs = this.now() + this.sqliteRetryCooldownMs
+        }
         reportMemoryUnexpectedFallback('budget-ledger sqlite write fallback', error)
       }
       return fallback()
@@ -216,8 +275,11 @@ export class BudgetLedger {
    */
   getPolicyEpoch(): number {
     return this.withDb(false, () => this.memEpoch, (db) => {
-      const row = db.prepare('SELECT epoch FROM am_state WHERE id = 1').get()
-      return typeof row?.epoch === 'number' ? row.epoch : this.memEpoch
+      const row = db.prepare('SELECT epoch, generation FROM am_state WHERE id = 1').get()
+      return this.syncEffectiveEpochState(
+        typeof row?.epoch === 'number' ? row.epoch : undefined,
+        typeof row?.generation === 'number' ? row.generation : undefined,
+      ).policyEpoch
     })
   }
 
@@ -227,8 +289,11 @@ export class BudgetLedger {
    */
   getGeneration(): number {
     return this.withDb(false, () => this.memGeneration, (db) => {
-      const row = db.prepare('SELECT generation FROM am_state WHERE id = 1').get()
-      return typeof row?.generation === 'number' ? row.generation : this.memGeneration
+      const row = db.prepare('SELECT epoch, generation FROM am_state WHERE id = 1').get()
+      return this.syncEffectiveEpochState(
+        typeof row?.epoch === 'number' ? row.epoch : undefined,
+        typeof row?.generation === 'number' ? row.generation : undefined,
+      ).generation
     })
   }
 
@@ -239,10 +304,10 @@ export class BudgetLedger {
   snapshotEpoch(): { readonly policyEpoch: number; readonly generation: number } {
     return this.withDb(false, () => ({ policyEpoch: this.memEpoch, generation: this.memGeneration }), (db) => {
       const row = db.prepare('SELECT epoch, generation FROM am_state WHERE id = 1').get()
-      return {
-        policyEpoch: typeof row?.epoch === 'number' ? row.epoch : this.memEpoch,
-        generation: typeof row?.generation === 'number' ? row.generation : this.memGeneration,
-      }
+      return this.syncEffectiveEpochState(
+        typeof row?.epoch === 'number' ? row.epoch : undefined,
+        typeof row?.generation === 'number' ? row.generation : undefined,
+      )
     })
   }
 
@@ -251,9 +316,28 @@ export class BudgetLedger {
    * @returns 递增后的最新策略代次。
    */
   bumpPolicyEpoch(): number {
+    const wasCoolingDown = this.isSqliteCoolingDown()
     const res = this.withDb<{ readonly epoch: number; readonly generation?: number }>(true, () => {
+      if (!this.inMemoryOnly && this.coreDb !== undefined && !this.closed && !wasCoolingDown && this.pendingFallbackEpochBumps === 0) {
+        const current = this.coreDb.withRead((db, prepare) => {
+          if (prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'am_state'").get() === undefined) {
+            return undefined
+          }
+          const row = db.prepare('SELECT epoch, generation FROM am_state WHERE id = 1').get()
+          return {
+            epoch: typeof row?.epoch === 'number' ? row.epoch : undefined,
+            generation: typeof row?.generation === 'number' ? row.generation : undefined,
+          }
+        }, undefined)
+        if (current?.epoch !== undefined) this.memEpoch = Math.max(this.memEpoch, current.epoch)
+        if (current?.generation !== undefined) this.memGeneration = Math.max(this.memGeneration, current.generation)
+      }
       this.memEpoch += 1
       this.memGeneration += 1
+      if (!this.inMemoryOnly && !this.closed) {
+        this.pendingFallbackEpochBumps += 1
+        this.pendingFallbackGenerationBumps += 1
+      }
       return { epoch: this.memEpoch }
     }, db => this.runInTx(db, true, () => {
       db.prepare('INSERT OR IGNORE INTO am_state (id, epoch, generation) VALUES (1, 0, 0)').run()
@@ -264,8 +348,8 @@ export class BudgetLedger {
       return { epoch, generation }
     }))
     if (res.generation !== undefined) {
-      this.memEpoch = res.epoch
-      this.memGeneration = res.generation
+      this.memEpoch = Math.max(this.memEpoch, res.epoch)
+      this.memGeneration = Math.max(this.memGeneration, res.generation)
     }
     return res.epoch
   }
@@ -284,19 +368,25 @@ export class BudgetLedger {
     if (window.trim().length === 0 || safeAmount === undefined || safeCap === undefined) {
       throw new RangeError('memory: invalid budget grant parameters')
     }
-    return this.withDb(true, () => {
+    const outcome = this.withDb<{ readonly result: BudgetGrantResult; readonly committedSqlite: boolean }>(true, () => {
       if (!this.inMemoryOnly) {
-        return { applied: false, window, granted: 0, used: 0, remaining: 0 }
+        return {
+          result: { applied: false, window, granted: 0, used: 0, remaining: 0 },
+          committedSqlite: false,
+        }
       }
       const creditKey = creditId === undefined ? undefined : `grant:${creditId}`
       if (creditKey !== undefined && this.memCredits.has(creditKey)) {
         const cur = this.memBudgets.get(window) ?? { granted: 0, used: 0 }
         return {
-          applied: false,
-          window,
-          granted: cur.granted,
-          used: cur.used,
-          remaining: Math.max(0, cur.granted - cur.used),
+          result: {
+            applied: false,
+            window,
+            granted: cur.granted,
+            used: cur.used,
+            remaining: Math.max(0, cur.granted - cur.used),
+          },
+          committedSqlite: false,
         }
       }
       if (creditKey !== undefined) this.memCredits.add(creditKey)
@@ -305,14 +395,16 @@ export class BudgetLedger {
       this.memBudgets.set(window, { granted: nextGranted, used: prev.used })
       this.explicitGrantedWindows.add(window)
       return {
-        applied: true,
-        window,
-        granted: nextGranted,
-        used: prev.used,
-        remaining: Math.max(0, nextGranted - prev.used),
+        result: {
+          applied: true,
+          window,
+          granted: nextGranted,
+          used: prev.used,
+          remaining: Math.max(0, nextGranted - prev.used),
+        },
+        committedSqlite: false,
       }
     }, db => this.runInTx(db, true, () => {
-      this.explicitGrantedWindows.add(window)
       if (creditId !== undefined) {
         const inserted = db.prepare('INSERT OR IGNORE INTO am_credit (id, created_at) VALUES (?, ?)')
           .run(`grant:${creditId}`, new Date().toISOString())
@@ -320,7 +412,10 @@ export class BudgetLedger {
           const existing = db.prepare('SELECT granted, used FROM am_budget WHERE window = ?').get(window)
           const g = typeof existing?.granted === 'number' ? existing.granted : 0
           const u = typeof existing?.used === 'number' ? existing.used : 0
-          return { applied: false, window, granted: g, used: u, remaining: Math.max(0, g - u) }
+          return {
+            result: { applied: false, window, granted: g, used: u, remaining: Math.max(0, g - u) },
+            committedSqlite: true,
+          }
         }
       }
       const existing = db.prepare('SELECT granted, used FROM am_budget WHERE window = ?').get(window)
@@ -331,15 +426,24 @@ export class BudgetLedger {
         'INSERT INTO am_budget (window, granted, used) VALUES (?, ?, 0) '
         + 'ON CONFLICT(window) DO UPDATE SET granted = excluded.granted',
       ).run(window, nextGranted)
-      this.memBudgets.set(window, { granted: nextGranted, used: curUsed })
       return {
-        applied: true,
-        window,
-        granted: nextGranted,
-        used: curUsed,
-        remaining: Math.max(0, nextGranted - curUsed),
+        result: {
+          applied: true,
+          window,
+          granted: nextGranted,
+          used: curUsed,
+          remaining: Math.max(0, nextGranted - curUsed),
+        },
+        committedSqlite: true,
       }
     }))
+    if (outcome.committedSqlite) {
+      this.explicitGrantedWindows.add(window)
+      if (outcome.result.applied) {
+        this.memBudgets.set(window, { granted: outcome.result.granted, used: outcome.result.used })
+      }
+    }
+    return outcome.result
   }
 
   /**
@@ -364,10 +468,10 @@ export class BudgetLedger {
       backend: 'memory',
       reason: 'ledger-unavailable',
     })
-    if (this.closed || (!this.inMemoryOnly && this.sqliteDisabled)) {
+    if (this.closed || (!this.inMemoryOnly && this.isSqliteCoolingDown())) {
       return unavailable()
     }
-    return this.withDb(true, () => {
+    const res = this.withDb(true, () => {
       if (!this.inMemoryOnly) return unavailable()
       const creditKey = creditId === undefined ? undefined : `reserve:${creditId}`
       const entry = this.memBudgets.get(window) ?? { granted: 0, used: 0 }
@@ -379,7 +483,7 @@ export class BudgetLedger {
           granted: entry.granted,
           used: entry.used,
           remaining: Math.max(0, entry.granted - entry.used),
-          backend: 'memory',
+          backend: 'memory' as const,
         }
       }
       if (entry.granted - entry.used < safeCost) {
@@ -390,7 +494,7 @@ export class BudgetLedger {
           granted: entry.granted,
           used: entry.used,
           remaining: Math.max(0, entry.granted - entry.used),
-          backend: 'memory',
+          backend: 'memory' as const,
         }
       }
       const nextUsed = entry.used + safeCost
@@ -403,7 +507,7 @@ export class BudgetLedger {
         granted: entry.granted,
         used: nextUsed,
         remaining: Math.max(0, entry.granted - nextUsed),
-        backend: 'memory',
+        backend: 'memory' as const,
       }
     }, db => this.runInTx(db, true, () => {
       const creditKey = creditId === undefined ? undefined : `reserve:${creditId}`
@@ -420,7 +524,7 @@ export class BudgetLedger {
             granted,
             used,
             remaining: Math.max(0, granted - used),
-            backend: 'sqlite',
+            backend: 'sqlite' as const,
           }
         }
       }
@@ -435,7 +539,7 @@ export class BudgetLedger {
           granted,
           used,
           remaining: Math.max(0, granted - used),
-          backend: 'sqlite',
+          backend: 'sqlite' as const,
         }
       }
       if (creditKey !== undefined) {
@@ -443,7 +547,6 @@ export class BudgetLedger {
           .run(creditKey, new Date().toISOString())
       }
       const nextUsed = used + safeCost
-      this.memBudgets.set(window, { granted, used: nextUsed })
       return {
         allowed: true,
         deduplicated: false,
@@ -451,9 +554,13 @@ export class BudgetLedger {
         granted,
         used: nextUsed,
         remaining: Math.max(0, granted - nextUsed),
-        backend: 'sqlite',
+        backend: 'sqlite' as const,
       }
     }))
+    if (res.backend === 'sqlite' && res.allowed && !res.deduplicated) {
+      this.memBudgets.set(window, { granted: res.granted, used: res.used })
+    }
+    return res
   }
 
   /**
@@ -464,23 +571,24 @@ export class BudgetLedger {
   ensureDefaultWindowGrant(window: string, defaultGrant: number): void {
     const safeGrant = normalizeNonNegativeInt(defaultGrant)
     if (safeGrant === undefined || window.trim().length === 0) return
-    if (this.closed || (!this.inMemoryOnly && this.sqliteDisabled)) return
-    this.withDb(false, () => {
+    if (this.closed) return
+    if (this.inMemoryOnly) {
       if (!this.memBudgets.has(window)) {
         this.memBudgets.set(window, { granted: safeGrant, used: 0 })
       }
-    }, (db) => {
-      const row = db.prepare('SELECT granted, used FROM am_budget WHERE window = ?').get(window)
-      if (row !== undefined && typeof row.granted === 'number' && typeof row.used === 'number') {
-        this.memBudgets.set(window, { granted: row.granted, used: row.used })
-      } else {
-        if (this.db !== undefined) {
-          db.prepare('INSERT OR IGNORE INTO am_budget (window, granted, used) VALUES (?, ?, 0)').run(window, safeGrant)
-        }
-        if (!this.memBudgets.has(window)) {
-          this.memBudgets.set(window, { granted: safeGrant, used: 0 })
-        }
-      }
+      return
+    }
+    if (this.isSqliteCoolingDown()) return
+    const alreadyExists = this.withDb(
+      false,
+      () => false,
+      db => db.prepare('SELECT 1 FROM am_budget WHERE window = ?').get(window) !== undefined,
+    )
+    if (alreadyExists) return
+    this.withDb(true, () => {}, (db) => {
+      this.runInTx(db, true, () => {
+        db.prepare('INSERT OR IGNORE INTO am_budget (window, granted, used) VALUES (?, ?, 0)').run(window, safeGrant)
+      })
     })
   }
 
@@ -510,8 +618,10 @@ export class BudgetLedger {
       }
     }, (db) => {
       const stateRow = db.prepare('SELECT epoch, generation FROM am_state WHERE id = 1').get()
-      const policyEpoch = typeof stateRow?.epoch === 'number' ? stateRow.epoch : this.memEpoch
-      const generation = typeof stateRow?.generation === 'number' ? stateRow.generation : this.memGeneration
+      const { policyEpoch, generation } = this.syncEffectiveEpochState(
+        typeof stateRow?.epoch === 'number' ? stateRow.epoch : undefined,
+        typeof stateRow?.generation === 'number' ? stateRow.generation : undefined,
+      )
       const rows = window === undefined
         ? db.prepare('SELECT window, granted, used FROM am_budget ORDER BY window ASC').all()
         : db.prepare('SELECT window, granted, used FROM am_budget WHERE window = ?').all(window)

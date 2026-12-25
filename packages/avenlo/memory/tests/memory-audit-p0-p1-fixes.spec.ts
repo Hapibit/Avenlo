@@ -953,4 +953,153 @@ describe('memory audit P0/P1/P2 fixes (#01, #03, #04, #05, #13)', () => {
     expect(checkStore.get(explicitRec.id)?.tier).toBe('long_term')
     expect(checkStore.get(explicitRec.id)?.reuseCount).toBe(2)
   })
+
+  it('P1 BudgetLedger: keeps withDb read fallback truly lazy (never poisoning memBudgets) and recovers after transient EACCES/SQLITE_READONLY cooldown', async () => {
+    const dir = await makeTempDir('avenlo-budget-lazy-cooldown-')
+    const { openCoreDb, closeCoreDb } = await import('../src/core-db.ts')
+    const coreDb = openCoreDb(dir)
+    cleanups.push(async () => { closeCoreDb(dir) })
+
+    let clock = 10_000
+    const ledger = new BudgetLedger({ coreDb, now: () => clock, sqliteRetryCooldownMs: 5_000 })
+    cleanups.push(async () => { ledger.close() })
+
+    // 1. Seed a tight exhausted window in SQLite
+    expect(ledger.grant('win-tight', 50, 50, 'seed-tight')).toMatchObject({ applied: true, granted: 50, remaining: 50 })
+    expect(ledger.reserve('win-tight', 50, 'use-tight')).toMatchObject({ allowed: true, used: 50, remaining: 0, backend: 'sqlite' })
+
+    // Spy on coreDb.withRead: ensureDefaultWindowGrant must pass a lazy sentinel (NEVER eagerly evaluating fallback)
+    const withReadSpy = vi.spyOn(coreDb, 'withRead')
+    ledger.ensureDefaultWindowGrant('win-tight', 2_000_000)
+    expect(withReadSpy).toHaveBeenCalled()
+    expect(typeof withReadSpy.mock.calls[0]?.[1]).toBe('symbol')
+    expect(ledger.reserve('win-tight', 1, 'over-tight')).toMatchObject({ allowed: false, granted: 50, used: 50, remaining: 0 })
+
+    // 2. When SQLite reads transiently fail, ensureDefaultWindowGrant MUST NOT poison memBudgets!
+    const failReadOnce = vi.spyOn(coreDb, 'withRead').mockImplementation((_fn, fallback) => fallback)
+    const failWriteOnce = vi.spyOn(coreDb, 'withImmediateTx').mockImplementation(() => {
+      throw Object.assign(new Error('SQLITE_READONLY: attempt to write a readonly database'), { code: 'SQLITE_READONLY' })
+    })
+    ledger.ensureDefaultWindowGrant('win-unseen', 2_000_000)
+    expect(ledger.getBudgetSnapshot('win-unseen')).toMatchObject({ backend: 'memory', windows: [] })
+    // During cooldown window (clock = 12_000 < 15_000), reserve stays fail-closed without retrying SQLite
+    const txCallsBeforeCooldown = failWriteOnce.mock.calls.length
+    clock = 12_000
+    expect(ledger.reserve('win-tight', 10, 'during-cooldown')).toMatchObject({
+      allowed: false,
+      backend: 'memory',
+      reason: 'ledger-unavailable',
+    })
+    expect(failWriteOnce.mock.calls.length).toBe(txCallsBeforeCooldown)
+
+    // 3. Transient EACCES/SQLITE_READONLY clears & clock advances past cooldown -> SQLite recovers cleanly!
+    failReadOnce.mockRestore()
+    failWriteOnce.mockRestore()
+    clock = 15_000
+    const recoveredGrant = ledger.grant('win-recovered', 200, 200, 'rec-grant')
+    expect(recoveredGrant).toMatchObject({ applied: true, granted: 200, remaining: 200 })
+    const recoveredReserve = ledger.reserve('win-recovered', 75, 'rec-use')
+    expect(recoveredReserve).toMatchObject({ allowed: true, used: 75, remaining: 125, backend: 'sqlite' })
+    // And win-unseen was NEVER silently flushed into SQLite from poisoned memBudgets!
+    expect(ledger.getBudgetSnapshot('win-unseen')).toMatchObject({ backend: 'sqlite', windows: [] })
+    expect(ledger.getBudgetSnapshot('win-recovered')).toMatchObject({
+      backend: 'sqlite',
+      windows: [{ window: 'win-recovered', granted: 200, used: 75, remaining: 125 }],
+    })
+  })
+
+  it('AR2 P1 BudgetLedger: readonly reads never clear write cooldown or regress policyEpoch (1 -> 0), and fallback bumps after bumpPolicyEpochInTx recover monotonically (3 + 1 + 1 -> 5)', async () => {
+    const { openCoreDb, closeCoreDb } = await import('../src/core-db.ts')
+
+    // 2a. Readonly cooldown must NOT regress policyEpoch 1 -> 0 or clear write-failure cooldown
+    const dirA = await makeTempDir('avenlo-budget-ar2-2a-')
+    const coreDbA = openCoreDb(dirA)
+    cleanups.push(async () => { closeCoreDb(dirA) })
+
+    let clockA = 10_000
+    const ledgerA = new BudgetLedger({ coreDb: coreDbA, now: () => clockA, sqliteRetryCooldownMs: 5_000 })
+    cleanups.push(async () => { ledgerA.close() })
+    expect(ledgerA.grant('seed-2a', 100, 100, 'seed-2a')).toMatchObject({ applied: true })
+    expect(ledgerA.getPolicyEpoch()).toBe(0)
+
+    const readonlySpyA = vi.spyOn(coreDbA, 'withImmediateTx').mockImplementation(() => {
+      throw Object.assign(new Error('SQLITE_READONLY: attempt to write a readonly database'), { code: 'SQLITE_READONLY' })
+    })
+    expect(ledgerA.bumpPolicyEpoch()).toBe(1)
+    expect(ledgerA.getPolicyEpoch()).toBe(1)
+
+    // Advance past cooldown while SQLite is STILL readonly: withRead succeeds (DB still 0), MUST stay 1 (never 1 -> 0!)
+    clockA = 15_000
+    expect(ledgerA.getPolicyEpoch()).toBe(1)
+    expect(ledgerA.getGeneration()).toBe(1)
+    expect(ledgerA.snapshotEpoch()).toEqual({ policyEpoch: 1, generation: 1 })
+    expect(ledgerA.getBudgetSnapshot('seed-2a')).toMatchObject({ policyEpoch: 1, generation: 1, backend: 'sqlite' })
+
+    // Trigger write failure again to re-arm cooldown [15_000, 20_000); reads must NOT clear the write cooldown
+    expect(ledgerA.reserve('seed-2a', 10, 'ro-write')).toMatchObject({ allowed: false, reason: 'ledger-unavailable' })
+    const failedWritesBefore = readonlySpyA.mock.calls.length
+    clockA = 16_000
+    expect(ledgerA.getPolicyEpoch()).toBe(1)
+    expect(ledgerA.reserve('seed-2a', 10, 'still-cooling')).toMatchObject({ allowed: false, reason: 'ledger-unavailable' })
+    expect(readonlySpyA.mock.calls.length).toBe(failedWritesBefore)
+
+    // Once SQLite becomes writable again after cooldown, next bump advances cleanly 1 -> 2
+    readonlySpyA.mockRestore()
+    clockA = 20_000
+    expect(ledgerA.bumpPolicyEpoch()).toBe(2)
+    expect(ledgerA.getPolicyEpoch()).toBe(2)
+    expect(ledgerA.getGeneration()).toBe(2)
+
+    // 2b. 3x bumpPolicyEpochInTx + SQLITE_READONLY fallback bump + recovery bump -> 5 (both readonly-readable & full-outage)
+    const dirB = await makeTempDir('avenlo-budget-ar2-2b-')
+    const coreDbB = openCoreDb(dirB)
+    cleanups.push(async () => { closeCoreDb(dirB) })
+
+    let clockB = 10_000
+    const ledgerB = new BudgetLedger({ coreDb: coreDbB, now: () => clockB, sqliteRetryCooldownMs: 5_000 })
+    cleanups.push(async () => { ledgerB.close() })
+
+    expect(coreDbB.withImmediateTx((db, prepare) => ledgerB.bumpPolicyEpochInTx(db, prepare))).toBe(1)
+    expect(coreDbB.withImmediateTx((db, prepare) => ledgerB.bumpPolicyEpochInTx(db, prepare))).toBe(2)
+    expect(coreDbB.withImmediateTx((db, prepare) => ledgerB.bumpPolicyEpochInTx(db, prepare))).toBe(3)
+
+    const readonlySpyB = vi.spyOn(coreDbB, 'withImmediateTx').mockImplementation(() => {
+      throw Object.assign(new Error('SQLITE_READONLY: attempt to write a readonly database'), { code: 'SQLITE_READONLY' })
+    })
+    expect(ledgerB.bumpPolicyEpoch()).toBe(4)
+    expect(ledgerB.getPolicyEpoch()).toBe(4)
+
+    readonlySpyB.mockRestore()
+    clockB = 15_000
+    expect(ledgerB.bumpPolicyEpoch()).toBe(5)
+    expect(ledgerB.getPolicyEpoch()).toBe(5)
+    expect(ledgerB.getGeneration()).toBe(5)
+    expect(ledgerB.bumpPolicyEpoch()).toBe(6)
+
+    // Also verify full read+write outage after 3x bumpPolicyEpochInTx still preserves the fallback bump -> 5 on recovery
+    const dirC = await makeTempDir('avenlo-budget-ar2-2b-full-')
+    const coreDbC = openCoreDb(dirC)
+    cleanups.push(async () => { closeCoreDb(dirC) })
+
+    let clockC = 10_000
+    const ledgerC = new BudgetLedger({ coreDb: coreDbC, now: () => clockC, sqliteRetryCooldownMs: 5_000 })
+    cleanups.push(async () => { ledgerC.close() })
+
+    expect(coreDbC.withImmediateTx((db, prepare) => ledgerC.bumpPolicyEpochInTx(db, prepare))).toBe(1)
+    expect(coreDbC.withImmediateTx((db, prepare) => ledgerC.bumpPolicyEpochInTx(db, prepare))).toBe(2)
+    expect(coreDbC.withImmediateTx((db, prepare) => ledgerC.bumpPolicyEpochInTx(db, prepare))).toBe(3)
+
+    const readOutageC = vi.spyOn(coreDbC, 'withRead').mockImplementation((_fn, fallback) => fallback)
+    const writeOutageC = vi.spyOn(coreDbC, 'withImmediateTx').mockImplementation(() => {
+      throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' })
+    })
+    ledgerC.bumpPolicyEpoch()
+
+    readOutageC.mockRestore()
+    writeOutageC.mockRestore()
+    clockC = 15_000
+    expect(ledgerC.bumpPolicyEpoch()).toBe(5)
+    expect(ledgerC.getPolicyEpoch()).toBe(5)
+    expect(ledgerC.getGeneration()).toBe(5)
+  })
 })

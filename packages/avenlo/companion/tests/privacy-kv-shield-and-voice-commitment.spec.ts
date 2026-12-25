@@ -873,6 +873,12 @@ describe('companion privacy lens enforcement, startup tombstone reconciliation, 
     })
     expect(companion.readMemorySessionLens({ get: () => throwingGetterService }, 's1')).toBe('incognito')
     expect(companion.readMemorySessionLens({ get: () => { throw new Error('unmounted-strict') } }, 's1')).toBe('full')
+    // Unknown or unexpected lens values MUST fail closed to 'incognito' (never fail open to 'full')
+    for (const unexpected of ['strict', '', null, undefined, 42, { lens: 'full' }]) {
+      expect(companion.readMemorySessionLens({ get: () => ({ getSessionLens: () => unexpected }) }, 's1')).toBe('incognito')
+    }
+    expect(companion.readMemorySessionLens({ get: () => ({ getSessionLens: () => 'full' }) }, 's1')).toBe('full')
+    expect(companion.readMemorySessionLens({ get: () => ({ getSessionLens: () => 'workspace' }) }, 's1')).toBe('workspace')
 
     // 3. Zero-double-eval Object.create(agent) shadow + full incognito closure across life/body/growth/trial/task/service/idle-root
     const home = await makeTempDir('avenlo-comp-full-closure-')

@@ -831,5 +831,42 @@ describe('Phase A Core SQLite L4 Invariants (avenlo-core.sqlite)', () => {
     } finally {
       store.close()
     }
+
+    // 4. ProspectiveMemoryStore sibling post-COMMIT invariant: failed COMMIT never poisons in-memory cache
+    const prospDir = await makeTempDir('avenlo-prosp-commit-fail-')
+    const prospDb = openCoreDb(prospDir)
+    const { ProspectiveMemoryStore } = await import('../src/prospective-memory.ts')
+    const prosp = new ProspectiveMemoryStore(prospDir, { coreDb: prospDb })
+    try {
+      const seeded = await prosp.add({
+        triggerType: 'topic_mention',
+        condition: '发版检查',
+        actionPrompt: '先核对数据库迁移回滚脚本',
+      })
+      expect(prosp.list()).toHaveLength(1)
+
+      const origWithTx = prospDb.withImmediateTx.bind(prospDb)
+      vi.spyOn(prospDb, 'withImmediateTx').mockImplementation(fn =>
+        origWithTx((rawDb, prepare) => {
+          fn(rawDb, prepare)
+          throw new Error('SQLITE_FULL: simulated prospective COMMIT failure')
+        }))
+
+      await expect(prosp.add({
+        triggerType: 'topic_mention',
+        condition: '失败前瞻',
+        actionPrompt: '绝不该留在内存缓存里',
+      })).rejects.toThrow(/simulated prospective COMMIT failure/iu)
+      await expect(prosp.resolve(seeded.id)).rejects.toThrow(/simulated prospective COMMIT failure/iu)
+      await expect(prosp.remove(seeded.id)).rejects.toThrow(/simulated prospective COMMIT failure/iu)
+
+      vi.restoreAllMocks()
+      const cachedAfterFail = prosp.list()
+      expect(cachedAfterFail).toHaveLength(1)
+      expect(cachedAfterFail[0]?.id).toBe(seeded.id)
+      expect(cachedAfterFail[0]?.status).toBe('armed')
+    } finally {
+      prospDb.close()
+    }
   })
 })

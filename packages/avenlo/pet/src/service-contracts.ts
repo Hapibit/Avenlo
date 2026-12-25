@@ -98,6 +98,7 @@ export interface BackgroundLlmPermitDecision {
   readonly focusLevel: AttentionFocusLevel
   readonly remainingCalls: number
   readonly remainingTokens: number
+  readonly reservationId?: string
 }
 
 /** 当日后台 LLM 预算只读快照。 */
@@ -137,7 +138,8 @@ export interface AttentionArbiterServicePort {
   ): unknown
   evaluateAmbientGate?(category: string, nowMs?: number, options?: Record<string, unknown>): unknown
   acquireBackgroundLlmPermit?(request: BackgroundLlmPermitRequest): unknown
-  recordBackgroundLlmUsage?(tokens: number, nowMs?: number): unknown
+  recordBackgroundLlmUsage?(tokens: number, nowMs?: number, reservationId?: string): unknown
+  releaseBackgroundLlmPermit?(reservationId: string, nowMs?: number): unknown
   getBackgroundLlmBudget?(nowMs?: number): unknown
   registerWakeupTask?(
     id: string,

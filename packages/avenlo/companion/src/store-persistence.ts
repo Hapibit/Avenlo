@@ -802,13 +802,13 @@ export function mutatePersonaDb<T>(input: {
 }): Promise<T> {
   const { db, change, validateNext, onCommitted, signal, skipWriteIfUnchanged, inTxAfterWrite } = input
   signal?.throwIfAborted()
-  const outcome = db.withImmediateTx((_db, prepare) => {
+  const { committedNext, result } = db.withImmediateTx((_db, prepare) => {
     const doc = readPersonaDocumentInTx(prepare)
     signal?.throwIfAborted()
     if (doc === undefined) throw new Error('companion: persona record disappeared')
     const next = doc.persona
     const before = skipWriteIfUnchanged ? structuredClone(next) : undefined
-    const result = change(next, doc.cascadeReconciled)
+    const changed = change(next, doc.cascadeReconciled)
     if (
       skipWriteIfUnchanged
       && doc.cascadeReconciled === undefined
@@ -816,17 +816,16 @@ export function mutatePersonaDb<T>(input: {
       && before !== undefined
       && isDeepStrictEqual(before, next)
     ) {
-      onCommitted(next)
-      return structuredClone(result)
+      return { committedNext: next, result: structuredClone(changed) }
     }
     validateNext(next)
     signal?.throwIfAborted()
     writePersonaInTx(prepare, next)
     inTxAfterWrite?.(prepare)
-    onCommitted(next)
-    return structuredClone(result)
+    return { committedNext: next, result: structuredClone(changed) }
   })
-  return Promise.resolve(outcome)
+  onCommitted(committedNext)
+  return Promise.resolve(result)
 }
 
 /** 执行客观记忆变更对账（合并物理级联部分遗忘结果并在无变更时零写盘短路）。 */

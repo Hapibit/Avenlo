@@ -581,7 +581,7 @@ export class ProspectiveMemoryStore {
               utteranceStartedAt: utteranceStartedMs,
             }),
           }
-          return { trigger: dropped, mutated: false }
+          return { trigger: dropped, mutated: false as const }
         }
       }
 
@@ -595,7 +595,7 @@ export class ProspectiveMemoryStore {
         && item.actionPrompt.toLowerCase() === actionPrompt.toLowerCase()
         && item.workspaceId === input.workspaceId
       ))
-      if (duplicate !== undefined) return { trigger: duplicate, mutated: false }
+      if (duplicate !== undefined) return { trigger: duplicate, mutated: false as const }
       const activeCount = current.filter(item => item.status !== 'resolved').length
       if (activeCount >= MAX_ACTIVE_PROSPECTIVE_TRIGGERS) {
         throw new Error('memory: 前瞻触发器数量已达上限。')
@@ -624,11 +624,13 @@ export class ProspectiveMemoryStore {
       upsertTriggerInTx(prepare, trigger, pickDefined({ source: input.source, sessionId: input.sessionId }))
       const nextRev = bumpProspectiveRev(prepare)
       current.push(trigger)
-      this.cache = current
-      this.cachedRev = nextRev
-      return { trigger, mutated: true }
+      return { trigger, mutated: true as const, nextCache: current, nextRev }
     })
-    if (added.mutated) this.onMutated?.()
+    if (added.mutated) {
+      this.cache = added.nextCache
+      this.cachedRev = added.nextRev
+      this.onMutated?.()
+    }
     return added.trigger
   }
 
@@ -665,19 +667,18 @@ export class ProspectiveMemoryStore {
       return []
     }
 
-    const outMatches = this.coreDb.withImmediateTx((_db, prepare) => {
+    const txOutcome = this.coreDb.withImmediateTx((_db, prepare) => {
       const current = loadTriggersFromStmt(prepare)
-      if (current.length === 0) return []
+      if (current.length === 0) return undefined
       const matches = matchProspectiveTriggers(current, effectiveContext).filter(m =>
         effectiveContext.turnId === undefined || this.lastFiredTurnById.get(m.trigger.id) !== effectiveContext.turnId,
       )
-      if (matches.length === 0) return []
+      if (matches.length === 0) return undefined
 
       const nowIso = effectiveContext.nowIso ?? new Date().toISOString()
       const firedIds = new Set(matches.map(m => m.trigger.id))
       const nextList: ProspectiveTrigger[] = current.map((item) => {
         if (!firedIds.has(item.id)) return item
-        if (effectiveContext.turnId !== undefined) this.lastFiredTurnById.set(item.id, effectiveContext.turnId)
         const nextCount = item.fireCount + 1
         const nextStatus: ProspectiveStatus = item.cadence === 'once' ? 'fired' : 'armed'
         const updated: ProspectiveTrigger = {
@@ -705,13 +706,20 @@ export class ProspectiveMemoryStore {
         return updated
       })
       const nextRev = bumpProspectiveRev(prepare)
-      this.cache = nextList
-      this.cachedRev = nextRev
-      return matches.map((m) => {
+      const mapped = matches.map((m) => {
         const updated = nextList.find(item => item.id === m.trigger.id)
         return updated ? { ...m, trigger: updated } : m
       })
+      return { matches: mapped, nextCache: nextList, nextRev, firedIds }
     })
+    const outMatches = txOutcome?.matches ?? []
+    if (txOutcome !== undefined) {
+      this.cache = txOutcome.nextCache
+      this.cachedRev = txOutcome.nextRev
+      if (effectiveContext.turnId !== undefined) {
+        for (const firedId of txOutcome.firedIds) this.lastFiredTurnById.set(firedId, effectiveContext.turnId)
+      }
+    }
     updateWorkspaceEdge()
     if (outMatches.length > 0) this.onMutated?.()
     return outMatches
@@ -719,7 +727,7 @@ export class ProspectiveMemoryStore {
 
   private resolveOrCancel(id: string, statusOverride: 'done' | 'cancelled', reason: string): ProspectiveTrigger | undefined {
     if (this.load().length === 0) return undefined
-    const updated = this.coreDb.withImmediateTx((_db, prepare) => {
+    const committed = this.coreDb.withImmediateTx((_db, prepare) => {
       const current = loadTriggersFromStmt(prepare)
       const idx = current.findIndex(item => item.id === id)
       const target = idx < 0 ? undefined : current[idx]
@@ -734,61 +742,84 @@ export class ProspectiveMemoryStore {
         commitmentText, nowMs, reason,
       )
       current[idx] = next
-      this.cache = current
-      this.cachedRev = bumpProspectiveRev(prepare)
-      return next
+      return { next, nextCache: current, nextRev: bumpProspectiveRev(prepare) }
     })
-    if (updated !== undefined) this.onMutated?.()
-    return updated
+    if (committed !== undefined) {
+      this.cache = committed.nextCache
+      this.cachedRev = committed.nextRev
+      this.onMutated?.()
+    }
+    return committed?.next
   }
 
   resolve(id: string): Promise<ProspectiveTrigger | undefined> {
-    return Promise.resolve(this.resolveOrCancel(id, 'done', 'resolved'))
+    try {
+      return Promise.resolve(this.resolveOrCancel(id, 'done', 'resolved'))
+    } catch (error: unknown) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)))
+    }
   }
   cancel(id: string): Promise<ProspectiveTrigger | undefined> {
-    return Promise.resolve(this.resolveOrCancel(id, 'cancelled', 'cancelled'))
+    try {
+      return Promise.resolve(this.resolveOrCancel(id, 'cancelled', 'cancelled'))
+    } catch (error: unknown) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)))
+    }
   }
 
   snooze(id: string, snoozeUntil: string): Promise<ProspectiveTrigger | undefined> {
-    const parsedMs = Date.parse(snoozeUntil)
-    if (!Number.isFinite(parsedMs)) return Promise.reject(new Error('memory: snoozeUntil 必须为有效时间戳。'))
-    const normalizedUntil = new Date(parsedMs).toISOString()
-    if (this.load().length === 0) return Promise.resolve(undefined)
-    const updated = this.coreDb.withImmediateTx((_db, prepare) => {
-      const current = loadTriggersFromStmt(prepare)
-      const idx = current.findIndex(item => item.id === id)
-      const target = idx < 0 ? undefined : current[idx]
-      if (target === undefined) return undefined
-      const next: ProspectiveTrigger = { ...target, status: 'snoozed', snoozeUntil: normalizedUntil, updatedAt: new Date().toISOString() }
-      upsertTriggerInTx(prepare, next, { statusOverride: 'snoozed' })
-      current[idx] = next
-      this.cache = current
-      this.cachedRev = bumpProspectiveRev(prepare)
-      return next
-    })
-    if (updated !== undefined) this.onMutated?.()
-    return Promise.resolve(updated)
+    try {
+      const parsedMs = Date.parse(snoozeUntil)
+      if (!Number.isFinite(parsedMs)) return Promise.reject(new Error('memory: snoozeUntil 必须为有效时间戳。'))
+      const normalizedUntil = new Date(parsedMs).toISOString()
+      if (this.load().length === 0) return Promise.resolve(undefined)
+      const committed = this.coreDb.withImmediateTx((_db, prepare) => {
+        const current = loadTriggersFromStmt(prepare)
+        const idx = current.findIndex(item => item.id === id)
+        const target = idx < 0 ? undefined : current[idx]
+        if (target === undefined) return undefined
+        const next: ProspectiveTrigger = { ...target, status: 'snoozed', snoozeUntil: normalizedUntil, updatedAt: new Date().toISOString() }
+        upsertTriggerInTx(prepare, next, { statusOverride: 'snoozed' })
+        current[idx] = next
+        return { next, nextCache: current, nextRev: bumpProspectiveRev(prepare) }
+      })
+      if (committed !== undefined) {
+        this.cache = committed.nextCache
+        this.cachedRev = committed.nextRev
+        this.onMutated?.()
+      }
+      return Promise.resolve(committed?.next)
+    } catch (error: unknown) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)))
+    }
   }
 
   remove(id: string): Promise<boolean> {
-    if (this.load().length === 0) return Promise.resolve(false)
-    const removed = this.coreDb.withImmediateTx((_db, prepare) => {
-      const current = loadTriggersFromStmt(prepare)
-      const target = current.find(item => item.id === id)
-      if (target === undefined) return false
-      prepare("DELETE FROM commitments WHERE id = ? AND kind = 'prospective'").run(id)
-      const commitmentText = formatProspectiveCommitmentText(target.condition, target.actionPrompt)
-      recordCommitmentTombstoneInTx(
-        prepare, target.id, normalizeCommitmentKey(commitmentText),
-        commitmentText, Date.now(), 'removed',
-      )
-      this.cache = current.filter(item => item.id !== id)
-      this.cachedRev = bumpProspectiveRev(prepare)
-      this.lastFiredTurnById.delete(id)
-      return true
-    })
-    if (removed) this.onMutated?.()
-    return Promise.resolve(removed)
+    try {
+      if (this.load().length === 0) return Promise.resolve(false)
+      const committed = this.coreDb.withImmediateTx((_db, prepare) => {
+        const current = loadTriggersFromStmt(prepare)
+        const target = current.find(item => item.id === id)
+        if (target === undefined) return undefined
+        prepare("DELETE FROM commitments WHERE id = ? AND kind = 'prospective'").run(id)
+        const commitmentText = formatProspectiveCommitmentText(target.condition, target.actionPrompt)
+        recordCommitmentTombstoneInTx(
+          prepare, target.id, normalizeCommitmentKey(commitmentText),
+          commitmentText, Date.now(), 'removed',
+        )
+        return { nextCache: current.filter(item => item.id !== id), nextRev: bumpProspectiveRev(prepare) }
+      })
+      if (committed !== undefined) {
+        this.cache = committed.nextCache
+        this.cachedRev = committed.nextRev
+        this.lastFiredTurnById.delete(id)
+        this.onMutated?.()
+        return Promise.resolve(true)
+      }
+      return Promise.resolve(false)
+    } catch (error: unknown) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)))
+    }
   }
 
   invalidateCache(): void {

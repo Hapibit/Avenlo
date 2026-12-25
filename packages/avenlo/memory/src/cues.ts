@@ -549,7 +549,7 @@ export class CueBuffer {
       const outcomes: { item: QueuedCueMutation; value?: unknown; error?: unknown }[] = []
       const commitState = { changed: false }
       try {
-        this.coreDb.withImmediateTx((_db, prepare) => {
+        const txResult = this.coreDb.withImmediateTx((_db, prepare) => {
           for (const item of batch) {
             if (item.signal?.aborted !== true) item.inLock = true
           }
@@ -577,17 +577,15 @@ export class CueBuffer {
           }
           working.cues = trimCueRing(working.cues)
           if (isDeepStrictEqual(before, working)) {
-            this.committedDoc = structuredClone(working)
-            this.lastDiskRev = loaded.rev
-            this.rebuildPreview()
-            return
+            return { doc: structuredClone(working), rev: loaded.rev, changed: false }
           }
           const nextRev = saveCuesDocInTx(prepare, before, working)
-          this.committedDoc = structuredClone(working)
-          this.lastDiskRev = nextRev
-          this.rebuildPreview()
-          commitState.changed = true
+          return { doc: structuredClone(working), rev: nextRev, changed: true }
         })
+        this.committedDoc = txResult.doc
+        this.lastDiskRev = txResult.rev
+        this.rebuildPreview()
+        commitState.changed = txResult.changed
       } catch (ioError) {
         try {
           const recovered = this.coreDb.withRead((_db, prepare) => loadCuesDocFromStmt(prepare), undefined)

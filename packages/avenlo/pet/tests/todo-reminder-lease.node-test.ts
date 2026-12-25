@@ -55,7 +55,14 @@ void test('lease checks current version, expiry, corrupted data and clock regres
     now = 1200
     assert.deepEqual(await manager.run(fresh, async () => true), { displayed: false, confirmed: false })
     now = 1199
-    await assert.rejects(manager.acquire(changed, 100), /backwards/)
+    // Clock rollback by 1ms clamps to file.lastNow instead of permanently deadlocking!
+    const clamped = await manager.acquire(changed, 100)
+    assert.ok(clamped)
+    assert.equal(clamped.expiresAt, 1300)
+    assert.equal(await manager.release(clamped), true)
+    // Non-finite clock still rejects acquire()
+    now = Number.NaN
+    await assert.rejects(manager.acquire(changed, 100), /clock/iu)
     const bad = '{corrupt'
     const db = openPetCoreDb(dbPath)
     db.withImmediateTx((tx) => {

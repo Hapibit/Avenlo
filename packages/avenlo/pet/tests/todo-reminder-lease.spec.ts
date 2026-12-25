@@ -175,4 +175,66 @@ describe('TodoReminderLeases cross-process lease retention during markReminded',
       todos.dispose()
     }
   })
+
+  it('survives 1ms and multi-second NTP clock rollbacks across release, acquire, validate, confirm, and run without deadlocking', async () => {
+    const dir = await makeTempDir()
+    const dbPath = join(dir, 'avenlo-core.sqlite')
+    let now = 10_000
+    const todos = new TodoStore(dbPath, () => now)
+    const manager = new TodoReminderLeases(dbPath, todos, () => now)
+    const warnCalls: unknown[][] = []
+    const origWarn = console.warn
+    console.warn = (...args: unknown[]) => { warnCalls.push(args) }
+
+    try {
+      const itemA = await todos.create({ text: 'NTP 回拨 release/acquire 测试', dueAt: 10_000 })
+      const leaseA = await manager.acquire(itemA, 30_000)
+      expect(leaseA).not.toBeNull()
+      expect(leaseA?.expiresAt).toBe(40_000)
+
+      // 1. 1ms backwards jump: release() MUST succeed and never throw!
+      now = 9_999
+      expect(await manager.release(leaseA!)).toBe(true)
+      expect(readStoredLeaseTokens(dbPath)).toEqual([])
+
+      // 2. Re-acquire during 1ms backwards jump clamps effectiveNow to file.lastNow (10_000) and logs warning
+      const leaseClamped = await manager.acquire(itemA, 30_000)
+      expect(leaseClamped).not.toBeNull()
+      expect(leaseClamped?.expiresAt).toBe(40_000)
+      expect(warnCalls.some(args => String(args[0]).includes('moved backwards'))).toBe(true)
+
+      // 3. Multi-second NTP rollback (-5s) mid-flight: validate() and confirm() succeed cleanly!
+      now = 5_000
+      expect(await manager.validate(leaseClamped!)).toBe(true)
+      expect(await manager.confirm(leaseClamped!)).toBe(true)
+      expect(readStoredLeaseTokens(dbPath)).toEqual([])
+      expect((await todos.list()).find(t => t.id === itemA.id)?.lastRemindedAt).toBe(10_000)
+
+      // 4. NTP rollback mid-flight during run(): display + markReminded succeed and release lease!
+      now = 20_000
+      const itemB = await todos.create({ text: 'NTP 回拨 run 测试', dueAt: 20_000 })
+      const leaseB = await manager.acquire(itemB, 30_000)
+      expect(leaseB).not.toBeNull()
+      const runOutcome = await manager.run(leaseB!, async () => {
+        now = 19_990
+        return true
+      })
+      expect(runOutcome).toEqual({ displayed: true, confirmed: true })
+      expect(readStoredLeaseTokens(dbPath)).toEqual([])
+      expect((await todos.list()).find(t => t.id === itemB.id)?.lastRemindedAt).toBe(20_000)
+
+      // 5. Non-finite clock still rejects acquire(), while release() never depends on clock!
+      now = 30_000
+      const itemC = await todos.create({ text: 'NaN 时钟测试', dueAt: 30_000 })
+      const leaseC = await manager.acquire(itemC, 30_000)
+      expect(leaseC).not.toBeNull()
+      now = Number.NaN
+      await expect(manager.acquire(itemC, 30_000)).rejects.toThrow(/Invalid reminder lease clock timestamp/iu)
+      expect(await manager.release(leaseC!)).toBe(true)
+    } finally {
+      console.warn = origWarn
+      manager.close()
+      todos.dispose()
+    }
+  })
 })

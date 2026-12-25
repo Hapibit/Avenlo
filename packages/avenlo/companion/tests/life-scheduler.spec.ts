@@ -1623,7 +1623,7 @@ it('fails closed in maybeConsolidateDream when model/resolveModelInfo is missing
     currentDefaultSelection = { provider: 'mock', model: 'mock' }
   }
 
-  // 3. Explicit usedTokens returned by consolidateDream + cross-midnight settlement uses fresh Day 2 Date.now()
+  // 3. Explicit usedTokens returned by consolidateDream; cross-midnight settles against Day 1, not Day 2 budget
   let releaseDream!: () => void
   dreamGate = new Promise<void>((resolveGate) => { releaseDream = resolveGate })
   let dreamEntered!: () => void
@@ -1641,8 +1641,8 @@ it('fails closed in maybeConsolidateDream when model/resolveModelInfo is missing
   expect(usageSpy).toHaveBeenCalledWith(420, day2Early, expect.any(String))
   expect(arbiter.getBackgroundLlmBudget(day2Early)).toMatchObject({
     day: '2026-12-04',
-    usedCalls: 1,
-    usedTokens: 420,
+    usedCalls: 0,
+    usedTokens: 0,
   })
 
   // 4. Dispatched consolidateDream omitting token count bills conservative non-zero estimate (NOT 0)

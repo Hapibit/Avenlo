@@ -787,4 +787,390 @@ describe('Wave 3A: single avenlo-core.sqlite, causal commitments/tombstones, and
     hostDb.notifyDomainChanged('memory')
     expect(afterCloseSeen).toEqual([])
   })
+
+  it('P0 BackgroundLlmPermit: 10 consecutive fallback proactives & 10 fallback whispers consume exactly 1 permit each, and failed/aborted calls release back to 0 used', async () => {
+    class FallbackOnlyAdapter extends LlmAdapter {
+      readonly requests: GenerateOptions[] = []
+      mode: 'ok' | 'error' | 'empty' = 'ok'
+      reply = '轻声陪你写代码呀～'
+      override async *stream(request: GenerateOptions): AsyncIterable<StreamChunk> {
+        this.requests.push(request)
+        if (this.mode === 'error') {
+          yield { type: 'finish', reason: { kind: 'error', failure: { code: 'provider_error', message: 'simulated failure' } } }
+          return
+        }
+        if (this.mode === 'empty') {
+          yield { type: 'finish', reason: { kind: 'stop' } }
+          return
+        }
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: this.reply }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: this.reply } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+      override async prepareCall(provider: string, model: string): Promise<PreparedAdapterCall> {
+        return {
+          model: { provider, id: model, name: model, inputModalities: ['text'], defaultMaxTokens: 4096 },
+          stream: req => this.stream(req),
+        }
+      }
+    }
+
+    // --- Part A: 10 consecutive fallback ProactiveEngine.triggerTierB calls + failed/aborted release ---
+    let now = new Date(2026, 10, 15, 8, 0, 0).getTime()
+    const proactiveArbiter = new AttentionArbiter({
+      now: () => now,
+      maxDailyNotices: 20,
+      minGapMs: 0,
+      categoryCooldownMs: 0,
+      maxDailyBackgroundCalls: 10,
+      maxDailyBackgroundTokens: 100_000,
+      readProactivity: () => 95,
+    })
+    cleanups.push(async () => { proactiveArbiter.dispose() })
+    const pAcquireSpy = vi.spyOn(proactiveArbiter, 'acquireBackgroundLlmPermit')
+    const pUsageSpy = vi.spyOn(proactiveArbiter, 'recordBackgroundLlmUsage')
+    const pReleaseSpy = vi.spyOn(proactiveArbiter, 'releaseBackgroundLlmPermit')
+
+    const ctxP = new Context()
+    cleanups.push(() => ctxP.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctxP, { systemPrompt: { includeHarnessIdentity: false } })
+    const pAdapter = new FallbackOnlyAdapter()
+    ctxP.llm.registerAdapter(['w4-provider'], pAdapter)
+    ctxP.provide('avenloAttentionArbiter' as string, proactiveArbiter)
+    ctxP.provide('agentDefaultModel' as string, {
+      currentSelection: () => ({ provider: 'w4-provider', model: 'deepseek-chat' }),
+    })
+    const unavailableAgent = {
+      status: 'idle' as const,
+      session: { id: SessionId('w4-proactive-root') },
+      options: { provider: 'w4-provider', model: 'deepseek-chat' },
+      tryGenerateEphemeral: vi.fn(async () => ({ kind: 'unavailable' as const })),
+    } as never
+
+    const pushedProactive: string[] = []
+    const engine = new ProactiveEngine({
+      ctx: ctxP,
+      now: () => now,
+      rng: () => 0.5,
+      pollIntervalMs: 0,
+      attentionGate: () => proactiveArbiter,
+      readProfile: () => makeProfile({
+        proactiveChat: { enabled: true, vibePreset: 'chatty-clingy', dailyMaxTurns: 20, dailyMaxTokens: 100_000 },
+      }),
+      allRootsIdle: () => true,
+      resolveRootAgent: () => unavailableAgent,
+      isSilent: () => false,
+      pushNotice: (_s, text) => { pushedProactive.push(text); return true },
+      clearNotices: vi.fn(),
+    })
+    cleanups.push(async () => { engine.dispose() })
+
+    // 1. Failed fallback Tier B releases reservation back to 0 used!
+    pAdapter.mode = 'error'
+    expect(await engine.evaluateTick()).toBe(false)
+    expect(pAcquireSpy).toHaveBeenCalledTimes(1)
+    expect(pReleaseSpy).toHaveBeenCalledTimes(1)
+    expect(pUsageSpy).not.toHaveBeenCalled()
+    expect(proactiveArbiter.getBackgroundLlmBudget(now)).toMatchObject({ usedCalls: 0, usedTokens: 0 })
+
+    // 2. Aborted Tier B mid-flight releases reservation back to 0 used!
+    pAdapter.mode = 'ok'
+    now += 30 * 60_000
+    const abortRef: { engine?: ProactiveEngine } = {}
+    const abortingAgent = {
+      status: 'idle' as const,
+      session: { id: SessionId('w4-proactive-root') },
+      options: { provider: 'w4-provider', model: 'deepseek-chat' },
+      tryGenerateEphemeral: vi.fn(async ({ signal }: { signal: AbortSignal }) => {
+        abortRef.engine?.onDesktopPulse({
+          enabled: true,
+          paused: true,
+          category: 'meeting',
+          idleMs: 0,
+          continuousCategoryMs: 0,
+          switchCount5m: 0,
+          ideTerminalPingPong5m: 0,
+          sampledAt: now,
+        })
+        return signal.aborted ? { kind: 'unavailable' as const } : { kind: 'text' as const, text: '迟到响应' }
+      }),
+    } as never
+    const abortEngine = new ProactiveEngine({
+      ctx: ctxP,
+      now: () => now,
+      rng: () => 0.5,
+      pollIntervalMs: 0,
+      attentionGate: () => proactiveArbiter,
+      readProfile: () => makeProfile({
+        proactiveChat: { enabled: true, vibePreset: 'chatty-clingy', dailyMaxTurns: 20, dailyMaxTokens: 100_000 },
+      }),
+      allRootsIdle: () => true,
+      resolveRootAgent: () => abortingAgent,
+      isSilent: () => false,
+      pushNotice: () => true,
+      clearNotices: vi.fn(),
+    })
+    abortRef.engine = abortEngine
+    cleanups.push(async () => { abortEngine.dispose() })
+    expect(await abortEngine.evaluateTick()).toBe(false)
+    expect(pReleaseSpy).toHaveBeenCalledTimes(2)
+    expect(proactiveArbiter.getBackgroundLlmBudget(now)).toMatchObject({ usedCalls: 0, usedTokens: 0 })
+    pAcquireSpy.mockClear()
+    pUsageSpy.mockClear()
+    pReleaseSpy.mockClear()
+
+    // 3. 10 consecutive fallback Tier B proactives on the SAME day consume EXACTLY 1 permit each (not 2-3!)
+    for (let i = 0; i < 10; i += 1) {
+      now += 35 * 60_000
+      pAdapter.reply = `第${String(i + 1)}次轻声陪伴呀～`
+      expect(await engine.evaluateTick()).toBe(true)
+      now += 1_000
+      engine.recordUserActivity()
+    }
+    expect(pushedProactive).toHaveLength(10)
+    expect(pAcquireSpy).toHaveBeenCalledTimes(10)
+    expect(pUsageSpy).toHaveBeenCalledTimes(10)
+    expect(pReleaseSpy).not.toHaveBeenCalled()
+    expect(proactiveArbiter.getBackgroundLlmBudget(now)).toMatchObject({ usedCalls: 10, maxCalls: 10 })
+    // 11th call is cleanly blocked from invoking Tier B LLM by the exact 10/10 daily call budget (0 new LLM requests!)
+    const llmRequestsBefore11th = pAdapter.requests.length
+    now += 35 * 60_000
+    await engine.evaluateTick()
+    expect(pAdapter.requests.length).toBe(llmRequestsBefore11th)
+    expect(pUsageSpy).toHaveBeenCalledTimes(10)
+    expect(proactiveArbiter.getBackgroundLlmBudget(now)).toMatchObject({ usedCalls: 10, maxCalls: 10 })
+
+    // --- Part B: 10 consecutive fallback PetUiRemote.requestAutomaticWhisper calls + failed/aborted release ---
+    vi.useFakeTimers()
+    const whisperBase = new Date(2026, 10, 16, 10, 0, 0).getTime()
+    vi.setSystemTime(whisperBase)
+    const whisperArbiter = new AttentionArbiter({
+      now: () => Date.now(),
+      maxDailyBackgroundCalls: 10,
+      maxDailyBackgroundTokens: 100_000,
+      readProactivity: () => 95,
+    })
+    cleanups.push(async () => { whisperArbiter.dispose() })
+    const wAcquireSpy = vi.spyOn(whisperArbiter, 'acquireBackgroundLlmPermit')
+    const wUsageSpy = vi.spyOn(whisperArbiter, 'recordBackgroundLlmUsage')
+    const wReleaseSpy = vi.spyOn(whisperArbiter, 'releaseBackgroundLlmPermit')
+
+    const dir = await makeTempDir()
+    const dbPath = join(dir, 'avenlo-core.sqlite')
+    const store = await PetStore.open(dbPath)
+    cleanups.push(() => store.close())
+    const todos = new TodoStore(dbPath)
+    cleanups.push(async () => { todos.dispose() })
+    const ctxW = new Context()
+    cleanups.push(() => ctxW.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctxW, { systemPrompt: { includeHarnessIdentity: false } })
+    const wAdapter = new FallbackOnlyAdapter()
+    ctxW.llm.registerAdapter(['w4-provider'], wAdapter)
+    ctxW.provide('avenloAttentionArbiter' as string, whisperArbiter)
+    ctxW.provide('agentDefaultModel' as string, {
+      currentSelection: () => ({ provider: 'w4-provider', model: 'deepseek-chat' }),
+    })
+    const loop = await mountAgentLoopTestHarness(ctxW)
+    const sig = new AbortController().signal
+    const manifest = JSON.stringify({ id: 'w4-fish', version: '1', actions: [{ name: 'idle', file: 'idle.webm', role: 'idle' }] })
+    const pending = await store.importAppearance(manifest, [{ path: 'idle.webm', dataBase64: 'YQ==' }], 0, sig)
+    await store.confirmAppearance(pending.pendingAppearance!.requestId, true, '', sig)
+    await store.configure(
+      { enabled: true, profile: { automaticWhisper: { enabled: true, minMinutes: 2, maxMinutes: 3 } } },
+      store.view().revision,
+      sig,
+    )
+    store.rendererReady(null, store.view().renderer.generation)
+    const life = new AbortController()
+    cleanups.push(async () => { life.abort() })
+    new PetUiRemote(ctxW, store, life.signal, todos)
+    const owner = ownerRemoteFor(ctxW)
+    const rootSid = SessionId('w4-whisper-root')
+    const whisperAgent = await loop.create(rootSid, { provider: 'w4-provider', model: 'deepseek-chat' })
+    vi.spyOn(whisperAgent, 'tryGenerateEphemeral').mockResolvedValue({ kind: 'unavailable' })
+
+    // 1. Failed fallback whisper (provider error) releases reservation back to 0 used!
+    wAdapter.mode = 'error'
+    await owner.requestAutomaticWhisper('avenlo-pet', rootSid, 'auto-fail-1', sig)
+    await vi.waitFor(() => { expect(wReleaseSpy).toHaveBeenCalledTimes(1) })
+    expect(wAcquireSpy).toHaveBeenCalledTimes(1)
+    expect(wUsageSpy).not.toHaveBeenCalled()
+    expect(whisperArbiter.getBackgroundLlmBudget(Date.now())).toMatchObject({ usedCalls: 0, usedTokens: 0 })
+
+    // 2. Lease-unavailable automatic whisper releases reservation back to 0 used!
+    await expect(owner.requestAutomaticWhisper('avenlo-pet', rootSid, 'auto-lease-busy', sig)).rejects.toThrow(/unavailable/iu)
+    expect(wReleaseSpy).toHaveBeenCalledTimes(2)
+    expect(whisperArbiter.getBackgroundLlmBudget(Date.now())).toMatchObject({ usedCalls: 0, usedTokens: 0 })
+
+    wAcquireSpy.mockClear()
+    wUsageSpy.mockClear()
+    wReleaseSpy.mockClear()
+    wAdapter.mode = 'ok'
+
+    // 3. 10 consecutive fallback automatic whispers consume EXACTLY 1 permit each (NOT 3-4!)
+    for (let i = 0; i < 10; i += 1) {
+      vi.advanceTimersByTime(4 * 60_000)
+      wAdapter.reply = `第${String(i + 1)}句自动碎碎念～`
+      await owner.requestAutomaticWhisper('avenlo-pet', rootSid, `auto-ok-${String(i + 1)}`, sig)
+      await vi.waitFor(() => { expect(wUsageSpy).toHaveBeenCalledTimes(i + 1) })
+    }
+    expect(wAcquireSpy).toHaveBeenCalledTimes(10)
+    expect(wUsageSpy).toHaveBeenCalledTimes(10)
+    expect(wReleaseSpy).not.toHaveBeenCalled()
+    expect(whisperArbiter.getBackgroundLlmBudget(Date.now())).toMatchObject({ usedCalls: 10, maxCalls: 10 })
+
+    // 11th call is cleanly blocked by the exact 10/10 daily budget
+    vi.advanceTimersByTime(4 * 60_000)
+    await expect(owner.requestAutomaticWhisper('avenlo-pet', rootSid, 'auto-blocked-11', sig)).rejects.toThrow(/blocked/iu)
+  })
+
+  it('TodoStore never mutates in-memory cachedUpcoming() before SQLite COMMIT succeeds', async () => {
+    const dir = await makeTempDir()
+    const dbPath = join(dir, 'avenlo-core.sqlite')
+    const petDb = openPetCoreDb(dbPath)
+    cleanups.push(async () => { petDb.close() })
+    let now = 5_000
+    const todos = new TodoStore(petDb, () => now)
+    cleanups.push(async () => { todos.dispose() })
+
+    const seeded = await todos.create({ text: '原始待办事项', dueAt: 10_000 })
+    const beforeCached = todos.cachedUpcoming(10)
+    expect(beforeCached.map(item => item.text)).toEqual(['原始待办事项'])
+
+    const origWithTx = petDb.withImmediateTx.bind(petDb)
+    vi.spyOn(petDb, 'withImmediateTx').mockImplementation(fn =>
+      origWithTx((rawDb, prepare) => {
+        fn(rawDb, prepare)
+        throw new Error('SQLITE_FULL: simulated TodoStore COMMIT failure')
+      }))
+
+    now = 6_000
+    const commitErrRe = /simulated TodoStore COMMIT failure/iu
+    await expect(todos.create({ text: '不该出现在缓存的新待办', dueAt: 8_000 })).rejects.toThrow(commitErrRe)
+    await expect(todos.update(seeded.id, { text: '不该被篡改的标题' }, seeded.updatedAt)).rejects.toThrow(commitErrRe)
+    await expect(todos.remove(seeded.id, seeded.updatedAt)).rejects.toThrow(commitErrRe)
+    await expect(todos.markReminded(seeded.id, seeded.updatedAt, null, 6_000, undefined, 20_000)).rejects.toThrow(commitErrRe)
+
+    vi.restoreAllMocks()
+    expect(todos.cachedUpcoming(10)).toEqual(beforeCached)
+    const fromDb = await todos.list()
+    expect(fromDb).toHaveLength(1)
+    expect(fromDb[0]?.text).toBe('原始待办事项')
+    expect(fromDb[0]?.lastRemindedAt).toBeNull()
+  })
+
+  it('AR2 P1 BackgroundLlmPermit: bills completed LLM generation (usedCalls === 1, releaseCalls === 0) even when preempted or cancelled before display', async () => {
+    // 1. ProactiveEngine.triggerTierB: tryGenerateEphemeral flips agent.status = 'running' and returns text -> MUST bill!
+    const now = new Date(2026, 10, 18, 9, 0, 0).getTime()
+    const arbiter = new AttentionArbiter({
+      now: () => now,
+      maxDailyNotices: 10,
+      minGapMs: 0,
+      categoryCooldownMs: 0,
+      maxDailyBackgroundCalls: 5,
+      maxDailyBackgroundTokens: 50_000,
+      readProactivity: () => 95,
+    })
+    cleanups.push(async () => { arbiter.dispose() })
+    const usageSpy = vi.spyOn(arbiter, 'recordBackgroundLlmUsage')
+    const releaseSpy = vi.spyOn(arbiter, 'releaseBackgroundLlmPermit')
+
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    ctx.llm.registerAdapter(['ar2-provider'], new CountingAdapter())
+    ctx.provide('avenloAttentionArbiter' as string, arbiter)
+    ctx.provide('agentDefaultModel' as string, {
+      currentSelection: () => ({ provider: 'ar2-provider', model: 'deepseek-chat' }),
+    })
+
+    const mutableAgent = {
+      status: 'idle' as 'idle' | 'running',
+      session: { id: SessionId('ar2-preempted-root') },
+      options: { provider: 'ar2-provider', model: 'deepseek-chat' },
+      tryGenerateEphemeral: vi.fn(async () => {
+        mutableAgent.status = 'running'
+        return { kind: 'text' as const, text: '写累了记得起身活动一下呀～' }
+      }),
+    }
+    const pushed: string[] = []
+    const engine = new ProactiveEngine({
+      ctx,
+      now: () => now,
+      rng: () => 0.5,
+      pollIntervalMs: 0,
+      attentionGate: () => arbiter,
+      readProfile: () => makeProfile({
+        proactiveChat: { enabled: true, vibePreset: 'chatty-clingy', dailyMaxTurns: 10, dailyMaxTokens: 50_000 },
+      }),
+      allRootsIdle: () => mutableAgent.status === 'idle',
+      resolveRootAgent: () => mutableAgent as never,
+      isSilent: () => false,
+      pushNotice: (_s, text) => { pushed.push(text); return true },
+      clearNotices: vi.fn(),
+    })
+    cleanups.push(async () => { engine.dispose() })
+
+    expect(await engine.evaluateTick()).toBe(false)
+    expect(pushed).toEqual([])
+    expect(usageSpy).toHaveBeenCalledTimes(1)
+    expect(releaseSpy).toHaveBeenCalledTimes(0)
+    expect(arbiter.getBackgroundLlmBudget(now)).toMatchObject({ usedCalls: 1 })
+    expect(arbiter.getBackgroundLlmBudget(now).usedTokens).toBeGreaterThan(0)
+
+    // 2. PetUiRemote.requestAutomaticWhisper: cancelled mid-flight right as LLM returns text -> MUST bill!
+    const wArbiter = new AttentionArbiter({
+      now: () => now,
+      maxDailyBackgroundCalls: 5,
+      maxDailyBackgroundTokens: 50_000,
+      readProactivity: () => 95,
+    })
+    cleanups.push(async () => { wArbiter.dispose() })
+    const wUsageSpy = vi.spyOn(wArbiter, 'recordBackgroundLlmUsage')
+    const wReleaseSpy = vi.spyOn(wArbiter, 'releaseBackgroundLlmPermit')
+
+    const dir = await makeTempDir()
+    const dbPath = join(dir, 'avenlo-core.sqlite')
+    const store = await PetStore.open(dbPath)
+    cleanups.push(() => store.close())
+    const todos = new TodoStore(dbPath)
+    cleanups.push(async () => { todos.dispose() })
+    const ctxW = new Context()
+    cleanups.push(() => ctxW.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctxW, { systemPrompt: { includeHarnessIdentity: false } })
+    ctxW.llm.registerAdapter(['ar2-provider'], new CountingAdapter())
+    ctxW.provide('avenloAttentionArbiter' as string, wArbiter)
+    ctxW.provide('agentDefaultModel' as string, {
+      currentSelection: () => ({ provider: 'ar2-provider', model: 'deepseek-chat' }),
+    })
+    const loop = await mountAgentLoopTestHarness(ctxW)
+    const sig = new AbortController().signal
+    const manifest = JSON.stringify({ id: 'ar2-fish', version: '1', actions: [{ name: 'idle', file: 'idle.webm', role: 'idle' }] })
+    const pending = await store.importAppearance(manifest, [{ path: 'idle.webm', dataBase64: 'YQ==' }], 0, sig)
+    await store.confirmAppearance(pending.pendingAppearance!.requestId, true, '', sig)
+    await store.configure(
+      { enabled: true, profile: { automaticWhisper: { enabled: true, minMinutes: 2, maxMinutes: 3 } } },
+      store.view().revision,
+      sig,
+    )
+    store.rendererReady(null, store.view().renderer.generation)
+    const life = new AbortController()
+    cleanups.push(async () => { life.abort() })
+    new PetUiRemote(ctxW, store, life.signal, todos)
+    const owner = ownerRemoteFor(ctxW)
+    const rootSid = SessionId('ar2-whisper-preempted')
+    const whisperAgent = await loop.create(rootSid, { provider: 'ar2-provider', model: 'deepseek-chat' })
+    vi.spyOn(whisperAgent, 'tryGenerateEphemeral').mockImplementationOnce(async () => {
+      owner.cancelWhisper('avenlo-pet', 'auto-preempted-1', sig)
+      return { kind: 'text', text: '被取消但已实际生成的碎碎念～' }
+    })
+
+    await owner.requestAutomaticWhisper('avenlo-pet', rootSid, 'auto-preempted-1', sig)
+    await vi.waitFor(() => { expect(wUsageSpy).toHaveBeenCalledTimes(1) })
+    expect(wReleaseSpy).toHaveBeenCalledTimes(0)
+    expect(wArbiter.getBackgroundLlmBudget(now)).toMatchObject({ usedCalls: 1 })
+    expect(wArbiter.getBackgroundLlmBudget(now).usedTokens).toBeGreaterThan(0)
+    expect(store.whisperFor(brandString<PetId>('avenlo-pet'))).toBeNull()
+  })
 })

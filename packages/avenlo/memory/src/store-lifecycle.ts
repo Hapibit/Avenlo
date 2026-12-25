@@ -823,7 +823,34 @@ export function applyMoveOrPromoteInDocument(params: {
     }
     return false
   }
-  const survivingDerivedFrom = old.derivedFrom?.filter(parentId => activeBefore(parentId))
+  // 只读收集当前演化链（含历史祖先，停在已复核的 owner-move 边界）上仍活跃的外部父依赖；绝不原地修改已归档历史行。
+  const ancestorRows: MemoryRecord[] = []
+  const visitedAncestors = new Set<MemoryId>()
+  const includedFactIds = new Set<MemoryId>()
+  const ancestorStack: MemoryId[] = [old.id]
+  while (ancestorStack.length > 0) {
+    const curId = ancestorStack.pop()
+    if (curId === undefined || visitedAncestors.has(curId)) continue
+    visitedAncestors.add(curId)
+    const cur = document.records.find(r => r.id === curId)
+    if (cur === undefined) continue
+    ancestorRows.push(cur)
+    includedFactIds.add(cur.factId)
+    if (cur.approvedBy !== 'owner-move') {
+      if (cur.replaces !== undefined) ancestorStack.push(cur.replaces)
+      for (const histId of cur.historyFrom ?? []) ancestorStack.push(histId)
+    }
+  }
+  const survivingSet = new Set<MemoryId>()
+  for (const cur of ancestorRows) {
+    for (const parentId of cur.derivedFrom ?? []) {
+      const parent = document.records.find(r => r.id === parentId)
+      if (parent !== undefined && !includedFactIds.has(parent.factId) && activeBefore(parentId)) {
+        survivingSet.add(parentId)
+      }
+    }
+  }
+  const survivingDerivedFrom = survivingSet.size > 0 ? [...survivingSet] : undefined
   const violationMessages: Record<Exclude<ScopeContainmentReason, undefined>, string> = {
     'global-from-narrow': 'memory: 依赖会话或工作区父记忆的条目不能直接升格为 global。',
     'session-to-workspace': 'memory: session 派生不能扩散到 workspace。',
@@ -883,27 +910,7 @@ export function applyMoveOrPromoteInDocument(params: {
   if (conflictHit !== undefined) {
     throw new Error(`memory: 目标范围内已存在冲突的活跃记忆（${conflictHit.id}），请先合并或遗忘旧条目。`)
   }
-  const droppedDeadParent = (old.derivedFrom?.length ?? 0) > (survivingDerivedFrom?.length ?? 0)
-  if (droppedDeadParent || old.status === 'needs_reverify' || old.status === 'stale_suspect') {
-    // 清理当前演化分支历史节点上残留的已失效/已过期父依赖，防止 validity.ts 沿 historyFrom 反向连坐新活跃节点。
-    const visited = new Set<MemoryId>()
-    const stack: MemoryId[] = [old.id]
-    while (stack.length > 0) {
-      const curId = stack.pop()
-      if (curId === undefined) break
-      if (visited.has(curId)) continue
-      visited.add(curId)
-      const cur = document.records.find(r => r.id === curId)
-      if (cur === undefined) continue
-      if (cur.derivedFrom !== undefined) {
-        const kept = cur.derivedFrom.filter(pid => activeBefore(pid))
-        if (kept.length > 0) cur.derivedFrom = kept
-        else delete cur.derivedFrom
-      }
-      if (cur.replaces !== undefined) stack.push(cur.replaces)
-      for (const histId of cur.historyFrom ?? []) stack.push(histId)
-    }
-  }
+  const beforeOld: MemoryRecord = structuredClone(old)
   old.status = 'superseded'; old.validTo = nowIso; old.supersededAt = nowIso
   const nextId = memoryId(randomUUID())
   old.supersededBy = nextId
@@ -917,7 +924,7 @@ export function applyMoveOrPromoteInDocument(params: {
       text: nextText, anchoredPaths: textChanged ? undefined : old.anchoredPaths, globs: old.globs,
       artifactRef: old.artifactRef, domain: inferred.domain, kind: inferred.kind, workspaceRoot: effectiveWorkspaceRoot,
     })
-  const baseOld: MemoryRecord = structuredClone(old)
+  const baseOld: MemoryRecord = structuredClone(beforeOld)
   Reflect.deleteProperty(baseOld, 'anchoredPaths')
   const nextRow: MemoryRecord = {
     ...baseOld, id: nextId, text: nextText, scope: nextScope, domain: inferred.domain, kind: inferred.kind,
@@ -955,7 +962,7 @@ export function applyMoveOrPromoteInDocument(params: {
   audit(
     document,
     'replace',
-    [old],
+    [beforeOld],
     [nextRow],
     isReverifyOnly ? `复核确认有效：${nextRow.domain}/${nextRow.kind}` : `归属迁移：${nextRow.domain}/${nextRow.kind}`,
   )

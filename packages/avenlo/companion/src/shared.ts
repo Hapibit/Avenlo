@@ -272,7 +272,7 @@ function logCompanionLensDebug(ctx: OptionalServiceLookup, message: string, erro
 
 /**
  * 读取指定会话当前的记忆隐私滤镜；记忆服务未挂载时回退 `'full'`，
- * 已挂载但属性访问或方法调用抛错时按 Fail-Closed 降级为 `'incognito'`。
+ * 已挂载但返回值异常或属性访问/方法调用抛错时按 Fail-Closed 降级为 `'incognito'`。
  */
 export function readMemorySessionLens(ctx: OptionalServiceLookup | undefined, sessionId: string): CompanionMemoryLens {
   if (ctx === undefined) return 'full'
@@ -287,7 +287,7 @@ export function readMemorySessionLens(ctx: OptionalServiceLookup | undefined, se
   try {
     if (typeof service.getSessionLens !== 'function') return 'full'
     const lens: unknown = service.getSessionLens(sessionId)
-    return lens === 'incognito' || lens === 'workspace' || lens === 'full' ? lens : 'full'
+    return lens === 'incognito' || lens === 'workspace' || lens === 'full' ? lens : 'incognito'
   } catch (lensError: unknown) {
     logCompanionLensDebug(ctx, 'companion: getSessionLens threw, failing closed to incognito: %s', lensError)
     return 'incognito'

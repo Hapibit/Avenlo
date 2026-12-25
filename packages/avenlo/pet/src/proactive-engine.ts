@@ -15,7 +15,8 @@ import { detectPulseBoundaryTransition, drainOwnedAmbientCandidates } from './am
 import type { PetBubbleAction } from './desktop.ts'
 import {
   checkPetBackgroundLlmPermit, debugPetOptionalError, readCompanionPersonaContext, readPetSessionMemoryLens,
-  recordPetBackgroundLlmUsage, resolveModelSelection, runPetLlmFallbackStream, type PetSessionMemoryLens,
+  recordPetBackgroundLlmUsage, releasePetBackgroundLlmPermit, resolveModelSelection, runPetLlmFallbackStream,
+  type PetSessionMemoryLens,
 } from './ephemeral-chat.ts'
 import type { AmbientAttentionGate, ProactiveFeedbackOutcome, ProactiveNoticeBudget } from './inner-state-notices.ts'
 import type { PetProactiveDeliveryInput, PetProactiveDeliveryOutcome } from './proactive-delivery-bridge.ts'
@@ -1249,42 +1250,52 @@ export class ProactiveEngine {
       ctx: this.ctx, agent, arbiter: this.resolveAttentionGate(), kind: 'pet-proactive',
       sessionId: agent?.session.id ?? null, estimatedTokens: TIER_B_MAX_TOKENS, signal: ctrl.signal, nowMs,
     })
-    if (!permit.allowed || isAborted() || !this.canContinueTick(agent)) {
+    if (!permit.allowed) {
       if (this.inFlightTierB === ctrl) this.inFlightTierB = undefined
-      return !permit.allowed ? 'skipped' : 'aborted'
+      return 'skipped'
     }
-    const companion = this.readCompanionSnapshot()
-    const personaContext = this.readPersonaContext(agent?.session.id, nowMs), ambient = this.readAmbientNow()
-    const unifiedIntents = this.getUnifiedProspectiveIntents(agent?.session.id, nowMs)
-    const nonDuplicateIntents = digestSelection === undefined ? unifiedIntents
-      : unifiedIntents.filter(intent => intent.id !== `mem:${digestSelection.id}` && !isNearDuplicateIntent(intent.text, digestSelection.text))
-    const primaryIntent = nonDuplicateIntents[0]
-    const prospectiveIntentNote = nonDuplicateIntents.length > 0 ? formatProspectiveIntentNote(nonDuplicateIntents, 2) : undefined
-    const learningHighlights = moment === 'next-day-continuation' || moment === 'afk-welcome' || moment === 'ambient-checkin'
-      ? this.safeReadLearningHighlights(agent?.session.id, nowMs) : []
-    const petName = this.resolvedPetName(), recentOpener = this.recentTierBLines.at(-1)
-    const promptByMoment = buildTierBPrompt({
-      moment, petName, nowMs, lastUserInteractionAt: this.lastUserInteractionAt,
-      ...pickDefined({
-        personaContext: personaContext || undefined, moodLabel: companion?.moodLabel || undefined,
-        ambientActivity: ambient?.activity || undefined, ambientSummary: ambient?.summary || undefined,
-        digestHook: digestHook || undefined, learningHighlights: learningHighlights.length > 0 ? learningHighlights : undefined,
-        prospectiveIntentNote: prospectiveIntentNote || undefined, recentOpener: recentOpener || undefined,
-      }),
-    })
-
-    let llmAttempts = 0
-    const chargeTierBTokens = (outputText = ''): void => {
-      if (llmAttempts <= 0) return
-      const promptCost = estimateTokens(promptByMoment) * llmAttempts
-      const spent = promptCost + estimateTokens(outputText)
-      this.tierBTokensToday = settings.dailyMaxTokens > 0
-        ? Math.min(settings.dailyMaxTokens, this.tierBTokensToday + spent)
-        : (this.tierBTokensToday + spent)
-      recordPetBackgroundLlmUsage({ ctx: this.ctx, arbiter: this.resolveAttentionGate(), tokens: spent, nowMs: this.now() })
-      llmAttempts = 0
+    let llmAttempts = 0, abortedPromptAttempts = 0, permitSettled = false
+    let promptByMoment = '', completedText: string | undefined
+    const settleOrReleasePermit = (outputText = completedText): void => {
+      if (permitSettled) return
+      permitSettled = true
+      const arbiter = this.resolveAttentionGate()
+      if (llmAttempts > 0 && outputText !== undefined) {
+        const spent = estimateTokens(promptByMoment) * llmAttempts + estimateTokens(outputText)
+        this.tierBTokensToday = settings.dailyMaxTokens > 0
+          ? Math.min(settings.dailyMaxTokens, this.tierBTokensToday + spent)
+          : (this.tierBTokensToday + spent)
+        recordPetBackgroundLlmUsage({ ctx: this.ctx, arbiter, tokens: spent, nowMs: this.now(), reservationId: permit.reservationId })
+      } else {
+        if (abortedPromptAttempts > 0 && promptByMoment.length > 0) {
+          const spent = estimateTokens(promptByMoment) * abortedPromptAttempts
+          this.tierBTokensToday = settings.dailyMaxTokens > 0
+            ? Math.min(settings.dailyMaxTokens, this.tierBTokensToday + spent) : (this.tierBTokensToday + spent)
+        }
+        releasePetBackgroundLlmPermit({ ctx: this.ctx, arbiter, reservationId: permit.reservationId, nowMs: this.now() })
+      }
     }
     try {
+      if (isAborted() || !this.canContinueTick(agent)) return 'aborted'
+      const companion = this.readCompanionSnapshot()
+      const personaContext = this.readPersonaContext(agent?.session.id, nowMs), ambient = this.readAmbientNow()
+      const unifiedIntents = this.getUnifiedProspectiveIntents(agent?.session.id, nowMs)
+      const nonDuplicateIntents = digestSelection === undefined ? unifiedIntents
+        : unifiedIntents.filter(intent => intent.id !== `mem:${digestSelection.id}` && !isNearDuplicateIntent(intent.text, digestSelection.text))
+      const primaryIntent = nonDuplicateIntents[0]
+      const prospectiveIntentNote = nonDuplicateIntents.length > 0 ? formatProspectiveIntentNote(nonDuplicateIntents, 2) : undefined
+      const learningHighlights = moment === 'next-day-continuation' || moment === 'afk-welcome' || moment === 'ambient-checkin'
+        ? this.safeReadLearningHighlights(agent?.session.id, nowMs) : []
+      const petName = this.resolvedPetName(), recentOpener = this.recentTierBLines.at(-1)
+      promptByMoment = buildTierBPrompt({
+        moment, petName, nowMs, lastUserInteractionAt: this.lastUserInteractionAt,
+        ...pickDefined({
+          personaContext: personaContext || undefined, moodLabel: companion?.moodLabel || undefined,
+          ambientActivity: ambient?.activity || undefined, ambientSummary: ambient?.summary || undefined,
+          digestHook: digestHook || undefined, learningHighlights: learningHighlights.length > 0 ? learningHighlights : undefined,
+          prospectiveIntentNote: prospectiveIntentNote || undefined, recentOpener: recentOpener || undefined,
+        }),
+      })
       let rawText: string | undefined
       const tryFallback = async () => {
         if (this.ctx === undefined || ctrl.signal.aborted) return
@@ -1294,7 +1305,6 @@ export class ProactiveEngine {
         rawText = fallback.text
       }
       if (agent !== undefined) {
-        llmAttempts += 1
         const ephemeral = await agent.tryGenerateEphemeral({
           prompt: promptByMoment,
           includeSystemContext: false,
@@ -1302,26 +1312,24 @@ export class ProactiveEngine {
           preferLowReasoning: true,
           signal: ctrl.signal,
         })
-        if (ephemeral.kind === 'text') rawText = ephemeral.text
-        else await tryFallback()
+        if (ephemeral.kind === 'text') { llmAttempts += 1; rawText = ephemeral.text }
+        else if (isAborted()) { abortedPromptAttempts += 1 }
+        else { await tryFallback() }
       } else {
         await tryFallback()
       }
-      if (isAborted() || !this.canContinueTick(agent)) {
-        chargeTierBTokens()
-        return 'aborted'
-      }
+      if (rawText !== undefined && rawText.trim().length > 0) completedText = rawText.trim()
+      if (isAborted() || !this.canContinueTick(agent)) return 'aborted'
       const completedAt = Math.max(nowMs, this.now())
       this.refreshDay(completedAt)
       const completedDay = localDayKey(completedAt)
       if (rawText === undefined) {
-        chargeTierBTokens()
         this.markAttemptAt(moment, completedAt)
         return 'skipped'
       }
 
       const trimmed = rawText.trim()
-      chargeTierBTokens(trimmed)
+      settleOrReleasePermit(completedText)
 
       const recordSkipOrEmpty = (): void => {
         this.tierBTurnsToday += 1
@@ -1383,16 +1391,12 @@ export class ProactiveEngine {
       if (deliveredOnDesktop) this.onSyncPetAction?.()
       return 'emitted'
     } catch {
-      chargeTierBTokens()
-      if (isAborted() || !this.canContinueTick(agent)) {
-        return 'aborted'
-      }
+      if (isAborted() || !this.canContinueTick(agent)) return 'aborted'
       this.markAttemptAt(moment, this.now())
       return 'skipped'
     } finally {
-      if (this.inFlightTierB === ctrl) {
-        this.inFlightTierB = undefined
-      }
+      settleOrReleasePermit()
+      if (this.inFlightTierB === ctrl) this.inFlightTierB = undefined
     }
   }
 
@@ -1419,10 +1423,7 @@ export class ProactiveEngine {
       signal,
       acceptMaxTokensFinish: true,
       shouldContinue: () => !signal.aborted && stillIdle(),
-      backgroundPermit: {
-        kind: 'pet-proactive', sessionId: agent?.session.id ?? null,
-        arbiter: this.resolveAttentionGate(), estimatedTokens: TIER_B_MAX_TOKENS, nowMs: this.now(),
-      },
+      backgroundPermit: { kind: 'pet-proactive', alreadyAcquired: true },
     })
     return { text: res.text, attempts: res.attempts }
   }

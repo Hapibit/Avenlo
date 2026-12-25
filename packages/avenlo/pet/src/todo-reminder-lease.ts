@@ -90,17 +90,32 @@ export class TodoReminderLeases {
     this.db = openPetCoreDb(targetPathOrDb)
   }
 
-  private mutateSync<T>(fn: (file: LeaseFile, now: number) => T, signal?: AbortSignal): T {
+  private mutateSync<T>(
+    fn: (file: LeaseFile, now: number) => T,
+    signal?: AbortSignal,
+    options?: { readonly ignoreClock?: boolean },
+  ): T {
     signal?.throwIfAborted()
     return this.db.withImmediateTx((_db, prepare) => {
       signal?.throwIfAborted()
       const file = readLeaseFileInTx(prepare)
-      const now = this.now()
-      if (typeof now !== 'number' || !Number.isFinite(now) || now < file.lastNow) {
-        throw new Error('Reminder lease clock moved backwards')
+      let effectiveNow = file.lastNow
+      if (options?.ignoreClock !== true) {
+        const rawNow = this.now()
+        if (!isFiniteNumber(rawNow)) {
+          throw new Error('Invalid reminder lease clock timestamp')
+        }
+        if (rawNow < file.lastNow) {
+          console.warn(
+            `pet: reminder lease clock moved backwards (${String(rawNow)} < ${String(file.lastNow)}); clamping to ${String(file.lastNow)}`,
+          )
+          effectiveNow = file.lastNow
+        } else {
+          effectiveNow = rawNow
+          file.lastNow = effectiveNow
+        }
       }
-      file.lastNow = now
-      const result = fn(file, now)
+      const result = fn(file, effectiveNow)
       signal?.throwIfAborted()
       writeLeaseFileInTx(prepare, file)
       return result
@@ -158,7 +173,7 @@ export class TodoReminderLeases {
       if (index < 0) return false
       file.leases.splice(index, 1)
       return true
-    }, signal))
+    }, signal, { ignoreClock: true }))
   }
 
   /**
@@ -173,9 +188,9 @@ export class TodoReminderLeases {
       }, signal)
       if (initial === null || !await this.current(lease, signal)) return false
       return this.mutateSync((file, checkedAt) => {
-        if (!isFiniteNumber(checkedAt) || checkedAt < initial) throw new Error('Reminder lease clock moved backwards')
+        const effectiveAt = Math.max(checkedAt, initial)
         const found = file.leases.find(item => sameLease(item, lease))
-        return found !== undefined && checkedAt < found.expiresAt
+        return found !== undefined && effectiveAt < found.expiresAt
       }, signal)
     })
   }
@@ -199,9 +214,9 @@ export class TodoReminderLeases {
       try {
         if (!await this.current(lease, signal)) return false
         const checkedAt = this.mutateSync((file, now) => {
-          if (!isFiniteNumber(now) || now < claimed) throw new Error('Reminder lease clock moved backwards')
+          const effectiveAt = Math.max(now, claimed)
           const found = file.leases.find(item => sameLease(item, lease))
-          return found !== undefined && now < lease.expiresAt ? now : null
+          return found !== undefined && effectiveAt < lease.expiresAt ? effectiveAt : null
         }, signal)
         if (checkedAt === null) return false
         return await this.todos.markReminded(
@@ -224,7 +239,7 @@ export class TodoReminderLeases {
         if (index < 0) return false
         file.leases.splice(index, 1)
         return true
-      })
+      }, undefined, { ignoreClock: true })
     } catch (releaseError: unknown) {
       reportPetUnexpectedFallback('todo-lease-release', releaseError)
     }
@@ -268,9 +283,9 @@ export class TodoReminderLeases {
         const displayed = await display(combined)
         combined.throwIfAborted()
         const at = this.mutateSync((file, now) => {
-          if (!isFiniteNumber(now) || now < startedAt) throw new Error('Reminder lease clock moved backwards')
+          const effectiveAt = Math.max(now, startedAt)
           const found = file.leases.find(item => sameLease(item, lease))
-          return found !== undefined && now < lease.expiresAt ? now : null
+          return found !== undefined && effectiveAt < lease.expiresAt ? effectiveAt : null
         }, combined)
         if (at === null) return { displayed, confirmed: false }
         const confirmed = displayed && await this.todos.markReminded(

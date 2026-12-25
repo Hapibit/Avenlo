@@ -321,7 +321,7 @@ export class HomeLifeStore {
     const captured = structuredClone(target)
     return this.serialize(() => {
       signal.throwIfAborted()
-      this.db.withImmediateTx((_db, prepare) => {
+      const committed = this.db.withImmediateTx((_db, prepare) => {
         if (captured.kind === 'diary') {
           const { id, date, text, moodLabel, createdAt } = captured.entry
           const entries = readDiaryEntriesInTx(prepare, parseDiaryEntry)
@@ -332,8 +332,7 @@ export class HomeLifeStore {
           }
           signal.throwIfAborted()
           prepare('DELETE FROM companion_diary WHERE id = ?').run(id)
-          this.diaryEntries = entries.filter(entry => entry.id !== id)
-          return
+          return { kind: 'diary' as const, diaryEntries: entries.filter(entry => entry.id !== id) }
         }
         const { kind, key, text, createdAt } = captured.entry
         const index = `${kind}:${key}`
@@ -345,8 +344,10 @@ export class HomeLifeStore {
         signal.throwIfAborted()
         prepare('DELETE FROM companion_reviews WHERE period_key = ?').run(index)
         const { [index]: _removed, ...rest } = reviews
-        this.reviews = rest
+        return { kind: 'review' as const, reviews: rest }
       })
+      if (committed.kind === 'diary') this.diaryEntries = committed.diaryEntries
+      else this.reviews = committed.reviews
     }, signal)
   }
 
@@ -377,10 +378,7 @@ export class HomeLifeStore {
       const label = sourceLabel(src)
       generationSource(src, cmd)
       signal.throwIfAborted()
-      let notifyCommitments: Record<string, unknown> | undefined
-      let previousPromiseStatus: PromiseItem['status'] | undefined
-      let fulfilledPromise: { readonly id: string; readonly source: string; readonly text: string; readonly settledAt: number } | undefined
-      this.db.withImmediateTx((_db, prepare) => {
+      const txOutcome = this.db.withImmediateTx((_db, prepare) => {
         switch (cmd.kind) {
           case 'settings': {
             const patch = object(cmd.settings), allowed = defaultLifeSettings()
@@ -394,8 +392,7 @@ export class HomeLifeStore {
             validSettings(next)
             signal.throwIfAborted()
             writeKvJson(prepare, LIFE_SETTINGS_KV_KEY, next)
-            this.settings = next
-            break
+            return { mirror: { kind: 'settings' as const, settings: next } }
           }
           case 'diary': {
             calendarDate(cmd.date)
@@ -410,8 +407,7 @@ export class HomeLifeStore {
             prepare('INSERT INTO companion_diary (id, date, created_at, payload_json) VALUES (?, ?, ?, ?)').run(
               entry.id, entry.date, entry.createdAt, JSON.stringify(entry),
             )
-            this.diaryEntries = [entry, ...entries].sort(compareDiaryNewestFirst)
-            break
+            return { mirror: { kind: 'diary' as const, diaryEntries: [entry, ...entries].sort(compareDiaryNewestFirst) } }
           }
           case 'diary-edit': {
             const id = bounded(cmd.id, 256, 'diary id'), expectedText = string(cmd.expectedText)
@@ -436,8 +432,12 @@ export class HomeLifeStore {
             const updated: DiaryEntry = { ...current, date: cmd.date, text, ...pickDefined({ moodLabel }) }
             signal.throwIfAborted()
             prepare('UPDATE companion_diary SET date = ?, payload_json = ? WHERE id = ?').run(updated.date, JSON.stringify(updated), id)
-            this.diaryEntries = entries.map(entry => (entry.id === id ? updated : entry)).sort(compareDiaryNewestFirst)
-            break
+            return {
+              mirror: {
+                kind: 'diary' as const,
+                diaryEntries: entries.map(entry => (entry.id === id ? updated : entry)).sort(compareDiaryNewestFirst),
+              },
+            }
           }
           case 'review': {
             const key = periodKey(cmd.period, cmd.date), text = bounded(cmd.text, 4000, 'review')
@@ -460,15 +460,13 @@ export class HomeLifeStore {
               `INSERT INTO companion_reviews (period_key, payload_json) VALUES (?, ?)
                ON CONFLICT(period_key) DO UPDATE SET payload_json = excluded.payload_json`,
             ).run(index, JSON.stringify(review))
-            this.reviews = { ...reviews, [index]: review }
-            break
+            return { mirror: { kind: 'reviews' as const, reviews: { ...reviews, [index]: review } } }
           }
           case 'promise': {
             const text = bounded(cmd.text, 300, 'promise'), dueAt = timestamp(cmd.dueAt ?? 0), conversation = src.human ? '' : label
             const items = readPromisesInTx(prepare)
             if (items.some(item => item.status === 'pending' && item.text === text && item.conversation === conversation && item.source === label)) {
-              this.promises = items
-              break
+              return { mirror: { kind: 'promises' as const, promises: items } }
             }
             const now = Date.now()
             const item: PromiseItem = {
@@ -477,9 +475,10 @@ export class HomeLifeStore {
             }
             signal.throwIfAborted()
             upsertPromiseInTx(prepare, item)
-            this.promises = [...items, item]
-            notifyCommitments = { kind: 'promise', action: 'create', id: item.id }
-            break
+            return {
+              mirror: { kind: 'promises' as const, promises: [...items, item] },
+              notifyCommitments: { kind: 'promise', action: 'create', id: item.id },
+            }
           }
           case 'promise-status':
           case 'promise-remove': {
@@ -499,24 +498,30 @@ export class HomeLifeStore {
                 || (current.source === 'owner-ui' && current.conversation === '')
                 || isGlobalOwnerCrossSurfacePromise(current)))
             if (!canMutate) throw new Error('companion life: promise belongs to another Session')
-            if (status !== undefined) previousPromiseStatus = current.status
+            const prevStatus = status !== undefined ? current.status : undefined
             const now = Date.now()
             signal.throwIfAborted()
             if (status === undefined) {
               prepare("DELETE FROM commitments WHERE id = ? AND kind = 'promise'").run(id)
               insertPromiseTombstoneInTx(prepare, current, now, 'removed', label)
-              this.promises = items.filter(item => item.id !== id)
-            } else {
-              const updated: PromiseItem = { ...current, status, doneAt: status === 'done' ? now : current.doneAt, resolvedAt: now, updatedAt: now }
-              upsertPromiseInTx(prepare, updated)
-              insertPromiseTombstoneInTx(prepare, updated, now, status, label)
-              this.promises = items.map(item => (item.id === id ? updated : item))
-              if (status === 'done' && previousPromiseStatus !== 'done') {
-                fulfilledPromise = { id: updated.id, source: updated.source, text: updated.text, settledAt: now }
+              return {
+                mirror: { kind: 'promises' as const, promises: items.filter(item => item.id !== id) },
+                notifyCommitments: { kind: 'promise', action: cmd.kind, id },
+                previousPromiseStatus: prevStatus,
               }
             }
-            notifyCommitments = { kind: 'promise', action: cmd.kind, id }
-            break
+            const updated: PromiseItem = { ...current, status, doneAt: status === 'done' ? now : current.doneAt, resolvedAt: now, updatedAt: now }
+            upsertPromiseInTx(prepare, updated)
+            insertPromiseTombstoneInTx(prepare, updated, now, status, label)
+            const fulfilled = status === 'done' && prevStatus !== 'done'
+              ? { id: updated.id, source: updated.source, text: updated.text, settledAt: now }
+              : undefined
+            return {
+              mirror: { kind: 'promises' as const, promises: items.map(item => (item.id === id ? updated : item)) },
+              notifyCommitments: { kind: 'promise', action: cmd.kind, id },
+              previousPromiseStatus: prevStatus,
+              fulfilledPromise: fulfilled,
+            }
           }
           case 'schedule': {
             const note = bounded(cmd.note, 200, 'schedule note', true)
@@ -544,8 +549,7 @@ export class HomeLifeStore {
             validateSchedule(next)
             signal.throwIfAborted()
             writeKvJson(prepare, SCHEDULE_KV_KEY, next, now)
-            this.schedule = next
-            break
+            return { mirror: { kind: 'schedule' as const, schedule: next } }
           }
           case 'dayplan': {
             calendarDate(cmd.date)
@@ -574,14 +578,24 @@ export class HomeLifeStore {
               `INSERT INTO companion_dayplans (date, updated_at, payload_json) VALUES (?, ?, ?)
                ON CONFLICT(date) DO UPDATE SET updated_at = excluded.updated_at, payload_json = excluded.payload_json`,
             ).run(cmd.date, now, JSON.stringify(next))
-            this.plans.set(cmd.date, next)
-            break
+            return { mirror: { kind: 'dayplan' as const, date: cmd.date, plan: next } }
           }
           default: throw new Error('companion life: unknown command')
         }
       })
-      if (notifyCommitments !== undefined) this.db.notifyDomainChanged('commitments', notifyCommitments)
-      return pickDefined({ previousPromiseStatus, fulfilledPromise })
+      switch (txOutcome.mirror.kind) {
+        case 'settings': this.settings = txOutcome.mirror.settings; break
+        case 'diary': this.diaryEntries = txOutcome.mirror.diaryEntries; break
+        case 'reviews': this.reviews = txOutcome.mirror.reviews; break
+        case 'promises': this.promises = txOutcome.mirror.promises; break
+        case 'schedule': this.schedule = txOutcome.mirror.schedule; break
+        case 'dayplan': this.plans.set(txOutcome.mirror.date, txOutcome.mirror.plan); break
+      }
+      if (txOutcome.notifyCommitments !== undefined) this.db.notifyDomainChanged('commitments', txOutcome.notifyCommitments)
+      return pickDefined({
+        previousPromiseStatus: txOutcome.previousPromiseStatus,
+        fulfilledPromise: txOutcome.fulfilledPromise,
+      })
     }, signal)
   }
 
@@ -617,7 +631,7 @@ export class HomeLifeStore {
       const callStartedAt = optMs(raw.callStartedAt)
       const dueAt = raw.dueAt === undefined ? inferPromiseDueAt(text, at) : timestamp(raw.dueAt)
       signal.throwIfAborted()
-      const created = this.db.withImmediateTx((_db, prepare) => {
+      const txResult = this.db.withImmediateTx((_db, prepare) => {
         const existing = readPromisesInTx(prepare)
         if (shouldSuppressVoiceCommitment(existing, {
           text,
@@ -625,16 +639,14 @@ export class HomeLifeStore {
           conversation,
           ...pickDefined({ callId, utteranceStartedAt, callStartedAt }),
         })) {
-          this.promises = existing
-          return undefined
+          return { created: undefined as PromiseItem | undefined, nextPromises: existing }
         }
         if (isBlockedByCommitmentTombstone(prepare, {
           text,
           at,
           ...pickDefined({ utteranceStartedAt, callStartedAt }),
         })) {
-          this.promises = existing
-          return undefined
+          return { created: undefined as PromiseItem | undefined, nextPromises: existing }
         }
         const item: PromiseItem = {
           id: `p-${randomUUID()}`, text, dueAt, status: 'pending', source: itemSource, conversation,
@@ -642,11 +654,11 @@ export class HomeLifeStore {
         }
         signal.throwIfAborted()
         upsertPromiseInTx(prepare, item, utteranceStartedAt)
-        this.promises = [...existing, item]
-        return item
+        return { created: item, nextPromises: [...existing, item] }
       })
-      if (created !== undefined) {
-        this.db.notifyDomainChanged('commitments', { kind: 'promise', action: 'voice-create', id: created.id })
+      this.promises = txResult.nextPromises
+      if (txResult.created !== undefined) {
+        this.db.notifyDomainChanged('commitments', { kind: 'promise', action: 'voice-create', id: txResult.created.id })
         return true
       }
       return false

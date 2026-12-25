@@ -142,7 +142,8 @@ export interface AmbientAttentionGate {
   ): Promise<ProactiveDeliveryRouteResult>
   evaluateAmbientGate?(category: string, nowMs?: number, options?: AmbientEmitOptions): AmbientGateEvaluation | undefined
   acquireBackgroundLlmPermit?(request: BackgroundLlmPermitRequest): BackgroundLlmPermitDecision | undefined
-  recordBackgroundLlmUsage?(tokens: number, nowMs?: number): void
+  recordBackgroundLlmUsage?(tokens: number, nowMs?: number, reservationId?: string): void
+  releaseBackgroundLlmPermit?(reservationId: string, nowMs?: number): boolean
   getBackgroundLlmBudget?(nowMs?: number): BackgroundLlmBudgetSnapshot | undefined
   registerWakeupTask?(
     id: string,
@@ -278,7 +279,10 @@ function parseBackgroundLlmPermitDecision(raw: unknown): BackgroundLlmPermitDeci
   const remainingTokens = finiteNumber(raw['remainingTokens'])
   if (focusLevel === undefined || remainingCalls === undefined || remainingTokens === undefined) return undefined
   const reason = typeof raw['reason'] === 'string' ? raw['reason'] : undefined
-  return { allowed: raw['allowed'], focusLevel, remainingCalls, remainingTokens, ...pickDefined({ reason }) }
+  const reservationId = typeof raw['reservationId'] === 'string' && raw['reservationId'].trim().length > 0
+    ? raw['reservationId']
+    : undefined
+  return { allowed: raw['allowed'], focusLevel, remainingCalls, remainingTokens, ...pickDefined({ reason, reservationId }) }
 }
 
 function parseBackgroundLlmBudget(raw: unknown): BackgroundLlmBudgetSnapshot | undefined {
@@ -382,7 +386,13 @@ function attachAttentionArbiterOptionalMethods(
     base.acquireBackgroundLlmPermit = request => parseBackgroundLlmPermitDecision(service.acquireBackgroundLlmPermit?.(request))
   }
   if (typeof service.recordBackgroundLlmUsage === 'function') {
-    base.recordBackgroundLlmUsage = (tokens, nowMs) => { service.recordBackgroundLlmUsage?.(tokens, nowMs) }
+    base.recordBackgroundLlmUsage = (tokens, nowMs, reservationId) => {
+      service.recordBackgroundLlmUsage?.(tokens, nowMs, reservationId)
+    }
+  }
+  if (typeof service.releaseBackgroundLlmPermit === 'function') {
+    base.releaseBackgroundLlmPermit = (reservationId, nowMs) =>
+      service.releaseBackgroundLlmPermit?.(reservationId, nowMs) === true
   }
   if (typeof service.getBackgroundLlmBudget === 'function') {
     base.getBackgroundLlmBudget = nowMs => parseBackgroundLlmBudget(service.getBackgroundLlmBudget?.(nowMs))

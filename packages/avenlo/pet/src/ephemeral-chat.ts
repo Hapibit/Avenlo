@@ -51,7 +51,7 @@ export type PetSessionMemoryLens = 'full' | 'workspace' | 'incognito'
 /**
  * Read the active session privacy lens from optional `avenloMemoryContext.getSessionLens(sessionId)`.
  * Defaults to `'full'` when the service/method is absent or `sessionId` is blank, and fails closed
- * to `'incognito'` whenever a mounted `getSessionLens` accessor or invocation throws.
+ * to `'incognito'` whenever a mounted `getSessionLens` returns an unexpected value or throws.
  */
 export function readPetSessionMemoryLens(
   ctx: Context | undefined,
@@ -71,7 +71,7 @@ export function readPetSessionMemoryLens(
   try {
     if (typeof service.getSessionLens !== 'function') return 'full'
     const outcome = service.getSessionLens(cleanSession)
-    return outcome === 'incognito' || outcome === 'workspace' || outcome === 'full' ? outcome : 'full'
+    return outcome === 'incognito' || outcome === 'workspace' || outcome === 'full' ? outcome : 'incognito'
   } catch (error: unknown) {
     debugPetOptionalError(ctx, 'memory-session-lens', error)
     return 'incognito'
@@ -203,6 +203,13 @@ export function resolveModelSelection(
   return { provider: candidate.provider, model: candidate.model }
 }
 
+/** 后台静默 LLM 许可核验结果（放行时携带可选 `reservationId` 供外层 `try/finally` 核销或释放）。 */
+export interface PetBackgroundLlmPermitResult {
+  readonly allowed: boolean
+  readonly reservationId?: string
+  readonly reason?: string
+}
+
 /**
  * 核验后台静默 LLM 调用（主动开聊 Tier B / 自动碎碎念）是否通过 `AttentionArbiter` 门控与
  * `allowReasoningModels: false` 硬锁；未挂载仲裁器时使用同口径本地强制推理模型检查兜底。
@@ -216,7 +223,7 @@ export async function checkPetBackgroundLlmPermit(params: {
   readonly estimatedTokens?: number
   readonly signal?: AbortSignal | undefined
   readonly nowMs?: number
-}): Promise<{ readonly allowed: boolean; readonly reason?: string }> {
+}): Promise<PetBackgroundLlmPermitResult> {
   const candidate = resolveModelCandidate(params.ctx, params.agent)
   let caps: { readonly hasReasoningCapability: boolean; readonly reasoningEfforts: readonly string[] } = {
     hasReasoningCapability: false,
@@ -256,9 +263,12 @@ export async function checkPetBackgroundLlmPermit(params: {
         hasReasoningCapability: caps.hasReasoningCapability,
         reasoningEfforts: caps.reasoningEfforts,
       })) {
+        if (decision.reservationId !== undefined) {
+          effectiveArbiter.releaseBackgroundLlmPermit?.(decision.reservationId, params.nowMs)
+        }
         return { allowed: false, reason: 'reasoning_model_blocked' }
       }
-      return { allowed: true }
+      return { allowed: true, ...pickDefined({ reservationId: decision.reservationId }) }
     }
   }
   if (lens === 'incognito') return { allowed: false, reason: 'incognito_lens' }
@@ -272,18 +282,34 @@ export async function checkPetBackgroundLlmPermit(params: {
   return { allowed: true }
 }
 
-/** 将后台静默 LLM 实际消耗记入 `AttentionArbiter` 日预算账本。 */
+/** 将后台静默 LLM 实际消耗记入 `AttentionArbiter` 日预算账本并核销对应 `reservationId`。 */
 export function recordPetBackgroundLlmUsage(
   params: {
     readonly ctx?: Context | undefined
     readonly arbiter?: AmbientAttentionGate | undefined
     readonly tokens: number
     readonly nowMs?: number
+    readonly reservationId?: string | undefined
   },
 ): void {
   const effectiveArbiter = params.arbiter
     ?? (params.ctx !== undefined ? wrapAttentionGateService(readAttentionArbiterPort(params.ctx)) : undefined)
-  effectiveArbiter?.recordBackgroundLlmUsage?.(params.tokens, params.nowMs)
+  effectiveArbiter?.recordBackgroundLlmUsage?.(params.tokens, params.nowMs, params.reservationId)
+}
+
+/** 在后台静默 LLM 调用未真正发起、提前中止或失败时释放已预占的 `AttentionArbiter` 额度。 */
+export function releasePetBackgroundLlmPermit(
+  params: {
+    readonly ctx?: Context | undefined
+    readonly arbiter?: AmbientAttentionGate | undefined
+    readonly reservationId?: string | undefined
+    readonly nowMs?: number
+  },
+): boolean {
+  if (params.reservationId === undefined) return false
+  const effectiveArbiter = params.arbiter
+    ?? (params.ctx !== undefined ? wrapAttentionGateService(readAttentionArbiterPort(params.ctx)) : undefined)
+  return effectiveArbiter?.releaseBackgroundLlmPermit?.(params.reservationId, params.nowMs) === true
 }
 
 /**
@@ -639,6 +665,8 @@ export interface PetLlmFallbackStreamOptions {
     readonly arbiter?: AmbientAttentionGate | undefined
     readonly estimatedTokens?: number
     readonly nowMs?: number
+    /** 外层入口已持有单次许可时置 `true`，避免回退流重复预占额度（仍保留推理模型硬锁）。 */
+    readonly alreadyAcquired?: boolean
   }
 }
 
@@ -660,7 +688,8 @@ export async function runPetLlmFallbackStream(
   if (llm === undefined) return { attempts: 0, lastErrorDetail: '', exhaustedMaxTokens: false, missingLlm: true }
   const resolved = resolveModelSelection(ctx, agent)
   if (resolved === undefined) return { attempts: 0, lastErrorDetail: '', exhaustedMaxTokens: false, missingModel: true }
-  if (options.backgroundPermit !== undefined) {
+  let ownedReservationId: string | undefined
+  if (options.backgroundPermit !== undefined && options.backgroundPermit.alreadyAcquired !== true) {
     const permit = await checkPetBackgroundLlmPermit({
       ctx,
       agent,
@@ -674,75 +703,106 @@ export async function runPetLlmFallbackStream(
     if (!permit.allowed) {
       return { attempts: 0, lastErrorDetail: '', exhaustedMaxTokens: false, blockedByPolicy: true }
     }
+    ownedReservationId = permit.reservationId
   }
   let attempts = 0
   let lastErrorDetail = ''
   let exhaustedMaxTokens = false
-  for (const [attempt, budget] of budgets.entries()) {
-    const blockState = { blocked: false }
-    const configureCall: ConfigureCall = (controls, modelInfo) => {
-      if (options.backgroundPermit !== undefined) {
-        const caps = extractReasoningModelCapabilities(modelInfo)
-        if (isMandatoryReasoningModel({
-          modelId: resolved.model,
-          hasReasoningCapability: caps.hasReasoningCapability,
-          reasoningEfforts: caps.reasoningEfforts,
-        })) {
-          blockState.blocked = true
+  let producedText: string | undefined
+  try {
+    for (const [attempt, budget] of budgets.entries()) {
+      const blockState = { blocked: false }
+      const configureCall: ConfigureCall = (controls, modelInfo) => {
+        if (options.backgroundPermit !== undefined) {
+          const caps = extractReasoningModelCapabilities(modelInfo)
+          if (isMandatoryReasoningModel({
+            modelId: resolved.model,
+            hasReasoningCapability: caps.hasReasoningCapability,
+            reasoningEfforts: caps.reasoningEfforts,
+          })) {
+            blockState.blocked = true
+          }
+        }
+        return pickLowReasoningEffort(controls, modelInfo)
+      }
+      const prepared = await llm.prepareCall(
+        { provider: resolved.provider, model: resolved.model, maxTokens: budget },
+        signal,
+        configureCall,
+      )
+      if (blockState.blocked) {
+        return { attempts: 0, lastErrorDetail: '', exhaustedMaxTokens: false, blockedByPolicy: true }
+      }
+      if (options.requireNoEphemeralHook && prepared.streamEphemeral !== undefined) break
+      if (isAborted() || (shouldContinue !== undefined && !shouldContinue())) break
+      attempts += 1
+      let deltaText = ''
+      let endedText = ''
+      let finishedStop = false
+      let hitMaxTokens = false
+      let streamErrorDetail = ''
+      const request = { ...prepared.config, system: options.system, messages: options.messages, signal }
+      const stream = prepared.streamEphemeral !== undefined ? prepared.streamEphemeral(request) : prepared.stream(request)
+      for await (const chunk of stream) {
+        if (isAborted() || (shouldContinue !== undefined && !shouldContinue())) {
+          return { attempts, lastErrorDetail, exhaustedMaxTokens }
+        }
+        if (chunk.type === 'text-delta') deltaText += chunk.text
+        else if (chunk.type === 'block-end' && chunk.block.type === 'text') endedText += chunk.block.text
+        else if (chunk.type === 'finish') {
+          finishedStop = chunk.reason.kind === 'stop'
+            || (options.acceptMaxTokensFinish === true && chunk.reason.kind === 'max-tokens')
+          hitMaxTokens = chunk.reason.kind === 'max-tokens'
+          if (chunk.reason.kind === 'error') {
+            const msg = typeof chunk.reason.failure.message === 'string' ? chunk.reason.failure.message.trim() : ''
+            const code = typeof chunk.reason.failure.code === 'string' ? chunk.reason.failure.code.trim() : ''
+            streamErrorDetail = msg || code || 'stream error'
+          }
         }
       }
-      return pickLowReasoningEffort(controls, modelInfo)
-    }
-    const prepared = await llm.prepareCall(
-      { provider: resolved.provider, model: resolved.model, maxTokens: budget },
-      signal,
-      configureCall,
-    )
-    if (blockState.blocked) {
-      return { attempts: 0, lastErrorDetail: '', exhaustedMaxTokens: false, blockedByPolicy: true }
-    }
-    if (options.requireNoEphemeralHook && prepared.streamEphemeral !== undefined) break
-    if (isAborted() || (shouldContinue !== undefined && !shouldContinue())) break
-    attempts += 1
-    let deltaText = ''
-    let endedText = ''
-    let finishedStop = false
-    let hitMaxTokens = false
-    let streamErrorDetail = ''
-    const request = { ...prepared.config, system: options.system, messages: options.messages, signal }
-    const stream = prepared.streamEphemeral !== undefined ? prepared.streamEphemeral(request) : prepared.stream(request)
-    for await (const chunk of stream) {
-      if (isAborted() || (shouldContinue !== undefined && !shouldContinue())) {
-        return { attempts, lastErrorDetail, exhaustedMaxTokens }
+      if (streamErrorDetail) lastErrorDetail = streamErrorDetail
+      if (hitMaxTokens) exhaustedMaxTokens = true
+      const text = (deltaText.trim().length > 0 ? deltaText : endedText).trim()
+      if (text.length > 0 && finishedStop) {
+        producedText = text
+        return { text, attempts, lastErrorDetail, exhaustedMaxTokens }
       }
-      if (chunk.type === 'text-delta') deltaText += chunk.text
-      else if (chunk.type === 'block-end' && chunk.block.type === 'text') endedText += chunk.block.text
-      else if (chunk.type === 'finish') {
-        finishedStop = chunk.reason.kind === 'stop'
-          || (options.acceptMaxTokensFinish === true && chunk.reason.kind === 'max-tokens')
-        hitMaxTokens = chunk.reason.kind === 'max-tokens'
-        if (chunk.reason.kind === 'error') {
-          const msg = typeof chunk.reason.failure.message === 'string' ? chunk.reason.failure.message.trim() : ''
-          const code = typeof chunk.reason.failure.code === 'string' ? chunk.reason.failure.code.trim() : ''
-          streamErrorDetail = msg || code || 'stream error'
-        }
+      if (hitMaxTokens && attempt + 1 < budgets.length && text.length === 0) continue
+      if (options.allowUnfinishedText && text.length > 0) {
+        producedText = text
+        return { text, attempts, lastErrorDetail, exhaustedMaxTokens }
+      }
+      if (streamErrorDetail) break
+      producedText = finishedStop && text.length > 0 ? text : undefined
+      return {
+        ...pickDefined({ text: producedText }),
+        attempts,
+        lastErrorDetail,
+        exhaustedMaxTokens,
       }
     }
-    if (streamErrorDetail) lastErrorDetail = streamErrorDetail
-    if (hitMaxTokens) exhaustedMaxTokens = true
-    const text = (deltaText.trim().length > 0 ? deltaText : endedText).trim()
-    if (text.length > 0 && finishedStop) return { text, attempts, lastErrorDetail, exhaustedMaxTokens }
-    if (hitMaxTokens && attempt + 1 < budgets.length && text.length === 0) continue
-    if (options.allowUnfinishedText && text.length > 0) return { text, attempts, lastErrorDetail, exhaustedMaxTokens }
-    if (streamErrorDetail) break
-    return {
-      ...pickDefined({ text: finishedStop && text.length > 0 ? text : undefined }),
-      attempts,
-      lastErrorDetail,
-      exhaustedMaxTokens,
+    return { attempts, lastErrorDetail, exhaustedMaxTokens }
+  } finally {
+    if (ownedReservationId !== undefined) {
+      if (producedText !== undefined) {
+        const spent = Math.max(16, Math.ceil((Array.from(options.system).length + Array.from(producedText).length) * 0.75))
+        recordPetBackgroundLlmUsage({
+          ctx,
+          arbiter: options.backgroundPermit?.arbiter,
+          tokens: spent,
+          ...(options.backgroundPermit?.nowMs !== undefined ? { nowMs: options.backgroundPermit.nowMs } : {}),
+          reservationId: ownedReservationId,
+        })
+      } else {
+        releasePetBackgroundLlmPermit({
+          ctx,
+          arbiter: options.backgroundPermit?.arbiter,
+          reservationId: ownedReservationId,
+          ...(options.backgroundPermit?.nowMs !== undefined ? { nowMs: options.backgroundPermit.nowMs } : {}),
+        })
+      }
     }
   }
-  return { attempts, lastErrorDetail, exhaustedMaxTokens }
 }
 
 /**

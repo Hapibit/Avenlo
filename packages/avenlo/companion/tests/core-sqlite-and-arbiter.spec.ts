@@ -954,4 +954,192 @@ describe('Phase A L4: avenlo-core.sqlite single-source, physical cascade, causal
       usedTokens: 0,
     })
   })
+
+  it('13. settles and releases midnight-crossing AttentionArbiter reservations against their creation day without eating next-day budget', () => {
+    const day1Late = new Date(2026, 7, 20, 23, 59, 50).getTime()
+    const day2Early = new Date(2026, 7, 21, 0, 0, 10).getTime()
+    let clock = day1Late
+    const arbiter = new AttentionArbiter({
+      now: () => clock,
+      maxDailyBackgroundCalls: 3,
+      maxDailyBackgroundTokens: 3_000,
+      readProactivity: () => 80,
+    })
+    cleanupFns.push(() => { arbiter.dispose() })
+
+    // Acquire two permits right before midnight on Day 1
+    const pSettle = arbiter.acquireBackgroundLlmPermit({
+      kind: 'pet-whisper',
+      modelId: 'deepseek-chat',
+      estimatedTokens: 600,
+      nowMs: day1Late,
+    })
+    const pRelease = arbiter.acquireBackgroundLlmPermit({
+      kind: 'pet-proactive',
+      modelId: 'deepseek-chat',
+      estimatedTokens: 500,
+      nowMs: day1Late,
+    })
+    expect(pSettle.allowed).toBe(true)
+    expect(pRelease.allowed).toBe(true)
+    expect(arbiter.getBackgroundLlmBudget(day1Late)).toMatchObject({
+      day: '2026-08-20',
+      usedCalls: 2,
+      usedTokens: 1_100,
+    })
+
+    // Cross midnight into Day 2 while both Day 1 calls are still in flight
+    clock = day2Early
+    expect(arbiter.getBackgroundLlmBudget(day2Early)).toMatchObject({
+      day: '2026-08-21',
+      usedCalls: 0,
+      usedTokens: 0,
+    })
+
+    // Settling Day 1's reservation on Day 2 MUST settle against Day 1 and NOT charge Day 2!
+    arbiter.recordBackgroundLlmUsage(650, day2Early, pSettle.reservationId)
+    expect(arbiter.getBackgroundLlmBudget(day2Early)).toMatchObject({
+      day: '2026-08-21',
+      usedCalls: 0,
+      usedTokens: 0,
+    })
+
+    // Releasing Day 1's second reservation after midnight still finds and cleans it up (not lost to blind .clear())
+    expect(arbiter.releaseBackgroundLlmPermit(pRelease.reservationId!, day2Early)).toBe(true)
+    expect(arbiter.getBackgroundLlmBudget(day2Early)).toMatchObject({
+      day: '2026-08-21',
+      usedCalls: 0,
+      usedTokens: 0,
+    })
+
+    // Fresh Day 2 call charges Day 2 normally
+    const day2Permit = arbiter.acquireBackgroundLlmPermit({
+      kind: 'pet-whisper',
+      modelId: 'deepseek-chat',
+      estimatedTokens: 300,
+      nowMs: day2Early,
+    })
+    expect(day2Permit.allowed).toBe(true)
+    arbiter.recordBackgroundLlmUsage(280, day2Early, day2Permit.reservationId)
+    expect(arbiter.getBackgroundLlmBudget(day2Early)).toMatchObject({
+      day: '2026-08-21',
+      usedCalls: 1,
+      usedTokens: 280,
+    })
+  })
+
+  it('14. mutatePersonaDb never invokes onCommitted or updates CompanionStore memory when SQLite COMMIT fails', async () => {
+    const dir = await makeTempDir('persona-commit-fail')
+    const store = await CompanionStore.open(join(dir, 'avenlo-core.sqlite'))
+    cleanupFns.push(() => { store.dispose() })
+    const sig = new AbortController().signal
+    const beforeName = store.persona().name
+
+    const db = store.coreDb()
+    const origWithTx = db.withImmediateTx.bind(db)
+    vi.spyOn(db, 'withImmediateTx').mockImplementation((fn) => {
+      try {
+        return origWithTx((rawDb, prepare) => {
+          fn(rawDb, prepare)
+          throw new Error('SQLITE_FULL: simulated COMMIT failure')
+        })
+      } catch (err) {
+        throw err
+      }
+    })
+
+    await expect(
+      store.updatePersona({ name: '绝不该留在内存的新名字' }, sig),
+    ).rejects.toThrow(/simulated COMMIT failure/iu)
+
+    vi.restoreAllMocks()
+    expect(store.persona().name).toBe(beforeName)
+    const reopened = await CompanionStore.open(join(dir, 'avenlo-core.sqlite'))
+    cleanupFns.push(() => { reopened.dispose() })
+    expect(reopened.persona().name).toBe(beforeName)
+  })
+
+  it('15. enforces AttentionArbiter reservation idempotency & embedded creation-day guards (1a double-settle, 1b settle-after-release, 1c midnight double-settle, 1d 49h stale-settle)', () => {
+    const day1 = new Date(2026, 7, 20, 10, 0, 0).getTime()
+    const day1Late = new Date(2026, 7, 20, 23, 59, 50).getTime()
+    const day2Early = new Date(2026, 7, 21, 0, 0, 10).getTime()
+    const day2Mid = new Date(2026, 7, 21, 10, 0, 0).getTime()
+    const day4After49h = day2Mid + 49 * 60 * 60_000
+    let clock = day1
+    const arbiter = new AttentionArbiter({
+      now: () => clock,
+      maxDailyBackgroundCalls: 5,
+      maxDailyBackgroundTokens: 5_000,
+    })
+    cleanupFns.push(() => { arbiter.dispose() })
+
+    // 1a. Double-settle on the same day charges exactly once
+    const p1 = arbiter.acquireBackgroundLlmPermit({
+      kind: 'pet-proactive',
+      modelId: 'deepseek-chat',
+      estimatedTokens: 500,
+      nowMs: day1,
+    })
+    expect(p1.allowed).toBe(true)
+    expect(p1.reservationId).toMatch(/^bg-2026-08-20-/u)
+    arbiter.recordBackgroundLlmUsage(400, day1, p1.reservationId)
+    arbiter.recordBackgroundLlmUsage(400, day1, p1.reservationId)
+    expect(arbiter.getBackgroundLlmBudget(day1)).toMatchObject({
+      day: '2026-08-20',
+      usedCalls: 1,
+      usedTokens: 400,
+    })
+
+    // 1b. Settle-after-release on the same day is a no-op
+    const p2 = arbiter.acquireBackgroundLlmPermit({
+      kind: 'pet-whisper',
+      modelId: 'deepseek-chat',
+      estimatedTokens: 300,
+      nowMs: day1,
+    })
+    expect(p2.allowed).toBe(true)
+    expect(arbiter.releaseBackgroundLlmPermit(p2.reservationId!, day1)).toBe(true)
+    arbiter.recordBackgroundLlmUsage(300, day1, p2.reservationId)
+    expect(arbiter.getBackgroundLlmBudget(day1)).toMatchObject({
+      day: '2026-08-20',
+      usedCalls: 1,
+      usedTokens: 400,
+    })
+
+    // 1c. Midnight double-settle never charges Day 2 even after the reservation is deleted on the first call
+    clock = day1Late
+    const p3 = arbiter.acquireBackgroundLlmPermit({
+      kind: 'companion-life',
+      modelId: 'deepseek-chat',
+      estimatedTokens: 600,
+      nowMs: day1Late,
+    })
+    expect(p3.allowed).toBe(true)
+    clock = day2Early
+    arbiter.recordBackgroundLlmUsage(650, day2Early, p3.reservationId)
+    arbiter.recordBackgroundLlmUsage(650, day2Early, p3.reservationId)
+    expect(arbiter.getBackgroundLlmBudget(day2Early)).toMatchObject({
+      day: '2026-08-21',
+      usedCalls: 0,
+      usedTokens: 0,
+    })
+
+    // 1d. 49h stale-settle after 48h activeBackgroundReservations eviction still checks embedded day and never charges Day 4
+    clock = day2Mid
+    const p4 = arbiter.acquireBackgroundLlmPermit({
+      kind: 'companion-life',
+      modelId: 'deepseek-chat',
+      estimatedTokens: 700,
+      nowMs: day2Mid,
+    })
+    expect(p4.allowed).toBe(true)
+    expect(p4.reservationId).toMatch(/^bg-2026-08-21-/u)
+    clock = day4After49h
+    arbiter.recordBackgroundLlmUsage(700, day4After49h, p4.reservationId)
+    expect(arbiter.getBackgroundLlmBudget(day4After49h)).toMatchObject({
+      day: '2026-08-23',
+      usedCalls: 0,
+      usedTokens: 0,
+    })
+  })
 })

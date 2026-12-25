@@ -581,3 +581,75 @@ it('reads complete future and terminal-date plans from SQLite without creating m
   expect(seen?.title).toBe('历法末日')
   await expect(store.readDayPlan('../outside', signal())).rejects.toThrow()
 })
+
+it('never mutates in-memory mirrors (settings, diary, reviews, promises, schedule, plans) when SQLite COMMIT throws', async () => {
+  const { dbPath, store } = await fixture()
+  const day = '2026-11-13'
+  await store.apply({ kind: 'settings', settings: { diaryEnabled: true, moodEnabled: true } }, owner, signal())
+  await store.apply({ kind: 'diary', date: day, text: '初始日记', moodLabel: '平静' }, owner, signal())
+  await store.apply({ kind: 'review', period: 'daily', date: day, text: '初始复盘' }, owner, signal())
+  await store.apply({ kind: 'promise', text: '初始约定', dueAt: 0 }, owner, signal())
+  await store.apply({ kind: 'schedule', wakeHour: 8, sleepHour: 23, note: '初始作息' }, owner, signal())
+  await store.apply({ kind: 'dayplan', date: day, title: '初始日程', mood: '平静', items: [item('09:00', '10:00')] }, owner, signal())
+
+  const beforeOverview = store.overview(day)
+  const existingDiary = beforeOverview.diary[0]!
+  const existingReview = beforeOverview.reviews[0]!
+  const existingPromise = beforeOverview.promises[0]!
+
+  // Simulate SQLite COMMIT failure AFTER the transaction callback executes
+  const internalDb = openCompanionCoreDb(dbPath)
+  const failCommitDb = Object.create(internalDb) as typeof internalDb
+  failCommitDb.withImmediateTx = fn =>
+    internalDb.withImmediateTx((rawDb, prepare) => {
+      fn(rawDb, prepare)
+      throw new Error('SQLITE_IOERR: simulated COMMIT failure')
+    })
+  const guardedStore = await HomeLifeStore.open(failCommitDb)
+  try {
+    expect(guardedStore.overview(day)).toEqual(beforeOverview)
+
+    await expect(
+      guardedStore.apply({ kind: 'settings', settings: { diaryEnabled: false } }, owner, signal()),
+    ).rejects.toThrow(/simulated COMMIT failure/iu)
+    await expect(
+      guardedStore.apply({ kind: 'diary', date: day, text: '提交失败日记' }, owner, signal()),
+    ).rejects.toThrow(/simulated COMMIT failure/iu)
+    await expect(
+      guardedStore.apply({ kind: 'diary-edit', id: existingDiary.id, date: day, text: '提交失败编辑', expectedText: existingDiary.text }, owner, signal()),
+    ).rejects.toThrow(/simulated COMMIT failure/iu)
+    await expect(
+      guardedStore.apply({ kind: 'review', period: 'daily', date: day, text: '提交失败复盘' }, owner, signal()),
+    ).rejects.toThrow(/simulated COMMIT failure/iu)
+    await expect(
+      guardedStore.apply({ kind: 'promise', text: '提交失败约定', dueAt: 0 }, owner, signal()),
+    ).rejects.toThrow(/simulated COMMIT failure/iu)
+    await expect(
+      guardedStore.apply({ kind: 'promise-status', id: existingPromise.id, status: 'done' }, owner, signal()),
+    ).rejects.toThrow(/simulated COMMIT failure/iu)
+    await expect(
+      guardedStore.apply({ kind: 'schedule', wakeHour: 6, sleepHour: 22, note: '提交失败作息' }, owner, signal()),
+    ).rejects.toThrow(/simulated COMMIT failure/iu)
+    await expect(
+      guardedStore.apply({ kind: 'dayplan', date: day, title: '提交失败日程', mood: '慌', items: [item('10:00', '11:00')], expected: beforeOverview.today }, owner, signal()),
+    ).rejects.toThrow(/simulated COMMIT failure/iu)
+    await expect(
+      guardedStore.removeHistory({ kind: 'diary', entry: existingDiary }, signal()),
+    ).rejects.toThrow(/simulated COMMIT failure/iu)
+    await expect(
+      guardedStore.removeHistory({ kind: 'review', entry: existingReview }, signal()),
+    ).rejects.toThrow(/simulated COMMIT failure/iu)
+    await expect(
+      guardedStore.recordVoicePromise({ text: '提交失败语音承诺', sessionId: 'root-voice' }, signal()),
+    ).rejects.toThrow(/simulated COMMIT failure/iu)
+
+    // In-memory mirrors MUST remain byte-for-byte identical to pre-failure state AND SQLite!
+    expect(guardedStore.overview(day)).toEqual(beforeOverview)
+    const reopened = await HomeLifeStore.open(dbPath)
+    expect(reopened.overview(day)).toEqual(beforeOverview)
+    reopened.dispose()
+  } finally {
+    guardedStore.dispose()
+    internalDb.close()
+  }
+})
