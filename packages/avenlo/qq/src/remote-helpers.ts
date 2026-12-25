@@ -25,6 +25,7 @@ import {
   type QqTtsBackend,
   type QqUserId,
   type QqVoiceReplyMode,
+  type SqlPrepareFn,
 } from './types.ts'
 import {
   VALID_GROUP_REPLY_MODES,
@@ -93,7 +94,8 @@ export interface QqRemoteConfigState {
   ownerAgentMode?: QqOwnerAgentMode | undefined
   ownerAgentSessionId?: string | null | undefined
   onSilentLatch?: ((silent: boolean) => void) | undefined
-  onOwnerRebound?: ((prevOwnerQq: string, nextOwnerQq: string) => void) | undefined
+  onOwnerRebound?: ((prevOwnerQq: string, nextOwnerQq: string, prepare?: SqlPrepareFn) => void) | undefined
+  onOwnerReboundCommitted?: ((prevOwnerQq: string, nextOwnerQq: string) => void) | undefined
   onOwnerAgentModeChanged?: ((mode: QqOwnerAgentMode) => void) | undefined
   onGatewayConfigChanged?: (() => void) | undefined
   onSettingsPersisted?: (() => void) | undefined
@@ -101,6 +103,21 @@ export interface QqRemoteConfigState {
 }
 
 type GlobalEventSubscriber = (event: string, fn: (payload: unknown) => void, options?: { global?: boolean }) => () => void
+
+/** Safely read a host Cordis service property via `ctx.get(key)` with own-property/Reflect fallback. */
+export function readHostServiceProp(ctx: DshHostContextLike, key: string): unknown {
+  if (typeof ctx.get === 'function') {
+    const lookedUp = ctx.get(key)
+    if (lookedUp !== undefined) return lookedUp
+    const desc = Object.getOwnPropertyDescriptor(ctx, key)
+    if (desc && 'value' in desc && desc.value !== undefined) {
+      const value: unknown = desc.value
+      return value
+    }
+    return undefined
+  }
+  return Reflect.get(ctx, key)
+}
 
 /** Subscribe to a host-global Cordis event when `ctx.on` is available. */
 export function subscribeGlobalEvent(
@@ -459,6 +476,7 @@ export function buildInitialRemoteConfigState(params: {
     | 'gatewayStatus'
     | 'onSilentLatch'
     | 'onOwnerRebound'
+    | 'onOwnerReboundCommitted'
     | 'onOwnerAgentModeChanged'
     | 'onGatewayConfigChanged'
     | 'onSettingsPersisted'

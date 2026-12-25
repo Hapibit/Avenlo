@@ -35,23 +35,16 @@ import {
 import {
   buildQqStaticSystemPrompt,
   buildQqTurnDynamicPrefix,
-  computeBubbleGapMs,
-  computeTypingDelayMs,
   DEFAULT_QQ_BEHAVIOR_CONFIG,
   expandBubblesForHumanize,
   type CompanionLiveContext,
   type QqBehaviorConfig,
   type QqOutboundRateLimiter,
 } from './qq-humanize.ts'
-import { buildOutboundMessageSegments, extractReplyMessageId } from './qq-onebot-codec.ts'
-import { escapeXmlText, sleepAbortable } from './qq-shared-utils.ts'
+import { extractReplyMessageId } from './qq-onebot-codec.ts'
+import { escapeXmlText, raceWithAbortSignal, sleepAbortable } from './qq-shared-utils.ts'
 import { ScopeTurnQueue } from './scope-turn-queue.ts'
-import {
-  pickForReply,
-  toOutboundOneBotSticker,
-  type QqStickerVault,
-  type StickerRow,
-} from './stickers-store.ts'
+import type { QqStickerVault, StickerRow } from './stickers-store.ts'
 import {
   sliceUtf16Safe,
   type AttentionFocusState,
@@ -69,11 +62,11 @@ import {
   markVisionModelRejected,
   resolveModelSelectionAsync,
 } from './vision-router.ts'
-import { splitSpeakableReply, type QqVoiceQueue } from './voice-queue.ts'
+import type { QqVoiceQueue } from './voice-queue.ts'
 import {
   applyVoiceReplyModePolicy,
+  dispatchOutboundQqReply,
   parseOutboundReply,
-  stripVoiceToneDirectives,
 } from './voice-reply-policy.ts'
 
 export { createBoundedBase64Cache, sniffImageMime, type BoundedBase64Cache } from './media-preprocess.ts'
@@ -257,17 +250,25 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
     checkCancelled()
     const timer = setInterval(checkCancelled, ABORT_POLL_MS)
     timer.unref()
+    const timeoutTimer = setTimeout(() => {
+      if (!localController.signal.aborted) {
+        const timeoutErr = new Error(`QQ turn operation timed out after ${timeoutMs}ms`)
+        timeoutErr.name = 'TimeoutError'
+        localController.abort(timeoutErr)
+      }
+    }, Math.max(1, Math.trunc(timeoutMs)))
+    timeoutTimer.unref()
     const signal = AbortSignal.any([
-      AbortSignal.timeout(timeoutMs),
       disposeController.signal,
       turnSignal,
       localController.signal,
     ])
     try {
       signal.throwIfAborted()
-      return await fn(signal)
+      return await raceWithAbortSignal(signal, Promise.resolve().then(() => fn(signal)))
     } finally {
       clearInterval(timer)
+      clearTimeout(timeoutTimer)
     }
   }
 
@@ -317,12 +318,13 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
     principal: QqTurnPrincipal,
     segments: readonly Record<string, unknown>[],
     isCancelled: () => boolean,
+    signal?: AbortSignal,
   ): Promise<boolean> => {
     if (isCancelled()) return false
     if (principal.surface === 'qq_group' && principal.groupId) {
-      await client.sendGroupMsg(principal.groupId, segments)
+      await client.sendGroupMsg(principal.groupId, segments, signal)
     } else {
-      await client.sendPrivateMsg(principal.primarySenderId, segments)
+      await client.sendPrivateMsg(principal.primarySenderId, segments, signal)
     }
     return true
   }
@@ -390,7 +392,7 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
             QUOTE_LOOKUP_TIMEOUT_MS,
             combinedTurnSignal,
             isOwnerRevoked,
-            () => client.getMessage(replyId),
+            signal => client.getMessage(replyId, signal),
           )
           if (isTurnCancelled()) break
           if (fetched && fetched.text) {
@@ -677,139 +679,85 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
     const allowedAtQqIds = principal.surface === 'qq_group'
       ? new Set<string>(activeBatch.map(m => m.senderId))
       : undefined
-    let textSent = 0
-    let voiceSent = 0
-    let stickersSent = 0
-    let fallbackTextForVoice = 0
-
-    if (humanizeEnabled && finalBubbles.length > 0 && principal.surface === 'qq_dm' && typeof client.setInputStatus === 'function') {
-      try {
-        await client.setInputStatus(principal.primarySenderId, 1)
-      } catch (err) {
-        deps.log?.warn?.(`[avenlo-qq] set_input_status skipped: ${err instanceof Error ? err.message : String(err)}`)
-      }
-    }
-
-    for (let i = 0; i < finalBubbles.length; i += 1) {
-      const bubble = finalBubbles[i]
-      if (!bubble) continue
-      if (humanizeEnabled) {
-        const delayMs = i === 0 ? computeTypingDelayMs(bubble) : computeBubbleGapMs(bubble)
-        try {
-          await sleepFn(delayMs, combinedTurnSignal)
-        } catch (err) {
-          if (isTurnCancelled()) break
-          deps.log?.warn?.(`[avenlo-qq] bubble pacing interrupted: ${err instanceof Error ? err.message : String(err)}`)
-        }
-      }
-      const segments = buildOutboundMessageSegments(bubble, { allowedAtQqIds })
-      if (segments.length > 0 && await sendToTarget(client, principal, segments, isTurnCancelled)) {
-        textSent += 1
-      }
-    }
-
-    for (const rawVoice of parsed.voiceTexts) {
-      if (isTurnCancelled()) break
-      const fallbackPlain = stripVoiceToneDirectives(rawVoice) || rawVoice
-      const speakable = splitSpeakableReply(rawVoice)
-      const voiceInput = speakable.voiceSegments.length > 0 ? rawVoice : ''
-      if (!voiceInput) {
-        if (await sendToTarget(client, principal, [{ type: 'text', data: { text: fallbackPlain } }], isTurnCancelled)) {
-          fallbackTextForVoice += 1
-        }
-        continue
-      }
-      const synth = await deps.voiceQueue.synthesizeReply(voiceInput, lastUserText)
-      if (synth.ok) {
-        try {
-          if (await sendToTarget(client, principal, [{ type: 'record', data: { file: synth.silkBase64Uri } }], isTurnCancelled)) {
-            voiceSent += 1
-          }
-        } catch (err) {
-          deps.log?.warn?.(`[avenlo-qq] record segment send fallback to text: ${err instanceof Error ? err.message : String(err)}`)
-          if (await sendToTarget(client, principal, [{ type: 'text', data: { text: fallbackPlain } }], isTurnCancelled)) {
-            fallbackTextForVoice += 1
-          }
-        }
-      } else {
-        deps.log?.warn?.(`[avenlo-qq] voice send fallback to text: ${synth.reason} ${synth.message}`)
-        if (await sendToTarget(client, principal, [{ type: 'text', data: { text: fallbackPlain } }], isTurnCancelled)) {
-          fallbackTextForVoice += 1
-        }
-      }
-    }
-
-    if (parsed.stickerQueries.length > 0 && !isTurnCancelled()) {
-      if (principal.scopeKey === 'owner_main') syncOwnerStickerCache()
-      const scopedStickers = deps.stickers.listForScope(principal.scopeKey)
-      for (const query of parsed.stickerQueries) {
-        if (isTurnCancelled()) break
-        const picked = pickForReply(scopedStickers, { query, scopeKey: principal.scopeKey })
-        if (!picked) continue
-        const base64Data = harvestedBase64BySha.get(`${principal.scopeKey}::${picked.sha256}`)
-          ?? (picked.visibility === 'shared' ? harvestedBase64BySha.get(picked.sha256) : undefined)
-          ?? deps.stickers.readStickerBase64(picked)
-          ?? (await deps.resolveStickerBase64?.(picked))
-          ?? undefined
-        try {
-          const segment = toOutboundOneBotSticker(picked, base64Data)
-          if (await sendToTarget(client, principal, [segment], isTurnCancelled)) {
-            deps.stickers.recordUsage(picked.id, now())
-            stickersSent += 1
-          }
-        } catch (err) {
-          deps.log?.warn?.(`[avenlo-qq] sticker send skipped: ${err instanceof Error ? err.message : String(err)}`)
-        }
-      }
-    }
-
-    const sentAny = textSent + voiceSent + stickersSent + fallbackTextForVoice > 0
     const taintedByExternal = media.hasExternalMedia || media.notes.length > 0 || quoteNotes.length > 0
       || activeBatch.some(m => containsExternalUrl(m.text))
-    if (sentAny) {
-      const chatBody = finalBubbles.join('\n').trim()
-        || parsed.voiceTexts.map(v => stripVoiceToneDirectives(v) || v).join('\n').trim()
-        || replyText
-      const sentTs = now()
-      if (deps.chat && !(principal.scopeKey === 'owner_main' && isOwnerRevoked())) {
-        deps.chat.recordMessage({
-          scopeKey: principal.scopeKey,
-          direction: 'out',
-          senderId: deps.getBotQq?.().trim() || 'avenlo',
-          senderName: companionContext?.name || 'Avenlo',
-          text: chatBody,
-          createdAt: sentTs,
-        })
-      }
-      if (principal.scopeKey === 'owner_main' && !isOwnerRevoked()) {
-        recordOutboundOwnerVideoLinks(deps.surf, chatBody, sentTs, deps.log)
-      }
-      try {
-        deps.memory.recordScopedMemory({
-          principal,
-          content: `[assistant] ${replyText}`,
-          tags: ['outbound', principal.surface],
-          ...(taintedByExternal && principal.batchTrust === 'owner_trusted' ? { originTrustOverride: 'untrusted_social' as const } : {}),
-          bridgeToCoreMemory: false,
-          nowMs: now(),
-        })
-      } catch (err) {
-        deps.log?.warn?.(`[avenlo-qq] outbound memory write skipped: ${err instanceof Error ? err.message : String(err)}`)
-      }
-    }
-    if (sentAny && ambientEntry && principal.surface === 'qq_group') {
-      const replyAtMs = now()
-      ambientEntry.lastReplyAtMs = replyAtMs
-      if (!explicitGroupTrigger) ambientEntry.dailyUsed += 1
-      if (principal.groupId) recordGroupReply(principal.groupId, replyText, replyAtMs)
+
+    const dispatched = await dispatchOutboundQqReply({
+      client,
+      principal,
+      finalBubbles,
+      voiceTexts: parsed.voiceTexts,
+      stickerQueries: parsed.stickerQueries,
+      lastUserText,
+      humanizeEnabled,
+      allowedAtQqIds,
+      combinedTurnSignal,
+      voiceQueue: deps.voiceQueue,
+      stickers: deps.stickers,
+      harvestedBase64BySha,
+      syncOwnerStickerCache,
+      resolveStickerBase64: deps.resolveStickerBase64,
+      sleepFn,
+      sendSegments: segments => sendToTarget(client, principal, segments, isTurnCancelled, combinedTurnSignal),
+      isCancelled: isTurnCancelled,
+      now,
+      log: deps.log,
+      onBookkeep: (summary) => {
+        const deliveredBody = summary.deliveredTexts.join('\n').trim()
+        const chatBody = deliveredBody || replyText
+        const memoryBody = summary.transportFailed && deliveredBody ? deliveredBody : replyText
+        const sentTs = now()
+        if (deps.chat && !(principal.scopeKey === 'owner_main' && isOwnerRevoked())) {
+          deps.chat.recordMessage({
+            scopeKey: principal.scopeKey,
+            direction: 'out',
+            senderId: deps.getBotQq?.().trim() || 'avenlo',
+            senderName: companionContext?.name || 'Avenlo',
+            text: chatBody,
+            createdAt: sentTs,
+          })
+        }
+        if (principal.scopeKey === 'owner_main' && !isOwnerRevoked()) {
+          recordOutboundOwnerVideoLinks(deps.surf, chatBody, sentTs, deps.log)
+        }
+        try {
+          deps.memory.recordScopedMemory({
+            principal,
+            content: `[assistant] ${memoryBody}`,
+            tags: ['outbound', principal.surface],
+            ...(taintedByExternal && principal.batchTrust === 'owner_trusted' ? { originTrustOverride: 'untrusted_social' as const } : {}),
+            bridgeToCoreMemory: false,
+            nowMs: now(),
+          })
+        } catch (err) {
+          deps.log?.warn?.(`[avenlo-qq] outbound memory write skipped: ${err instanceof Error ? err.message : String(err)}`)
+        }
+        if (ambientEntry && principal.surface === 'qq_group') {
+          const replyAtMs = now()
+          ambientEntry.lastReplyAtMs = replyAtMs
+          if (!explicitGroupTrigger) ambientEntry.dailyUsed += 1
+          if (principal.groupId) {
+            recordGroupReply(principal.groupId, deliveredBody || replyText, replyAtMs)
+            if (summary.transportFailed && deliveredBody && deliveredBody !== replyText) {
+              recordGroupReply(principal.groupId, replyText, replyAtMs)
+            }
+          }
+        }
+      },
+    })
+
+    const sentAny = dispatched.textSent + dispatched.voiceSent + dispatched.stickersSent + dispatched.fallbackTextForVoice > 0
+    if (!sentAny) {
+      if (isTurnCancelled()) return { action: 'skipped', reason: resolveCancelReason(isOwnerRevoked, isSuperseded) }
+      if (dispatched.transportFailed) return { action: 'skipped', reason: 'send_failed' }
     }
 
     return {
       action: 'replied',
-      textSent,
-      voiceSent,
-      stickersSent,
-      fallbackTextForVoice,
+      textSent: dispatched.textSent,
+      voiceSent: dispatched.voiceSent,
+      stickersSent: dispatched.stickersSent,
+      fallbackTextForVoice: dispatched.fallbackTextForVoice,
       replyText,
     }
   }

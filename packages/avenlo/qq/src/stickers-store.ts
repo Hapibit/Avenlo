@@ -165,6 +165,7 @@ export function isStickerVisibleInScope(
   if (row.visibility === 'shared') return true
   const target = scopeKey?.trim() ?? ''
   if (!target) return false
+  if (row.scope_key === 'owner_main' && target !== 'owner_main') return false
   if (row.scope_key !== '' && row.scope_key === target) return true
   return row.extra_scope_keys?.includes(target) === true
 }
@@ -626,6 +627,7 @@ export class QqStickerVault {
       throw new Error(`Sticker aspect ratio out of bounds: ${String(w)}x${String(h)}`)
     }
     const sha256 = createHash('sha256').update(input.bytes).digest('hex')
+    const sanitizedCaption = sanitizeStickerCaption(input.caption)
     const { tags, noRandom: tagNoRandom } = sanitizeStickerTags(input.tags)
     const noRandom = input.noRandom === true || tagNoRandom
     const now = input.nowMs ?? Date.now()
@@ -634,7 +636,43 @@ export class QqStickerVault {
     const visibility: StickerVisibility = input.visibility ?? defaultVisibility
     const persistedRelPath = this.#persistBlobToDisk(sha256, fmt.mimeType, input.bytes)
     const blobRelPath = persistedRelPath ?? input.blobRelPath ?? null
+    const isManualUiUpgrade = input.sourceKind === 'manual' && scopeKey === ''
     return this.#sql.writeTx((prepare) => {
+      const existing = mapStickerRow(prepare('SELECT * FROM qq_stickers WHERE sha256 = ?').get(sha256))
+      if (existing && existing.visibility === 'private_scope' && !isManualUiUpgrade) {
+        const existingScopes = prepare('SELECT scope_key FROM qq_sticker_scopes WHERE sticker_id = ?')
+          .all(existing.id)
+          .map(r => asSqlString(r.scope_key))
+          .filter(Boolean)
+        const isOwnerPrivateRow = existing.scope_key === 'owner_main' || existingScopes.includes('owner_main')
+        const isExistingScope = scopeKey !== '' && (existing.scope_key === scopeKey || existingScopes.includes(scopeKey))
+        if (isOwnerPrivateRow && scopeKey !== 'owner_main' && !isExistingScope) {
+          if (!existing.blob_rel_path && blobRelPath) {
+            prepare('UPDATE qq_stickers SET blob_rel_path = COALESCE(blob_rel_path, ?) WHERE id = ?')
+              .run(blobRelPath, existing.id)
+          }
+          return {
+            id: 0,
+            sha256,
+            mime_type: fmt.mimeType,
+            width: w,
+            height: h,
+            byte_size: input.bytes.byteLength,
+            is_animated: fmt.isAnimated ? 1 : 0,
+            source_kind: input.sourceKind,
+            no_random: noRandom ? 1 : 0,
+            caption: sanitizedCaption,
+            tags_json: JSON.stringify(tags),
+            mface_json: input.mface ? JSON.stringify(input.mface) : null,
+            blob_rel_path: blobRelPath,
+            scope_key: '',
+            visibility: 'private_scope',
+            use_count: 0,
+            created_at_ms: now,
+            last_used_at_ms: now,
+          }
+        }
+      }
       prepare(
         `INSERT INTO qq_stickers (
            sha256, mime_type, width, height, byte_size, is_animated, source_kind,
@@ -644,53 +682,53 @@ export class QqStickerVault {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
          ON CONFLICT(sha256) DO UPDATE SET
            caption = CASE
-             WHEN qq_stickers.source_kind = 'manual'
-               AND excluded.source_kind = 'harvested'
-               AND qq_stickers.caption != ''
-             THEN qq_stickers.caption
+             WHEN qq_stickers.scope_key = 'owner_main' AND excluded.scope_key != 'owner_main' AND NOT (excluded.source_kind = 'manual' AND excluded.scope_key = '') THEN qq_stickers.caption
+             WHEN qq_stickers.scope_key LIKE 'archived_owner:%' AND qq_stickers.visibility = 'private_scope' THEN excluded.caption
+             WHEN qq_stickers.source_kind = 'manual' AND excluded.source_kind = 'harvested' AND qq_stickers.caption != '' THEN qq_stickers.caption
              WHEN excluded.caption != '' THEN excluded.caption
              ELSE qq_stickers.caption
            END,
            tags_json = CASE
-             WHEN qq_stickers.source_kind = 'manual'
-               AND excluded.source_kind = 'harvested'
-               AND qq_stickers.tags_json != '[]'
-             THEN qq_stickers.tags_json
+             WHEN qq_stickers.scope_key = 'owner_main' AND excluded.scope_key != 'owner_main' AND NOT (excluded.source_kind = 'manual' AND excluded.scope_key = '') THEN qq_stickers.tags_json
+             WHEN qq_stickers.scope_key LIKE 'archived_owner:%' AND qq_stickers.visibility = 'private_scope' THEN excluded.tags_json
+             WHEN qq_stickers.source_kind = 'manual' AND excluded.source_kind = 'harvested' AND qq_stickers.tags_json != '[]' THEN qq_stickers.tags_json
              WHEN excluded.tags_json != '[]' THEN excluded.tags_json
              ELSE qq_stickers.tags_json
            END,
-           source_kind = CASE WHEN excluded.source_kind = 'manual' THEN 'manual' ELSE qq_stickers.source_kind END,
-           no_random = MAX(qq_stickers.no_random, excluded.no_random),
+           source_kind = CASE
+             WHEN qq_stickers.scope_key = 'owner_main' AND excluded.scope_key != 'owner_main' AND NOT (excluded.source_kind = 'manual' AND excluded.scope_key = '') THEN qq_stickers.source_kind
+             WHEN excluded.source_kind = 'manual' THEN 'manual'
+             ELSE qq_stickers.source_kind
+           END,
+           no_random = CASE
+             WHEN qq_stickers.scope_key = 'owner_main' AND excluded.scope_key != 'owner_main' AND NOT (excluded.source_kind = 'manual' AND excluded.scope_key = '') THEN qq_stickers.no_random
+             WHEN qq_stickers.scope_key LIKE 'archived_owner:%' AND qq_stickers.visibility = 'private_scope' THEN excluded.no_random
+             ELSE MAX(qq_stickers.no_random, excluded.no_random)
+           END,
            blob_rel_path = COALESCE(qq_stickers.blob_rel_path, excluded.blob_rel_path),
            scope_key = CASE
-             WHEN qq_stickers.scope_key = '' OR qq_stickers.scope_key LIKE 'archived_owner:%'
-             THEN excluded.scope_key
+             WHEN qq_stickers.scope_key = '' OR qq_stickers.scope_key LIKE 'archived_owner:%' THEN excluded.scope_key
              ELSE qq_stickers.scope_key
            END,
-           visibility = CASE WHEN excluded.visibility = 'shared' THEN 'shared' ELSE qq_stickers.visibility END,
-           last_used_at_ms = excluded.last_used_at_ms`,
+           visibility = CASE
+             WHEN qq_stickers.scope_key = 'owner_main' AND excluded.scope_key != 'owner_main' AND NOT (excluded.source_kind = 'manual' AND excluded.scope_key = '') THEN qq_stickers.visibility
+             WHEN qq_stickers.scope_key LIKE 'archived_owner:%' AND qq_stickers.visibility = 'private_scope' THEN excluded.visibility
+             WHEN excluded.visibility = 'shared' THEN 'shared'
+             ELSE qq_stickers.visibility
+           END,
+           last_used_at_ms = CASE
+             WHEN qq_stickers.scope_key = 'owner_main' AND excluded.scope_key != 'owner_main' AND NOT (excluded.source_kind = 'manual' AND excluded.scope_key = '') THEN qq_stickers.last_used_at_ms
+             ELSE excluded.last_used_at_ms
+           END`,
       ).run(
-        sha256,
-        fmt.mimeType,
-        w,
-        h,
-        input.bytes.byteLength,
-        fmt.isAnimated ? 1 : 0,
-        input.sourceKind,
-        noRandom ? 1 : 0,
-        sanitizeStickerCaption(input.caption),
-        JSON.stringify(tags),
-        input.mface ? JSON.stringify(input.mface) : null,
-        blobRelPath,
-        scopeKey,
-        visibility,
-        now,
-        now,
+        sha256, fmt.mimeType, w, h, input.bytes.byteLength, fmt.isAnimated ? 1 : 0, input.sourceKind,
+        noRandom ? 1 : 0, sanitizedCaption, JSON.stringify(tags),
+        input.mface ? JSON.stringify(input.mface) : null, blobRelPath, scopeKey, visibility, now, now,
       )
       const rawRow = prepare('SELECT * FROM qq_stickers WHERE sha256 = ?').get(sha256)
       const row = mapStickerRow(rawRow)
       if (!row) throw new Error('Failed to load admitted sticker row')
-      if (scopeKey) {
+      if (scopeKey && !(row.scope_key === 'owner_main' && scopeKey !== 'owner_main')) {
         prepare('INSERT OR IGNORE INTO qq_sticker_scopes (sticker_id, scope_key, created_at_ms) VALUES (?, ?, ?)')
           .run(row.id, scopeKey, now)
       }
@@ -760,9 +798,9 @@ export class QqStickerVault {
        LEFT JOIN qq_sticker_scopes sc ON sc.sticker_id = s.id AND sc.scope_key = ?
        WHERE s.visibility = 'shared'
           OR (s.scope_key != '' AND s.scope_key = ?)
-          OR sc.scope_key IS NOT NULL
+          OR (sc.scope_key IS NOT NULL AND (s.scope_key != 'owner_main' OR ? = 'owner_main'))
        ORDER BY s.last_used_at_ms DESC, s.id DESC`,
-    ).all(cleanScope, cleanScope)
+    ).all(cleanScope, cleanScope, cleanScope)
       .map(r => mapStickerRow(r, [cleanScope]))
       .filter((r): r is StickerRow => r !== null), [])
   }

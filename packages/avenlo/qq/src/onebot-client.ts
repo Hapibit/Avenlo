@@ -1,4 +1,5 @@
 // OneBot v11 WebSocket JSON-RPC bridge adapted from dsh-aurabot-qq/src/onebot/client.js (MIT).
+import { abortReasonToError } from './qq-shared-utils.ts'
 import { buildAddCustomFacePayload } from './stickers-store.ts'
 import {
   normalizeOneBotMessageEvent,
@@ -121,14 +122,6 @@ export interface QqOneBotClientOptions {
   readonly onPoke?: ((event: InboundQqPokeEvent) => void) | undefined
   readonly createSocket?: ((url: string, headers: Record<string, string>) => Promise<WebSocketLike>) | undefined
   readonly log?: LoggerLike | undefined
-}
-
-function toAbortError(signal: AbortSignal): Error {
-  const reason: unknown = signal.reason
-  if (reason instanceof Error) return reason
-  const err = new Error(typeof reason === 'string' && reason.trim() ? reason : 'The operation was aborted.')
-  err.name = 'AbortError'
-  return err
 }
 
 const MAX_INGRESS_DEDUP_KEYS = 2_048
@@ -360,7 +353,7 @@ export class QqOneBotClient {
     signal?: AbortSignal,
   ): Promise<T> {
     if (signal?.aborted) {
-      return Promise.reject(toAbortError(signal))
+      return Promise.reject(abortReasonToError(signal))
     }
     if (this.#silentLatch && SILENT_BLOCKED_ACTIONS.has(action)) {
       return Promise.reject(new Error('PANIC_SILENT_ACTIVE'))
@@ -399,7 +392,7 @@ export class QqOneBotClient {
       }, timeoutMs)
       if (signal) {
         onAbort = () => {
-          finishReject(toAbortError(signal))
+          finishReject(abortReasonToError(signal))
         }
         signal.addEventListener('abort', onAbort, { once: true })
       }
@@ -476,74 +469,82 @@ export class QqOneBotClient {
 
   /** Look up a referenced message by ID via OneBot v11 `get_msg`.
    * @param messageId - Target OneBot message id.
+   * @param signal - Optional abort signal cancelling the pending lookup.
    * @returns Decoded message summary or `null`.
    */
-  async getMessage(messageId: string): Promise<OneBotFetchedMessage | null> {
+  async getMessage(messageId: string, signal?: AbortSignal): Promise<OneBotFetchedMessage | null> {
     const cleanId = messageId.trim()
     if (!cleanId) return null
-    const res = await this.callAction<unknown>('get_msg', { message_id: toOneBotWireId(cleanId) })
+    const res = await this.callAction<unknown>('get_msg', { message_id: toOneBotWireId(cleanId) }, 10_000, signal)
     return parseOneBotGetMsgResult(res)
   }
 
   /** Send a best-effort private chat typing indicator via NapCat/OneBot `set_input_status`.
    * @param userId - Recipient QQ user id.
    * @param eventType - OneBot/NapCat input status code (default `1` = typing).
+   * @param signal - Optional abort signal cancelling the pending action.
    */
-  async setInputStatus(userId: string, eventType = 1): Promise<void> {
-    await this.callAction('set_input_status', { user_id: toOneBotWireId(userId), event_type: eventType }, 3_000)
+  async setInputStatus(userId: string, eventType = 1, signal?: AbortSignal): Promise<void> {
+    await this.callAction('set_input_status', { user_id: toOneBotWireId(userId), event_type: eventType }, 3_000, signal)
   }
 
   /** Send a group poke via NapCat/OneBot `group_poke`.
    * @param groupId - Target QQ group id.
    * @param userId - Target group member QQ user id.
+   * @param signal - Optional abort signal cancelling the pending action.
    * @returns Action response payload.
    */
-  sendGroupPoke(groupId: string, userId: string): Promise<OneBotActionData> {
+  sendGroupPoke(groupId: string, userId: string, signal?: AbortSignal): Promise<OneBotActionData> {
     return this.callAction('group_poke', {
       group_id: toOneBotWireId(groupId),
       user_id: toOneBotWireId(userId),
-    })
+    }, 10_000, signal)
   }
 
   /** Send a friend poke via NapCat/OneBot `friend_poke`.
    * @param userId - Target friend QQ user id.
+   * @param signal - Optional abort signal cancelling the pending action.
    * @returns Action response payload.
    */
-  sendFriendPoke(userId: string): Promise<OneBotActionData> {
-    return this.callAction('friend_poke', { user_id: toOneBotWireId(userId) })
+  sendFriendPoke(userId: string, signal?: AbortSignal): Promise<OneBotActionData> {
+    return this.callAction('friend_poke', { user_id: toOneBotWireId(userId) }, 10_000, signal)
   }
 
   /** Upload a `base64://` image into the bot's native QQ sticker favorites via `add_custom_face`.
    * @param base64Data - Raw base64 or `base64://` URI.
    * @param summary - Optional sticker caption summary.
+   * @param signal - Optional abort signal cancelling the pending upload.
    * @returns Action response payload.
    */
-  addCustomFace(base64Data: string, summary?: string): Promise<OneBotActionData> {
-    return this.callAction('add_custom_face', buildAddCustomFacePayload(base64Data, summary ? { summary } : {}))
+  addCustomFace(base64Data: string, summary?: string, signal?: AbortSignal): Promise<OneBotActionData> {
+    return this.callAction('add_custom_face', buildAddCustomFacePayload(base64Data, summary ? { summary } : {}), 10_000, signal)
   }
 
   /** Query NapCat's native `fetch_ptt_text` action for an inbound voice message.
    * @param messageId - OneBot message id.
+   * @param signal - Optional abort signal cancelling the pending query.
    * @returns Recognized transcript or `null`.
    */
-  async fetchPttText(messageId: string): Promise<string | null> {
-    const res = await this.callAction<{ text?: string } | null>('fetch_ptt_text', { message_id: messageId })
+  async fetchPttText(messageId: string, signal?: AbortSignal): Promise<string | null> {
+    const res = await this.callAction<{ text?: string } | null>('fetch_ptt_text', { message_id: messageId }, 10_000, signal)
     return typeof res?.text === 'string' ? res.text : null
   }
 
   /** Fetch a record/PTT file converted by OneBot/NapCat `get_record`.
    * @param file - Inbound OneBot `record` segment file identifier.
    * @param outFormat - Target audio container (`'wav'` or `'mp3'`).
+   * @param signal - Optional abort signal cancelling the pending fetch.
    * @returns Available path/base64/url fields or `null`.
    */
   async getRecord(
     file: string,
     outFormat: 'wav' | 'mp3' = 'wav',
+    signal?: AbortSignal,
   ): Promise<{ file?: string; base64?: string; url?: string } | null> {
     const res = await this.callAction<Record<string, unknown> | null>('get_record', {
       file,
       out_format: outFormat,
-    })
+    }, 10_000, signal)
     if (!res || typeof res !== 'object') return null
     const out: { file?: string; base64?: string; url?: string } = {}
     if (typeof res.file === 'string') out.file = res.file

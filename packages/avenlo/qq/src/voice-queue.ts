@@ -204,19 +204,21 @@ export function createQqVoiceQueue(options: {
 }
 
 async function decodePttToPcm16k(input: {
-  loadRawSilkBytes?: (() => Promise<Uint8Array>) | undefined
-  loadDecodedWavBytes?: (() => Promise<Uint8Array>) | undefined
+  loadRawSilkBytes?: ((signal?: AbortSignal) => Promise<Uint8Array>) | undefined
+  loadDecodedWavBytes?: ((signal?: AbortSignal) => Promise<Uint8Array>) | undefined
   silkCodec?: SilkEncoderLike | undefined
+  signal?: AbortSignal | undefined
   log?: LoggerLike | undefined
 }): Promise<{ readonly ok: true; readonly pcm16: Buffer } | { readonly ok: false; readonly reason: string }> {
   let sawOutOfBounds = false
   let lastError: string | undefined
 
   if (input.loadRawSilkBytes) {
+    input.signal?.throwIfAborted()
     try {
       const codec = input.silkCodec ?? (await tryLoadSilk())
       if (codec) {
-        const raw = await input.loadRawSilkBytes()
+        const raw = await input.loadRawSilkBytes(input.signal)
         if (!raw.byteLength || raw.byteLength > MAX_RAW_SILK_BYTES) {
           sawOutOfBounds = true
         } else {
@@ -229,14 +231,16 @@ async function decodePttToPcm16k(input: {
         }
       }
     } catch (err) {
+      if (input.signal?.aborted) throw err
       lastError = err instanceof Error ? err.message : String(err)
       input.log?.warn?.(`[avenlo-qq] silk decode failed: ${lastError}`)
     }
   }
 
   if (input.loadDecodedWavBytes) {
+    input.signal?.throwIfAborted()
     try {
-      const wav = await input.loadDecodedWavBytes()
+      const wav = await input.loadDecodedWavBytes(input.signal)
       if (!wav.byteLength || wav.byteLength > MAX_RAW_WAV_BYTES) {
         return { ok: false, reason: 'voice_payload_out_of_bounds' }
       }
@@ -246,6 +250,7 @@ async function decodePttToPcm16k(input: {
       }
       return { ok: true, pcm16 }
     } catch (err) {
+      if (input.signal?.aborted) throw err
       const msg = err instanceof Error ? err.message : String(err)
       input.log?.warn?.(`[avenlo-qq] wav decode failed: ${msg}`)
       return { ok: false, reason: `wav_decode_failed:${msg}` }
@@ -265,28 +270,37 @@ async function decodePttToPcm16k(input: {
 export async function transcribeInboundQqPtt(input: {
   messageId: string
   durationSec?: number | undefined
-  fetchNativePttText?: ((messageId: string) => Promise<string | null>) | undefined
-  loadRawSilkBytes?: (() => Promise<Uint8Array>) | undefined
-  loadDecodedWavBytes?: (() => Promise<Uint8Array>) | undefined
+  fetchNativePttText?: ((messageId: string, signal?: AbortSignal) => Promise<string | null>) | undefined
+  loadRawSilkBytes?: ((signal?: AbortSignal) => Promise<Uint8Array>) | undefined
+  loadDecodedWavBytes?: ((signal?: AbortSignal) => Promise<Uint8Array>) | undefined
   silkCodec?: SilkEncoderLike | undefined
   voiceAsr?: VoiceAsrServiceLike | undefined
+  signal?: AbortSignal | undefined
   log?: LoggerLike | undefined
 }): Promise<{ readonly ok: true; readonly text: string; readonly engine: 'napcat_ptt' | 'avenlo_asr' } | { readonly ok: false; readonly reason: string }> {
+  input.signal?.throwIfAborted()
   if (input.fetchNativePttText && (input.durationSec === undefined || input.durationSec >= 2.5)) {
     try {
-      const text = (await input.fetchNativePttText(input.messageId))?.trim() ?? ''
+      const text = (await input.fetchNativePttText(input.messageId, input.signal))?.trim() ?? ''
       if (text) return { ok: true, text, engine: 'napcat_ptt' }
     } catch (err) {
+      if (input.signal?.aborted) throw err
       input.log?.warn?.(`[avenlo-qq] fetch_ptt_text fallback: ${err instanceof Error ? err.message : String(err)}`)
     }
   }
+  input.signal?.throwIfAborted()
   if (!input.voiceAsr) return { ok: false, reason: 'asr_fallback_unavailable' }
   const decoded = await decodePttToPcm16k(input)
   if (!decoded.ok) return decoded
+  input.signal?.throwIfAborted()
   try {
-    const text = (await input.voiceAsr.transcribe(decoded.pcm16, AbortSignal.timeout(PROVIDER_TIMEOUT_MS))).trim()
+    const asrSignal = input.signal
+      ? AbortSignal.any([input.signal, AbortSignal.timeout(PROVIDER_TIMEOUT_MS)])
+      : AbortSignal.timeout(PROVIDER_TIMEOUT_MS)
+    const text = (await input.voiceAsr.transcribe(decoded.pcm16, asrSignal)).trim()
     return text ? { ok: true, text, engine: 'avenlo_asr' } : { ok: false, reason: 'empty_transcript' }
   } catch (err) {
+    if (input.signal?.aborted) throw err
     const msg = err instanceof Error ? err.message : String(err)
     input.log?.warn?.(`[avenlo-qq] voiceAsr transcribe failed: ${msg}`)
     return { ok: false, reason: `asr_error:${msg}` }

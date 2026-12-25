@@ -7,7 +7,7 @@
 
 import { createHash } from 'node:crypto'
 import { isAllowedMediaHost, safeFetchMediaBuffer } from './media-guard.ts'
-import { DOUYIN_HOST_RE, isRecord } from './qq-shared-utils.ts'
+import { abortReasonToError, DOUYIN_HOST_RE, isRecord, raceWithAbortSignal } from './qq-shared-utils.ts'
 import {
   asSqlString,
   sliceUtf16Safe,
@@ -206,15 +206,43 @@ export async function resolveDouyinViaOffscreenDriver(
   shareUrl: string,
   driver: DouyinOffscreenDriver,
   timeoutMs = 12_000,
+  signal?: AbortSignal,
 ): Promise<{ readonly routerData: Record<string, unknown> | null; readonly videoUrl: string | null }> {
+  if (signal?.aborted) throw abortReasonToError(signal)
   const parsed = new URL(shareUrl)
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password || !DOUYIN_HOST_RE.test(parsed.hostname)) {
     throw new Error(`Disallowed Douyin URL host: ${parsed.hostname}`)
   }
-  const handle = await driver.openIsolated({ url: parsed.toString(), partition: 'persist:douyin', timeoutMs })
+  const openPromise = driver.openIsolated({ url: parsed.toString(), partition: 'persist:douyin', timeoutMs })
+  let handle: Awaited<typeof openPromise>
+  if (signal) {
+    try {
+      handle = await raceWithAbortSignal(signal, openPromise)
+    } catch (err) {
+      void openPromise.then(
+        async (lateHandle) => {
+          try {
+            await lateHandle.dispose()
+          } catch (disposeErr: unknown) {
+            console.warn('[avenlo-qq] late Douyin offscreen handle dispose failed:', disposeErr)
+          }
+        },
+        (openErr: unknown) => {
+          console.warn('[avenlo-qq] aborted Douyin offscreen open rejected:', openErr)
+        },
+      )
+      throw err
+    }
+  } else {
+    handle = await openPromise
+  }
   try {
-    const routerData = extractDouyinRouterData(await handle.readHtml())
-    const rawVid = (await handle.captureVideoUrl?.()) ?? null
+    const html = signal ? await raceWithAbortSignal(signal, handle.readHtml()) : await handle.readHtml()
+    const routerData = extractDouyinRouterData(html)
+    const capPromise = handle.captureVideoUrl?.()
+    const rawVid = capPromise
+      ? (signal ? await raceWithAbortSignal(signal, capPromise) : await capPromise)
+      : null
     let videoUrl: string | null = null
     if (rawVid && rawVid.startsWith('https://')) {
       let parsedVid: URL | null = null
@@ -290,9 +318,11 @@ export async function fetchDouyinShareDigest(
     readonly fetchImpl?: typeof fetch | undefined
     readonly resolveHostIps?: ((hostname: string) => Promise<readonly string[]>) | undefined
     readonly offscreenDriver?: DouyinOffscreenDriver | undefined
+    readonly signal?: AbortSignal | undefined
     readonly log?: LoggerLike | undefined
   },
 ): Promise<VideoLinkDigest | null> {
+  if (opts?.signal?.aborted) throw abortReasonToError(opts.signal)
   let parsed: URL
   try {
     parsed = new URL(shareUrl.trim())
@@ -309,6 +339,7 @@ export async function fetchDouyinShareDigest(
       headers: { 'User-Agent': MOBILE_DOUYIN_UA },
       fetchImpl: opts?.fetchImpl,
       resolveHostIps: opts?.resolveHostIps,
+      signal: opts?.signal,
       log: opts?.log,
     })
     const html = fetched.buffer.toString('utf8')
@@ -317,18 +348,19 @@ export async function fetchDouyinShareDigest(
       ?? extractDouyinOgMetaDigest(html, fetched.finalUrl)
     if (direct) return direct
   } catch (err) {
-    if (isFatalOrAbortError(err)) throw err
+    if (opts?.signal?.aborted || isFatalOrAbortError(err)) throw err
     opts?.log?.warn?.(
       `[avenlo-qq] Douyin direct share fetch failed: ${err instanceof Error ? err.message : String(err)}`,
     )
     if (!opts?.offscreenDriver) return null
   }
+  if (opts?.signal?.aborted) throw abortReasonToError(opts.signal)
   if (!opts?.offscreenDriver) return null
   try {
-    const resolved = await resolveDouyinViaOffscreenDriver(parsed.toString(), opts.offscreenDriver)
+    const resolved = await resolveDouyinViaOffscreenDriver(parsed.toString(), opts.offscreenDriver, 12_000, opts.signal)
     return routerDataToDouyinDigest(resolved.routerData, parsed.toString())
   } catch (err) {
-    if (isFatalOrAbortError(err)) throw err
+    if (opts.signal?.aborted || isFatalOrAbortError(err)) throw err
     opts.log?.warn?.(
       `[avenlo-qq] Douyin offscreen share fallback failed: ${err instanceof Error ? err.message : String(err)}`,
     )

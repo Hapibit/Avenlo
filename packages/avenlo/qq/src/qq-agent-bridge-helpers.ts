@@ -285,7 +285,9 @@ function readSessionLensFailClosed(
   }
   try {
     const lens: unknown = service.getSessionLens(sessionId)
-    return lens === 'incognito' || lens === 'workspace' || lens === 'full' ? lens : 'full'
+    if (lens === 'incognito' || lens === 'workspace' || lens === 'full') return lens
+    log?.warn?.(`[avenlo-qq] unexpected session lens value (${String(lens)}); failing closed to incognito`)
+    return 'incognito'
   } catch (err) {
     log?.warn?.(`[avenlo-qq] getSessionLens threw; failing closed to incognito: ${err instanceof Error ? err.message : String(err)}`)
     return 'incognito'
@@ -319,7 +321,11 @@ export function isEligibleDesktopRootAgent(
   if (typeof agents.get === 'function' && agent.id && agents.get(agent.id) !== agent) return false
   const header = agent.session?.header
   if (header?.origin === 'subagent') return false
-  if (header?.incognito === true || header?.memoryLens === 'incognito' || header?.agentPreset === 'incognito') {
+  if (
+    header?.incognito === true
+    || header?.agentPreset === 'incognito'
+    || (header?.memoryLens !== undefined && header.memoryLens !== 'full' && header.memoryLens !== 'workspace')
+  ) {
     return false
   }
   if (readSessionLensFailClosed(ctx, sessionId, log) === 'incognito') return false

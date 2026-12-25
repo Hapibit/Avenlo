@@ -504,6 +504,7 @@ async function fetchBiliJson(
   opts?: {
     readonly fetchImpl?: typeof fetch | undefined
     readonly resolveHostIps?: ((hostname: string) => Promise<readonly string[]>) | undefined
+    readonly signal?: AbortSignal | undefined
   },
 ): Promise<Record<string, unknown> | null> {
   const fetched = await safeFetchMediaBuffer(url, {
@@ -511,6 +512,7 @@ async function fetchBiliJson(
     headers,
     fetchImpl: opts?.fetchImpl,
     resolveHostIps: opts?.resolveHostIps,
+    signal: opts?.signal,
   })
   const parsed: unknown = JSON.parse(fetched.buffer.toString('utf8'))
   return isRecord(parsed) ? parsed : null
@@ -521,8 +523,10 @@ async function resolveBiliTargetId(
   opts?: {
     readonly fetchImpl?: typeof fetch | undefined
     readonly resolveHostIps?: ((hostname: string) => Promise<readonly string[]>) | undefined
+    readonly signal?: AbortSignal | undefined
   },
 ): Promise<{ bvid?: string; aid?: string } | null> {
+  opts?.signal?.throwIfAborted()
   const trimmed = urlOrId.trim()
   if (!trimmed) return null
   if (/^BV[0-9A-Za-z]{10}$/u.test(trimmed)) return { bvid: trimmed }
@@ -546,6 +550,7 @@ async function resolveBiliTargetId(
       headers: { Referer: 'https://www.bilibili.com/' },
       fetchImpl: opts?.fetchImpl,
       resolveHostIps: opts?.resolveHostIps,
+      signal: opts?.signal,
     })
     return parseBiliVideoIdFromText(resolved.finalUrl) ?? parseBiliVideoIdFromText(resolved.buffer.toString('utf8'))
   }
@@ -564,6 +569,7 @@ async function resolveBiliWbiKeys(
   opts: {
     readonly fetchImpl?: typeof fetch | undefined
     readonly resolveHostIps?: ((hostname: string) => Promise<readonly string[]>) | undefined
+    readonly signal?: AbortSignal | undefined
   } | undefined,
   nowMs: number,
 ): Promise<{ readonly keys: BiliWbiCacheEntry | null; readonly riskCode?: number | undefined }> {
@@ -594,8 +600,10 @@ export async function fetchBiliVideoDigest(
     readonly surf?: CompanionSurfLedger | undefined
     readonly nowMs?: number | undefined
     readonly getBiliCookie?: (() => string | null) | undefined
+    readonly signal?: AbortSignal | undefined
   },
 ): Promise<VideoLinkDigest | null> {
+  opts?.signal?.throwIfAborted()
   const nowMs = opts?.nowMs ?? Date.now()
   try {
     const target = await resolveBiliTargetId(urlOrId, opts)
@@ -647,6 +655,7 @@ export async function fetchBiliVideoDigest(
       durationSec: Math.max(0, Math.round(Number(data.duration ?? 0) || 0)),
     }
   } catch (err) {
+    if (opts?.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err
     const riskCode = extractBiliHttpRiskCode(err)
     if (riskCode !== undefined) opts?.surf?.recordRiskCode('bilibili', riskCode, nowMs)
     return null
@@ -668,9 +677,11 @@ export async function fetchVideoLinkDigest(
     readonly surf?: CompanionSurfLedger | undefined
     readonly nowMs?: number | undefined
     readonly getBiliCookie?: (() => string | null) | undefined
+    readonly signal?: AbortSignal | undefined
     readonly log?: LoggerLike | undefined
   },
 ): Promise<VideoLinkDigest | null> {
+  opts?.signal?.throwIfAborted()
   let parsed: URL
   try {
     parsed = new URL(url.trim())

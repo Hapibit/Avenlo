@@ -347,22 +347,60 @@ export function parseCimProcessDetailJson(
   }
 }
 
-/** Verify that WMI process metadata belongs to NapCat, QQ, or the managed NapCat directory.
+function extractCommandArgv0(commandLine: string): string {
+  const raw = commandLine.trim()
+  if (!raw) return ''
+  const quoted = /^"([^"]+)"/u.exec(raw)
+  if (quoted?.[1]) return quoted[1]
+  const driveExe = /^([a-z]:[^"\r\n]*?\.exe)(?:\s|$)/iu.exec(raw)
+  if (driveExe?.[1]) return driveExe[1]
+  const firstTok = /^([^\s"]+)/u.exec(raw)
+  return firstTok?.[1] ?? ''
+}
+
+function isNapcatOrQqExecutableBasename(rawPath: string): boolean {
+  const clean = stripOuterQuotes(rawPath).replace(/\\/gu, '/')
+  const base = clean ? (clean.split('/').pop() ?? '').toLowerCase() : ''
+  return base === 'qq.exe' || /^napcat(?:[a-z0-9._-]*)?(?:\.exe)?$/iu.test(base)
+}
+
+function containsManagedDirReference(text: string, normManagedDir: string): boolean {
+  if (!normManagedDir) return false
+  const normText = text.replace(/\\/gu, '/').toLowerCase()
+  let idx = normText.indexOf(normManagedDir)
+  while (idx !== -1) {
+    const before = idx > 0 ? normText[idx - 1] : ''
+    const after = normText[idx + normManagedDir.length] ?? ''
+    const leftOk = idx === 0 || before === ' ' || before === '\t' || before === '"' || before === "'" || before === '='
+    const rightOk = after === '' || after === '/' || after === ' ' || after === '\t' || after === '"' || after === "'"
+    if (leftOk && rightOk) return true
+    idx = normText.indexOf(normManagedDir, idx + 1)
+  }
+  return false
+}
+
+/** Verify that WMI process metadata belongs to QQ.exe, NapCat, or the exact managed NapCat directory.
  * @param meta - Process `executablePath` and `commandLine` strings.
  * @param managedDir - Managed NapCat directory path.
- * @returns `true` only when the process metadata clearly references NapCat/QQ/managedDir. */
+ * @returns `true` only when the executable basename is `qq.exe`/`napcat*` or references `managedDir` on a path boundary. */
 export function isNapcatProcessMetadata(
   meta: { readonly executablePath: string; readonly commandLine: string },
   managedDir: string,
 ): boolean {
-  const combined = `${meta.executablePath.trim()}\n${meta.commandLine.trim()}`.toLowerCase()
-  if (!combined.trim()) return false
-  if (/napcat/iu.test(combined)) return true
-  if (/(?:^|[\\/ "'])qq(?:\.exe)?(?:$|[\\/ "'])/iu.test(combined) || /qqnt/iu.test(combined)) return true
-  const normDir = managedDir.trim().toLowerCase()
-  if (normDir && combined.includes(normDir)) return true
-  const slashDir = normDir.replace(/\\/gu, '/')
-  return Boolean(slashDir && combined.replace(/\\/gu, '/').includes(slashDir))
+  const execRaw = meta.executablePath.trim()
+  const cmdRaw = meta.commandLine.trim()
+  if (!execRaw && !cmdRaw) return false
+  if (execRaw && isNapcatOrQqExecutableBasename(execRaw)) return true
+  const normDir = managedDir.trim().replace(/\\/gu, '/').replace(/\/+$/u, '').toLowerCase()
+  if (normDir) {
+    if (execRaw && containsManagedDirReference(stripOuterQuotes(execRaw), normDir)) return true
+    if (cmdRaw && containsManagedDirReference(cmdRaw, normDir)) return true
+  }
+  if (!execRaw && cmdRaw) {
+    const argv0 = extractCommandArgv0(cmdRaw)
+    if (argv0 && isNapcatOrQqExecutableBasename(argv0)) return true
+  }
+  return false
 }
 
 /** Check whether a loopback TCP port is currently free to bind.

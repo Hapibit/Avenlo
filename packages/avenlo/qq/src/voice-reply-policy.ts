@@ -5,8 +5,19 @@
  * @module packages/avenlo/qq/src/voice-reply-policy.ts
  */
 
-import type { QqVoiceReplyMode } from './types.ts'
+import type { BoundedBase64Cache } from './media-preprocess.ts'
+import type { QqOneBotClient } from './onebot-client.ts'
+import { computeBubbleGapMs, computeTypingDelayMs } from './qq-humanize.ts'
+import { buildOutboundMessageSegments } from './qq-onebot-codec.ts'
+import {
+  pickForReply,
+  toOutboundOneBotSticker,
+  type QqStickerVault,
+  type StickerRow,
+} from './stickers-store.ts'
+import type { LoggerLike, QqTurnPrincipal, QqVoiceReplyMode } from './types.ts'
 import { splitSpeakableReply } from './voice-dsp.ts'
+import type { QqVoiceQueue } from './voice-queue.ts'
 
 const MAX_DEFAULT_TEXT_BUBBLES = 5
 const MAX_STICKERS_PER_REPLY = 3
@@ -195,5 +206,206 @@ export function applyVoiceReplyModePolicy(input: {
     textBubbles: [],
     voiceTexts: [combinedText],
     stickerQueries: parsed.stickerQueries,
+  }
+}
+
+/** Delivery counts and delivered plain texts captured during outbound QQ dispatch. */
+export interface OutboundReplyDispatchSummary {
+  readonly textSent: number
+  readonly voiceSent: number
+  readonly stickersSent: number
+  readonly fallbackTextForVoice: number
+  readonly deliveredTexts: readonly string[]
+  readonly transportFailed: boolean
+}
+
+/**
+ * Dispatch outbound QQ bubbles, voice clips (with text fallback), and stickers under per-send transport
+ * error isolation, guaranteeing `onBookkeep` executes in `finally` whenever at least one unit was delivered.
+ */
+export async function dispatchOutboundQqReply(params: {
+  readonly client: QqOneBotClient
+  readonly principal: QqTurnPrincipal
+  readonly finalBubbles: readonly string[]
+  readonly voiceTexts: readonly string[]
+  readonly stickerQueries: readonly string[]
+  readonly lastUserText: string
+  readonly humanizeEnabled: boolean
+  readonly allowedAtQqIds: ReadonlySet<string> | undefined
+  readonly combinedTurnSignal: AbortSignal
+  readonly voiceQueue: QqVoiceQueue
+  readonly stickers: QqStickerVault
+  readonly harvestedBase64BySha: BoundedBase64Cache
+  readonly syncOwnerStickerCache: () => void
+  readonly resolveStickerBase64?: ((sticker: StickerRow) => Promise<string | null>) | undefined
+  readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>
+  readonly sendSegments: (segments: readonly Record<string, unknown>[]) => Promise<boolean>
+  readonly isCancelled: () => boolean
+  readonly now: () => number
+  readonly onBookkeep: (summary: OutboundReplyDispatchSummary) => void
+  readonly log?: LoggerLike | undefined
+}): Promise<OutboundReplyDispatchSummary> {
+  const {
+    client,
+    principal,
+    finalBubbles,
+    voiceTexts,
+    stickerQueries,
+    lastUserText,
+    humanizeEnabled,
+    allowedAtQqIds,
+    combinedTurnSignal,
+    voiceQueue,
+    stickers,
+    harvestedBase64BySha,
+    syncOwnerStickerCache,
+    resolveStickerBase64,
+    sleepFn,
+    sendSegments,
+    isCancelled,
+    now,
+    onBookkeep,
+    log,
+  } = params
+
+  const state = {
+    textSent: 0,
+    voiceSent: 0,
+    stickersSent: 0,
+    fallbackTextForVoice: 0,
+    transportFailed: false,
+  }
+  const deliveredTexts: string[] = []
+
+  const trySendVoiceFallbackText = async (plain: string): Promise<'sent' | 'cancelled' | 'failed'> => {
+    try {
+      if (await sendSegments([{ type: 'text', data: { text: plain } }])) {
+        state.fallbackTextForVoice += 1
+        deliveredTexts.push(plain)
+        return 'sent'
+      }
+      return 'cancelled'
+    } catch (err) {
+      state.transportFailed = true
+      log?.warn?.(`[avenlo-qq] outbound voice fallback text send failed: ${err instanceof Error ? err.message : String(err)}`)
+      return 'failed'
+    }
+  }
+
+  try {
+    if (humanizeEnabled && finalBubbles.length > 0 && principal.surface === 'qq_dm' && typeof client.setInputStatus === 'function') {
+      try {
+        await client.setInputStatus(principal.primarySenderId, 1, combinedTurnSignal)
+      } catch (err) {
+        log?.warn?.(`[avenlo-qq] set_input_status skipped: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+
+    for (let i = 0; i < finalBubbles.length; i += 1) {
+      if (isCancelled()) break
+      const bubble = finalBubbles[i]
+      if (!bubble) continue
+      if (humanizeEnabled) {
+        const delayMs = i === 0 ? computeTypingDelayMs(bubble) : computeBubbleGapMs(bubble)
+        try {
+          await sleepFn(delayMs, combinedTurnSignal)
+        } catch (err) {
+          if (isCancelled()) break
+          log?.warn?.(`[avenlo-qq] bubble pacing interrupted: ${err instanceof Error ? err.message : String(err)}`)
+        }
+      }
+      if (isCancelled()) break
+      const segments = buildOutboundMessageSegments(bubble, { allowedAtQqIds })
+      if (segments.length === 0) continue
+      try {
+        if (await sendSegments(segments)) {
+          state.textSent += 1
+          deliveredTexts.push(bubble)
+        }
+      } catch (err) {
+        state.transportFailed = true
+        log?.warn?.(`[avenlo-qq] outbound bubble send failed: ${err instanceof Error ? err.message : String(err)}`)
+        break
+      }
+    }
+
+    for (const rawVoice of voiceTexts) {
+      if (state.transportFailed || isCancelled()) break
+      const fallbackPlain = stripVoiceToneDirectives(rawVoice) || rawVoice
+      const speakable = splitSpeakableReply(rawVoice)
+      const voiceInput = speakable.voiceSegments.length > 0 ? rawVoice : ''
+      if (!voiceInput) {
+        if ((await trySendVoiceFallbackText(fallbackPlain)) === 'failed') break
+        continue
+      }
+      const synth = await voiceQueue.synthesizeReply(voiceInput, lastUserText)
+      if (synth.ok) {
+        try {
+          if (await sendSegments([{ type: 'record', data: { file: synth.silkBase64Uri } }])) {
+            state.voiceSent += 1
+            deliveredTexts.push(fallbackPlain)
+          }
+        } catch (err) {
+          log?.warn?.(`[avenlo-qq] record segment send fallback to text: ${err instanceof Error ? err.message : String(err)}`)
+          if ((await trySendVoiceFallbackText(fallbackPlain)) === 'failed') break
+        }
+      } else {
+        log?.warn?.(`[avenlo-qq] voice send fallback to text: ${synth.reason} ${synth.message}`)
+        if ((await trySendVoiceFallbackText(fallbackPlain)) === 'failed') break
+      }
+    }
+
+    if (!state.transportFailed && stickerQueries.length > 0 && !isCancelled()) {
+      if (principal.scopeKey === 'owner_main') syncOwnerStickerCache()
+      const scopedStickers = stickers.listForScope(principal.scopeKey)
+      for (const query of stickerQueries) {
+        if (isCancelled()) break
+        const picked = pickForReply(scopedStickers, { query, scopeKey: principal.scopeKey })
+        if (!picked) continue
+        const base64Data = harvestedBase64BySha.get(`${principal.scopeKey}::${picked.sha256}`)
+          ?? (picked.visibility === 'shared' ? harvestedBase64BySha.get(picked.sha256) : undefined)
+          ?? stickers.readStickerBase64(picked)
+          ?? (await resolveStickerBase64?.(picked))
+          ?? undefined
+        let segment: ReturnType<typeof toOutboundOneBotSticker>
+        try {
+          segment = toOutboundOneBotSticker(picked, base64Data)
+        } catch (err) {
+          log?.warn?.(`[avenlo-qq] sticker send skipped: ${err instanceof Error ? err.message : String(err)}`)
+          continue
+        }
+        try {
+          if (await sendSegments([segment])) {
+            stickers.recordUsage(picked.id, now())
+            state.stickersSent += 1
+          }
+        } catch (err) {
+          state.transportFailed = true
+          log?.warn?.(`[avenlo-qq] sticker send failed: ${err instanceof Error ? err.message : String(err)}`)
+          break
+        }
+      }
+    }
+  } finally {
+    const sentAny = state.textSent + state.voiceSent + state.stickersSent + state.fallbackTextForVoice > 0
+    if (sentAny) {
+      onBookkeep({
+        textSent: state.textSent,
+        voiceSent: state.voiceSent,
+        stickersSent: state.stickersSent,
+        fallbackTextForVoice: state.fallbackTextForVoice,
+        deliveredTexts,
+        transportFailed: state.transportFailed,
+      })
+    }
+  }
+
+  return {
+    textSent: state.textSent,
+    voiceSent: state.voiceSent,
+    stickersSent: state.stickersSent,
+    fallbackTextForVoice: state.fallbackTextForVoice,
+    deliveredTexts,
+    transportFailed: state.transportFailed,
   }
 }

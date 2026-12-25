@@ -109,6 +109,7 @@ import {
 import {
   buildInitialRemoteConfigState,
   parseSilentEventPayload,
+  readHostServiceProp,
   readProactiveReachoutConfig,
   subscribeGlobalEvent,
   toPersistedSettingsInput,
@@ -271,25 +272,10 @@ export function createAvenloQqRuntime(
     avenloDouyinOffscreen: unknown
   }
   const readService = <K extends keyof OptionalServiceMap>(key: K): OptionalServiceMap[K] | undefined => {
-    if (typeof ctx.get === 'function') {
-      const lookedUp = ctx.get(key)
-      if (lookedUp !== undefined) return lookedUp as OptionalServiceMap[K]
-      const desc = Object.getOwnPropertyDescriptor(ctx, key)
-      if (desc && 'value' in desc && desc.value !== undefined) return desc.value as OptionalServiceMap[K]
-      return undefined
-    }
-    const direct: unknown = Reflect.get(ctx, key)
-    return direct !== undefined ? (direct as OptionalServiceMap[K]) : undefined
+    const val = readHostServiceProp(ctx, key)
+    return val !== undefined ? (val as OptionalServiceMap[K]) : undefined
   }
-
   const initialOwnerQq = persisted?.ownerQq.trim() || cfg.ownerQqId?.trim() || ''
-  if (initialOwnerQq) {
-    try {
-      memory.bindVerifiedOwner(asQqUserId(initialOwnerQq), 'Owner', nowFn())
-    } catch (err) {
-      log?.warn?.(`[avenlo-qq] skipped invalid ownerQqId on startup: ${err instanceof Error ? err.message : String(err)}`)
-    }
-  }
 
   let client: QqOneBotClient | null = null
   let disposed = false
@@ -389,6 +375,16 @@ export function createAvenloQqRuntime(
     nowMs: nowFn,
     log,
   })
+  if (initialOwnerQq) {
+    try {
+      const bindTs = nowFn()
+      memory.bindVerifiedOwner(asQqUserId(initialOwnerQq), 'Owner', bindTs, (info) => {
+        if (info.changedOwner) chat.handleOwnerReboundInTx(info.prepare, info.prevOwnerQqId ?? '', info.nextOwnerQqId, bindTs)
+      })
+    } catch (err) {
+      log?.warn?.(`[avenlo-qq] skipped invalid ownerQqId on startup: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
   const handlePoke = createQqPokeHandler({
     memory,
     rateLimiter,
@@ -491,8 +487,11 @@ export function createAvenloQqRuntime(
         }
         client?.setSilentLatch(silent)
       },
-      onOwnerRebound: (prevOwnerQq, nextOwnerQq) => {
-        chat.handleOwnerRebound(prevOwnerQq, nextOwnerQq)
+      onOwnerRebound: (prevOwnerQq, nextOwnerQq, prepare) => {
+        if (prepare) chat.handleOwnerReboundInTx(prepare, prevOwnerQq, nextOwnerQq, nowFn())
+        else chat.handleOwnerRebound(prevOwnerQq, nextOwnerQq)
+      },
+      onOwnerReboundCommitted: () => {
         turnPipeline?.cancelScope('owner_main')
         agentBridge?.handleOwnerRebound()
       },
@@ -853,14 +852,7 @@ export function apply(ctx: Context & DshHostContextLike, cfg: AvenloQqPluginConf
       const unregister = runtime.attachAttentionArbiter(rawArbiter)
       arbScope.effect(() => () => { unregister() })
     })
-    const directArbiter: unknown = typeof ctx.get === 'function'
-      ? (ctx.get('avenloAttentionArbiter') ?? ((): unknown => {
-        const desc = Object.getOwnPropertyDescriptor(ctx, 'avenloAttentionArbiter')
-        if (!desc || !('value' in desc)) return undefined
-        const value: unknown = desc.value
-        return value
-      })())
-      : Reflect.get(ctx, 'avenloAttentionArbiter')
+    const directArbiter: unknown = readHostServiceProp(ctx, 'avenloAttentionArbiter')
     if (isAttentionArbiterLike(directArbiter)) {
       runtime.attachAttentionArbiter(directArbiter)
     }

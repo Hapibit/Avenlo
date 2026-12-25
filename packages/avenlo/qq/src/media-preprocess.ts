@@ -16,6 +16,7 @@ import {
 import {
   canHarvestWithinHourlyCap,
   MAX_STICKER_BYTES,
+  sanitizeStickerCaption,
   type QqStickerVault,
 } from './stickers-store.ts'
 import {
@@ -502,47 +503,49 @@ export async function preprocessBatchMedia(params: {
         const recordFile = seg.data.file
         pttTasks.push(async () => {
           if (isCancelled()) return null
-          const ptt = await transcribeInboundQqPtt({
-            messageId,
-            fetchNativePttText: client ? id => client.fetchPttText(id) : undefined,
-            loadDecodedWavBytes: client
-              ? async () => {
-                const rec = await client.getRecord(recordFile, 'wav')
-                if (rec?.base64) {
-                  if (rec.base64.length > MAX_RAW_WAV_BASE64_CHARS) return new Uint8Array(0)
-                  return Uint8Array.from(Buffer.from(rec.base64, 'base64'))
-                }
-                if (rec?.file) {
-                  const localBytes = await readLocalRecordWavBytes(rec.file, {
-                    allowedRoots: params.allowedLocalAudioRoots,
-                    log,
-                  })
-                  if (localBytes.byteLength > 0) return localBytes
-                }
-                const recordUrl = rec?.url?.trim() ?? ''
-                if (recordUrl && /^https?:/iu.test(recordUrl)) {
-                  try {
-                    const fetched = await params.withTimeout(
-                      DEFAULT_MEDIA_TIMEOUT_MS,
-                      signal => safeFetchMediaBuffer(recordUrl, {
+          const ptt = await params.withTimeout(
+            DEFAULT_MEDIA_TIMEOUT_MS,
+            signal => transcribeInboundQqPtt({
+              messageId,
+              signal,
+              fetchNativePttText: client ? (id, sig) => client.fetchPttText(id, sig) : undefined,
+              loadDecodedWavBytes: client
+                ? async (sig) => {
+                  const rec = await client.getRecord(recordFile, 'wav', sig)
+                  if (rec?.base64) {
+                    if (rec.base64.length > MAX_RAW_WAV_BASE64_CHARS) return new Uint8Array(0)
+                    return Uint8Array.from(Buffer.from(rec.base64, 'base64'))
+                  }
+                  if (rec?.file) {
+                    const localBytes = await readLocalRecordWavBytes(rec.file, {
+                      allowedRoots: params.allowedLocalAudioRoots,
+                      log,
+                    })
+                    if (localBytes.byteLength > 0) return localBytes
+                  }
+                  const recordUrl = rec?.url?.trim() ?? ''
+                  if (recordUrl && /^https?:/iu.test(recordUrl)) {
+                    try {
+                      const fetched = await safeFetchMediaBuffer(recordUrl, {
                         maxBytes: MAX_RAW_WAV_BYTES,
                         fetchImpl: params.fetchImpl,
                         resolveHostIps: params.resolveHostIps,
-                        signal,
+                        signal: sig,
                         log,
-                      }),
-                    )
-                    return new Uint8Array(fetched.buffer)
-                  } catch (err) {
-                    log?.warn?.(`[avenlo-qq] voice record URL fallback skipped: ${err instanceof Error ? err.message : String(err)}`)
+                      })
+                      return new Uint8Array(fetched.buffer)
+                    } catch (err) {
+                      if (sig?.aborted) throw err
+                      log?.warn?.(`[avenlo-qq] voice record URL fallback skipped: ${err instanceof Error ? err.message : String(err)}`)
+                    }
                   }
+                  return new Uint8Array(0)
                 }
-                return new Uint8Array(0)
-              }
-              : undefined,
-            voiceAsr,
-            log,
-          })
+                : undefined,
+              voiceAsr,
+              log,
+            }),
+          )
           return ptt.ok ? `[语音转文字: ${sliceUtf16Safe(ptt.text, 240)}]` : null
         })
       } else if (seg.type === 'mface') {
@@ -607,16 +610,20 @@ export async function preprocessBatchMedia(params: {
       videoUrls.map(async (url) => {
         if (isCancelled()) return null
         const t = now()
-        const digest = await fetchVideoLinkDigest(url, {
-          surf: params.surf,
-          nowMs: t,
-          getBiliCookie: params.getBiliCookie,
-          offscreenDriver: params.getDouyinOffscreenDriver?.() ?? undefined,
-          fetchImpl: params.fetchImpl,
-          resolveHostIps: params.resolveHostIps,
-          log,
-        })
-        if (!digest) return null
+        const digest = await params.withTimeout(
+          DEFAULT_MEDIA_TIMEOUT_MS,
+          signal => fetchVideoLinkDigest(url, {
+            surf: params.surf,
+            nowMs: t,
+            getBiliCookie: params.getBiliCookie,
+            offscreenDriver: params.getDouyinOffscreenDriver?.() ?? undefined,
+            fetchImpl: params.fetchImpl,
+            resolveHostIps: params.resolveHostIps,
+            signal,
+            log,
+          }),
+        )
+        if (!digest || isCancelled()) return null
         try {
           const validUrl = validateChatLinkUrl(url, digest.platform, digest.videoId)
           const summaryBody = sliceUtf16Safe(
@@ -675,8 +682,13 @@ export async function preprocessBatchMedia(params: {
         nowMs: t,
       })
       params.recentHarvestMs.push(t)
-      params.harvestedBase64BySha.set(`${principal.scopeKey}::${row.sha256}`, fetched.buffer.toString('base64'))
-      notes.push(`[已收藏表情: ${row.caption}]`)
+      if (row.id > 0) {
+        params.harvestedBase64BySha.set(`${principal.scopeKey}::${row.sha256}`, fetched.buffer.toString('base64'))
+      }
+      const noteCaption = (row.visibility === 'shared' || row.scope_key === principal.scopeKey)
+        ? (row.caption || sanitizeStickerCaption(fetched.summary) || '聊图表情')
+        : (sanitizeStickerCaption(fetched.summary) || '聊图表情')
+      notes.push(`[已收藏表情: ${noteCaption}]`)
     } catch (err) {
       log?.warn?.(`[avenlo-qq] sticker harvest skipped: ${err instanceof Error ? err.message : String(err)}`)
     }

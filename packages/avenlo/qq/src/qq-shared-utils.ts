@@ -63,6 +63,49 @@ export interface SleepAbortableOptions {
   readonly unref?: boolean | undefined
 }
 
+/** Normalize an `AbortSignal`'s abort reason into an `Error` instance (defaulting to `AbortError`). */
+export function abortReasonToError(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason
+  if (reason instanceof Error) return reason
+  const err = new Error(typeof reason === 'string' && reason.trim() ? reason : 'The operation was aborted.')
+  err.name = 'AbortError'
+  return err
+}
+
+/**
+ * Race `promise` against `signal` abort, always removing the abort listener upon settlement
+ * and suppressing late unhandled rejections from the underlying promise if abort wins first.
+ */
+export function raceWithAbortSignal<T>(signal: AbortSignal, promise: Promise<T>): Promise<T> {
+  if (signal.aborted) {
+    void promise.then(() => undefined, () => undefined)
+    return Promise.reject(abortReasonToError(signal))
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false
+    const onAbort = (): void => {
+      if (settled) return
+      settled = true
+      reject(abortReasonToError(signal))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (err: unknown) => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        reject(err instanceof Error ? err : new Error(String(err)))
+      },
+    )
+  })
+}
+
 /** Sleep asynchronously for `ms` milliseconds with explicit abort resolution or rejection behavior. */
 export function sleepAbortable(ms: number, opts?: SleepAbortableOptions): Promise<void> {
   const bounded = Number.isFinite(ms) ? Math.max(0, Math.trunc(ms)) : 0

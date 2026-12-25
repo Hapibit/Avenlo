@@ -239,23 +239,37 @@ export class BiliQrLoginService {
       const message = asSqlString(d.message)
       if (code === 0) {
         const cookies = extractCookiesFromResponse(res, asSqlString(d.url))
-        const existing = this.loadAuth()
-        const draft: PersistedBiliAuth = {
-          SESSDATA: cookies.SESSDATA || existing?.SESSDATA || '',
-          bili_jct: cookies.bili_jct || existing?.bili_jct || '',
-          buvid3: cookies.buvid3 || existing?.buvid3 || '',
-          buvid4: cookies.buvid4 || existing?.buvid4 || '',
-          DedeUserID: cookies.DedeUserID || existing?.DedeUserID || '',
-          DedeUserID__ckMd5: cookies.DedeUserID__ckMd5 || existing?.DedeUserID__ckMd5 || '',
-          uname: existing?.uname || '',
-          savedAtMs: this.nowMs(),
-        }
-        const enriched = await this.enrichNavProfile(draft)
-        if (!enriched.SESSDATA) {
+        const freshSessdata = (cookies.SESSDATA ?? '').trim()
+        if (!freshSessdata) {
           this.error = 'B 站登录回调缺少 SESSDATA 凭据'
           return { ok: false, error: this.error }
         }
-        this.saveAuth(enriched)
+        const existing = this.loadAuth()
+        const freshDraft: PersistedBiliAuth = {
+          SESSDATA: freshSessdata,
+          bili_jct: (cookies.bili_jct ?? '').trim(),
+          buvid3: (cookies.buvid3 ?? '').trim(),
+          buvid4: (cookies.buvid4 ?? '').trim(),
+          DedeUserID: (cookies.DedeUserID ?? '').trim(),
+          DedeUserID__ckMd5: (cookies.DedeUserID__ckMd5 ?? '').trim(),
+          uname: '',
+          savedAtMs: this.nowMs(),
+        }
+        const enriched = await this.enrichNavProfile(freshDraft)
+        const isSameAccount = Boolean(
+          existing
+          && existing.DedeUserID
+          && enriched.DedeUserID
+          && existing.DedeUserID === enriched.DedeUserID,
+        )
+        const finalAuth: PersistedBiliAuth = isSameAccount && existing
+          ? {
+            ...enriched,
+            buvid3: enriched.buvid3 || existing.buvid3,
+            buvid4: enriched.buvid4 || existing.buvid4,
+          }
+          : enriched
+        this.saveAuth(finalAuth)
         this.phase = 'ok'
         this.qrDataUrl = ''
         this.qrKey = ''

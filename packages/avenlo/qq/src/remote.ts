@@ -202,17 +202,26 @@ export function createQqCompanionUiRemote(deps: QqCompanionUiRemoteDeps): QqComp
           currentRevision: s.revision,
         }
       }
+      let ownerReboundFrom: { readonly prevOwnerQq: string; readonly nextOwnerQq: string } | null = null
       if (validatedOwnerQq !== null) {
         try {
-          const ownerChanged = prev.ownerQq !== validatedOwnerQq
+          const bindTs = now()
+          const reboundTx = { changed: false, prevOwnerQq: prev.ownerQq }
           memory.bindVerifiedOwner(
             validatedOwnerQq,
             'Owner',
-            now(),
-            ownerChanged && s.onOwnerRebound
-              ? () => { s.onOwnerRebound?.(prev.ownerQq, validatedOwnerQq) }
-              : undefined,
+            bindTs,
+            (info) => {
+              const effectivePrev = info.prevOwnerQqId ?? prev.ownerQq
+              const ownerChanged = info.changedOwner || (prev.ownerQq !== '' && prev.ownerQq !== validatedOwnerQq)
+              if (!ownerChanged) return
+              reboundTx.changed = true
+              reboundTx.prevOwnerQq = effectivePrev
+              if (s.onOwnerRebound) s.onOwnerRebound(effectivePrev, validatedOwnerQq, info.prepare)
+              else deps.chat?.handleOwnerReboundInTx(info.prepare, effectivePrev, validatedOwnerQq, bindTs)
+            },
           )
+          if (reboundTx.changed) ownerReboundFrom = { prevOwnerQq: reboundTx.prevOwnerQq, nextOwnerQq: validatedOwnerQq }
         } catch {
           rollback()
           try {
@@ -228,6 +237,7 @@ export function createQqCompanionUiRemote(deps: QqCompanionUiRemoteDeps): QqComp
           }
         }
       }
+      if (ownerReboundFrom) s.onOwnerReboundCommitted?.(ownerReboundFrom.prevOwnerQq, ownerReboundFrom.nextOwnerQq)
       if (input.activeDeliveryTarget !== undefined) {
         s.onSilentLatch?.(s.silentLatchActive)
       }
