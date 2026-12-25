@@ -1732,6 +1732,7 @@ describe('AvenloToolDeferralService', () => {
     expect(detectPlainLanguageToolPrewarm('再跑一遍上次录制的宏')).toEqual([
       'avenlo_observe_replay_skill',
       'avenlo_observe_list_skills',
+      'avenlo_observe_save_skill',
     ])
 
     const localApiUrl = ['http:', '', 'localhost:3000', 'api', 'orders'].join('/')

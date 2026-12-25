@@ -595,7 +595,7 @@ describe('live ToolRuntime diagnostics, select: batching, preflight checks, and 
         description: 'Benchmark task tool with strict parameters.',
         parameters: {
           action: { type: 'string', required: true, enum: ['add', 'edit', 'remove', 'list'] },
-          path: { type: 'string', required: true, examples: ['docs/guide.md'] },
+          path: { type: 'string', required: true, examples: ['notes/guide.md'] },
           limit: { type: 'integer', examples: [10] },
           include_archived: { type: 'boolean' },
           tags: { type: 'array', items: { type: 'string' } },
@@ -641,7 +641,7 @@ describe('live ToolRuntime diagnostics, select: batching, preflight checks, and 
         { id: 'stringified-array', badArgs: { action: 'list', path: 'a.md', tags: '["x","y"]' }, expectedHint: 'pass a JSON array directly', repairedArgs: { action: 'list', path: 'a.md', tags: ['x', 'y'] } },
         { id: 'null-optional', badArgs: { action: 'list', path: 'a.md', expected_hash: null }, expectedHint: 'omit optional field instead of passing null', repairedArgs: { action: 'list', path: 'a.md' } },
         { id: 'object-for-string', badArgs: { action: 'list', path: { file: 'a.md' } }, expectedHint: 'expects a string', repairedArgs: { action: 'list', path: 'a.md' } },
-        { id: 'missing-required-skeleton', badArgs: { action: 'list' }, expectedHint: 'path: string (e.g. "docs/guide.md")', repairedArgs: { action: 'list', path: 'a.md' } },
+        { id: 'missing-required-skeleton', badArgs: { action: 'list' }, expectedHint: 'path: string (e.g. "notes/guide.md")', repairedArgs: { action: 'list', path: 'a.md' } },
       ]
 
       let diagnosedCount = 0

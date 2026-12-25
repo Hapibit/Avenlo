@@ -566,15 +566,82 @@ it('enforces P0>P1>P2>P3 priority hierarchy, Harness-vs-Memory boundary, and pos
   expect(minimalPrompt).toContain('store only durable feedback/decisions/pitfalls in memory (not generic CoT)')
 })
 
+it('renders static KV-cache-safe <tool_routing> disambiguation matrix across web-app and shipped presets', async () => {
+  const webSys = webAppSystemPromptConfig()
+  const assertRoutingMatrix = (text: string, ptc: boolean, label: string): void => {
+    const match = /<tool_routing>\n([\s\S]*?)\n<\/tool_routing>/u.exec(text)
+    expect(match, `${label} contains <tool_routing>`).not.toBeNull()
+    const block = match?.[1] ?? ''
+    expect(block, `${label} has no dynamic placeholders`).not.toMatch(/\{\{.*\}\}|\$\{/u)
+    expect(block, `${label} never mentions avenlo_tools_search`).not.toContain('avenlo_tools_search')
+    const t = (name: string): string => (ptc ? `tools.${name}` : name)
+    for (const token of [
+      t('avenlo_companion_todo'),
+      t('todo_write'),
+      t('avenlo_companion_life'),
+      t('schedule_create'),
+      t('avenlo_memory_search'),
+      t('avenlo_kb_outline'),
+      t('avenlo_kb_search'),
+      t('avenlo_kb_read'),
+      t('grep'),
+      t('glob'),
+      t('read'),
+      t('edit'),
+      t('write'),
+      t('pwsh'),
+      t('session_search'),
+      t('web_search'),
+      t('web_fetch'),
+      t('avenlo_companion_profile_set'),
+      t('avenlo_companion_posture'),
+      t('avenlo_memory_remember'),
+      t('avenlo_memory_correct'),
+      t('avenlo_observe_l1'),
+      t('avenlo_browser_act'),
+      t('avenlo_observe_act'),
+      t('avenlo_observe_ptc'),
+      t('avenlo_graph_write'),
+      t('avenlo_graph_patch'),
+      t('avenlo_explain_widget'),
+      t('avenlo_qq_send'),
+      t('avenlo_qq_list_contacts'),
+    ]) {
+      expect(block, `${label} routes ${token}`).toContain(token)
+    }
+    if (ptc) {
+      expect(block, `${label} uses tools.* exclusively`).not.toMatch(
+        /(?<!tools\.)\b(?:avenlo_\w+|todo_write|schedule_create|session_search|web_search|web_fetch|grep|glob|read|edit|write|pwsh)\b/u,
+      )
+    }
+    expect(block, `${label} guards Mermaid/SVG`).toContain('never raw Mermaid/SVG')
+    expect(block, `${label} guards QQ non-chat services`).toContain('Email/Music/QZone')
+    expect(block, `${label} guards reminder routing`).toContain(`never ${t('todo_write')}/${t('schedule_create')}`)
+    expect(block, `${label} guards identity routing`).toContain(`never only ${t('avenlo_memory_remember')}`)
+  }
+
+  assertRoutingMatrix(webSys.personaPrefix, false, 'web-app deployment')
+  for (const preset of ['standard', 'ptc', 'cordis', 'super-agent'] as const) {
+    const { prompt } = await assemble(preset)
+    assertRoutingMatrix(prompt, preset === 'ptc', preset)
+  }
+
+  const { prompt: minimalPrompt } = await assemble('minimal')
+  expect(minimalPrompt).toContain('avenlo_companion_todo')
+  expect(minimalPrompt).toContain('avenlo_companion_profile_set')
+  expect(minimalPrompt).toContain('avenlo_qq_send')
+  expect(minimalPrompt).not.toContain('<tool_routing>')
+})
+
 it('enforces single-source /no-prose prompt parity and strict UTF-8 byte ceilings across all 6 Web bundle YAML files', () => {
   const webSys = webAppSystemPromptConfig()
-  expect(Buffer.byteLength(webSys.personaPrefix, 'utf8')).toBeLessThanOrEqual(4_600)
+  expect(Buffer.byteLength(webSys.personaPrefix, 'utf8')).toBeLessThanOrEqual(5_400)
 
   const ceilings: Readonly<Record<Preset, number>> = {
-    standard: 4_800,
-    ptc: 4_600,
-    cordis: 4_800,
-    'super-agent': 5_200,
+    standard: 5_750,
+    ptc: 5_750,
+    cordis: 5_750,
+    'super-agent': 6_250,
     minimal: 1_500,
   }
 

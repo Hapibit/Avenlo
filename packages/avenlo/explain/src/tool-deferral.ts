@@ -359,6 +359,7 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
     }, { global: true })
 
     if (this.enabled) {
+      ctx.inject(['systemPrompt'], (scope) => { scope.systemPrompt.section({ name: 'avenlo-tool-deferral:discovery', order: 190, text: 'Deferred tools: call `avenlo_tools_search` (`query`, optional `category`, or `select:name1,name2`) to discover and activate domain tools not yet listed in your tool schemas.' }) })
       for (const agent of ctx.agents.roots()) {
         this.deferInheritedToolsForAgent(agent)
         this.syncModeRequiredTools(agent)

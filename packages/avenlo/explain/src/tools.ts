@@ -96,7 +96,8 @@ export function registerExplainTools(
   const definition = defineTool({
     name: EXPLAIN_TOOL_NAME,
     description:
-      '当讲解涉及多变量交互、状态流转、算法推演或公式直觉（且非极简直答场景）时，在对话流内渲染自包含自由交互探索实验台（带默认参数、滑块/步进器，不写工作区文件）。'
+      '用于可交互动画/滑块/实验台/图解；需要持久化可编辑脑图/结构图/流程图改用 avenlo_graph_write（勿回退纯 Mermaid）。'
+      + '当讲解涉及多变量交互、状态流转、算法推演或公式直觉（且非极简直答场景）时，在对话流内渲染自包含自由交互探索实验台（带默认参数、滑块/步进器，不写工作区文件）。'
       + '支持 action:"create"（默认，自动签发稳定 widget_id）与 action:"update"（传 widget_id、old_str、new_str 对已渲染微件做原地精确补丁，避免整段重写）。'
       + '禁止强行插入测验或打分（仅用户要求自测时例外），仅在已获准记忆内构造类比并严禁臆测背景。'
       + '约束：离线内联 HTML/CSS/SVG/Canvas/JS <= 128 KiB，禁外部 CDN 与嵌套 iframe；'

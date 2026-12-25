@@ -4,7 +4,13 @@ import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deep
 import { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import AvenloToolDeferralService, { detectPlainLanguageToolPrewarm } from '../src/tool-deferral.ts'
+import {
+  inferCategoryFromToolName,
+  mergeSearchKeywords,
+  SEARCH_TOOL_DESCRIPTION,
+  SEARCH_TOOL_PARAMETERS,
+} from '../src/tool-deferral-catalog.ts'
+import AvenloToolDeferralService, { detectPlainLanguageToolPrewarm, searchDeferredTools } from '../src/tool-deferral.ts'
 
 class MockAdapter extends LlmAdapter {
   override async *stream(_options: GenerateOptions): AsyncIterable<StreamChunk> {
@@ -18,6 +24,14 @@ const simpleOutput = {
   schema: { type: 'object', additionalProperties: false, properties: { ok: { type: 'boolean', required: true } } } as const,
   render: () => [{ type: 'text' as const, text: 'ok' }],
 }
+
+const makeStubTool = (name: string) => defineTool({
+  name,
+  description: `Tool ${name}`,
+  parameters: {},
+  output: simpleOutput,
+  execute: () => Promise.resolve({ ok: true }),
+})
 
 describe('plain-language prewarm rule for avenlo_companion_life', () => {
   it('pre-warms avenlo_companion_life on Chinese promises and vows', () => {
@@ -109,15 +123,8 @@ describe('plain-language prewarm rule for avenlo_companion_life', () => {
     const ctx = new Context()
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
     ctx.llm.registerAdapter(['mock'], new MockAdapter())
-    const makeTool = (name: string) => defineTool({
-      name,
-      description: `Tool ${name}`,
-      parameters: {},
-      output: simpleOutput,
-      execute: () => Promise.resolve({ ok: true }),
-    })
     for (const name of ['read', 'edit', 'avenlo_companion_life']) {
-      ctx.tools.register(makeTool(name))
+      ctx.tools.register(makeStubTool(name))
     }
     const loop = await mountAgentLoopTestHarness(ctx)
     await ctx.plugin(AvenloToolDeferralService)
@@ -140,6 +147,114 @@ describe('plain-language prewarm rule for avenlo_companion_life', () => {
         source: { kind: 'user' },
       }, { surfaceOp: 'append' })
       expect(ctx.tools.schemas(agent).map(s => s.name)).toContain('avenlo_companion_life')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('surfaces QQ tools in catalog, category metadata, search description, and high-precision prewarm rules', async () => {
+    expect(SEARCH_TOOL_DESCRIPTION).toContain('QQ/发消息')
+    expect(SEARCH_TOOL_PARAMETERS.category.description).not.toBe('分类。')
+    expect(SEARCH_TOOL_PARAMETERS.category.description).toContain('companion')
+    expect(SEARCH_TOOL_PARAMETERS.category.description).toContain('QQ')
+
+    expect(inferCategoryFromToolName('avenlo_qq_send')).toBe('companion')
+    expect(inferCategoryFromToolName('avenlo_qq_list_contacts')).toBe('companion')
+
+    const entries = [
+      {
+        name: 'avenlo_qq_send',
+        category: inferCategoryFromToolName('avenlo_qq_send'),
+        description: '向指定 QQ 好友或群发送消息。',
+        keywords: mergeSearchKeywords('avenlo_qq_send'),
+        parametersSummary: '(targetType, targetId, text)',
+        activated: false,
+      },
+      {
+        name: 'avenlo_qq_list_contacts',
+        category: inferCategoryFromToolName('avenlo_qq_list_contacts'),
+        description: '查询 QQ 好友与群聊联系人列表。',
+        keywords: mergeSearchKeywords('avenlo_qq_list_contacts'),
+        parametersSummary: '(query?)',
+        activated: false,
+      },
+    ]
+    const sendHits = searchDeferredTools(entries, '发QQ', { category: 'companion' })
+    expect(sendHits.map(h => h.name)).toContain('avenlo_qq_send')
+    const contactHits = searchDeferredTools(entries, '查QQ联系人', { category: 'companion' })
+    expect(contactHits.map(h => h.name)).toContain('avenlo_qq_list_contacts')
+
+    for (const phrase of [
+      '帮我发QQ给张三说晚点到',
+      '发个QQ告诉他明天开会',
+      '查一下最新的QQ消息',
+      '看看我的QQ好友列表',
+      '发到QQ群里通知大家',
+      '帮我查QQ联系人',
+    ]) {
+      const prewarmed = detectPlainLanguageToolPrewarm(phrase)
+      expect(prewarmed, phrase).toContain('avenlo_qq_send')
+      expect(prewarmed, phrase).toContain('avenlo_qq_list_contacts')
+    }
+
+    for (const negative of [
+      '打开 https://mail.qq.com/login 看一下',
+      '帮我解析 qq.json 配置文件',
+      '给子代理发消息问一下进度',
+      'Fix send_message handler in TypeScript',
+      '帮我发QQ邮箱给同事',
+      '发QQ邮件确认一下合同',
+      '发QQ音乐链接听听',
+      '写QQ空间日志记录一下',
+      '发QQ号给我记一下',
+      '发QQ群公告通知放假',
+      '发QQ截图看看报错',
+      '发QQ会员续费提醒',
+      '发 QQ 邮箱附件给我',
+    ]) {
+      const prewarmed = detectPlainLanguageToolPrewarm(negative)
+      expect(prewarmed, negative).not.toContain('avenlo_qq_send')
+      expect(prewarmed, negative).not.toContain('avenlo_qq_list_contacts')
+    }
+
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    ctx.llm.registerAdapter(['mock'], new MockAdapter())
+    for (const name of ['read', 'edit', 'avenlo_qq_send', 'avenlo_qq_list_contacts']) {
+      ctx.tools.register(makeStubTool(name))
+    }
+    const loop = await mountAgentLoopTestHarness(ctx)
+    await ctx.plugin(AvenloToolDeferralService)
+    try {
+      const agent = await loop.create(SessionId('qq-prewarm-root'), { provider: 'mock', model: 'mock' })
+      expect(ctx.tools.schemas(agent).map(s => s.name)).not.toContain('avenlo_qq_send')
+
+      agent.session.append('user/message', {
+        id: 'u-qq-neg' as never,
+        role: 'user',
+        content: [{ type: 'text', text: '帮我解析 qq.json 里的字段' }],
+        source: { kind: 'user' },
+      }, { surfaceOp: 'append' })
+      expect(ctx.tools.schemas(agent).map(s => s.name)).not.toContain('avenlo_qq_send')
+
+      agent.session.append('user/message', {
+        id: 'u-qq-mail-neg' as never,
+        role: 'user',
+        content: [{ type: 'text', text: '帮我发QQ邮箱给产品经理' }],
+        source: { kind: 'user' },
+      }, { surfaceOp: 'append' })
+      expect(ctx.tools.schemas(agent).map(s => s.name)).not.toContain('avenlo_qq_send')
+      expect(ctx.tools.schemas(agent).map(s => s.name)).not.toContain('avenlo_qq_list_contacts')
+
+      agent.session.append('user/message', {
+        id: 'u-qq-pos' as never,
+        role: 'user',
+        content: [{ type: 'text', text: '帮我发个QQ给小明说今晚聚餐' }],
+        source: { kind: 'user' },
+      }, { surfaceOp: 'append' })
+      const activeNames = ctx.tools.schemas(agent).map(s => s.name)
+      expect(activeNames).toContain('avenlo_qq_send')
+      expect(activeNames).toContain('avenlo_qq_list_contacts')
     } finally {
       await ctx.fiber.dispose()
     }
