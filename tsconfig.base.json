@@ -376,6 +376,7 @@
       "@deepseek-ai/dsh-avenlo-graph/memory-projection": ["./packages/avenlo/graph/src/memory-projection.ts"],
       "@deepseek-ai/dsh-avenlo-companion": ["./packages/avenlo/companion/src/index.ts"],
       "@deepseek-ai/dsh-avenlo-companion/adaptive-routing": ["./packages/avenlo/companion/src/adaptive-routing.ts"],
+      "@deepseek-ai/dsh-avenlo-companion/token-usage": ["./packages/avenlo/companion/src/token-usage.ts"],
       "@deepseek-ai/dsh-avenlo-knowledge": ["./packages/avenlo/knowledge/src/index.ts"],
       "@deepseek-ai/dsh-avenlo-knowledge/raglite": ["./packages/avenlo/knowledge/src/raglite.ts"],
       "@deepseek-ai/dsh-avenlo-knowledge/ragflow": ["./packages/avenlo/knowledge/src/ragflow.ts"],

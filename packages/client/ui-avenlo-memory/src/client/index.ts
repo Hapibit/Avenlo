@@ -5,6 +5,7 @@ import companionRemote from '@deepseek-ai/dsh-avenlo-companion/remote'
 import { QQ_TYPERT_REMOTE as qqRemote } from './qq/qq-remote-descriptor.ts'
 import { createQqRemoteBridge } from './qq/qq-remote-bridge.ts'
 import { QqCompanionPane } from './qq/QqCompanionPane.tsx'
+import { registerTokenUsageUi } from './usage/mount-usage.ts'
 import { mountMemoryUi } from './mount.ts'
 
 export { inject } from './mount.ts'
@@ -53,4 +54,5 @@ export function apply(ctx: Context): void {
     createQqRemoteBridge,
     QqCompanionPane,
   }))
+  registerTokenUsageUi(ctx)
 }

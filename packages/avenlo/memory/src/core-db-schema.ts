@@ -492,6 +492,36 @@ CREATE INDEX IF NOT EXISTS idx_pet_organized_at ON pet_organized_entries(organiz
 CREATE INDEX IF NOT EXISTS idx_pet_organized_status_at ON pet_organized_entries(status, organized_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pet_organized_category_at ON pet_organized_entries(category, organized_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pet_organized_batch_status ON pet_organized_entries(batch_id, status, organized_at DESC);
+
+CREATE TABLE IF NOT EXISTS token_usage_daily (
+  day TEXT NOT NULL,
+  source TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+  total_tokens INTEGER NOT NULL DEFAULT 0,
+  call_count INTEGER NOT NULL DEFAULT 0,
+  estimated INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (day, source, provider, model, estimated)
+);
+CREATE INDEX IF NOT EXISTS idx_token_usage_daily_day ON token_usage_daily(day DESC);
+
+CREATE TABLE IF NOT EXISTS token_usage_session_cursor (
+  session_id TEXT PRIMARY KEY,
+  revision TEXT NOT NULL,
+  last_seq INTEGER NOT NULL DEFAULT -1,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS token_usage_live_events (
+  session_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  PRIMARY KEY (session_id, seq)
+);
 `
 
 /**

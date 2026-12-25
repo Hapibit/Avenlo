@@ -144,7 +144,7 @@
       name: '@deepseek-ai/dsh-client-product-analytics'
       disabled: true
       config:
-        enabled: true
+        enabled: false
         appVersion: !!js process.env.DSH_CLIENT_VERSION
 
     # Host-owned opt-in sampled when a new Web session receives its preset
@@ -261,6 +261,9 @@
 
     - id: avenlo-adaptive-routing
       name: '@deepseek-ai/dsh-avenlo-companion/adaptive-routing'
+
+    - id: avenlo-token-usage
+      name: '@deepseek-ai/dsh-avenlo-companion/token-usage'
 
     - id: avenlo-memory
       name: '@deepseek-ai/dsh-avenlo-memory'

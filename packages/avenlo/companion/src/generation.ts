@@ -27,6 +27,7 @@ import {
   readLlmService,
 } from './service-contracts.ts'
 import type { CompanionStore } from './store.ts'
+import type {} from './token-usage.ts'
 import type { CompanionGenerationKind, GrowthEvolutionReceipt, GrowthEvolutionResult, GrowthEvolutionScope, GrowthId, GrowthRootOutcome } from './types.ts'
 import {
   DEFAULT_SILENT_GENERATION_TIMEOUT_MS,
@@ -618,20 +619,35 @@ export class CompanionGenerationBridge {
     let activePrompt = ''
     let dispatchStats = { attempts: 0, outputChars: 0 }
     const settleScheduledPermit = (): void => {
-      if (activePermit === undefined) return
       const permit = activePermit
       const { attempts, outputChars } = dispatchStats
       activePermit = undefined
       dispatchStats = { attempts: 0, outputChars: 0 }
       const arbiter = this.ctx.get('avenloAttentionArbiter')
       if (attempts > 0) {
-        if (arbiter !== undefined) {
-          const promptChars = Array.from(activePrompt).length * attempts
-          const billedTokens = Math.max(16, Math.ceil((promptChars + outputChars) * 0.75))
+        const promptChars = Array.from(activePrompt).length * attempts
+        const billedTokens = Math.max(16, Math.ceil((promptChars + outputChars) * 0.75))
+        if (permit !== undefined && arbiter !== undefined) {
           arbiter.recordBackgroundLlmUsage(billedTokens, Date.now(), permit.reservationId)
+        }
+        try {
+          this.ctx.emit('avenlo/token-usage-recorded', {
+            source: 'companion',
+            provider: 'companion-background',
+            model: `companion-${kind}`,
+            inputTokens: Math.ceil(promptChars * 0.75),
+            outputTokens: Math.ceil(outputChars * 0.75),
+            totalTokens: billedTokens,
+            callCount: attempts,
+            estimated: true,
+            occurredAtMs: Date.now(),
+          })
+        } catch (emitError: unknown) {
+          this.ctx.logger.debug('companion: emit token-usage-recorded skipped: %s', emitError)
         }
         return
       }
+      if (permit === undefined) return
       if (arbiter !== undefined && permit.reservationId !== undefined) {
         arbiter.releaseBackgroundLlmPermit?.(permit.reservationId, Date.now())
       } else if (permit.fallbackLocalDay !== undefined && this.dailySilentCalls.day === permit.fallbackLocalDay) {
@@ -862,6 +878,7 @@ export class CompanionGenerationBridge {
       } catch (error) {
         dispatchStats.attempts += 1
         if (combined.aborted) throw error
+        this.ctx.logger.debug('companion: ephemeral %s generation fell back to direct llm: %s', kind, error)
         ephemeral = undefined
       }
       if (ephemeral?.kind === 'text') {

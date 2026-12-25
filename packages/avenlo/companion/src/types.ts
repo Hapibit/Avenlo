@@ -5,6 +5,26 @@ export type { LifeSettings, DiaryEntry, Review, LifeHistoryTarget, PromiseItem, 
 export type { HomeBodyConfig, BodyUpdate, BodyAction, BodyMetric, BodyOverview } from './body-state.ts'
 export type { PersonalTodoCreateInput, PersonalTodoPatch, PersonalTodoRecord } from './personal-todo-service.ts'
 export type { PersonaTreeNode, PersonaTreeView, PersonaTreeQueryResult } from './persona-tree.ts'
+export type {
+  TokenUsageCostEstimate,
+  TokenUsageDayDetail,
+  TokenUsageHeatmapCell,
+  TokenUsageModelRow,
+  TokenUsageOverview,
+  TokenUsageOverviewQuery,
+  TokenUsageRangeDays,
+  TokenUsageRecordInput,
+  TokenUsageSource,
+  TokenUsageSourceFilter,
+  TokenUsageSourceRow,
+  TokenUsageStreaks,
+  TokenUsageTotals,
+} from './token-usage-types.ts'
+export {
+  TOKEN_USAGE_PRICING_VERSION,
+  TOKEN_USAGE_SOURCES,
+  TOKEN_USAGE_USD_TO_CNY,
+} from './token-usage-types.ts'
 /** 单次身体互动动作前后的模拟心情与指标变化摘要（仅含本次动作响应，不新增持久化字段）。 */
 export interface BodyActionOutcome {
   readonly action: import('./body-state.ts').BodyAction
