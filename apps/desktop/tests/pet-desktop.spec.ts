@@ -218,7 +218,6 @@ it('validates and forwards home settings through the restricted behavior command
 function install(
   onSetVoiceHotkey?: (hotkey: string) => void,
   onVisibilityChange?: () => void,
-  onR2Decision?: (event: unknown) => void,
 ) {
   // 测试只提供被 broker 使用的 BrowserWindow 方法，不启动 Electron。
   ipc.create.mockReturnValueOnce(primary)
@@ -229,8 +228,7 @@ function install(
     maxAssetBytes: 1024,
     maxTotalAssetBytes: 2048,
     ...(onSetVoiceHotkey === undefined ? {} : { onSetVoiceHotkey }),
-    ...(onVisibilityChange === undefined ? {} : { onVisibilityChange }),
-    ...(onR2Decision === undefined ? {} : { onR2Decision }) })
+    ...(onVisibilityChange === undefined ? {} : { onVisibilityChange }) })
   dispose = () => { installed.dispose() }
   return installed
 }
@@ -2085,58 +2083,9 @@ it('reports and toggles live pet window visibility while notifying onVisibilityC
   expect(onVisibilityChange).toHaveBeenCalledTimes(4)
 })
 
-it('publishes CoDrive gaze/notices, sanitizes & replays pending R2 confirmations on ready, and routes r2-confirm bubble-actions', async () => {
-  const decisions: unknown[] = []
-  const broker = install(undefined, undefined, (ev) => { decisions.push(ev) })
-
-  const validPng = `data:image/png;base64,${Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64')}`
-  // Queued before renderer is ready: presentR2Confirm returns false now, then replays once ready() completes.
-  expect(broker.presentR2Confirm({
-    token: 'tok-queued',
-    eventId: 'ev-queued',
-    sessionId: 'sess-queued',
-    actionSummary: '  点击\u0007「提交」 ',
-    targetLabel: 'WeChat',
-    detail: '风险操作',
-    previewDataUrl: validPng,
-  })).toBe(false)
-
+it('publishes CoDrive gaze/notices without legacy R2 confirmation replay', async () => {
+  const broker = install()
   const win = await opened(1)
-  expect(win.webContents.send).toHaveBeenCalledWith(PET_IPC.message, {
-    type: 'r2-confirm',
-    generation: 1,
-    payload: {
-      token: 'tok-queued',
-      eventId: 'ev-queued',
-      sessionId: 'sess-queued',
-      actionSummary: '点击 「提交」',
-      targetLabel: 'WeChat',
-      detail: '风险操作',
-      previewDataUrl: validPng,
-    },
-  })
-
-  // Unsafe previewDataUrl (javascript: / data:text/html) is stripped on host before reaching renderer.
-  win.webContents.send.mockClear()
-  expect(broker.presentR2Confirm({
-    token: 'tok-unsafe',
-    eventId: 'ev-unsafe',
-    sessionId: 'sess-2',
-    actionSummary: '运行危险命令',
-    targetLabel: 'Terminal',
-    previewDataUrl: 'javascript:alert(1)',
-  })).toBe(true)
-  expect(win.webContents.send).toHaveBeenCalledWith(PET_IPC.message, {
-    type: 'r2-confirm',
-    generation: 1,
-    payload: {
-      token: 'tok-unsafe',
-      eventId: 'ev-unsafe',
-      sessionId: 'sess-2',
-      actionSummary: '运行危险命令',
-      targetLabel: 'Terminal',
-    },
-  })
 
   // publishCoDrive computes normalized gaze (nx, ny) toward targetRect and emits dark HUD notice when hudText is present.
   win.webContents.send.mockClear()
@@ -2191,55 +2140,6 @@ it('publishes CoDrive gaze/notices, sanitizes & replays pending R2 confirmations
   expect(rightDownMsg?.nx).toBeLessThanOrEqual(1)
   expect(rightDownMsg?.ny).toBeGreaterThan(0)
   expect(rightDownMsg?.ny).toBeLessThanOrEqual(1)
-
-  // Renderer bubble-action for r2-confirm: requires a live matching token and uses matched.sessionId (never renderer override).
-  for (const [actionId, expectedDecision] of [
-    ['r2-approve-once', 'allow-once'],
-    ['r2-approve-session', 'allow-session'],
-    ['r2-deny', 'deny'],
-  ] as const) {
-    expect(broker.presentR2Confirm({
-      token: 'tok-unsafe',
-      eventId: 'ev-unsafe',
-      sessionId: 'sess-2',
-      actionSummary: '运行危险命令',
-      targetLabel: 'Terminal',
-    })).toBe(true)
-    await invoke(PET_IPC.rendererReport, win, {
-      type: 'bubble-action',
-      generation: 1,
-      actionId,
-      noticeId: 'r2-confirm:tok-unsafe',
-      sessionId: 'evil-override',
-    })
-    expect(decisions.at(-1)).toEqual({
-      token: 'tok-unsafe',
-      eventId: 'ev-unsafe',
-      sessionId: 'sess-2',
-      decision: expectedDecision,
-    })
-  }
-  const decisionCount = decisions.length
-  // Replaying an already-consumed token or sending an unknown/empty token must not forward onR2Decision.
-  for (const staleNoticeId of ['r2-confirm:tok-unsafe', 'r2-confirm:unknown', 'r2-confirm:']) {
-    await invoke(PET_IPC.rendererReport, win, {
-      type: 'bubble-action',
-      generation: 1,
-      actionId: 'r2-approve-once',
-      noticeId: staleNoticeId,
-      sessionId: 'sess-2',
-    })
-  }
-  expect(decisions).toHaveLength(decisionCount)
-
-  // presentR2Confirm(null) explicitly clears the active R2 HUD prompt on live renderers.
-  win.webContents.send.mockClear()
-  expect(broker.presentR2Confirm(null)).toBe(true)
-  expect(win.webContents.send).toHaveBeenCalledWith(PET_IPC.message, {
-    type: 'r2-confirm',
-    generation: 1,
-    payload: null,
-  })
 })
 
 it('returns updated viewport from transient rendererMove only when viewport slides, without emitting layout IPC', async () => {
@@ -2532,4 +2432,32 @@ it('forwards panic-hide command to main-process pet window to immediately releas
   } finally {
     cursorSpy.mockRestore()
   }
+})
+
+it('guards pet send when webContents is destroyed and ignores null owner mainFrame on same-document navigation', async () => {
+  install()
+  await invoke(PET_IPC.open, primary, { generation: 1, bounds: { x: 100, y: 100, width: 320, height: 320 } })
+  const win = windows[0]!
+  win.resolveLoad()
+  await invoke(PET_IPC.rendererReady, win)
+  await flush()
+
+  const savedMainFrame = primary.webContents.mainFrame
+  Object.defineProperty(primary.webContents, 'mainFrame', { value: null, configurable: true })
+  try {
+    primary.webContents.emit('did-start-navigation', { isMainFrame: true, isSameDocument: true, url: 'dsh-app://app/#section' })
+  } finally {
+    Object.defineProperty(primary.webContents, 'mainFrame', { value: savedMainFrame, configurable: true })
+  }
+  expect(win.isDestroyed()).toBe(true)
+
+  primary.webContents.emit('did-finish-load')
+  await invoke(PET_IPC.open, primary, { generation: 2, bounds: { x: 100, y: 100, width: 320, height: 320 } })
+  const win2 = windows[1]!
+  win2.resolveLoad()
+  await invoke(PET_IPC.rendererReady, win2)
+  await flush()
+  win2.webContents.isDestroyed = () => true
+  await expect(invoke(PET_IPC.command, primary, { kind: 'panic-hide', generation: 2, hidden: true }))
+    .rejects.toThrow('pet window closed')
 })

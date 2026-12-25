@@ -62,6 +62,7 @@ Because `avenlo_explain_widget` carries its full operational rules in its tool s
 
 - **Strictly offline inline execution** — external CDN scripts, stylesheets, and remote fonts are rejected at validation time and blocked by the client CSP; widgets must use inline HTML, CSS, SVG, Canvas, or `data:` URIs within the 128 KiB ceiling.
 - **Root-Session scope and strict read-only PTC runtime requirement** — delegated subagents receive neither `avenlo_explain_widget` nor `avenlo_readonly_ptc` and must return structured findings to the owning root Session; `avenlo_readonly_ptc` additionally requires a mounted `ctx.ptcRuntime` with `supportsStrictReadOnlyProcess === true`.
+- **No `avenlo_readonly_ptc` on partial OS sandboxes (including Windows)** — the Windows ACL backend (`windows-acl`) reports `enforcement: 'partial'`, and older Linux Landlock ABIs may also report `'partial'`; `avenlo_readonly_ptc` is intentionally not mounted unless the host provides a full read-only process sandbox (such as macOS Seatbelt or Linux `bwrap`), logging a one-time diagnostic via `ctx.logger.info`.
 
 <a id="dev-note"></a>
 ### Dev Note

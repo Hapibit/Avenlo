@@ -73,7 +73,7 @@ import {
   taskReceiptOutcome, VoiceInputBuffer, VoiceTraceTracker,
   type AudioSocket, type ActiveUtterance, type PendingVoiceInput, type SkydiveInitialFramePayload, type VoiceTurnTrace,
 } from './controller-helpers.js'
-import { SpokenPlaybackCoordinator } from './controller-spoken.js'
+import { SpokenPlaybackCoordinator } from './controller-spoken.js'; import { VoiceTokenUsageTracker } from './voice-usage-emitter.js'
 import {
   installPendingReasoningRestore,
   matchesBaselineHeader,
@@ -144,7 +144,7 @@ class LiveCallSession implements LiveCallSessionControl {
   private transcripts: TranscriptState = emptyTranscriptState()
   private lastTranscript: LiveTranscript | undefined
   private captionStream: { generation: number; responseId: string | undefined } | undefined
-  private lastReplyTextOnly = false
+  private lastReplyTextOnly = false; private readonly usageTracker = new VoiceTokenUsageTracker()
   private lastUsage: { source: LiveUsageSource; metrics: readonly LiveUsageMetric[] } | undefined
   private spoken: VoiceSpokenTurn[] = []
   private precipitatedOnClose = false
@@ -818,6 +818,7 @@ class LiveCallSession implements LiveCallSessionControl {
       case 'session.usage.updated':
       case 'rate_limits.updated':
         this.lastUsage = { source: event.type, metrics: event.metrics }
+        this.usageTracker.record(this.cfg.hostCtx, event.type, event.metrics, this.transport, this.voice)
         this.emit({ type: 'usage', source: event.type, metrics: event.metrics }); break
       case 'output_audio.delta': break
       case 'error': this.fail(event.message, event.code); break

@@ -40,5 +40,6 @@ it.each(['desktop', 'web'])('disables product telemetry and analytics collection
   expect(rows[0]!.config).toMatchObject({
     scheduledDelayMillis: 30000, timeoutMillis: 15000, exportTimeoutMillis: 20000, shutdownTimeoutMillis: 2000,
   })
+  expect(rows[1]!.config).toMatchObject({ enabled: false })
   expect(identity).not.toHaveBeenCalled()
 }, 15_000)

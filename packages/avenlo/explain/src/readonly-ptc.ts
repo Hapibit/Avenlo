@@ -637,11 +637,11 @@ export function registerReadonlyPtcTool(
           } finally {
             releaseSubCallSlot()
           }
-          for (const deferred of subResult.additionalContexts ?? []) {
-            exec.deferContext(deferred)
-          }
           if (runOver()) {
             throw new Error(`avenlo_readonly_ptc 已结束，已丢弃 ${toolName} 的结果。`)
+          }
+          for (const deferred of subResult.additionalContexts ?? []) {
+            exec.deferContext(deferred)
           }
           if (subResult.isError) {
             const errCode = subResult.error.info?.code

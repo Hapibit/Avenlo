@@ -1,7 +1,4 @@
-import { STATUS_CODES, type IncomingMessage } from 'node:http'
-import type { Duplex } from 'node:stream'
 import type { Context } from '@deepseek-ai/cordis'
-import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { WebSocketServer, type RawData, type WebSocket } from 'ws'
 import { createAliyunAsr, type AliyunAsrEvents } from './aliyun/asr.js'
@@ -9,7 +6,7 @@ import { rawDataToString } from './aliyun/client-wire-helpers.js'
 import { audioBuffer, joinVoiceSegments } from './controller-helpers.js'
 import { LiveVoiceError } from './failure.js'
 import { asPlainRecord, pickDefined } from './host-utils.js'
-import { errorMessage, trustedRequest } from './http.js'
+import { admissionError, errorMessage, rejectUpgrade, voiceRequestRejection } from './http.js'
 import { LIVE_ASR_STREAM_PATH } from './ids.js'
 import { aliyunConfigError, readStoredProviderConfig, resolveAliyunConfigFor } from './settings.js'
 
@@ -43,34 +40,13 @@ export interface AsrStreamRouteOptions {
   readonly finishTimeoutMs?: number
 }
 
-function asrStreamRejection(ctx: Context, req: IncomingMessage): 401 | 403 | undefined {
-  if (!trustedRequest(req)) return 403
-  const admission = ctx.get('connection')?.admit(req)
-  if (admission === undefined) return 401
-  if ('rejection' in admission) return admission.rejection
-  const kind: string = admission.peer.principal.kind
-  return kind === 'owner' ? undefined : 403
-}
-
-function rejectUpgrade(socket: Duplex, status: number, message: string): void {
-  if (socket.destroyed) return
-  const body = JSON.stringify({ error: message })
-  socket.end(
-    `HTTP/1.1 ${status} ${STATUS_CODES[status] ?? 'Error'}\r\n`
-    + 'content-type: application/json; charset=utf-8\r\n'
-    + `content-length: ${Buffer.byteLength(body)}\r\n`
-    + 'cache-control: no-store\r\nconnection: close\r\n\r\n'
-    + body,
-  )
-}
-
 async function defaultResolveConfig(ctx: Context): Promise<AsrStreamConfigResolution> {
   const stored = await readStoredProviderConfig()
   if (stored.provider === 'openai-compatible') {
     return {
       ok: false,
-      code: 'API_KEY_REQUIRED',
-      message: 'Streaming ASR requires a configured Aliyun Bailian API key.',
+      code: 'STREAMING_UNSUPPORTED_FOR_PROVIDER',
+      message: 'Streaming ASR is only available for Aliyun Bailian; use batch transcription for openai-compatible.',
     }
   }
   const resolved = await resolveAliyunConfigFor(ctx, process.env, stored)
@@ -287,28 +263,35 @@ function attachAsrStreamSession(
       return
     }
     try {
+      const initState = { initializing: true, readyFired: false }
+      const flushOnReady = (): void => {
+        const isInactive = (): boolean => closed || terminalSent || asr === undefined
+        if (isInactive()) return
+        const activeAsr = asr
+        if (activeAsr === undefined) return
+        const buffered = preReadyState.status === 'ready' ? [] : preReadyState.chunks.splice(0)
+        preReadyState = { status: 'ready' }
+        sendJson(ws, { type: 'ready' }, webCtx.logger)
+        for (const chunk of buffered) {
+          if (isInactive()) return
+          try {
+            activeAsr.appendPcm(chunk)
+          } catch (error) {
+            sendErrorAndClose('ASR_SEND_FAILED', errorMessage(error))
+            return
+          }
+        }
+        if (finishRequested && !finishDispatched) beginFinish()
+      }
       asr = createAsr({
         apiKey: resolved.apiKey,
         baseUrl: resolved.baseUrl,
         ...pickDefined({ workspaceId: resolved.workspaceId }),
         onReady: () => {
-          const isInactive = (): boolean => closed || terminalSent || asr === undefined
-          if (isInactive()) return
-          const activeAsr = asr
-          if (activeAsr === undefined) return
-          const buffered = preReadyState.status === 'ready' ? [] : preReadyState.chunks.splice(0)
-          preReadyState = { status: 'ready' }
-          sendJson(ws, { type: 'ready' }, webCtx.logger)
-          for (const chunk of buffered) {
-            if (isInactive()) return
-            try {
-              activeAsr.appendPcm(chunk)
-            } catch (error) {
-              sendErrorAndClose('ASR_SEND_FAILED', errorMessage(error))
-              return
-            }
-          }
-          if (finishRequested && !finishDispatched) beginFinish()
+          initState.readyFired = true
+          // Defer flush until `createAsr` returns so `asr` is assigned for synchronous readiness.
+          if (initState.initializing) return
+          flushOnReady()
         },
         onPartial: (text) => {
           if (closed || terminalSent) return
@@ -335,6 +318,8 @@ function attachAsrStreamSession(
           sendErrorAndClose(code, errorMessage(error))
         },
       })
+      initState.initializing = false
+      if (initState.readyFired) flushOnReady()
     } catch (error) {
       sendErrorAndClose('ASR_INIT_FAILED', errorMessage(error))
     }
@@ -358,9 +343,9 @@ export function registerAsrStreamRoute(ctx: Context, options: AsrStreamRouteOpti
       const dispose = webCtx.webServer.registerUpgrade({
         path: LIVE_ASR_STREAM_PATH,
         handler: (req, socket, head) => {
-          const rejection = asrStreamRejection(webCtx, req)
+          const rejection = voiceRequestRejection(webCtx, req)
           if (rejection !== undefined) {
-            rejectUpgrade(socket, rejection, rejection === 401 ? 'authentication required' : 'forbidden')
+            rejectUpgrade(socket, rejection, admissionError(rejection))
             return
           }
           sockets.handleUpgrade(req, socket, head, (ws) => {

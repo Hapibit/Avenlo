@@ -83,6 +83,118 @@ export interface DouyinOffscreenDriver {
   }>
 }
 
+/** Structural runtime type guard verifying a host service implements `DouyinOffscreenDriver`. */
+export function isDouyinOffscreenDriver(value: unknown): value is DouyinOffscreenDriver {
+  return isRecord(value) && typeof value.openIsolated === 'function'
+}
+
+function unescapeHtmlEntities(raw: string): string {
+  return raw
+    .replace(/&amp;/gu, '&')
+    .replace(/&lt;/gu, '<')
+    .replace(/&gt;/gu, '>')
+    .replace(/&quot;/gu, '"')
+    .replace(/&#39;|&#x27;/giu, "'")
+}
+
+function extractBalancedJsonAt(text: string, openIdx: number): Record<string, unknown> | null {
+  let depth = 0
+  let inStr = false
+  let esc = false
+  for (let i = openIdx; i < text.length; i += 1) {
+    const ch = text[i]
+    if (inStr) {
+      if (esc) esc = false
+      else if (ch === '\\') esc = true
+      else if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') inStr = true
+    else if (ch === '{') depth += 1
+    else if (ch === '}' && --depth === 0) {
+      try {
+        const parsed: unknown = JSON.parse(text.slice(openIdx, i + 1))
+        return isRecord(parsed) ? parsed : null
+      } catch (err) {
+        if (!(err instanceof SyntaxError)) throw err
+        return null
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * Parse embedded `RENDER_DATA` / `window.__RENDER_DATA__` (URL-encoded or raw JSON) from Douyin HTML.
+ * @param html - Raw Douyin share page HTML.
+ * @returns Parsed render data object or `null`.
+ */
+export function extractDouyinRenderData(html: string): Record<string, unknown> | null {
+  const scriptMatch = /<script[^>]*\bid=["']RENDER_DATA["'][^>]*>([\s\S]*?)<\/script>/iu.exec(html)
+  if (scriptMatch?.[1]) {
+    const body = scriptMatch[1].trim()
+    const candidates = body.includes('%7B') || body.includes('%22')
+      ? [(): string => decodeURIComponent(body), (): string => body]
+      : [(): string => body]
+    for (const load of candidates) {
+      try {
+        const decoded = load()
+        const parsed: unknown = JSON.parse(decoded)
+        if (isRecord(parsed)) return parsed
+      } catch (err) {
+        if (!(err instanceof SyntaxError) && !(err instanceof URIError)) throw err
+      }
+    }
+  }
+  const windowMatch = /__RENDER_DATA__\s*=\s*/u.exec(html)
+  if (!windowMatch) return null
+  const afterEq = html.slice(windowMatch.index + windowMatch[0].length)
+  if (afterEq.startsWith('{')) {
+    return extractBalancedJsonAt(afterEq, 0)
+  }
+  const quoted = /^["']([^"']+)["']/u.exec(afterEq)
+  if (quoted?.[1]) {
+    try {
+      const decoded = quoted[1].includes('%') ? decodeURIComponent(quoted[1]) : quoted[1]
+      const parsed: unknown = JSON.parse(decoded)
+      return isRecord(parsed) ? parsed : null
+    } catch (err) {
+      if (!(err instanceof SyntaxError) && !(err instanceof URIError)) throw err
+    }
+  }
+  return null
+}
+
+function readMetaPropertyContent(html: string, propertyName: string): string {
+  const escaped = propertyName.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+  const reA = new RegExp(`<meta[^>]*\\bproperty=["']${escaped}["'][^>]*\\bcontent=["']([^"']*)["'][^>]*>`, 'iu')
+  const reB = new RegExp(`<meta[^>]*\\bcontent=["']([^"']*)["'][^>]*\\bproperty=["']${escaped}["'][^>]*>`, 'iu')
+  const raw = reA.exec(html)?.[1] ?? reB.exec(html)?.[1] ?? ''
+  return unescapeHtmlEntities(raw).trim()
+}
+
+/**
+ * Extract a minimal fallback `VideoLinkDigest` from OpenGraph `og:title` / `og:description` meta tags.
+ * @param html - Raw Douyin share page HTML.
+ * @param fallbackUrl - Resolved HTTPS share URL used to derive a stable video ID.
+ * @returns Normalized digest or `null` when both title and description are missing.
+ */
+export function extractDouyinOgMetaDigest(html: string, fallbackUrl: string): VideoLinkDigest | null {
+  const ogTitle = readMetaPropertyContent(html, 'og:title')
+  const ogDesc = readMetaPropertyContent(html, 'og:description')
+  if (!ogTitle && !ogDesc) return null
+  const awemeId = /\/(?:share\/)?video\/(\d{6,24})\b/u.exec(fallbackUrl)?.[1]
+    ?? createHash('sha256').update(fallbackUrl).digest('hex').slice(0, 16)
+  return {
+    platform: 'douyin',
+    videoId: sliceUtf16Safe(awemeId, 64),
+    title: sliceUtf16Safe(ogTitle || ogDesc || awemeId, 120),
+    author: '',
+    desc: sliceUtf16Safe(ogDesc || ogTitle, 320),
+    durationSec: 0,
+  }
+}
+
 /**
  * Resolve Douyin `_ROUTER_DATA` and video stream URL inside an isolated `persist:douyin` offscreen partition.
  * @param shareUrl - Validated HTTPS Douyin URL.
@@ -199,7 +311,10 @@ export async function fetchDouyinShareDigest(
       resolveHostIps: opts?.resolveHostIps,
       log: opts?.log,
     })
-    const direct = routerDataToDouyinDigest(extractDouyinRouterData(fetched.buffer.toString('utf8')), fetched.finalUrl)
+    const html = fetched.buffer.toString('utf8')
+    const direct = routerDataToDouyinDigest(extractDouyinRouterData(html), fetched.finalUrl)
+      ?? routerDataToDouyinDigest(extractDouyinRenderData(html), fetched.finalUrl)
+      ?? extractDouyinOgMetaDigest(html, fetched.finalUrl)
     if (direct) return direct
   } catch (err) {
     if (isFatalOrAbortError(err)) throw err

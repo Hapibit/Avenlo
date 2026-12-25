@@ -1680,4 +1680,33 @@ describe('SkydiveOmniBrain (Omni-led tool admission)', () => {
       .toEqual({ output: '{"status":"rejected","reason":"superseded"}', continue: false })
     expect(endCalls).toBe(1)
   })
+
+  it('rejects duplicate desktop_quick_action callId replay with already_executed while preserving multi-step utterances', async () => {
+    const hostCtx = new Context()
+    const dispatchSkydiveReflexKey = vi.fn(async () => ({ handled: true }))
+    hostCtx.provide('avenloDesktopPulse', { dispatchSkydiveReflexKey } as never)
+    const lifecycle = new UtteranceLifecycleMachine()
+    lifecycle.recordSpeechOrder('u-dup-qa')
+    lifecycle.markVerifiedSpeech('u-dup-qa')
+    const brain = new SkydiveOmniBrain({
+      sessionId: 's-dup-qa', hostCtx, lifecycle,
+      isTerminated: () => false, isInputInactive: () => false, isHangupPending: () => false,
+      bumpSeq: () => 1, dispatchOmniTask: vi.fn(),
+    })
+    brain.onVerifiedFinal('u-dup-qa', '往上跳', makeUtterance('往上跳'))
+
+    const first = await brain.handleToolCall({
+      callId: 'c-qa-1', name: ALIYUN_DESKTOP_ACTION_TOOL, args: '{"action":"key","key":"ArrowUp"}', speechItemId: 'u-dup-qa',
+    })
+    expect(first).toEqual({ output: '{"status":"input_sent"}', continue: false })
+    expect(dispatchSkydiveReflexKey).toHaveBeenCalledTimes(1)
+
+    const replay = await brain.handleToolCall({
+      callId: 'c-qa-1', name: ALIYUN_DESKTOP_ACTION_TOOL, args: '{"action":"key","key":"ArrowUp"}', speechItemId: 'u-dup-qa',
+    })
+    expect(JSON.parse(replay.output)).toMatchObject({ status: 'rejected', reason: 'already_executed' })
+    expect(replay.continue).toBe(false)
+    expect(dispatchSkydiveReflexKey).toHaveBeenCalledTimes(1)
+    await hostCtx.fiber.dispose()
+  })
 })

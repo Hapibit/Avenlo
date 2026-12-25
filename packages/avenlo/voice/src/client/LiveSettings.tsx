@@ -19,7 +19,6 @@ import { logAudioFallback } from './audio-utils.js'
 import {
   ALIYUN_TTS_MODEL,
   BEIJING_BASE_URL,
-  errorText,
   fetchWithTimeout,
   formatMessage,
   inferRegion,
@@ -58,6 +57,7 @@ import {
   type ConnectionDraft,
   type LiveVoiceSettingsProps,
 } from './live-settings-helpers.js'
+import { formatFriendlyLiveError } from './live-error.js'
 import { resolveLocalVoiceCandidatePatch } from './LiveLocalDiscoveryBox.js'
 import { LiveOmniVoiceSection, LiveTtsVoiceSection } from './LiveVoiceCatalogSection.js'
 import {
@@ -156,12 +156,13 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
     if (error instanceof ProviderSettingsError) {
       const diagnostic = connectionMessage(error.code, targetProvider)
       if (diagnostic !== undefined) return diagnostic
-      if (error.message.length > 0) return error.message
-      return formatMessage(props.t, 'settings.connection.requestFailed', { status: error.status })
+      const statusFallback = formatMessage(props.t, 'settings.connection.requestFailed', { status: error.status })
+      if (error.message.length > 0) return formatFriendlyLiveError(error.message, statusFallback)
+      return statusFallback
     }
     if (error instanceof InvalidSettingsResponseError) return props.t('settings.connection.invalidResponse')
     if (error instanceof SettingsTimeoutError) return props.t('settings.connection.timeout')
-    return errorText(error)
+    return formatFriendlyLiveError(error, props.t('error.friendly.unknown'))
   }
 
   const formatLoadError = (error: unknown): string => {

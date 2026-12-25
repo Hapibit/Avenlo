@@ -1,6 +1,9 @@
 import { EventEmitter } from 'node:events'
 import { createServer } from 'node:http'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { Socket } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WebSocket, type RawData } from 'ws'
 import { Context } from '@deepseek-ai/cordis'
@@ -15,6 +18,7 @@ import { PTT_RELEASE_SILENCE_BYTES } from '../src/protocol.ts'
 import { AliyunSessionVoiceProvider } from '../src/provider/aliyun-asr-tts.ts'
 import type { VoiceProvider, VoiceProviderEvents } from '../src/provider/types.ts'
 import { evaluateSemanticTurnEnd } from '../src/semantic-turn.ts'
+import { writeProviderConfig } from '../src/settings.ts'
 import { createTestAgent, provideOwnerAdmission } from './test-doubles.ts'
 
 const cleanups: Array<() => Promise<void> | void> = []
@@ -671,5 +675,128 @@ describe('Poteto v2 A2: Full-Streaming Voice & Ultra-Low-Latency Skydive', () =>
     await flushMicrotasks()
     expect(captureSkydiveInitialFrame).not.toHaveBeenCalled()
     expect(built.followup).toHaveBeenCalledTimes(1)
+  })
+
+  it('returns STREAMING_UNSUPPORTED_FOR_PROVIDER on LIVE_ASR_STREAM_PATH when stored provider is openai-compatible', async () => {
+    const previousHome = process.env.DSH_HOME
+    const tempHome = await mkdtemp(join(tmpdir(), 'avenlo-asr-openai-'))
+    process.env.DSH_HOME = tempHome
+    cleanups.push(async () => {
+      if (previousHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previousHome
+      await rm(tempHome, { recursive: true, force: true })
+    })
+    await writeProviderConfig({ provider: 'openai-compatible' })
+
+    const upgrades = new Map<string, (req: import('node:http').IncomingMessage, socket: Socket, head: Buffer) => void>()
+    const ctx = new Context()
+    provideOwnerAdmission(ctx)
+    const webServerKey: string = 'webServer'
+    ctx.provide(webServerKey, {
+      register: () => () => {},
+      registerUpgrade: (route: { path: string; handler: (req: import('node:http').IncomingMessage, socket: Socket, head: Buffer) => void }) => {
+        upgrades.set(route.path, route.handler)
+        return () => { upgrades.delete(route.path) }
+      },
+    })
+    const fiber = await ctx.plugin({
+      apply(pluginCtx) {
+        registerAsrStreamRoute(pluginCtx)
+      },
+    })
+    cleanups.push(() => fiber.dispose())
+    await new Promise<void>(resolve => setImmediate(resolve))
+
+    const server = createServer()
+    server.on('upgrade', (req, socket, head) => {
+      if (socket instanceof Socket) upgrades.get(LIVE_ASR_STREAM_PATH)!(req, socket, head)
+    })
+    await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve) })
+    cleanups.push(async () => {
+      server.closeAllConnections()
+      await new Promise<void>((resolve) => { server.close(() => { resolve() }) })
+    })
+    const addr = server.address()
+    if (!addr || typeof addr === 'string') throw new Error('expected port')
+
+    const errFrames: Array<Record<string, unknown>> = []
+    const ws = new WebSocket(`ws://127.0.0.1:${addr.port}${LIVE_ASR_STREAM_PATH}`)
+    cleanups.push(() => { ws.terminate() })
+    await new Promise<void>((resolve) => {
+      ws.on('message', (raw) => { errFrames.push(JSON.parse(rawToText(raw)) as Record<string, unknown>) })
+      ws.once('close', () => { resolve() })
+    })
+    expect(errFrames).toContainEqual({
+      type: 'error',
+      code: 'STREAMING_UNSUPPORTED_FOR_PROVIDER',
+      message: 'Streaming ASR is only available for Aliyun Bailian; use batch transcription for openai-compatible.',
+    })
+  })
+
+  it('handles synchronous onReady inside createAsr without dropping readiness or buffered PCM', async () => {
+    const upgrades = new Map<string, (req: import('node:http').IncomingMessage, socket: Socket, head: Buffer) => void>()
+    const ctx = new Context()
+    provideOwnerAdmission(ctx)
+    const webServerKey: string = 'webServer'
+    ctx.provide(webServerKey, {
+      register: () => () => {},
+      registerUpgrade: (route: { path: string; handler: (req: import('node:http').IncomingMessage, socket: Socket, head: Buffer) => void }) => {
+        upgrades.set(route.path, route.handler)
+        return () => { upgrades.delete(route.path) }
+      },
+    })
+
+    const receivedBytes: number[] = []
+    let finishHook: (() => void) | undefined
+    const fiber = await ctx.plugin({
+      apply(pluginCtx) {
+        registerAsrStreamRoute(pluginCtx, {
+          resolveConfig: async () => ({ ok: true, apiKey: 'sk-test', baseUrl: 'https://dashscope.aliyuncs.com' }),
+          createAsr: (opts) => {
+            finishHook = opts.onFinished
+            // Fire onReady synchronously before createAsr returns (before `asr` assignment completes).
+            opts.onReady?.()
+            return {
+              appendPcm: (pcm: Buffer) => { receivedBytes.push(pcm.length) },
+              finish: () => { queueMicrotask(() => { finishHook?.() }) },
+              close: async () => {},
+            }
+          },
+        })
+      },
+    })
+    cleanups.push(() => fiber.dispose())
+    await new Promise<void>(resolve => setImmediate(resolve))
+
+    const server = createServer()
+    server.on('upgrade', (req, socket, head) => {
+      if (socket instanceof Socket) upgrades.get(LIVE_ASR_STREAM_PATH)?.(req, socket, head)
+    })
+    await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve) })
+    cleanups.push(async () => {
+      server.closeAllConnections()
+      await new Promise<void>((resolve) => { server.close(() => { resolve() }) })
+    })
+    const addr = server.address()
+    if (!addr || typeof addr === 'string') throw new Error('expected port')
+
+    const frames: Array<{ type?: string }> = []
+    const ws = new WebSocket(`ws://127.0.0.1:${addr.port}${LIVE_ASR_STREAM_PATH}`)
+    cleanups.push(() => { ws.terminate() })
+    // Attach message listener before open completes so immediate synchronous `ready` is never missed.
+    ws.on('message', (raw) => { frames.push(JSON.parse(rawToText(raw)) as { type?: string }) })
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => { resolve() })
+      ws.once('error', reject)
+    })
+    await vi.waitFor(() => {
+      expect(frames.some(frame => frame.type === 'ready')).toBe(true)
+    })
+    ws.send(Buffer.alloc(3200, 3))
+    const donePromise = new Promise<void>((resolve) => { ws.once('close', () => { resolve() }) })
+    ws.send(JSON.stringify({ type: 'finish' }))
+    await donePromise
+    expect(receivedBytes.reduce((sum, n) => sum + n, 0)).toBe(3200)
+    expect(frames.some(frame => frame.type === 'done')).toBe(true)
   })
 })

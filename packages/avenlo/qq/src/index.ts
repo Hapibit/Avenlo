@@ -59,7 +59,7 @@ import {
   type QqTurnPrincipal,
   type VoiceAsrServiceLike,
 } from './types.ts'
-import { createQqSurfOrchestrator } from './bili-frame-watcher.ts'
+import { createQqSurfOrchestrator, isDouyinOffscreenDriver } from './bili-frame-watcher.ts'
 import { QqConfigStore } from './config-store.ts'
 import { GroupBatchCoalescer, QqMemoryAdapter, resolveQqTurnPrincipal } from './memory-lens.ts'
 import { QqStickerVault } from './stickers-store.ts'
@@ -268,6 +268,7 @@ export function createAvenloQqRuntime(
     avenloMemoryDigest: NonNullable<DshHostContextLike['avenloMemoryDigest']>
     agentDefaultModel: NonNullable<DshHostContextLike['agentDefaultModel']>
     avenloCompanion: CompanionSilentHost
+    avenloDouyinOffscreen: unknown
   }
   const readService = <K extends keyof OptionalServiceMap>(key: K): OptionalServiceMap[K] | undefined => {
     if (typeof ctx.get === 'function') {
@@ -575,10 +576,16 @@ export function createAvenloQqRuntime(
     getLlm: () => readService('llm'),
     getAttachments: () => readService('attachments'),
     getVoiceAsr: () => readService('avenloVoiceAsr'),
+    getBiliCookie: () => biliLogin.getCookieHeader(),
+    getDouyinOffscreenDriver: () => {
+      const drv = readService('avenloDouyinOffscreen')
+      return isDouyinOffscreenDriver(drv) ? drv : undefined
+    },
     getFocusState,
+    stateDir,
     getModelSelection,
-    isSilent: () => configState.silentLatchActive,
-    isDisposed: () => disposed,
+    isSilent: () => configState.silentLatchActive, isDisposed: () => disposed,
+    onTokenUsage: (provider, model, usage) => { try { ctx.emit?.('avenlo/token-usage-recorded', { source: 'qq', provider, model, ...usage, callCount: 1, estimated: false, occurredAtMs: nowFn() }) } catch (err: unknown) { log?.warn?.(`[avenlo-qq] token usage emit skipped: ${err instanceof Error ? err.message : String(err)}`) } },
     nowMs: nowFn,
     log,
   })
@@ -708,6 +715,7 @@ export function createAvenloQqRuntime(
     getCompanionContext: readCompanionContext,
     recallDesktopOwnerMemories: (query, limit) => readDesktopOwnerMemories(readService('avenloMemoryDigest'), query, limit, log),
     getBotQq: () => configState.botQq,
+    getFocusLevel: getFocusState,
     isSilent: () => configState.silentLatchActive,
     isDisposed: () => disposed,
     nowMs: nowFn,

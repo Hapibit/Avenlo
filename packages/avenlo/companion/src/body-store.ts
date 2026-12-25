@@ -29,6 +29,7 @@ import type {
   HomeBodyState,
 } from './body-state.ts'
 import { CompanionCoreDb, openCompanionCoreDb } from './core-db-client.ts'
+import { writeKvJson } from './life-store-sqlite.ts'
 import type { AvenloCoreDbPort } from './service-contracts.ts'
 import { isRecord, localDay } from './shared.ts'
 
@@ -143,14 +144,6 @@ function readKvObject(prepare: (sql: string) => StatementSync, key: string): Rec
   return object(JSON.parse(row.value_json))
 }
 
-function writeKvObject(prepare: (sql: string) => StatementSync, key: string, value: Record<string, unknown>, now = Date.now()): void {
-  prepare(
-    `INSERT INTO companion_kv (key, value_json, updated_at)
-     VALUES (?, ?, ?)
-     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-  ).run(key, JSON.stringify(value), now)
-}
-
 /** `HomeBodyStore.act` 的可选执行控制参数。 */
 export interface BodyStoreActOptions {
   readonly persistSoothe?: boolean
@@ -191,7 +184,7 @@ export class HomeBodyStore {
         const initial = builtinBodyState(initializeAt)
         db.withImmediateTx((_db, prepare) => {
           if (readKvObject(prepare, BODY_KV_KEY) === undefined) {
-            writeKvObject(prepare, BODY_KV_KEY, { ...initial.config, ...initial.daily }, initializeAt)
+            writeKvJson(prepare, BODY_KV_KEY, { ...initial.config, ...initial.daily }, initializeAt)
           }
         })
       }
@@ -304,7 +297,7 @@ export class HomeBodyStore {
         if (Object.hasOwn(input, 'extraPrompt')) daily.extraPromptDate = localDay(now)
         if (['cycleStart', 'cycleDays', 'periodDays', 'jitter'].some(key => Object.hasOwn(input, key))) daily.symptomDate = ''
         signal.throwIfAborted()
-        writeKvObject(prepare, BODY_KV_KEY, { ...current, ...nextConfig, ...daily }, now)
+        writeKvJson(prepare, BODY_KV_KEY, { ...current, ...nextConfig, ...daily }, now)
         return { config: nextConfig, daily }
       })
       this.state = { ...this.state, config: committed.config, daily: committed.daily }
@@ -344,7 +337,7 @@ export class HomeBodyStore {
           const { current, config, daily } = this.readBodySlotInTx(prepare)
           const rerolled = rerollBodyState({ ...this.state, config, daily }, localDay(now))
           signal.throwIfAborted()
-          writeKvObject(prepare, BODY_KV_KEY, { ...current, ...rerolled.config, ...rerolled.daily }, now)
+          writeKvJson(prepare, BODY_KV_KEY, { ...current, ...rerolled.config, ...rerolled.daily }, now)
           return rerolled
         })
         this.state = { ...this.state, config: next.config, daily: next.daily }
@@ -368,13 +361,13 @@ export class HomeBodyStore {
           { persistSoothe, fatigue },
         )
         signal.throwIfAborted()
-        writeKvObject(prepare, PHYSIOLOGY_KV_KEY, { version: 1, ...next.physiology }, actionNow)
+        writeKvJson(prepare, PHYSIOLOGY_KV_KEY, { version: 1, ...next.physiology }, actionNow)
         let nextBody: { config: HomeBodyConfig; daily: DailyBody } | undefined
         if (action === 'comfort' && persistSoothe) {
           const { current, config: baseConfig, daily } = this.readBodySlotInTx(prepare)
           const nextConfig = applyComfortConfigDelta(baseConfig, actionNow)
           signal.throwIfAborted()
-          writeKvObject(prepare, BODY_KV_KEY, { ...current, ...nextConfig, ...daily }, actionNow)
+          writeKvJson(prepare, BODY_KV_KEY, { ...current, ...nextConfig, ...daily }, actionNow)
           nextBody = { config: nextConfig, daily }
         }
         return { physiology: next.physiology, nextBody }
@@ -399,7 +392,7 @@ export class HomeBodyStore {
         const { current, config: baseConfig, daily } = this.readBodySlotInTx(prepare)
         const nextConfig = applyBodyInteractionCount(baseConfig, kind, now)
         signal.throwIfAborted()
-        writeKvObject(prepare, BODY_KV_KEY, { ...current, ...nextConfig, ...daily }, now)
+        writeKvJson(prepare, BODY_KV_KEY, { ...current, ...nextConfig, ...daily }, now)
         return { config: nextConfig, daily }
       })
       this.state = { ...this.state, config: committed.config, daily: committed.daily }
@@ -421,7 +414,7 @@ export class HomeBodyStore {
           ? readPhysiology(raw, this.state.physiology)
           : circadianBodyPhysiology({ ...input, hunger: beforeHunger }, now, sleepSchedule)
         const next = applyBodyMeal({ ...this.state, physiology }, beforeHunger, input, now, sleepSchedule)
-        writeKvObject(prepare, PHYSIOLOGY_KV_KEY, { version: 1, ...next.physiology }, now)
+        writeKvJson(prepare, PHYSIOLOGY_KV_KEY, { version: 1, ...next.physiology }, now)
         return next.physiology
       })
       this.state = { ...this.state, physiology: nextPhys }

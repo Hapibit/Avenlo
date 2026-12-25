@@ -44,7 +44,10 @@ const EMPTY_DIGEST: DailyCrossSurfaceDigest = {
 }
 const TARGET_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/u
 
-const HONEYCOMB_MAX_ITEMS = 6
+const HONEYCOMB_MAX_ITEMS = 10
+const HONEYCOMB_NOTES_CAP = 4
+const HONEYCOMB_CUES_CAP = 3
+const HONEYCOMB_MEMORIES_CAP = 3
 const HONEYCOMB_MAX_CHARS = 140
 const HONEYCOMB_QUERY_LIMIT = 40
 const QQ_OWNER_MAX_ITEMS = 12
@@ -122,8 +125,8 @@ function extractSourceMeta(payload: Record<string, unknown>): {
   return { fictional, detail }
 }
 
-function pushUniqueHoneycomb(items: string[], seen: Set<string>, text: string | undefined): void {
-  if (text === undefined || items.length >= HONEYCOMB_MAX_ITEMS) return
+function pushUniqueBounded(items: string[], seen: Set<string>, limit: number, text: string | undefined): void {
+  if (text === undefined || items.length >= limit) return
   const dedupKey = text.normalize('NFKC').toLowerCase()
   if (seen.has(dedupKey)) return
   seen.add(dedupKey)
@@ -156,16 +159,19 @@ function readHoneycombInteractions(
   tombstones: CoreTombstoneMatcher,
   logDebug: (message: string, error: unknown) => void,
 ): readonly string[] {
-  const items: string[] = []
+  const noteItems: string[] = []
+  const voiceCueItems: string[] = []
+  const otherCueItems: string[] = []
+  const memoryItems: string[] = []
   const seen = new Set<string>()
   const { dayStartMs, dayEndMs } = bounds
 
-  if (tables.has('memory_recent_notes') && items.length < HONEYCOMB_MAX_ITEMS) {
+  if (tables.has('memory_recent_notes')) {
     const rows = prepare(
       "SELECT updated_at, payload_json FROM memory_recent_notes WHERE shared = 1 AND scope_kind = 'global' ORDER BY updated_at DESC LIMIT ?",
     ).all(HONEYCOMB_QUERY_LIMIT)
     for (const row of rows) {
-      if (items.length >= HONEYCOMB_MAX_ITEMS) break
+      if (noteItems.length >= HONEYCOMB_NOTES_CAP) break
       const payload = parseJsonRecord(row['payload_json'], logDebug)
       if (payload === undefined) continue
       if (payload['sharing'] === 'session') continue
@@ -181,16 +187,13 @@ function readHoneycombInteractions(
         extraContext: sourceMeta.detail,
       })
       if (clean === undefined || tombstones.matches(clean)) continue
-      pushUniqueHoneycomb(items, seen, clean)
+      pushUniqueBounded(noteItems, seen, HONEYCOMB_NOTES_CAP, clean)
     }
   }
 
-  if (tables.has('memory_cues') && items.length < HONEYCOMB_MAX_ITEMS) {
-    const rows = prepare(
-      'SELECT session_id, created_at, payload_json FROM memory_cues ORDER BY created_at DESC LIMIT ?',
-    ).all(HONEYCOMB_QUERY_LIMIT)
+  const collectCueRows = (rows: readonly Record<string, unknown>[], forceVoiceBucket: boolean): void => {
     for (const row of rows) {
-      if (items.length >= HONEYCOMB_MAX_ITEMS) break
+      if (voiceCueItems.length >= HONEYCOMB_CUES_CAP && (forceVoiceBucket || otherCueItems.length >= HONEYCOMB_CUES_CAP)) break
       const payload = parseJsonRecord(row['payload_json'], logDebug)
       if (payload === undefined) continue
       if (payload['sharing'] === 'session' || payload['scopeKind'] === 'session' || payload['shared'] === false) {
@@ -209,16 +212,30 @@ function readHoneycombInteractions(
       if (tombstones.matches(payload['snippet'])) continue
       const clean = sanitizeCrossSurfaceSnippet(payload['snippet'], HONEYCOMB_MAX_CHARS, { isSafeText })
       if (clean === undefined || tombstones.matches(clean)) continue
-      pushUniqueHoneycomb(items, seen, clean)
+      const isVoice = forceVoiceBucket
+        || rawSessionId.trim().startsWith(VOICE_EPHEMERAL_SESSION_PREFIX)
+        || payloadSessionId.trim().startsWith(VOICE_EPHEMERAL_SESSION_PREFIX)
+      pushUniqueBounded(isVoice ? voiceCueItems : otherCueItems, seen, HONEYCOMB_CUES_CAP, clean)
     }
   }
 
-  if (tables.has('memories') && items.length < HONEYCOMB_MAX_ITEMS) {
+  if (tables.has('memory_cues')) {
+    const voiceRows = prepare(
+      "SELECT session_id, created_at, payload_json FROM memory_cues WHERE session_id LIKE 'avenlo-pet:voice:%' ORDER BY created_at DESC LIMIT ?",
+    ).all(HONEYCOMB_QUERY_LIMIT) as Record<string, unknown>[]
+    collectCueRows(voiceRows, true)
+    const generalRows = prepare(
+      'SELECT session_id, created_at, payload_json FROM memory_cues ORDER BY created_at DESC LIMIT ?',
+    ).all(HONEYCOMB_QUERY_LIMIT) as Record<string, unknown>[]
+    collectCueRows(generalRows, false)
+  }
+
+  if (tables.has('memories')) {
     const rows = prepare(
       "SELECT text, updated_at, payload_json FROM memories WHERE status = 'active' AND scope_kind = 'global' AND id NOT LIKE 'qq-owner:%' AND category != 'ai_background' ORDER BY updated_at DESC LIMIT ?",
     ).all(HONEYCOMB_QUERY_LIMIT)
     for (const row of rows) {
-      if (items.length >= HONEYCOMB_MAX_ITEMS) break
+      if (memoryItems.length >= HONEYCOMB_MEMORIES_CAP) break
       const payload = parseJsonRecord(row['payload_json'], logDebug)
       if (payload === undefined) continue
       const sourceMeta = extractSourceMeta(payload)
@@ -247,11 +264,12 @@ function readHoneycombInteractions(
         extraContext: sourceMeta.detail,
       })
       if (clean === undefined || tombstones.matches(clean)) continue
-      pushUniqueHoneycomb(items, seen, clean)
+      pushUniqueBounded(memoryItems, seen, HONEYCOMB_MEMORIES_CAP, clean)
     }
   }
 
-  return items
+  const cueItems = [...voiceCueItems, ...otherCueItems].slice(0, HONEYCOMB_CUES_CAP)
+  return [...noteItems, ...cueItems, ...memoryItems].slice(0, HONEYCOMB_MAX_ITEMS)
 }
 
 function readQqOwnerConversations(

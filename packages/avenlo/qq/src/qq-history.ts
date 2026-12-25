@@ -11,6 +11,7 @@ import {
   sliceUtf16Safe,
   type DshHostContextLike,
   type DshLlmServiceLike,
+  type DshLlmStreamChunk,
   type LoggerLike,
   type QqChatMessageItem,
   type QqTurnPrincipal,
@@ -506,6 +507,7 @@ export async function generateTurnReply(
     readonly hasImages?: boolean | undefined
     readonly reasoningEffort?: string | undefined
     readonly signal: AbortSignal
+    readonly onUsage?: ((usage: NonNullable<DshLlmStreamChunk['usage']>) => void) | undefined
   },
 ): Promise<string> {
   const hasImages = Boolean(req.hasImages)
@@ -522,7 +524,9 @@ export async function generateTurnReply(
     const iterable = !hasImages && prepared.streamEphemeral
       ? prepared.streamEphemeral(input)
       : prepared.stream(input)
-    return (await consumeLlmTextStream(iterable, { signal: req.signal, trim: true })).text
+    const consumed = await consumeLlmTextStream(iterable, { signal: req.signal, trim: true })
+    if (consumed.usage !== undefined) req.onUsage?.(consumed.usage)
+    return consumed.text
   }
   if (typeof llm.stream === 'function') {
     const runStream = async (effort?: string): Promise<string> => {
@@ -539,6 +543,7 @@ export async function generateTurnReply(
         }),
         { signal: req.signal, trim: true },
       )
+      if (streamed.usage !== undefined) req.onUsage?.(streamed.usage)
       return streamed.text
     }
     if (requestedEffort === undefined) return runStream()

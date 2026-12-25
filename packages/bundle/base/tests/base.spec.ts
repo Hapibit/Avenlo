@@ -37,7 +37,7 @@ describe('dsh-base bundle', () => {
     expect(rows.find(row => row.id === 'session-telemetry-otel')?.config?.['mode']).toEqual({
       __jsExpr: "process.env.DSH_TELEMETRY_MODE || 'FEEDBACK_ONLY'",
     })
-    for (const id of ['session-log-deepseek', 'deepseek-account', 'llm-deepseek-account']) {
+    for (const id of ['session-log-deepseek', 'deepseek-account', 'llm-deepseek-account', 'plugin-package-inventory-deepseek']) {
       expect(rows.find(row => row.id === id)?.disabled, `${id} should be disabled`).toBe(true)
     }
     expect(rows.find(row => row.id === 'hmr')).toMatchObject({

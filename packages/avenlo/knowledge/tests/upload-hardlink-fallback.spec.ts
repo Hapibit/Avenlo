@@ -268,4 +268,29 @@ describe('publishKnowledgeOriginal non-hardlink fallback', () => {
       clearTimeout(flushTimer)
     }
   })
+
+  it('cleans up the staging temp file when target.stat fails before stagedIdentity is captured', async () => {
+    const workspace = await makeWorkspace()
+    const reportIncomplete = vi.fn()
+    const kbDir = join(workspace, '.avenlo', 'knowledge')
+    fsControl.openImpl = async (actualOpen, path, flags, mode) => {
+      const handle = await actualOpen(path, flags, mode)
+      if (String(path).includes('.upload-') && String(path).endsWith('.tmp')) {
+        handle.stat = async () => {
+          throw Object.assign(new Error('simulated stat failure'), { code: 'EIO' })
+        }
+      }
+      return handle
+    }
+
+    await expect(publishKnowledgeOriginal(workspace, 4096, {
+      name: 'stat-fail.md',
+      body: streamOf('orphan payload'),
+      signal: new AbortController().signal,
+      validateWorkspace: async () => {},
+      reportIncomplete,
+    })).rejects.toMatchObject({ code: 'EIO' })
+    expect(await readdir(kbDir)).toEqual([])
+    expect(reportIncomplete).not.toHaveBeenCalled()
+  })
 })

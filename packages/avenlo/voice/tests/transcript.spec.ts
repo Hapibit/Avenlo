@@ -1,13 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { parseLiveServerEvent } from '../src/protocol.ts'
+import type { LiveServerEvent } from '../src/protocol.ts'
 import { emptyTranscriptState, ingestLiveEvent, type TranscriptState, type TranscriptUpdate } from '../src/transcript.ts'
 
 function ingest(
   state: TranscriptState,
-  payload: unknown,
+  event: LiveServerEvent,
 ): { state: TranscriptState; finals: string[] } {
-  const event = parseLiveServerEvent(payload)
-  if (event === null) throw new Error('expected a live event')
   const result = ingestLiveEvent(state, event)
   if (result === null) return { state, finals: [] }
   const updates: TranscriptUpdate[] = Array.isArray(result) ? result : [result]
@@ -21,17 +19,14 @@ describe('live transcript assembly', () => {
   it('does not finalize on turn.created so later words stay on the same utterance', () => {
     let state = emptyTranscriptState()
     const finals: string[] = []
-    const steps = [
+    const steps: LiveServerEvent[] = [
       { type: 'input_transcript.added', item: { text: ' Yeah' } },
-      {
-        type: 'turn.created',
-        turn: { id: 'turn_1', role: 'user', transcript: ' Yeah', start_ms: 1000, end_ms: 1200 },
-      },
-      { type: 'turn.delta', delta: ' Yo', turn_id: 'turn_1' },
+      { type: 'turn.created', turn: { role: 'user', transcript: ' Yeah' } },
+      { type: 'turn.delta', delta: ' Yo' },
       { type: 'input_transcript.added', item: { text: ' 23号' } },
     ]
-    for (const payload of steps) {
-      const next = ingest(state, payload)
+    for (const event of steps) {
+      const next = ingest(state, event)
       state = next.state
       finals.push(...next.finals)
     }

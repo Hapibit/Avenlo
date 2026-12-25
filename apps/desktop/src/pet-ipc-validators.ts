@@ -3,8 +3,9 @@
  * Preserves exact `TypeError` / `Error` types and messages required by desktop IPC tests.
  */
 import { createHash } from 'node:crypto'
-import { lstatSync } from 'node:fs'
-import { isAbsolute } from 'node:path'
+import { lstatSync, realpathSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { isAbsolute, relative, resolve } from 'node:path'
 import type {
   PetBubbleAction,
   PetBubbleCapsule,
@@ -21,7 +22,6 @@ import type {
 } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import type { PetActionMeta, PetNoticeActionHint, PetSchedulerConfig, PetVibePreset, PlaybackIdentity } from '@deepseek-ai/dsh-avenlo-pet/types'
 import { TODO_TEXT_MAX } from '@deepseek-ai/dsh-avenlo-pet/todo-constraints'
-import type { PetR2ConfirmPayload } from './pet-ipc.ts'
 import { isPlainRecord } from './record-guard.ts'
 
 export const MAX_SEEN_REQUEST_IDS = 10_000
@@ -33,9 +33,6 @@ export const ASSET_ROLES = ['idle', 'action', 'speaking'] as const
 export const ASSET_MIMES = ['video/webm', 'video/quicktime'] as const
 
 const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u
-const R2_PREVIEW_DATA_URL_PREFIX = 'data:image/png;base64,'
-const MAX_R2_PREVIEW_PNG_BYTES = 1024 * 1024
-const MAX_R2_PREVIEW_DATA_URL_LENGTH = R2_PREVIEW_DATA_URL_PREFIX.length + Math.ceil(MAX_R2_PREVIEW_PNG_BYTES / 3) * 4
 const ACTION_POOLS = ['idle', 'turn', 'drag', 'click', 'move', 'category', 'event', 'sleep', 'baifan'] as const
 const SLEEP_PHASES = ['start', 'loop', 'end'] as const
 const CHAT_AFFECT_MOODS: readonly PetChatAffectMood[] = ['tsundere', 'angry', 'happy', 'shy', 'curious', 'neutral']
@@ -49,6 +46,39 @@ const BUBBLE_TONES = ['green', 'dark'] as const
 const WALK_PRIORITIES = ['foreground', 'background'] as const
 const EDGE_SIDES = ['left', 'right', 'auto'] as const
 const SHA256_HEX = /^[a-f0-9]{64}$/u
+const WINDOWS_DEVICE_PREFIX_RE = /^(?:[\\/]{1,2}\?\?(?:[\\/]|$)|[\\/]{2}[?.](?:[\\/]|$))/u
+const UNC_PATH_RE = /^[\\/]{2}/u
+const WINDOWS_DRIVE_ROOT_RE = /^[A-Za-z]:[\\/]/u
+const WINDOWS_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])\s*(?:\.|$)/iu
+
+function isSafeAbsoluteDropPath(entry: string): boolean {
+  if (WINDOWS_DEVICE_PREFIX_RE.test(entry) || UNC_PATH_RE.test(entry)) return false
+  if (/[\\/]+$/u.test(entry)) return false
+  if (process.platform === 'win32') {
+    if (!WINDOWS_DRIVE_ROOT_RE.test(entry)) return false
+  } else if (!isAbsolute(entry)) {
+    return false
+  }
+  const sepIndex = Math.max(entry.lastIndexOf('\\'), entry.lastIndexOf('/'))
+  const basename = entry.slice(sepIndex + 1)
+  return Boolean(basename) && basename !== '.' && basename !== '..' && !WINDOWS_RESERVED_DEVICE_RE.test(basename)
+}
+
+function hasSameCanonicalPath(entry: string, canonical: string): boolean {
+  const lexical = resolve(entry)
+  const same = (a: string, b: string): boolean => (
+    process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+  )
+  if (same(lexical, canonical)) return true
+  const lexicalTmp = resolve(tmpdir())
+  let realTmp: string
+  try { realTmp = realpathSync(lexicalTmp) } catch { return false }
+  const relLexical = relative(lexicalTmp, lexical)
+  const relCanonical = relative(realTmp, canonical)
+  if (!relLexical || relLexical.startsWith('..') || isAbsolute(relLexical)) return false
+  if (!relCanonical || relCanonical.startsWith('..') || isAbsolute(relCanonical)) return false
+  return same(relLexical, relCanonical)
+}
 
 type DefinedResult<T extends Record<string, unknown>> = {
   [K in keyof T as undefined extends T[K] ? K : never]?: Exclude<T[K], undefined>
@@ -519,13 +549,25 @@ export function validateDropFilesEvent(
 ): Extract<PetDesktopEvent, { type: 'drop-files' }> {
   if (!Array.isArray(input.paths) || input.paths.length > 8) throw new TypeError('invalid pet drop-files paths')
   const paths = input.paths.map((entry: unknown) => {
-    if (typeof entry !== 'string' || entry.length === 0 || entry.length > 4096 || hasControlCharacter(entry) || !isAbsolute(entry)) {
+    if (typeof entry !== 'string' || entry.length === 0 || entry.length > 4096
+      || hasControlCharacter(entry) || !isSafeAbsoluteDropPath(entry)) {
       throw new TypeError('invalid pet drop-files path')
     }
-    let stat: ReturnType<typeof lstatSync>
-    try { stat = lstatSync(entry) } catch { throw new TypeError('invalid pet drop-files path') }
-    if (!stat.isFile() || stat.isSymbolicLink()) throw new TypeError('pet drop-files requires regular files')
-    return entry
+    try {
+      const stat = lstatSync(entry)
+      if (!stat.isFile() || stat.isSymbolicLink()) throw new TypeError('invalid pet drop-files path')
+      const canonical = realpathSync(entry)
+      if (!isSafeAbsoluteDropPath(canonical) || !hasSameCanonicalPath(entry, canonical)) {
+        throw new TypeError('invalid pet drop-files path')
+      }
+      const canonicalStat = lstatSync(canonical)
+      if (!canonicalStat.isFile() || canonicalStat.isSymbolicLink()) {
+        throw new TypeError('invalid pet drop-files path')
+      }
+      return canonical
+    } catch {
+      throw new TypeError('invalid pet drop-files path')
+    }
   })
 
   const inlineImages = opt(input.inlineImages, (rawList) => {
@@ -637,37 +679,3 @@ export const validateWindowSupervisorCommand = (
   generation,
   enabled: bool(input.enabled, 'invalid pet window-supervisor enabled'),
 })
-
-function parseR2PreviewDataUrl(raw: unknown): string | undefined {
-  if (typeof raw !== 'string' || !raw.startsWith(R2_PREVIEW_DATA_URL_PREFIX) || raw.length > MAX_R2_PREVIEW_DATA_URL_LENGTH) {
-    return undefined
-  }
-  const body = raw.slice(R2_PREVIEW_DATA_URL_PREFIX.length)
-  if (body.length === 0 || !BASE64_PATTERN.test(body)) return undefined
-  const decoded = Buffer.from(body, 'base64')
-  if (decoded.byteLength === 0 || decoded.byteLength > MAX_R2_PREVIEW_PNG_BYTES || decoded.toString('base64') !== body) {
-    return undefined
-  }
-  return raw
-}
-
-/**
- * 校验并净化推送到桌宠 HUD 的 R2 高风险确认载荷。
- * @param payload - 待展示的 R2 确认载荷，或 null 表示关闭卡片。
- * @returns 净化后的确认载荷或 null。
- */
-export function parseR2ConfirmPayload(payload: PetR2ConfirmPayload | null): PetR2ConfirmPayload | null {
-  if (payload === null) return null
-  return pickDefined({
-    token: text(payload.token, 'r2 token', 256),
-    eventId: opt(payload.eventId, v => text(v, 'r2 eventId', 256)),
-    sessionId: text(payload.sessionId, 'r2 sessionId', 256),
-    actionSummary: sanitizeWorkText(payload.actionSummary, 200) || '高风险 R2 操作确认',
-    targetLabel: sanitizeWorkText(payload.targetLabel, 128),
-    detail: opt(payload.detail, v => sanitizeWorkText(v, 220)),
-    previewDataUrl: parseR2PreviewDataUrl(payload.previewDataUrl),
-    approveOnceLabel: opt(payload.approveOnceLabel, v => sanitizeWorkText(v, 48)),
-    approveSessionLabel: opt(payload.approveSessionLabel, v => sanitizeWorkText(v, 48)),
-    denyLabel: opt(payload.denyLabel, v => sanitizeWorkText(v, 48)),
-  })
-}

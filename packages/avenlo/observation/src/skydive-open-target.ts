@@ -10,7 +10,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { ObservationCaptureStore } from './capture-store.ts'
 import type { ObservationConsentManager } from './consent.ts'
 import { parseScreenScope } from './screen-target.ts'
-import { fetchSkydiveElements } from './skydive-elements.ts'
+import { fetchSkydiveElements, normalizeElementRole } from './skydive-elements.ts'
 import { resolveFastActionHardBudgetMs } from './skydive-fast-input.ts'
 import type { SkydiveThreePlaneRuntime } from './skydive-three-plane.ts'
 import type { SkydiveTraceWriter } from './skydive-trace.ts'
@@ -91,10 +91,6 @@ export interface SkydiveNamedTargetDeps {
   readonly waitTakeoverReady?: (sessionId: SessionId, signal: AbortSignal) => Promise<boolean>
 }
 
-function normalizeRole(role: string): string {
-  return role.trim().toLowerCase().replace(/^controltype\./u, '').replace(/control$/u, '')
-}
-
 /** Normalize app/control labels for strict exact comparison (case, width, zero-width, punctuation, `.exe`, shortcut suffix). */
 export function normalizeTargetName(raw: string): string {
   return raw
@@ -158,7 +154,7 @@ function findUniqueElement(
   for (const node of tree.elements) {
     if (node.enabled === false || node.isPassword === true) continue
     if (node.bounds.w < 4 || node.bounds.h < 4) continue
-    const role = normalizeRole(node.role)
+    const role = normalizeElementRole(node.role)
     if (onlyListItem ? role !== 'listitem' : !INTERACTIVE_ROLES.has(role)) continue
     const norm = normalizeTargetName(node.name)
     if (norm.length === 0 || !candidates.has(norm)) continue
@@ -290,7 +286,7 @@ function isSameElementAtPoint(
 ): boolean {
   if (originalTree.pid > 0 && freshTree.pid !== originalTree.pid) return false
   if (originalTree.windowId && freshTree.windowId !== originalTree.windowId) return false
-  if (normalizeRole(freshNode.role) !== normalizeRole(originalNode.role)) return false
+  if (normalizeElementRole(freshNode.role) !== normalizeElementRole(originalNode.role)) return false
   if (normalizeTargetName(freshNode.name) !== normalizeTargetName(originalNode.name)) return false
   if (
     originalNode.automationId !== undefined && originalNode.automationId.length > 0
@@ -620,7 +616,7 @@ export async function runSkydiveNamedTarget(
       const hit = findUniqueElement(screenTree, candidates)
       if (hit.status === 'ambiguous') return { handled: false, reason: 'target_ambiguous' }
       if (hit.status === 'unique' && screenTree !== undefined) {
-        const res = await clickNode(hit.node, screenTree, normalizeRole(hit.node.role) === 'listitem', false, windows)
+        const res = await clickNode(hit.node, screenTree, normalizeElementRole(hit.node.role) === 'listitem', false, windows)
         if (!res.handled) return res
         return alias !== undefined ? verifyForeground() : { handled: true, verified: false }
       }

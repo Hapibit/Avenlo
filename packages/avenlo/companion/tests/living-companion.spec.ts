@@ -13,7 +13,7 @@ import { TestSessionQueryEngine } from '../../../session-query/session-query/tes
 import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import * as companion from '../src/index.ts'
 import { HomeBodyStore } from '../src/body-store.ts'
-import { bucketTutoringMinutes, renderTutoringAffectContext } from '../src/context.ts'
+import { bucketTutoringMinutes, renderTutoringAffectDynamicContext } from '../src/context.ts'
 import { CompanionStore, LEARNING_HIGHLIGHTS_DEBOUNCE_MS, RECENT_PET_MOMENT_TTL_MS } from '../src/store.ts'
 import { readKvSnapshot, writeRawKv } from './fixtures/sqlite-test-helpers.ts'
 
@@ -659,17 +659,17 @@ describe('avenlo-companion living companion extensions', () => {
     ]
 
     // Within 0-4m after latest signal -> byte-for-byte identical output across minute ticks
-    const turn0 = renderTutoringAffectContext(trail, 'balanced', t0 + 5 * 60_000)
-    const turn1 = renderTutoringAffectContext(trail, 'balanced', t0 + 6 * 60_000)
-    const turn4 = renderTutoringAffectContext(trail, 'balanced', t0 + 9 * 60_000)
+    const turn0 = renderTutoringAffectDynamicContext(trail, 'balanced', t0 + 5 * 60_000)
+    const turn1 = renderTutoringAffectDynamicContext(trail, 'balanced', t0 + 6 * 60_000)
+    const turn4 = renderTutoringAffectDynamicContext(trail, 'balanced', t0 + 9 * 60_000)
     expect(turn1).toBe(turn0)
     expect(turn4).toBe(turn0)
     expect(turn0).toContain('"ageMinutes":0')
     expect(turn0).toContain('"ageMinutes":5')
 
     // Within 5-19m for both trail entries -> advances once to bucket 5 and stays stable
-    const turn5 = renderTutoringAffectContext(trail, 'balanced', t0 + 10 * 60_000)
-    const turn13 = renderTutoringAffectContext(trail, 'balanced', t0 + 18 * 60_000)
+    const turn5 = renderTutoringAffectDynamicContext(trail, 'balanced', t0 + 10 * 60_000)
+    const turn13 = renderTutoringAffectDynamicContext(trail, 'balanced', t0 + 18 * 60_000)
     expect(turn5).toBe(turn13)
     expect(turn5).not.toBe(turn0)
     expect(turn5).toContain('"ageMinutes":5')

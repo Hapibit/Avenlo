@@ -290,4 +290,67 @@ describe('avenlo-voice post-hangup memory and oral commitment precipitation', ()
     })
     await ctx.fiber.dispose()
   })
+
+  it('extracts natural spoken promises and scopes negation per clause', () => {
+    const cases: ReadonlyArray<readonly [string, boolean]> = [
+      ['我明天把报告写完', true],
+      ['这周一定早睡', true],
+      ['这周一定把报告写完', true],
+      ['明天我一定去跑步', true],
+      ['今天一定去健身房', true],
+      ['我答应你明天写完，不一定能早起', true],
+      ['我答应你明天写完，不保证能早起', true],
+      ['今天一定不去', false],
+      ['我今天不一定早起', false],
+      ['今天天气一定不错', false],
+      ['明天天气不错', false],
+    ]
+    for (const [text, expected] of cases) {
+      const payload = extractVoicePrecipitationPayload(
+        [{ role: 'user', text }],
+        { sessionId: 'sess-promise', callId: `call-${text}`, at: 1_765_000_000_000 },
+      )
+      expect(payload?.exchanges[0]?.isCommitment, text).toBe(expected)
+      expect(payload?.commitments, text).toEqual(expected ? [text] : [])
+    }
+  })
+
+  it('does not poison dedupe keys when recordEphemeralCue rejects transiently', async () => {
+    const ctx = new Context()
+    let calls = 0
+    const recordEphemeralCue = vi.fn(async () => {
+      calls += 1
+      if (calls === 1) throw new Error('transient sqlite busy')
+      return undefined
+    })
+    ctx.provide('avenloMemoryConsolidate' as never, { recordEphemeralCue } as never)
+
+    const first = await precipitateVoiceCallOnHangup({
+      ctx,
+      sessionId: 'sess-retry-precip',
+      callId: 'call-retry-precip',
+      spoken: [{ role: 'user', text: '我平时喜欢喝冰美式不加糖', utteranceId: 'utt-r1' }],
+    })
+    expect(first.submittedToMemory).toBe(0)
+    expect(recordEphemeralCue).toHaveBeenCalledTimes(1)
+
+    const second = await precipitateVoiceCallOnHangup({
+      ctx,
+      sessionId: 'sess-retry-precip',
+      callId: 'call-retry-precip',
+      spoken: [{ role: 'user', text: '我平时喜欢喝冰美式不加糖', utteranceId: 'utt-r1' }],
+    })
+    expect(second.submittedToMemory).toBe(1)
+    expect(recordEphemeralCue).toHaveBeenCalledTimes(2)
+
+    const third = await precipitateVoiceCallOnHangup({
+      ctx,
+      sessionId: 'sess-retry-precip',
+      callId: 'call-retry-precip',
+      spoken: [{ role: 'user', text: '我平时喜欢喝冰美式不加糖', utteranceId: 'utt-r1' }],
+    })
+    expect(third.submittedToMemory).toBe(0)
+    expect(recordEphemeralCue).toHaveBeenCalledTimes(2)
+    await ctx.fiber.dispose()
+  })
 })

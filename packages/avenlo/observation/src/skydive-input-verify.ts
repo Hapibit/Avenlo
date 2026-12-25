@@ -15,7 +15,7 @@ import type { ObservationCaptureStore } from './capture-store.ts'
 import { normalizeObservationTarget } from './consent.ts'
 import { SKYDIVE_CAPTURE_MAX_DIMENSION } from './frame-budget.ts'
 import { patchFrameSha256 } from './frame-snapshot.ts'
-import { pickDefined } from './internal-utils.ts'
+import { isAbortOrTimeoutError, pickDefined, sanitizeSecurityError } from './internal-utils.ts'
 import {
   captureFusedPostActionScreenshot,
   DEFAULT_FUSED_SETTLE_MS,
@@ -107,21 +107,6 @@ export interface SkydiveInputVerificationDeps {
 }
 
 const DEFAULT_MAX_RETAINED_RECORDS = 128
-
-function sanitizeVerificationError(error: unknown): string {
-  if (error instanceof Error) {
-    const code = 'code' in error && typeof error.code === 'string' ? `:${error.code}` : ''
-    return `${error.name}${code}`
-  }
-  return typeof error
-}
-
-function isAbortOrTimeoutError(error: unknown): boolean {
-  if (error instanceof DOMException || error instanceof Error) {
-    return error.name === 'AbortError' || error.name === 'TimeoutError'
-  }
-  return false
-}
 
 interface VerificationRecord {
   readonly requestId: string
@@ -320,7 +305,7 @@ export class SkydiveInputVerificationService {
       } catch (error: unknown) {
         if (isAborted()) return { timedOut: false }
         if (boundedSignal?.aborted || isAbortOrTimeoutError(error)) return { timedOut: true }
-        this.deps.ctx.logger.debug('skydive-input-verify: diff probe failed (%s)', sanitizeVerificationError(error))
+        this.deps.ctx.logger.debug('skydive-input-verify: diff probe failed (%s)', sanitizeSecurityError(error))
         return { timedOut: false }
       } finally {
         if (!skydiveFused) triggerEarlySettle()
@@ -357,7 +342,7 @@ export class SkydiveInputVerificationService {
         })
       } catch (error: unknown) {
         if (!isAborted()) {
-          this.deps.ctx.logger.debug('skydive-input-verify: fused screenshot failed (%s)', sanitizeVerificationError(error))
+          this.deps.ctx.logger.debug('skydive-input-verify: fused screenshot failed (%s)', sanitizeSecurityError(error))
         }
         return undefined
       }

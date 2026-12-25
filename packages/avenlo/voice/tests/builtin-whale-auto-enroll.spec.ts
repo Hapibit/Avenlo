@@ -7,6 +7,7 @@ import { invalidateAliyunTtsVoiceCache } from '../src/aliyun/voices.js'
 import {
   builtinWhaleKeyHash,
   describeBuiltinWhaleTtsState,
+  disposeBuiltinWhaleWarmupTimers,
   ensureBuiltinWhaleOmniVoice,
   ensureBuiltinWhaleTtsVoice,
   isBuiltinWhaleBindingCurrent,
@@ -161,6 +162,37 @@ describe('builtin Whale Girl silent auto-enrollment and default playback resolut
     expect(describeBuiltinWhaleTtsState(baseConfig, persisted)).toEqual({ bound: true, state: 'ready' })
   })
 
+  it('reuses an existing OK cloud Omni whale voice via list_voice without duplicate create calls and skips whaletts or UNDEPLOYED entries', async () => {
+    let createCalls = 0
+    vi.stubGlobal('fetch', vi.fn(async (_url: string | URL, init?: RequestInit) => {
+      const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as {
+        model?: string
+        input?: { action?: string }
+      }
+      if (body.model === 'voice-enrollment' && body.input?.action === 'list_voice') {
+        return new Response(JSON.stringify({
+          output: {
+            voice_list: [
+              { voice_id: 'cosyvoice-v3-flash-whaletts-wrong', target_model: 'cosyvoice-v3-flash', status: 'OK' },
+              { voice_id: 'qwen3.8-omni-flash-realtime-whale-bad', target_model: 'qwen3.8-omni-flash-realtime', status: 'UNDEPLOYED' },
+              { voice_id: 'qwen3.8-omni-flash-realtime-whale-reused', target_model: 'qwen3.8-omni-flash-realtime', status: 'OK' },
+            ],
+          },
+        }), { status: 200 })
+      }
+      if (body.model === 'qwen-voice-enrollment' && body.input?.action === 'create') {
+        createCalls += 1
+      }
+      return new Response('{}', { status: 404 })
+    }))
+
+    const omniVoiceId = await ensureBuiltinWhaleOmniVoice(baseConfig, {})
+    expect(omniVoiceId).toBe('qwen3.8-omni-flash-realtime-whale-reused')
+    expect(createCalls).toBe(0)
+    const persisted = await readStoredProviderConfig()
+    expect(persisted.builtinWhale?.omniVoiceId).toBe('qwen3.8-omni-flash-realtime-whale-reused')
+  })
+
   it('polls a DEPLOYING voice into OK within budget and supports forceRetry after transient failure', async () => {
     let queryCount = 0
     vi.stubGlobal('fetch', vi.fn(async (_url: string | URL, init?: RequestInit) => {
@@ -246,5 +278,58 @@ describe('builtin Whale Girl silent auto-enrollment and default playback resolut
     expect(describeBuiltinWhaleTtsState(baseConfig, {
       customVoices: [{ id: 'cosyvoice-v3-flash-whaletts-custom', name: '鲸鱼娘测试', targetModel: 'cosyvoice-v3-flash' }],
     })).toEqual({ bound: true, state: 'failed' })
+  })
+
+  it('does not re-arm warmup readiness poll timers after disposeBuiltinWhaleWarmupTimers()', async () => {
+    const prevVitest = process.env.VITEST
+    vi.useFakeTimers()
+    let queryCalls = 0
+    let releaseQuery!: () => void
+    const queryGate = new Promise<void>((resolve) => { releaseQuery = resolve })
+    vi.stubGlobal('fetch', vi.fn(async (_url: string | URL, init?: RequestInit) => {
+      const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as {
+        input?: { action?: string }
+      }
+      if (body.input?.action === 'query_voice') {
+        queryCalls += 1
+        if (queryCalls === 2) await queryGate
+        return new Response(JSON.stringify({
+          output: { target_model: 'cosyvoice-v3-flash', status: 'DEPLOYING' },
+        }), { status: 200 })
+      }
+      return new Response('{}', { status: 500 })
+    }))
+
+    try {
+      process.env.VITEST = 'false'
+      await writeProviderConfig({
+        builtinWhale: {
+          ttsVoiceId: 'cosyvoice-v3-flash-whaletts-dispose',
+          region: 'beijing',
+          workspaceId: 'ws-whale-01',
+          keyHash: builtinWhaleKeyHash(baseConfig.apiKey),
+        },
+      })
+      const stored = await readStoredProviderConfig()
+      expect(await resolveBuiltinWhaleTtsVoiceForPlayback(baseConfig, stored, undefined, {
+        pollBudgetMs: 0,
+        pollIntervalMs: 10,
+      })).toBeUndefined()
+      expect(queryCalls).toBe(1)
+
+      // Advance past first warmup delay (3s) so the poll query starts and stays in-flight.
+      await vi.advanceTimersByTimeAsync(3_100)
+      expect(queryCalls).toBe(2)
+
+      // Dispose while poll query is in-flight, then resolve query as DEPLOYING and advance past later delays.
+      disposeBuiltinWhaleWarmupTimers()
+      releaseQuery()
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(queryCalls).toBe(2)
+    } finally {
+      if (prevVitest === undefined) delete process.env.VITEST
+      else process.env.VITEST = prevVitest
+      vi.useRealTimers()
+    }
   })
 })

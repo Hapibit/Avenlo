@@ -293,6 +293,9 @@ export interface DshLlmStreamChunk {
   readonly text?: string | undefined
   readonly block?: { readonly type: string; readonly text?: string | undefined } | undefined
   readonly usage?: {
+    readonly inputTokens?: number | undefined
+    readonly cacheReadTokens?: number | undefined
+    readonly cacheWriteTokens?: number | undefined
     readonly reasoningTokens?: number | undefined
     readonly outputTokens?: number | undefined
     readonly totalTokens?: number | undefined
@@ -563,6 +566,7 @@ export interface QqCompanionUiOverview {
     readonly enabled: boolean
     readonly publicCommentLockedOff: true
     readonly biliPausedUntilMs: number | null
+    readonly douyinPausedUntilMs?: number | null | undefined
     readonly dailyTokensUsed: number
     readonly dailyTokensCap: typeof DAILY_SURF_TOKENS_CAP
     readonly frameCount?: number | undefined
@@ -592,6 +596,7 @@ export interface QqCompanionUiOverview {
 export interface QqSurfRuntimeStatus {
   readonly enabled: boolean
   readonly pausedUntilMs: number | null
+  readonly douyinPausedUntilMs?: number | null | undefined
   readonly lastSurfAt: number | null
   readonly lastReason: string | null
   readonly running: boolean

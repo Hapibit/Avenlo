@@ -23,6 +23,7 @@ import {
   type VoiceProviderKind,
 } from '../kinds.js'
 import { fetchWithTimeout as sharedFetchWithTimeout, logAudioFallback } from './audio-utils.js'
+import { formatFriendlyLiveError } from './live-error.js'
 import {
   LiveLocalDiscoveryBox,
   type LocalVoiceDiscoveryCandidate,
@@ -434,8 +435,8 @@ export async function providerSettingsRequest(
  * @param error - 捕获到的异常值。
  * @returns 错误消息文本。
  */
-export function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+export function errorText(error: unknown, fallback = ''): string {
+  return formatFriendlyLiveError(error, fallback)
 }
 
 /** 将连接校验错误码按当前语音提供方映射为本地化提示文案。 */
@@ -805,6 +806,7 @@ export function LiveSettingsConnectionSection(props: LiveSettingsConnectionSecti
                 <VoiceTextField
                   id="live-connection-workspace"
                   label={props.t('settings.connection.workspace')}
+                  hint={props.t('settings.connection.workspaceHint')}
                   placeholder={props.t('settings.connection.workspacePlaceholder')}
                   spellCheck={false}
                   disabled={locked}

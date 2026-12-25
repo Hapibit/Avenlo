@@ -650,9 +650,7 @@ async function main(): Promise<void> {
     onSetVoiceHotkey: (hotkey) => { voiceHotkey.apply(hotkey) },
     onVisibilityChange: () => {
       tray?.relabel()
-      if (!pet.isVisible()) void coDriveBridgeRef.current?.yieldPendingR2ToWeb()
     },
-    onR2Decision: (decision) => { void coDriveBridgeRef.current?.handleR2Decision(decision) },
   })
   petRef.current = pet
   const coDriveBridge = createObservationCoDriveBridge({
@@ -1032,7 +1030,7 @@ async function main(): Promise<void> {
     shortcuts.attach(window)
     window.on('focus', automaticCheck)
     window.on('close', (event) => {
-      if (quitting || shellInstallerOwnsQuit || sessionEnding) return
+      if (quitting || shellInstallerOwnsQuit || sessionEnding || (process.platform !== 'darwin' && tray === undefined)) return
       event.preventDefault()
       if (updateDialog.isOpen) { updateDialog.focus(); return }
       if (!window.isDestroyed()) hideMainWindow(window)

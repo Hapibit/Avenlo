@@ -574,7 +574,7 @@ function openRagliteDb(dbPath: string): DatabaseSync {
     discardRagliteDb(filePath)
   }
   mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 })
-  const db = new DatabaseSync(filePath)
+  const db = new DatabaseSync(filePath, { timeout: 5000 })
   try {
     ensureRagliteSchema(db)
   } catch (error) {
@@ -685,6 +685,7 @@ function migrateRagliteSchemaV2ToV3(db: DatabaseSync): void {
 }
 
 function ensureRagliteSchema(db: DatabaseSync): void {
+  db.exec('PRAGMA busy_timeout = 5000;')
   const rawAppId = db.prepare('PRAGMA application_id').get()?.application_id
   const rawVersion = db.prepare('PRAGMA user_version').get()?.user_version
   const appId = typeof rawAppId === 'number' ? rawAppId : Number(rawAppId ?? 0)
@@ -711,7 +712,7 @@ function ensureRagliteSchema(db: DatabaseSync): void {
     throw new RagliteSchemaError('knowledge: RAGLite 数据库缺失有效 schema user_version，拒绝覆盖既有对象。')
   }
 
-  db.exec('PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;')
+  db.exec('PRAGMA synchronous = NORMAL;')
   if (appId === RAGLITE_APP_ID && version === RAGLITE_SCHEMA_VERSION) return
   db.exec('PRAGMA journal_mode = WAL;')
 
@@ -896,13 +897,15 @@ export function executeRagliteReplace(request: RagliteReplaceWorkerRequest): { r
         for (const seg of segments) {
           const encoded = encodeFloat32Vector(seg.vector)
           if (encoded === null) continue
+          const validChunkIndex = Number.isInteger(seg.chunkIndex) && seg.chunkIndex >= 0 && seg.chunkIndex < chunkCount
+          if (!validChunkIndex) continue
           const chunkId = sha256Text(`${docId}-${seg.chunkIndex}`)
           insertVec.run(chunkId, seg.segmentIndex, vectorModel, encoded.dimensions, encoded.bytes)
           encodedSegments.push({
             chunkId,
             vector: encoded.vector,
             dimensions: encoded.dimensions,
-            validChunkIndex: Number.isInteger(seg.chunkIndex) && seg.chunkIndex >= 0 && seg.chunkIndex < chunkCount,
+            validChunkIndex,
           })
         }
       } else if (vectorModel !== undefined && reuseShaVectors === true && chunkCount > 0) {
@@ -918,6 +921,8 @@ export function executeRagliteReplace(request: RagliteReplaceWorkerRequest): { r
             for (const row of donorVecs) {
               if (typeof row.chunk_index !== 'number' || typeof row.segment_index !== 'number'
                 || typeof row.dimensions !== 'number' || !(row.vector instanceof Uint8Array)) continue
+              const validChunkIndex = Number.isInteger(row.chunk_index) && row.chunk_index >= 0 && row.chunk_index < chunkCount
+              if (!validChunkIndex) continue
               const chunkId = sha256Text(`${docId}-${row.chunk_index}`)
               insertVec.run(chunkId, row.segment_index, vectorModel, row.dimensions, row.vector)
               let pair = scratch.get(row.dimensions)
@@ -931,7 +936,7 @@ export function executeRagliteReplace(request: RagliteReplaceWorkerRequest): { r
                 chunkId,
                 vector: decoded,
                 dimensions: row.dimensions,
-                validChunkIndex: Number.isInteger(row.chunk_index) && row.chunk_index >= 0 && row.chunk_index < chunkCount,
+                validChunkIndex,
               })
             }
           }

@@ -914,3 +914,23 @@ it('falls back to root ctx llm service when agent.ctx.get("llm") returns null or
     }
   }
 })
+
+it('logs non-abort tryGenerateEphemeral errors at debug level before falling back to direct llm', async () => {
+  const h = await fixture()
+  const debugSpy = vi.spyOn(h.ctx.logger, 'debug')
+  vi.spyOn(h.a, 'tryGenerateEphemeral').mockRejectedValueOnce(new Error('ephemeral boom'))
+  vi.spyOn(h.ctx.llm, 'prepareCall').mockImplementationOnce((async () => ({
+    config: {},
+    stream: async function* () {
+      yield { type: 'text-delta' as const, text: JSON.stringify({ text: '回退日志验证。', moodLabel: '平实' }) }
+      yield { type: 'finish' as const, reason: { kind: 'stop' as const } }
+    },
+  })) as never)
+  const res = await h.bridge.generateSilently('diary', '2026-11-26', signal(), { preferredAgent: h.a })
+  expect(res.ok).toBe(true)
+  expect(debugSpy).toHaveBeenCalledWith(
+    'companion: ephemeral %s generation fell back to direct llm: %s',
+    'diary',
+    expect.objectContaining({ message: 'ephemeral boom' }),
+  )
+})

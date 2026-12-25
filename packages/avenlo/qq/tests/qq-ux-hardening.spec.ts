@@ -618,6 +618,7 @@ describe('P1-2 & P1-3: Sticker inline edit preservation + Bilibili surfStatus & 
       expect(ov0.value.surfStatus).toEqual({
         enabled: false,
         pausedUntilMs: null,
+        douyinPausedUntilMs: null,
         lastSurfAt: null,
         lastReason: null,
         running: false,

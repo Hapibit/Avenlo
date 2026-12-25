@@ -5,7 +5,7 @@
  */
 
 import { reportKnowledgeUnexpectedFallback } from './events.ts'
-import { CONTROL_CHAR_PATTERN, hasCanonicalLoopbackAuthority } from './shared/utils.ts'
+import { CONTROL_CHAR_PATTERN, hasCanonicalLoopbackAuthority, isPlainRecord } from './shared/utils.ts'
 import type {
   EmbeddingProbeRequest,
   EmbeddingProbeResult,
@@ -47,10 +47,6 @@ export const MAX_EMBEDDING_PROBE_TIMEOUT_MS = 8_000
 
 const MAX_ERROR_LENGTH = 200
 const LOOPBACK_HOSTS = new Set<string>(['localhost', '127.0.0.1', '[::1]'])
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
 
 function measureLatencyMs(startedAt: number): number {
   return Math.max(0, Math.round(performance.now() - startedAt))
@@ -156,8 +152,8 @@ function extractErrorDetailFromBody(rawBody: string): string {
   if (trimmed.length === 0) return ''
   try {
     const parsed: unknown = JSON.parse(trimmed)
-    if (isPlainObject(parsed)) {
-      if (isPlainObject(parsed.error) && typeof parsed.error.message === 'string') {
+    if (isPlainRecord(parsed)) {
+      if (isPlainRecord(parsed.error) && typeof parsed.error.message === 'string') {
         return parsed.error.message
       }
       if (typeof parsed.error === 'string') return parsed.error
@@ -174,11 +170,11 @@ function extractErrorDetailFromBody(rawBody: string): string {
 }
 
 function extractEmbeddingDimensions(payload: unknown): number | null {
-  if (!isPlainObject(payload) || !Array.isArray(payload.data) || payload.data.length === 0) {
+  if (!isPlainRecord(payload) || !Array.isArray(payload.data) || payload.data.length === 0) {
     return null
   }
   const first: unknown = payload.data[0]
-  if (!isPlainObject(first) || !Array.isArray(first.embedding) || first.embedding.length === 0) {
+  if (!isPlainRecord(first) || !Array.isArray(first.embedding) || first.embedding.length === 0) {
     return null
   }
   const vector: readonly unknown[] = first.embedding

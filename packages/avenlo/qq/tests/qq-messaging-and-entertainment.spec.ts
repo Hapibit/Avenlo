@@ -1215,4 +1215,72 @@ describe('Chat RPCs, contact sync, desktop agent tools, poke-back, and Bilibili 
     client.dispose()
     rt.dispose()
   })
+
+  it('regression: omitted or throwing ctx.emit in onTokenUsage never aborts a succeeded QQ LLM reply', async () => {
+    const runCase = async (
+      emit?: (event: string, ...args: unknown[]) => void,
+    ): Promise<{ readonly texts: string[]; readonly warns: string[] }> => {
+      const db = new DatabaseSync(':memory:') as SqlDatabaseLike
+      const harness = createActionSocketHarness()
+      const warns: string[] = []
+      const ctx: DshHostContextLike = {
+        avenloCoreDb: db,
+        ...(emit ? { emit } : {}),
+        logger: () => ({ warn: (msg: string) => { warns.push(msg) } }),
+        get: (name: string) => {
+          if (name !== 'llm') return undefined
+          return {
+            prepareCall: () => ({
+              provider: 'mock',
+              model: 'mock-chat',
+              stream: async function* () {
+                yield { type: 'text-delta', text: '正常回复内容' }
+                yield { type: 'usage', usage: { inputTokens: 12, outputTokens: 6, totalTokens: 18 } }
+                yield { type: 'finish', reason: { kind: 'stop' } }
+              },
+            }),
+          }
+        },
+      }
+      const rt = createAvenloQqRuntime(ctx, {
+        onebotWsUrl: 'ws://127.0.0.1:3001',
+        botQqId: '123456',
+        ownerQqId: '10001',
+      }, {
+        nowMs: () => 4_000_000,
+        sleep: async () => {},
+        createSocket: async () => harness.socket,
+      })
+      await rt.connectGateway()
+      harness.emitFrame({
+        post_type: 'message',
+        message_type: 'private',
+        message_id: 'p-emit-guard-1',
+        user_id: 10001,
+        sender: { nickname: 'Owner' },
+        message: [{ type: 'text', data: { text: '你好' } }],
+      })
+      await new Promise(resolve => setTimeout(resolve, 40))
+      const texts = harness.sent
+        .filter(f => f.action === 'send_private_msg')
+        .map(f => JSON.stringify(f.params.message))
+      rt.dispose()
+      expect(warns.every(w => !w.includes('turn LLM failed'))).toBe(true)
+      return { texts, warns }
+    }
+
+    const noEmit = await runCase(undefined)
+    expect(noEmit.texts).toHaveLength(1)
+    expect(noEmit.texts[0]).toContain('正常回复内容')
+    expect(noEmit.texts[0]).not.toContain('模型服务暂时出错')
+    expect(noEmit.warns).toEqual([])
+
+    const throwingEmit = await runCase(() => {
+      throw new Error('token-usage listener boom')
+    })
+    expect(throwingEmit.texts).toHaveLength(1)
+    expect(throwingEmit.texts[0]).toContain('正常回复内容')
+    expect(throwingEmit.texts[0]).not.toContain('模型服务暂时出错')
+    expect(throwingEmit.warns.some(w => w.includes('token usage emit skipped: token-usage listener boom'))).toBe(true)
+  })
 })

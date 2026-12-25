@@ -99,7 +99,7 @@ let exitHookRegistered = false
  */
 export function resolveCoreDbPath(targetPath: string): string {
   const resolved = resolve(targetPath)
-  return resolved.endsWith('.sqlite') ? resolved : join(resolved, CORE_DB_FILENAME)
+  return resolved.toLowerCase().endsWith('.sqlite') ? resolved : join(resolved, CORE_DB_FILENAME)
 }
 
 function canonicalDbKey(filePath: string): string {

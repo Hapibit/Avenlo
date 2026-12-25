@@ -33,6 +33,7 @@ interface PetTodoCopy {
   readonly empty: string
   readonly loadFailed: string
   readonly operationFailed: string
+  readonly errorWithDetail: (detail: string) => string
   readonly completeAria: (text: string) => string
   readonly dueText: (formatted: string) => string
   readonly confirmDelete: string
@@ -61,6 +62,7 @@ const TODO_COPY: Readonly<Record<DesktopPetLocale, PetTodoCopy>> = {
     empty: '还没有待办',
     loadFailed: '加载失败',
     operationFailed: '操作失败，请重试',
+    errorWithDetail: detail => `操作失败：${detail}`,
     completeAria: text => `完成 ${text}`,
     dueText: formatted => `截止：${formatted}`,
     confirmDelete: '确认删除',
@@ -87,6 +89,7 @@ const TODO_COPY: Readonly<Record<DesktopPetLocale, PetTodoCopy>> = {
     empty: 'No todos yet',
     loadFailed: 'Failed to load',
     operationFailed: 'Operation failed, please retry',
+    errorWithDetail: detail => `Operation failed: ${detail}`,
     completeAria: text => `Complete ${text}`,
     dueText: formatted => `Due: ${formatted}`,
     confirmDelete: 'Confirm delete',
@@ -101,6 +104,17 @@ const TODO_COPY: Readonly<Record<DesktopPetLocale, PetTodoCopy>> = {
     versionRefreshed: 'Version refreshed. Review the list and your draft before saving.',
   },
 }
+
+const KNOWN_HOST_ERRORS: Readonly<Record<string, Readonly<Record<DesktopPetLocale, string>>>> = {
+  '待办面板已关闭': { zh: '待办面板已关闭', en: 'Todo panel was closed' },
+  '待办不可用': { zh: '待办不可用', en: 'Todos are unavailable' },
+  '待办请求超时': { zh: '待办请求超时', en: 'Todo request timed out' },
+  '待办连接失败': { zh: '待办连接失败', en: 'Failed to connect to todos' },
+  '待办已变化，请刷新后重试': { zh: '待办已变化，请刷新后重试', en: 'Todo changed; refresh and try again' },
+  '存储不可用': { zh: '存储不可用', en: 'Todo storage is unavailable' },
+}
+
+const CJK_RE = /[\u3400-\u9fff]/u
 
 /** 创建个人待办面板；调用方挂载元素并在关闭时清理。
  * @param callbacks - 宿主待办读写方法。
@@ -182,12 +196,27 @@ export function createPetTodoPanel(callbacks: PetTodoCallbacks): PetTodoPanel {
     error.hidden = false
   }
   const showError = (reason: unknown): void => {
-    if (reason instanceof Error) {
-      const message = reason.message
-      showLocalizedMessage(() => message)
-    } else {
+    if (!(reason instanceof Error)) {
       showLocalizedMessage(copy => copy.operationFailed)
+      return
     }
+    const raw = reason.message.trim().split(/\r?\n/u, 1)[0]?.trim() ?? ''
+    if (raw.length === 0) {
+      showLocalizedMessage(copy => copy.operationFailed)
+      return
+    }
+    const known = Object.prototype.hasOwnProperty.call(KNOWN_HOST_ERRORS, raw)
+      ? KNOWN_HOST_ERRORS[raw]
+      : undefined
+    if (known !== undefined) {
+      showLocalizedMessage(copy => (copy === TODO_COPY.zh ? known.zh : known.en))
+      return
+    }
+    showLocalizedMessage((copy) => {
+      const isZh = copy === TODO_COPY.zh
+      if (isZh) return CJK_RE.test(raw) ? raw : copy.errorWithDetail(raw)
+      return CJK_RE.test(raw) ? copy.operationFailed : copy.errorWithDetail(raw)
+    })
   }
   const actBtn = (action: string, label: string, onClick: () => void): HTMLButtonElement => {
     const button = document.createElement('button')

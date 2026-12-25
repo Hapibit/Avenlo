@@ -49,6 +49,14 @@
                   preCompactRatio: 0.85
                   modelPolicies:
                     - provider: aliyun-bailian
+                      model: qwen3.8-omni-flash
+                      thresholdRatio: 0.90
+                      progressiveMaskRatio: 0.72
+                      headroomTokens: 32768
+                      maxReservedCompletionTokens: 32768
+                      retainRatio: 0.14
+                      maxTokens: 16384
+                    - provider: aliyun-bailian
                       model: qwen-plus
                       thresholdRatio: 0.90
                       progressiveMaskRatio: 0.72
@@ -58,6 +66,14 @@
                       maxTokens: 16384
                     - provider: aliyun-bailian
                       model: qwen-flash
+                      thresholdRatio: 0.90
+                      progressiveMaskRatio: 0.72
+                      headroomTokens: 32768
+                      maxReservedCompletionTokens: 32768
+                      retainRatio: 0.14
+                      maxTokens: 16384
+                    - provider: aliyun-bailian
+                      model: qwen-vl-max
                       thresholdRatio: 0.90
                       progressiveMaskRatio: 0.72
                       headroomTokens: 32768

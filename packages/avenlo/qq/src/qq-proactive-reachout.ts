@@ -14,10 +14,10 @@ import type { QqChatService } from './qq-chat-service.ts'
 import type { CompanionSurfLedger } from './video-surf.ts'
 import {
   buildMultiTurnLlmMessages,
-  generateTurnReply,
   resolveOwnerCoreMemoriesForTurn,
   type DesktopOwnerMemoryHit,
 } from './qq-history.ts'
+import { formatHonestLlmErrorDetail, generateReplyWithFallback } from './qq-llm-fallback.ts'
 import {
   buildQqTurnDynamicPrefix,
   type CompanionLiveContext,
@@ -28,6 +28,7 @@ import { escapeXmlText, isRecord, stripOuterQuotes } from './qq-shared-utils.ts'
 import {
   resolveSqlRunner,
   sliceUtf16Safe,
+  type AttentionFocusState,
   type AvenloSqlSource,
   type DshLlmServiceLike,
   type LoggerLike,
@@ -49,6 +50,8 @@ export const PROACTIVE_REACHOUT_REASONS = [
   'missing_verified_owner',
   'gateway_not_connected',
   'reachout_disabled',
+  'focus_state_blocked:DND_OR_CALL',
+  'focus_state_blocked:L0_CODING_FLOW',
   'quiet_hours_active',
   'min_interval_not_met',
   'below_tension_threshold',
@@ -208,6 +211,7 @@ export function createQqProactiveReachoutController(deps: {
   readonly getCompanionContext?: (() => CompanionLiveContext | null) | undefined
   readonly recallDesktopOwnerMemories?: ((query: string, limit: number) => readonly DesktopOwnerMemoryHit[]) | undefined
   readonly getBotQq: () => string
+  readonly getFocusLevel?: (() => AttentionFocusState) | undefined
   readonly isSilent: () => boolean
   readonly isDisposed: () => boolean
   readonly schedulerIntervalMs?: number | undefined
@@ -279,6 +283,10 @@ export function createQqProactiveReachoutController(deps: {
 
     if (!opts.manual) {
       if (!preStatus.enabled) return fail('reachout_disabled')
+      const focusLevel = deps.getFocusLevel?.()
+      if (focusLevel === 'DND_OR_CALL' || focusLevel === 'L0_CODING_FLOW') {
+        return fail(`focus_state_blocked:${focusLevel}`)
+      }
       if (preStatus.inQuietHours) return fail('quiet_hours_active')
       if (elapsedMin < preStatus.minIntervalMinutes) return fail('min_interval_not_met')
       if (preStatus.tension < preStatus.threshold) return fail('below_tension_threshold')
@@ -361,35 +369,37 @@ export function createQqProactiveReachoutController(deps: {
         nowMs: t,
       })
       const promptCue = buildProactiveReachoutPromptCue({ companion, recentSurfEntry })
-      const messages = buildMultiTurnLlmMessages({
+      const buildMessages = (sel: { readonly provider: string; readonly model: string }) => buildMultiTurnLlmMessages({
         history: recentHistory,
         principal: syntheticPrincipal,
         currentUserPrompt: promptCue,
         currentDynamicPrefix: dynamicPrefix,
         maxHistoryMessages: 6,
         maxHistoryChars: 1_200,
-        assistantProvider: selection.provider,
-        assistantModel: selection.model,
+        assistantProvider: sel.provider,
+        assistantModel: sel.model,
       })
 
       const signal = AbortSignal.any([AbortSignal.timeout(PROACTIVE_LLM_TIMEOUT_MS), disposeController.signal])
       let generated: string
       try {
-        generated = await generateTurnReply(llm, {
-          provider: selection.provider,
-          model: selection.model,
+        const reply = await generateReplyWithFallback({
+          llm,
+          primary: selection,
           system: systemLines.join('\n'),
-          messages,
+          buildMessages,
           maxTokens: PROACTIVE_MAX_TOKENS,
           hasImages: false,
           reasoningEffort: 'off',
           signal,
+          isCancelled: () => isClosed() || deps.isSilent(),
+          log: deps.log,
         })
+        generated = reply.text
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
-        const causeDetail = err instanceof Error && err.cause instanceof Error ? ` (cause: ${err.cause.message})` : ''
-        deps.log?.warn?.(`[avenlo-qq] proactive reachout LLM failed: ${msg}${causeDetail}`)
-        return fail(`llm_failed:${sliceUtf16Safe(msg, 64)}`)
+        const detail = formatHonestLlmErrorDetail(err, 160)
+        deps.log?.warn?.(`[avenlo-qq] proactive reachout LLM failed: ${detail}`)
+        return fail(`llm_failed:${detail}`)
       }
 
       const cleanText = sliceUtf16Safe(stripOuterQuotes(generated, 'cjk'), PROACTIVE_MAX_CHARS)

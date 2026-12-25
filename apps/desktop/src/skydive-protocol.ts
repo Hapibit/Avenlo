@@ -1,5 +1,5 @@
 /** The satellite is a view only. It has no Host transport or direct access to desktop input. */
-import { isPlainRecord } from './ghost-spotlight-protocol.ts'
+import { isPlainRecord } from './record-guard.ts'
 
 export const SKYDIVE_URL = 'dsh-app://shell/skydive.html'
 export const SKYDIVE_IPC = {

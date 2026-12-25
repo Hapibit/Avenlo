@@ -1015,7 +1015,7 @@ export async function extractXlsxLines(
             if (cellValues.size > 0) {
               const rowText = spreadsheetRowText(cellValues)
               if (sheetTableHeader === undefined) {
-                sheetTableHeader = rowText.slice(0, 300)
+                sheetTableHeader = rowText.length > 300 ? rowText.slice(0, 300).replace(/[\uD800-\uDBFF]$/u, '') : rowText
                 lines.push({
                   lineNumber: rowNumber,
                   section: sheetName,

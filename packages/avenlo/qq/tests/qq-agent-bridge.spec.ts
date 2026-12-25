@@ -537,6 +537,10 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
     expect(realNew.followups).toHaveLength(1)
     expect(realNew.followups[0]?.content[0]?.text).toBe('检查构建')
     realNew.emitEvent({
+      type: 'user/message',
+      data: { id: realNew.followups[0]!.id, role: 'user', content: [{ type: 'text', text: '检查构建' }] },
+    })
+    realNew.emitEvent({
       type: 'assistant/message',
       data: { message: { role: 'assistant', content: [{ type: 'text', text: '构建正常' }] } },
     })
@@ -549,6 +553,10 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
     const out2 = await h.bridge.tryHandleOwnerBatch([msg2], principal)
     expect(out2.handled).toBe(true)
     expect(realOld.followups).toHaveLength(1)
+    realOld.emitEvent({
+      type: 'user/message',
+      data: { id: realOld.followups[0]!.id, role: 'user', content: [{ type: 'text', text: 'run lint' }] },
+    })
     realOld.emitEvent({
       type: 'assistant/message',
       data: { message: { role: 'assistant', content: [{ type: 'text', text: 'lint ok' }] } },
@@ -616,7 +624,11 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
     await vi.advanceTimersByTimeAsync(5_000)
     expect(h.socket.privateTexts.filter(m => m.text.includes('开始处理'))).toHaveLength(1)
 
-    // Emit intermediate tool-call step (MUST NOT be sent to QQ) + final pure assistant text
+    // Emit owned user/message, intermediate tool-call step (MUST NOT be sent to QQ), and final pure assistant text
+    root.emitEvent({
+      type: 'user/message',
+      data: { id: root.followups[0]!.id, role: 'user', content: [{ type: 'text', text: '跑全部单测并总结' }] },
+    })
     root.emitEvent({
       type: 'assistant/message',
       data: {
@@ -859,8 +871,12 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
     const root = createMockDesktopAgent({
       id: 'sess-e2e',
       title: '主桌面对话',
-      onFollowup: (_msg, handle) => {
+      onFollowup: (msg, handle) => {
         queueMicrotask(() => {
+          handle.emitEvent({
+            type: 'user/message',
+            data: { id: msg.id, role: 'user', content: [{ type: 'text', text: '帮我执行测试' }] },
+          })
           handle.emitEvent({
             type: 'assistant/message',
             data: { message: { role: 'assistant', content: [{ type: 'text', text: '桌面 Agent 已完成任务！' }] } },
@@ -1285,6 +1301,10 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
     }
 
     root.emitEvent({
+      type: 'user/message',
+      data: { id: root.followups[0]!.id, role: 'user', content: [{ type: 'text', text: '排查编译告警' }] },
+    })
+    root.emitEvent({
       type: 'assistant/message',
       data: { message: { role: 'assistant', content: [{ type: 'text', text: '告警排查完成' }] } },
     })
@@ -1325,7 +1345,7 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
     // Must NOT send false confirmation, MUST notify cleanly, and MUST NOT corrupt activeRun summary/status
     expect(h.socket.privateTexts.some(m => m.text.includes('已把你的补充要求插进当前任务'))).toBe(false)
     expect(h.socket.privateTexts.at(-1)?.text).toContain('未能把补充要求插进当前任务')
-    expect(h.socket.privateTexts.at(-1)?.text).toContain('inbox write rejected')
+    expect(h.socket.privateTexts.at(-1)?.text).not.toContain('inbox write rejected')
     expect(h.bridge.getTaskStatus()).toMatchObject({
       status: 'running',
       taskId: originalTaskId,
@@ -1361,5 +1381,56 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
     expect(newReplies.some(t => t.includes('未能把任务交给电脑会话'))).toBe(true)
     expect(root.guardActive()).toBe(false)
     expect(root.activeRestrictedTools()).toEqual([])
+  })
+
+  it('guards against concurrent desktop turns when agent.inbox is unavailable and sanitizes raw errorMessage', async () => {
+    const root = createMockDesktopAgent({ id: 'sess-no-inbox-race', title: '无 Inbox 并发', withInbox: false })
+    const h = setupHarness({ mode: 'explicit', agents: [root.agent], slowNoticeMs: 10_000, taskTimeoutMs: 30_000 })
+    const mkPrincipal = (m: InboundQqMessage) => resolveQqTurnPrincipal({ messages: [m], verifiedOwnerQqId: h.ownerQq })
+
+    const msg = makeOwnerDmMsg('/do 运行回归测试')
+    const res = await h.bridge.tryHandleOwnerBatch([msg], mkPrincipal(msg))
+    expect(res.handled).toBe(true)
+    if (!res.handled) return
+    const ourFollowup = root.followups[0]!
+
+    // Concurrent desktop turn emits assistant/message + aborted/error BEFORE our owned user/message
+    root.emitEvent({
+      type: 'assistant/message',
+      data: { message: { role: 'assistant', content: [{ type: 'text', text: 'DESKTOP_UNINBOXED_LEAK' }] } },
+    })
+    root.emitEvent({ type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted' } } })
+    root.emitEvent({
+      type: 'turn/end',
+      data: { turn: 2, reason: { kind: 'error', error: { message: 'desktop internal stack' } } },
+    })
+    await flushMicrotasks(8)
+    expect(h.bridge.getTaskStatus().status).toBe('running')
+    expect(root.guardActive()).toBe(true)
+    expect(h.socket.privateTexts).toHaveLength(0)
+
+    // Owned turn starts and fails with raw transport leak -> sanitized Chinese message sent to QQ DM
+    root.emitEvent({
+      type: 'user/message',
+      data: { id: ourFollowup.id, role: 'user', content: [{ type: 'text', text: '运行回归测试' }] },
+    })
+    root.emitEvent({
+      type: 'turn/end',
+      data: {
+        turn: 3,
+        reason: {
+          kind: 'error',
+          error: { message: 'DeepSeek Messages transport failed: ECONNREFUSED https://api.internal:8443' },
+        },
+      },
+    })
+    const settled = await res.completion
+    expect(settled?.status).toBe('failed')
+    const sentText = h.socket.privateTexts.at(-1)?.text ?? ''
+    expect(sentText).toContain('网络或模型服务暂时不可用')
+    expect(sentText).not.toContain('DeepSeek Messages transport failed')
+    expect(sentText).not.toContain('ECONNREFUSED')
+    expect(sentText).not.toContain('api.internal')
+    expect(root.guardActive()).toBe(false)
   })
 })

@@ -5,7 +5,9 @@ import { join, resolve } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { LiveVoiceSettings, type LiveVoiceSettingsProps } from '../src/client/LiveSettings.js'
-import { zh } from '../src/client/locales.js'
+import { formatFriendlyLiveError } from '../src/client/live-error.js'
+import { errorText } from '../src/client/LiveSettingsConnectionSection.js'
+import { en, zh } from '../src/client/locales.js'
 
 let previousHome: string | undefined
 const settings = { provider: 'aliyun', baseUrl: 'https://dashscope.aliyuncs.com', voiceId: '', customVoiceId: '', voiceName: '', customVoices: [], workspaceId: '', hasKey: true }
@@ -131,6 +133,11 @@ it('shows the active connection prerequisite in the settings header', async () =
   render(<LiveVoiceSettings {...stubSettingsProps} />)
   const prerequisite = await screen.findByText(zh['connection.error.WORKSPACE_ID_REQUIRED'])
   expect(prerequisite.closest('header')).toBeTruthy()
+  expect(zh['connection.error.WORKSPACE_ID_REQUIRED']).toContain('qwen3.8-omni-flash')
+  expect(zh['connection.error.WORKSPACE_ID_REQUIRED']).toContain('Omni')
+  expect(en['connection.error.WORKSPACE_ID_REQUIRED']).toContain('qwen3.8-omni-flash')
+  expect(en['connection.error.WORKSPACE_ID_REQUIRED']).toContain('Omni')
+  expect(screen.getByText(zh['settings.connection.workspaceHint'])).toBeTruthy()
   expect(screen.queryByText(zh['connection.error.API_KEY_REQUIRED'])).toBeNull()
 })
 
@@ -1599,4 +1606,45 @@ it('renders Omni voice and transport errors inline inside the Omni card instead 
   const alert = await within(realtimeCard).findByRole('alert')
   expect(alert.textContent).toBe('Omni voice save failed')
   expect(within(connectionCard).queryByRole('alert')).toBeNull()
+})
+
+it('sanitizes raw voice transport/auth/quota/5xx/URL/runtime errors and removes outline:none and raw hex fallbacks', async () => {
+  const fallbackZh = zh['error.friendly.unknown']
+  const fallbackEn = en['error.friendly.unknown']
+
+  expect(formatFriendlyLiveError(new Error('ERR_INVALID_URL'), fallbackZh)).toBe('服务地址格式无效，请检查后重试。')
+  expect(formatFriendlyLiveError(new Error('401 Unauthorized'), fallbackZh)).toBe(zh['error.friendly.auth'])
+  expect(formatFriendlyLiveError(new Error('429 rate limit exceeded'), fallbackZh))
+    .toBe('语音额度不足或请求过于频繁，请稍后重试。')
+  expect(formatFriendlyLiveError(new Error('request timed out'), fallbackZh))
+    .toBe('请求超时，请检查网络后重试。')
+  expect(formatFriendlyLiveError(new Error('connect ECONNREFUSED 127.0.0.1:8000'), fallbackZh))
+    .toBe(zh['error.friendly.network'])
+  expect(formatFriendlyLiveError(new Error('503 Service Unavailable'), fallbackZh)).toBe(fallbackZh)
+  expect(formatFriendlyLiveError(new Error('boom\n    at fn (file:///a.ts:1:1)'), fallbackZh)).toBe(fallbackZh)
+  expect(formatFriendlyLiveError(new TypeError('undefined is not a function'), fallbackZh)).toBe(fallbackZh)
+  expect(formatFriendlyLiveError(new Error('Name write failed'), fallbackZh)).toBe('Name write failed')
+  expect(formatFriendlyLiveError(new Error(en['settings.connection.workspaceMismatch']), fallbackEn))
+    .toBe(en['settings.connection.workspaceMismatch'])
+  expect(errorText(new Error('fetch failed'), fallbackEn)).toBe(en['error.friendly.network'])
+
+  vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init?: RequestInit) => {
+    if (init?.method === 'PUT') {
+      return new Response(JSON.stringify({ error: 'connect ECONNREFUSED 127.0.0.1:8000' }), { status: 502 })
+    }
+    return new Response(JSON.stringify(omniSettings))
+  }))
+  render(<LiveVoiceSettings {...stubSettingsProps} />)
+  await screen.findByText('API Key 已配置。')
+  const realtimeCard = document.querySelector<HTMLElement>('[data-voice-card="realtime"]')!
+  fireEvent.click(within(realtimeCard).getByRole('radio', { name: /茉兔/u }))
+  const alert = await within(realtimeCard).findByRole('alert')
+  expect(alert.textContent).toBe(zh['error.friendly.network'])
+  expect(alert.textContent).not.toContain('ECONNREFUSED')
+
+  const liveSettingsCss = await readFile(resolve(import.meta.dirname, '../src/client/LiveSettings.module.css'), 'utf8')
+  expect(liveSettingsCss).not.toMatch(/outline:\s*none/iu)
+  expect(liveSettingsCss).toContain('@media (pointer: coarse), (max-width: 688px)')
+  const livePanelCss = await readFile(resolve(import.meta.dirname, '../src/client/LivePanel.module.css'), 'utf8')
+  expect(livePanelCss).not.toMatch(/#1677ff/iu)
 })

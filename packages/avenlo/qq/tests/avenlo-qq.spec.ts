@@ -5,7 +5,6 @@ import {
   asQqGroupId,
   asQqUserId,
   askVisionModel,
-  buildSafeLocalFfmpegArgs,
   clearVisionRouteCache,
   CompanionSurfLedger,
   Config,
@@ -208,7 +207,6 @@ describe('@deepseek-ai/dsh-avenlo-qq end-to-end suite', () => {
         fetchImpl: async () => new Response(null, { status: 302, headers: { location: redirBili } }),
       }),
     ).rejects.toThrow(/Blocked/)
-    expect(buildSafeLocalFfmpegArgs('/tmp/v.mp4', 3)).toContain('file,pipe')
 
     expect(
       signBiliWbiParams({ foo: "114!'()*", bar: '514', zab: 1919810 }, '7cd084941338484aae1ad9425b84077c', '4932caff0ff746eab6f01bf08b70ac45', 1702204169).w_rid,

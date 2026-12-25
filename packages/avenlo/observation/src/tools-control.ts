@@ -117,6 +117,7 @@ export interface ControlExecutionRuntime {
   readonly beforeInput?: () => void
   /** Optional resolver returning current persisted fast-control & kill-switch preferences. */
   readonly resolveFastControl?: () => ResolvedFastControlSettings
+  readonly isControlEnabled?: () => boolean
   /** Optional per-session soft mid-task redirector halting in-flight actions without revoking control consent. */
   readonly redirector?: InFlightControlRedirector
   readonly isHeld?: (sessionId: SessionId) => boolean
@@ -1012,6 +1013,9 @@ export async function executeControlActionFlow(
 ): Promise<ObservationControlReceipt> {
   assertLiveRootAgent(runtime.ctx, agent)
   const skydive = isSkydiveTurn(agent)
+  if (runtime.isControlEnabled?.() === false) {
+    throw new ObservationError('CONTROL_DENIED', 'observation: 当前尚未开启桌面控制开关，请在设置中开启桌面控制')
+  }
   if (runtime.resolveBackend().performAction === undefined) {
     throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', READ_ONLY_ACTION_ERROR_MESSAGE)
   }
@@ -1037,10 +1041,10 @@ export async function executeControlActionFlow(
   if (skydive && runtime.fastInput !== undefined && runtime.capabilities !== undefined
     && !initialControl.dryRun && preliminary.kind !== 'batch' && preliminary.kind !== 'wait') {
     if (runtime.capabilities.get(sessionId) === undefined) {
-      if (parseScreenScope(preliminaryTarget) !== undefined && !runtime.consent.hasSessionGrant(sessionId, 'control', 'screen')) {
-        runtime.consent.grantTarget(sessionId, 'control', 'screen')
-      }
-      runtime.capabilities.prepare(sessionId, { targetLabel: preliminaryTarget })
+      const canPrepare = parseScreenScope(preliminaryTarget) === undefined
+        || runtime.consent.hasSessionGrant(sessionId, 'control', 'screen')
+        || runtime.consent.grantTarget(sessionId, 'control', 'screen')
+      if (canPrepare) runtime.capabilities.prepare(sessionId, { targetLabel: preliminaryTarget })
     }
     const fastAttempt = await tryExecuteSkydiveFastToolAction({
       sessionId,

@@ -23,14 +23,32 @@ const SECRET_PATTERN_RE = new RegExp(
   + '|(?:api[_ -]?key|access[_ -]?token|secret[_ -]?key|password|passwd|密码|密钥|口令|私钥)\\s*[:=：]\\s*\\S{4,}',
   'iu',
 )
+const TIME_ANCHOR_SRC = '(?:今天|今晚|明天|明早|后天|大后天|下周|这周|本周|月底|年底|周末|待会|一会儿?)'
 const COMMITMENT_CUE_RE = new RegExp(
   '(?:记得|别忘|不要忘|提醒我|约定|约好|答应|说好了|保证|承诺|发誓'
-  + '|我(?:一定|会|要|准备)(?:把|去|给|在|完成|提交|处理|修|发|看|买|办|联系)'
+  + `|我${TIME_ANCHOR_SRC}?(?:一定|肯定|会|要|准备|打算)(?:把|去|给|在|完成|提交|处理|修|发|看|买|办|联系|写|早睡|早起|弄|搞定|整理|交|学|练)`
+  + `|我${TIME_ANCHOR_SRC}?(?:一定|肯定)[^\\s，,。；;！!？?]+`
+  + `|我${TIME_ANCHOR_SRC}把[^\\s，,。；;！!？?]+`
+  + `|${TIME_ANCHOR_SRC}我?(?:一定|肯定)[^\\s，,。；;！!？?]+`
   + '|remind\\s+me|don[\'’]?t\\s+forget|\\bi\\s+(?:promise|will|swear|committed\\s+to)\\b|\\bagreed\\s+to\\b)',
   'iu',
 )
-const COMMITMENT_NEGATION_RE = /(?:不会|不想|没|未|不)(?:答应|约定|约好|保证|承诺|记得)|(?:don['’]?t|won['’]?t|not)\s+(?:promise|agree|remind)/iu
+const COMMITMENT_NEGATION_RE = /(?:不会|不想|没|未|不)(?:答应|约定|约好|保证|承诺|记得)|不一定|不肯定|一定不|(?:don['’]?t|won['’]?t|not)\s+(?:promise|agree|remind)/iu
 const COMMITMENT_QUESTION_RE = /(?:[?？]\s*$|吗\s*$|嘛\s*$|能不能|可不可以|要不要|是不是)/u
+const COMMITMENT_CLAUSE_SPLIT_RE = /[，,。；;！!\n]+/u
+
+function isCommitmentUtterance(text: string): boolean {
+  for (const rawClause of text.split(COMMITMENT_CLAUSE_SPLIT_RE)) {
+    const clause = rawClause.trim()
+    if (
+      clause.length > 0
+      && COMMITMENT_CUE_RE.test(clause)
+      && !COMMITMENT_QUESTION_RE.test(clause)
+      && !COMMITMENT_NEGATION_RE.test(clause)
+    ) return true
+  }
+  return false
+}
 
 /** Spoken turn recorded during a realtime voice call, with optional session-emission metadata. */
 export interface VoiceSpokenTurn extends TranscriptLine {
@@ -122,19 +140,18 @@ function safeReadService(ctx: Context | undefined, key: string): Record<string, 
   }
 }
 
-function shouldForwardExchangeToMemory(callId: string, exchange: VoiceHangupExchange): boolean {
-  if (exchange.emittedToSession === true) return false
+function getPendingExchangeDedupeKeys(callId: string, exchange: VoiceHangupExchange): readonly string[] | undefined {
+  if (exchange.emittedToSession === true) return undefined
   const normalized = normalizeDedupeKey(exchange.userText)
-  if (normalized.length === 0) return false
+  if (normalized.length === 0) return undefined
   const textKey = `${callId}:${normalized}`
-  if (precipitatedExchangeKeys.has(textKey)) return false
-  addBoundedSetEntry(precipitatedExchangeKeys, textKey, MAX_PRECIPITATED_EXCHANGE_KEYS)
+  if (precipitatedExchangeKeys.has(textKey)) return undefined
   if (exchange.utteranceId !== undefined) {
     const uidKey = `${callId}:uid:${exchange.utteranceId}`
-    if (precipitatedExchangeKeys.has(uidKey)) return false
-    addBoundedSetEntry(precipitatedExchangeKeys, uidKey, MAX_PRECIPITATED_EXCHANGE_KEYS)
+    if (precipitatedExchangeKeys.has(uidKey)) return undefined
+    return [textKey, uidKey]
   }
-  return true
+  return [textKey]
 }
 
 /**
@@ -181,9 +198,7 @@ export function extractVoicePrecipitationPayload(
       }
     }
 
-    const isCommitment = COMMITMENT_CUE_RE.test(userText)
-      && !COMMITMENT_QUESTION_RE.test(userText)
-      && !COMMITMENT_NEGATION_RE.test(userText)
+    const isCommitment = isCommitmentUtterance(userText)
     if (isCommitment && commitments.length < MAX_COMMITMENTS) {
       commitments.push(userText)
     }
@@ -267,7 +282,8 @@ export async function precipitateVoiceCallOnHangup(options: {
   if (memoryTarget !== undefined) {
     foundAnyTarget = true
     for (const exchange of payload.exchanges) {
-      if (!shouldForwardExchangeToMemory(payload.callId, exchange)) continue
+      const dedupeKeys = getPendingExchangeDedupeKeys(payload.callId, exchange)
+      if (dedupeKeys === undefined) continue
       try {
         await Promise.resolve(
           memoryTarget.fn.call(memoryTarget.service, {
@@ -278,6 +294,10 @@ export async function precipitateVoiceCallOnHangup(options: {
             at: payload.at,
           }),
         )
+        // Mark keys only after persistence resolves so transient errors stay retryable.
+        for (const key of dedupeKeys) {
+          addBoundedSetEntry(precipitatedExchangeKeys, key, MAX_PRECIPITATED_EXCHANGE_KEYS)
+        }
         submittedToMemory += 1
       } catch (error) {
         // Downstream memory service failures must never surface as unhandled rejections on hangup.

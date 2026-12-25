@@ -1,7 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it } from 'vitest'
 import {
-  buildSafeLocalFfmpegArgs,
   isPrivateOrLoopbackIp,
   safeFetchArbitraryHttpsAudio,
   safeFetchMediaBuffer,
@@ -25,7 +24,7 @@ import {
   runIdleSurfTick,
   signBiliWbiParams,
 } from '../src/video-surf.ts'
-import { askVisionModel, clearVisionRouteCache } from '../src/vision-router.ts'
+import { askVisionModel, clearVisionRouteCache, consumeLlmTextStream } from '../src/vision-router.ts'
 import { encodePcm16LeToWavBase64, splitSpeakableReply } from '../src/voice-dsp.ts'
 import { synthesizeBailianPcm24k, synthesizeBreezeMp3, synthesizeDoubaoSeed2Pcm24k } from '../src/voice-providers.ts'
 import { createQqVoiceQueue, transcribeInboundQqPtt } from '../src/voice-queue.ts'
@@ -152,32 +151,6 @@ describe('media-guard SSRF and FFmpeg isolation', () => {
     ).rejects.toThrow(/non-443/)
   })
 
-  it('blocks Windows NT device paths, protocol schemes, flags, control chars, and sanitizes width=NaN', () => {
-    for (const badPath of [
-      '',
-      '   ',
-      '\\??\\C:\\x',
-      '/??/C:/x',
-      '\\\\?\\C:\\x',
-      '\\\\?/C:/x',
-      '\\?\\C:\\x',
-      '\\\\.\\pipe\\x',
-      '//?/C:/x',
-      '//./pipe/x',
-      '\\\\server\\share\\v.mp4',
-      '//server/share/v.mp4',
-      '\\/server\\share\\v.mp4',
-      'file:/x',
-      'concat:a|b',
-      '-flag',
-      'bad\x00name.mp4',
-    ]) {
-      expect(() => buildSafeLocalFfmpegArgs(badPath, 1), badPath).toThrow()
-    }
-    const argsWin = buildSafeLocalFfmpegArgs('C:\\media\\clip.mp4', 2, Number.NaN)
-    expect(argsWin).toContain('scale=725:-2')
-    expect(argsWin).toContain('C:\\media\\clip.mp4')
-  })
 })
 
 describe('voice DSP, providers, and queue without silk-wasm', () => {
@@ -636,5 +609,125 @@ describe('video-surf security, fetchers, and idle tick', () => {
         }),
       }),
     ).rejects.toThrow(/Bailian TTS JSON content-length exceeded/iu)
+  })
+
+  it('aborts consumeLlmTextStream and llm.generate mid-flight and enforces surrogate-safe maxChars cap', async () => {
+    // 1. Mid-flight abort terminates a hung stream immediately and invokes iterator.return().
+    const streamAbort = new AbortController()
+    let returned = false
+    const hungStream: AsyncIterable<{ type: 'text-delta'; text: string }> = {
+      [Symbol.asyncIterator]() {
+        let index = 0
+        return {
+          next() {
+            index += 1
+            if (index === 1) return Promise.resolve({ done: false, value: { type: 'text-delta', text: 'first ' } })
+            return new Promise(() => {})
+          },
+          return() {
+            returned = true
+            return Promise.resolve({ done: true, value: undefined })
+          },
+        }
+      },
+    }
+    const streamPromise = consumeLlmTextStream(hungStream, { signal: streamAbort.signal })
+    setTimeout(() => { streamAbort.abort(new Error('stream aborted mid-flight')) }, 15)
+    await expect(streamPromise).rejects.toThrow('stream aborted mid-flight')
+    expect(returned).toBe(true)
+
+    // 2. Oversized stream stops early at surrogate-safe maxChars without splitting surrogate pairs.
+    let pulledChunks = 0
+    const runawayStream = async function* () {
+      pulledChunks += 1
+      yield { type: 'text-delta' as const, text: 'aaaa😀bbbb' }
+      pulledChunks += 1
+      yield { type: 'text-delta' as const, text: 'cccc' }
+    }
+    const capped = await consumeLlmTextStream(runawayStream(), { maxChars: 5 })
+    expect(capped.text).toBe('aaaa')
+    expect(capped.text.length).toBeLessThanOrEqual(5)
+    expect(pulledChunks).toBe(1)
+
+    // 3. Default cap bounds runaway multi-chunk streams at 16_384 UTF-16 units.
+    let defaultPulled = 0
+    const hugeStream = async function* () {
+      for (let i = 0; i < 40; i += 1) {
+        defaultPulled += 1
+        yield { type: 'text-delta' as const, text: 'x'.repeat(1_000) }
+      }
+    }
+    const defaultCapped = await consumeLlmTextStream(hugeStream())
+    expect(defaultCapped.text.length).toBe(16_384)
+    expect(defaultPulled).toBe(17)
+
+    // 4. llm.generate receives signal and aborts even if provider ignores cancellation.
+    clearVisionRouteCache()
+    const genAbort = new AbortController()
+    let seenSignal: AbortSignal | undefined
+    let markGenStarted!: () => void
+    const genStarted = new Promise<void>((resolve) => { markGenStarted = resolve })
+    const genPromise = askVisionModel(
+      {
+        llm: {
+          resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }),
+          generate(req) {
+            seenSignal = (req as { signal?: AbortSignal }).signal
+            markGenStarted()
+            return new Promise(() => {})
+          },
+        },
+        attachments: { admitPromptContent: async c => c },
+      },
+      {
+        preferred: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'off' },
+        content: [],
+        signal: genAbort.signal,
+      },
+    )
+    await genStarted
+    expect(seenSignal).toBe(genAbort.signal)
+    genAbort.abort(new Error('generate aborted mid-flight'))
+    await expect(genPromise).rejects.toThrow('generate aborted mid-flight')
+  })
+
+  it('skips sibling models on the same provider and fails over cross-provider on 401/403/quota errors', async () => {
+    clearVisionRouteCache()
+    const calledRoutes: string[] = []
+    const answer = await askVisionModel(
+      {
+        llm: {
+          listProviders: () => [
+            { id: 'aliyun-bailian', configured: true },
+            { id: 'openai', configured: true },
+          ],
+          listModels: async providerId => (
+            providerId === 'aliyun-bailian'
+              ? [
+                { id: 'qwen3.8-omni-flash', inputModalities: ['text', 'image'] },
+                { id: 'qwen-vl-max', inputModalities: ['text', 'image'] },
+              ]
+              : [{ id: 'gpt-4o', inputModalities: ['text', 'image'] }]
+          ),
+          resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }),
+          async generate(req) {
+            calledRoutes.push(`${req.provider}/${req.model}`)
+            if (req.provider === 'aliyun-bailian') {
+              throw new Error('401 Unauthorized: invalid api_key')
+            }
+            return { text: 'cross-provider-ok' }
+          },
+        },
+        attachments: { admitPromptContent: async c => c },
+      },
+      {
+        preferred: { provider: 'aliyun-bailian', model: 'qwen3.8-omni-flash' },
+        content: [{ type: 'text', text: 'describe' }],
+      },
+    )
+    expect(calledRoutes).toEqual(['aliyun-bailian/qwen3.8-omni-flash', 'openai/gpt-4o'])
+    expect(answer.route.provider).toBe('openai')
+    expect(answer.route.model).toBe('gpt-4o')
+    expect(answer.text).toBe('cross-provider-ok')
   })
 })

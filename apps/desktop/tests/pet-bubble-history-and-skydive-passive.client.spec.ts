@@ -105,9 +105,13 @@ describe('P1: Desktop pet bubble recent history ring buffer & recall inbox', () 
     let clock = 10_000
     const store = createPetBubbleHistoryStore(20, () => clock)
 
-    // Empty and placeholder strings are ignored
+    // Empty and placeholder strings (zh and en) are ignored
     expect(store.record({ text: '   ', ttl: 4500 })).toBeUndefined()
     expect(store.record({ text: '正在想…', ttl: 4500 })).toBeUndefined()
+    expect(store.record({ text: 'Thinking...', ttl: 4500 })).toBeUndefined()
+    expect(store.record({ text: 'Thinking…', ttl: 4500 })).toBeUndefined()
+    expect(store.record({ text: 'Connecting...', ttl: 4500 })).toBeUndefined()
+    expect(store.record({ text: 'Connecting…', ttl: 4500 })).toBeUndefined()
     expect(store.count()).toBe(0)
 
     // Consecutive identical text deduplicates while refreshing timestamp

@@ -46,11 +46,5 @@ export const nearestIndex = (rects: Rect[], x: number, y: number): number => {
   return best
 }
 
-/** 把点夹进指定矩形（右/下缘留 1px，保证结果仍满足 pointInRect）。 */
-export const clampPointInRect = (r: Rect, x: number, y: number): { x: number; y: number } => ({
-  x: Math.min(Math.max(x, r.x), rectRight(r) - 1),
-  y: Math.min(Math.max(y, r.y), rectBottom(r) - 1),
-})
-
 /** 并集面积（各屏不重叠时等于面积和；重叠会重复计，仅作诊断）。 */
 export const regionArea = (rects: Rect[]): number => rects.reduce((s, r) => s + r.width * r.height, 0)

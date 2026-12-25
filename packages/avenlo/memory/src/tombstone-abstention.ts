@@ -502,20 +502,16 @@ export class MemoryTombstoneStore {
   }
 
   list(): readonly MemoryTombstoneEntry[] {
-    const rev = this.coreDb.withRead((_db, prepare) => {
+    const outcome = this.coreDb.withRead<
+      | { readonly kind: 'no-table' }
+      | { readonly kind: 'unchanged' }
+      | { readonly kind: 'loaded'; readonly rev: number; readonly entries: readonly MemoryTombstoneEntry[] }
+      | undefined
+    >((_db, prepare) => {
       const hasMeta = prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_meta'").get()
-      return hasMeta === undefined ? -1 : readTombstonesRevFromStmt(prepare)
-    }, -1)
-    if (rev === -1) {
-      if (this.cache !== undefined && this.cachedRev === -1) return this.cache
-      const empty = Object.freeze([] as MemoryTombstoneEntry[])
-      this.cache = empty
-      this.cachedRev = -1
-      getTombstoneIndex(empty)
-      return this.cache
-    }
-    if (this.cache !== undefined && this.cachedRev === rev) return this.cache
-    const entries = this.coreDb.withRead((_db, prepare) => {
+      if (hasMeta === undefined) return { kind: 'no-table' }
+      const rev = readTombstonesRevFromStmt(prepare)
+      if (this.cache !== undefined && this.cachedRev === rev) return { kind: 'unchanged' }
       const rows = prepare('SELECT payload_json FROM memory_tombstones ORDER BY rowid ASC').all() as { payload_json: string }[]
       const parsed: MemoryTombstoneEntry[] = []
       for (const row of rows) {
@@ -526,12 +522,22 @@ export class MemoryTombstoneStore {
           console.warn('[avenlo-memory] tombstone row parse fallback:', error instanceof Error ? error.message : error)
         }
       }
-      return parsed
-    }, [] as MemoryTombstoneEntry[])
-    this.cache = entries
-    this.cachedRev = rev
-    getTombstoneIndex(entries)
-    return entries
+      return { kind: 'loaded', rev, entries: parsed }
+    }, undefined)
+    if (outcome === undefined) return this.cache ?? []
+    if (outcome.kind === 'unchanged') return this.cache ?? []
+    if (outcome.kind === 'no-table') {
+      if (this.cache !== undefined && this.cachedRev === -1) return this.cache
+      const empty = Object.freeze([] as MemoryTombstoneEntry[])
+      this.cache = empty
+      this.cachedRev = -1
+      getTombstoneIndex(empty)
+      return this.cache
+    }
+    this.cache = outcome.entries
+    this.cachedRev = outcome.rev
+    getTombstoneIndex(outcome.entries)
+    return outcome.entries
   }
 
   /** 在外部已开启的 `BEGIN IMMEDIATE` 事务中同步写入零明文哈希与双元组摘要墓碑（实现忘却单事务原子提交）。 */

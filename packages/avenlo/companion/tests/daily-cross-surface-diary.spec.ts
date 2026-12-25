@@ -498,7 +498,7 @@ describe('daily cross-surface synthesis for evening diary and daily review', () 
     expect(diaryPromptAfterSkydive).not.toContain('帮我滚动到底部点提交')
   })
 
-  it('bounds Honeycomb to 6x140 and QQ to latest 12x120 in chronological order with surrogate-safe clipping', async () => {
+  it('enforces per-source reserved Honeycomb caps (4 notes, 3 cues prioritizing voice, 3 memories, <=10 total) and QQ 12x120 surrogate-safely', async () => {
     const h = await createHarness()
     const baseMs = localMs(2026, 11, 13, 10, 0, 0, 0)
 
@@ -520,6 +520,32 @@ describe('daily cross-surface synthesis for evening diary and daily review', () 
         }))
       }
 
+      // 5 regular text cues + 2 voice cues (older timestamps) -> voice cues MUST NOT be starved!
+      const insertCue = prepare('INSERT INTO memory_cues (id, session_id, created_at, payload_json) VALUES (?, ?, ?, ?)')
+      for (let i = 1; i <= 2; i += 1) {
+        const at = new Date(baseMs + i * 10_000).toISOString()
+        insertCue.run(`vc-${String(i)}`, 'avenlo-pet:voice:root-1', at, JSON.stringify({
+          id: `vc-${String(i)}`, sessionId: 'avenlo-pet:voice:root-1', snippet: `语音通话线索${String(i)}-${'🎙'.repeat(12)}`, at,
+        }))
+      }
+      for (let i = 1; i <= 5; i += 1) {
+        const at = new Date(baseMs + (i + 10) * 60_000).toISOString()
+        insertCue.run(`tc-${String(i)}`, 'root-1', at, JSON.stringify({
+          id: `tc-${String(i)}`, sessionId: 'root-1', snippet: `文字线索${String(i)}`, at,
+        }))
+      }
+
+      // 4 active global memories -> capped at 3
+      const insertMem = prepare(
+        `INSERT INTO memories (id, status, category, kind, scope_kind, scope_id, text, serial_no, valid_from, valid_to, updated_at, payload_json)
+         VALUES (?, 'active', 'user_fact', 'profile', 'global', NULL, ?, ?, NULL, NULL, ?, ?)`,
+      )
+      for (let i = 1; i <= 4; i += 1) {
+        const at = new Date(baseMs + (i + 20) * 60_000).toISOString()
+        const text = `当日记忆${String(i)}`
+        insertMem.run(`mem-cap-${String(i)}`, text, i, at, JSON.stringify({ id: `mem-cap-${String(i)}`, text, createdAt: at }))
+      }
+
       const insertQq = prepare(
         'INSERT INTO qq_chat_messages (scope_key, direction, sender_id, sender_name, text, quote_text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
       )
@@ -531,7 +557,11 @@ describe('daily cross-surface synthesis for evening diary and daily review', () 
     })
 
     const digest = readDailyCrossSurfaceDigest(h.ctx, TARGET_DATE, isSafeRoleText)
-    expect(digest.honeycomb).toHaveLength(6)
+    expect(digest.honeycomb).toHaveLength(10)
+    expect(digest.honeycomb.filter(item => item.startsWith('桌面记录'))).toHaveLength(4)
+    expect(digest.honeycomb.filter(item => item.startsWith('语音通话线索'))).toHaveLength(2)
+    expect(digest.honeycomb.filter(item => item.startsWith('文字线索'))).toHaveLength(1)
+    expect(digest.honeycomb.filter(item => item.startsWith('当日记忆'))).toHaveLength(3)
     for (const entry of digest.honeycomb) {
       expect(Array.from(entry).length).toBeLessThanOrEqual(140)
       expect(entry.isWellFormed()).toBe(true)

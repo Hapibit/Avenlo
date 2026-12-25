@@ -71,16 +71,6 @@ export function parseVoicePreviewInput(kind: unknown, voiceId: unknown): VoicePr
   return { kind, voiceId: trimmed }
 }
 
-/**
- * 为 24 kHz 单声道 16 位 PCM 数据封装标准 44 字节 RIFF/WAVE 文件头。
- * @param pcm16 - 原始 s16le PCM 字节流。
- * @param sampleRate - 采样率，默认 24000 Hz。
- * @returns 可由浏览器 `<audio>` 直接播放的完整 WAV 数据。
- */
-export function wrapPcm16AsWav(pcm16: Buffer, sampleRate = SAMPLE_RATE): Buffer {
-  return encodePcm16ToWav(pcm16, sampleRate)
-}
-
 function createPreviewCollector(
   timeoutMessage: string,
   emptyMessage: string,

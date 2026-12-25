@@ -1,5 +1,5 @@
 /** Local Web document and authenticated HTTP forwarding for the application window. */
-import { readFile } from 'node:fs/promises'
+import { readFile, realpath } from 'node:fs/promises'
 import { extname, resolve, sep } from 'node:path'
 
 const MIME: Readonly<Record<string, string>> = {
@@ -26,6 +26,16 @@ const APPLICATION_POLICY = [
   "form-action 'self'",
   "frame-ancestors 'none'",
 ].join('; ')
+
+const SVG_POLICY = "default-src 'none'; sandbox"
+
+function errnoHttpStatus(error: unknown): 400 | 404 | null {
+  if (typeof error !== 'object' || error === null || !('code' in error)) return null
+  const code = error.code
+  if (code === 'ENOENT' || code === 'EISDIR' || code === 'ENOTDIR') return 404
+  if (code === 'EINVAL' || code === 'ENAMETOOLONG' || code === 'ERR_INVALID_ARG_VALUE') return 400
+  return null
+}
 
 /** Options controlling static local web document responses. */
 export interface ServeWebDocumentOptions {
@@ -94,12 +104,28 @@ export async function serveWebDocument(
   const target = resolve(root, '.' + (pathname === '/' ? '/index.html' : pathname))
   const directory = resolve(root)
   if (!target.startsWith(directory + sep)) return new Response(null, { status: 403 })
-  let body: Buffer
-  try { body = await readFile(target) } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return new Response(null, { status: 404 })
+  let realDirectory: string
+  let realTarget: string
+  try {
+    realDirectory = await realpath(directory)
+    realTarget = await realpath(target)
+  } catch (error) {
+    const status = errnoHttpStatus(error)
+    if (status !== null) return new Response(null, { status })
     throw error
   }
-  const ext = extname(target).toLowerCase()
+  const realPrefix = realDirectory.endsWith(sep) ? realDirectory : realDirectory + sep
+  const contained = process.platform === 'win32'
+    ? realTarget.toLowerCase().startsWith(realPrefix.toLowerCase())
+    : realTarget.startsWith(realPrefix)
+  if (!contained) return new Response(null, { status: 403 })
+  let body: Buffer
+  try { body = await readFile(realTarget) } catch (error) {
+    const status = errnoHttpStatus(error)
+    if (status !== null) return new Response(null, { status })
+    throw error
+  }
+  const ext = extname(realTarget).toLowerCase()
   const injectBootReady = options?.injectBootReady !== false
   const payload: Uint8Array = injectBootReady && (pathname === '/' || pathname === '/index.html')
     ? Buffer.from(body.toString().replace('<head>', '<head>' + BOOT), 'utf8')
@@ -108,7 +134,9 @@ export async function serveWebDocument(
   const baseHeaders: Record<string, string> = {
     'content-type': MIME[ext] ?? 'application/octet-stream',
     'accept-ranges': 'bytes',
-    ...(ext === '.html' ? { 'content-security-policy': APPLICATION_POLICY } : {}),
+    ...(ext === '.html'
+      ? { 'content-security-policy': APPLICATION_POLICY }
+      : ext === '.svg' ? { 'content-security-policy': SVG_POLICY } : {}),
   }
   const parsedRange = parseSingleByteRange(request.headers.get('range'), total)
   if (parsedRange.kind === 'unsatisfiable') {

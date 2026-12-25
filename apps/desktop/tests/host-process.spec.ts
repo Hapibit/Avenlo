@@ -253,7 +253,10 @@ describe('forced Windows Host process-tree termination', () => {
       cb(null)
     })
     expect(ok).toBe(true)
-    expect(calls).toEqual([{ file: 'taskkill.exe', args: ['/PID', '43210', '/T', '/F'] }])
+    expect(calls).toEqual([{
+      file: join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe'),
+      args: ['/PID', '43210', '/T', '/F'],
+    }])
 
     const failed = await killWindowsProcessTree(43210, (_file, _args, _opts, cb) => {
       cb(new Error('Access denied'))

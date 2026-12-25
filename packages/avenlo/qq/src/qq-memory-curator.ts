@@ -19,14 +19,13 @@ import {
   invalidateCoreMemoryByIdInTx,
   looksLikeSecretText,
 } from './owner-memory-bridge.ts'
-import type { QqChatService } from './qq-chat-service.ts'
+import { isValidConversationScopeKey, type QqChatService } from './qq-chat-service.ts'
 import { generateTurnReply } from './qq-history.ts'
 import { escapeXmlText } from './qq-shared-utils.ts'
 import {
   asQqGroupId,
   asQqUserId,
   asSqlString,
-  QQ_ID_RE,
   resolveSqlRunner,
   sliceUtf16Safe,
   type AvenloSqlSource,
@@ -79,13 +78,6 @@ export interface QqMemoryCurator {
 }
 
 const escapeSqlLikePattern = (s: string): string => s.replace(/[\\%_]/gu, ch => `\\${ch}`)
-
-function isValidActiveScopeKey(scopeKey: string): boolean {
-  if (scopeKey === 'owner_main') return true
-  if (scopeKey.startsWith('social_dm:qq:')) return QQ_ID_RE.test(scopeKey.slice('social_dm:qq:'.length))
-  if (scopeKey.startsWith('social_group:qq:')) return QQ_ID_RE.test(scopeKey.slice('social_group:qq:'.length))
-  return false
-}
 
 function scopeTypeOf(scopeKey: string): 'owner_main' | 'social_dm' | 'social_group' {
   if (scopeKey === 'owner_main') return 'owner_main'
@@ -375,7 +367,7 @@ export function createQqMemoryCurator(deps: {
         if (!Number.isSafeInteger(id) || id <= 0) continue
         if (opts.onlyIds && !opts.onlyIds.has(id)) continue
         const scopeKey = asSqlString(row.scope_key).trim()
-        if (!isValidActiveScopeKey(scopeKey)) continue
+        if (!isValidConversationScopeKey(scopeKey)) continue
         if (opts.scopeFilter && scopeKey !== opts.scopeFilter) continue
         if (scopeKey === 'owner_main') {
           if (
@@ -432,7 +424,7 @@ export function createQqMemoryCurator(deps: {
     listQqMemories(input) {
       const rawScope = typeof input?.scopeKey === 'string' ? input.scopeKey.trim() : ''
       const scopeFilter = rawScope && rawScope !== 'all' ? rawScope : undefined
-      if (scopeFilter !== undefined && !isValidActiveScopeKey(scopeFilter)) {
+      if (scopeFilter !== undefined && !isValidConversationScopeKey(scopeFilter)) {
         return {
           ok: false,
           code: 'VALIDATION_ERROR',
@@ -467,7 +459,7 @@ export function createQqMemoryCurator(deps: {
         if (!row) return { deleted: false, invalidatedCore: false }
         const scopeKey = asSqlString(row.scope_key).trim()
         const content = asSqlString(row.content).trim()
-        if (!isValidActiveScopeKey(scopeKey)) return { deleted: false, invalidatedCore: false }
+        if (!isValidConversationScopeKey(scopeKey)) return { deleted: false, invalidatedCore: false }
         if (scopeKey === 'owner_main') {
           const activeOwner = readActiveOwnerState(prepare)
           if (
@@ -510,7 +502,7 @@ export function createQqMemoryCurator(deps: {
         return { ok: true, value: { extracted: 0, items: [], reason: 'disposed' } }
       }
       const scopeKey = typeof input.scopeKey === 'string' ? input.scopeKey.trim() : ''
-      if (!scopeKey || !isValidActiveScopeKey(scopeKey)) {
+      if (!scopeKey || !isValidConversationScopeKey(scopeKey)) {
         return {
           ok: false,
           code: 'VALIDATION_ERROR',

@@ -426,6 +426,7 @@ describe('Feature + P2: Cross-surface global growth evolution & auto-evolution b
       added: 1,
       traits: ['面对复杂排查或晚间协作时先给精炼步骤清单，再按追问展开细节'],
       scope: 'all',
+      notRetained: 1,
     })
     expect(capturedPrompts).toHaveLength(1)
     expect(capturedPrompts[0]).toContain('直接给我关键步骤就行')

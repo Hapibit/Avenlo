@@ -117,3 +117,47 @@ test('首次加载完成前输入不会卡死在加载中，且取消删除保�
     panel.dispose()
   }
 })
+
+test('宿主错误消息在中英文 locale 下均做本地化兜底与清理', async () => {
+  const dom = new JSDOM('<!doctype html><html lang="en"><body></body></html>')
+  globalThis.document = dom.window.document
+  const panel = createPetTodoPanel({
+    list: async () => [],
+    add: async () => { throw new Error('待办请求超时') },
+    update: async () => { throw new Error('某个未翻译的宿主报错') },
+    remove: async () => { throw new Error('   \n  ') },
+  })
+  try {
+    document.body.append(panel.el)
+    await panel.refresh()
+    const input = panel.el.querySelector('[name=text]')
+    input.value = 'Check i18n'
+    panel.el.querySelector('form').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }))
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.equal(panel.el.querySelector('[role=alert]').textContent, 'Todo request timed out')
+
+    const enWrap = createPetTodoPanel({
+      list: async () => { throw new Error('network down\nstack trace') },
+      add: async () => {},
+      update: async () => {},
+      remove: async () => {},
+    })
+    document.body.append(enWrap.el)
+    await enWrap.refresh()
+    assert.equal(enWrap.el.querySelector('[role=alert]').textContent, 'Operation failed: network down')
+    enWrap.dispose()
+
+    const cjkHidden = createPetTodoPanel({
+      list: async () => { throw new Error('未映射的中文内部异常') },
+      add: async () => {},
+      update: async () => {},
+      remove: async () => {},
+    })
+    document.body.append(cjkHidden.el)
+    await cjkHidden.refresh()
+    assert.equal(cjkHidden.el.querySelector('[role=alert]').textContent, 'Operation failed, please retry')
+    cjkHidden.dispose()
+  } finally {
+    panel.dispose()
+  }
+})

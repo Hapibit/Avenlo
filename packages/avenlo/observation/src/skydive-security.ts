@@ -5,7 +5,7 @@
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { filterTargetWindows, MAX_CUA_ELEMENTS } from './backend.ts'
 import { normalizeObservationTarget } from './consent.ts'
-import { pickDefined, runWithAbortSignal } from './internal-utils.ts'
+import { pickDefined, runWithAbortSignal, sanitizeSecurityError } from './internal-utils.ts'
 import { collapseTargetWhitespace, normalizeProcessKey, parseScreenScope } from './screen-target.ts'
 import type { ObservationStateRegistry } from './state.ts'
 import {
@@ -66,14 +66,6 @@ export interface SkydiveSecurityGuardSink {
   deletePendingBgUiScan?(key: string, controller?: AbortController): void
   cancelPendingBgUiScans?(sessionId?: SessionId): void
   wasObservedWithoutUiTree?(sessionId: SessionId, targetKey: string): boolean
-}
-
-function sanitizeSecurityError(error: unknown): string {
-  if (error instanceof Error) {
-    const code = 'code' in error && typeof error.code === 'string' ? `:${error.code}` : ''
-    return `${error.name}${code}`
-  }
-  return typeof error
 }
 
 function parseProbeProcessName(activeWindow: string | undefined): string | undefined {

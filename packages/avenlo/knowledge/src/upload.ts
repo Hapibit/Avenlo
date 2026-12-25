@@ -336,7 +336,7 @@ export async function publishKnowledgeOriginal(root: string, maxFileBytes: numbe
     try {
       await checkStorageDirectories()
       const namedStage = await lstat(staging, { bigint: true })
-      if (stagedIdentity !== undefined && sameInode(stagedIdentity, namedStage)) {
+      if (namedStage.isFile() && (stagedIdentity === undefined || sameInode(stagedIdentity, namedStage))) {
         await rm(staging, { force: true })
       }
     } catch (error) {

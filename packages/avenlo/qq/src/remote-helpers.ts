@@ -688,6 +688,8 @@ export function buildQqOverviewSnapshot(params: {
   }
   const rawPausedUntilMs = surf.getPausedUntilMs('bilibili')
   const activePausedUntilMs = rawPausedUntilMs !== null && rawPausedUntilMs > t ? rawPausedUntilMs : null
+  const rawDouyinPausedUntilMs = surf.getPausedUntilMs('douyin')
+  const activeDouyinPausedUntilMs = rawDouyinPausedUntilMs !== null && rawDouyinPausedUntilMs > t ? rawDouyinPausedUntilMs : null
   const recentSurf = surf.listRecentEntries(50)
   const persistedLastSurfAt = recentSurf[0]?.createdAtMs ?? null
   const lastSurfAt = runtimeSurf?.lastSurfAt !== undefined && runtimeSurf.lastSurfAt !== null
@@ -696,6 +698,7 @@ export function buildQqOverviewSnapshot(params: {
   const surfStatus: QqSurfRuntimeStatus = {
     enabled: s.surfEnabled,
     pausedUntilMs: activePausedUntilMs,
+    douyinPausedUntilMs: activeDouyinPausedUntilMs,
     lastSurfAt,
     lastReason: runtimeSurf?.lastReason ?? null,
     running: runtimeSurf?.running === true,
@@ -722,6 +725,7 @@ export function buildQqOverviewSnapshot(params: {
       enabled: s.surfEnabled,
       publicCommentLockedOff: PUBLIC_COMMENT_DISABLED,
       biliPausedUntilMs: rawPausedUntilMs,
+      douyinPausedUntilMs: rawDouyinPausedUntilMs,
       dailyTokensUsed: surf.tokensUsedSince(t - 86_400_000),
       dailyTokensCap: DAILY_SURF_TOKENS_CAP,
       frameCount: isValidSurfFrameCount(s.surfFrameCount) ? s.surfFrameCount : DEFAULT_SURF_FRAME_COUNT,

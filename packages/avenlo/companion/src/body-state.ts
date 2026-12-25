@@ -4,7 +4,7 @@
  * Copyright (c) 2026 xingzhu, MIT. 状态输入和持久化由 Avenlo 提供。
  */
 import { cycleCalendar, cycleDay, cycleForecast, hormoneLevels, phaseOf } from './body.ts'
-import { toReferenceCircadianHour } from './model.ts'
+import { follow, localDecimalHour, nightLevel, toReferenceCircadianHour } from './model.ts'
 import { pickDefined } from './shared.ts'
 import type { CyclePhase } from './body.ts'
 
@@ -132,8 +132,6 @@ export interface HomeBodyState { config: HomeBodyConfig; daily: DailyBody; physi
 
 const clamp = (value: number) => Math.max(0, Math.min(1, value))
 const percent = (value: number) => Math.round(clamp(value) * 100)
-const follow = (value: number, target: number, hours: number, tau: number) =>
-  value + (target - value) * (1 - 0.5 ** (hours / Math.max(0.05, tau)))
 const defaultSchedule: BodySchedule = { wakeHour: 9, sleepHour: 1 }
 
 /**
@@ -271,13 +269,6 @@ export function validateBodyInputs(
       typeof sleep !== 'number' || !Number.isFinite(sleep) || sleep < 0 || sleep > 24) throw new Error('companion: invalid body schedule')
 }
 
-function localDecimalHour(ms: number): number {
-  const date = new Date(ms)
-  return date.getHours() + date.getMinutes() / 60 + date.getSeconds() / 3600 + date.getMilliseconds() / 3_600_000
-}
-function nightLevel(hour: number): number {
-  return hour >= 21 || hour < 7 ? Math.min(1, 0.55 + (hour >= 21 ? hour - 21 : hour + 3) * 0.08) : 0
-}
 function noradrenalineBase(hour: number): number {
   return hour < 6 ? 0.22 : hour < 9 ? 0.45 : hour < 12 ? 0.72 : hour < 14 ? 0.55 : hour < 18 ? 0.70 : hour < 22 ? 0.60 : 0.35
 }

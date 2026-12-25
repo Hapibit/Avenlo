@@ -365,9 +365,6 @@ export async function rerankRecallCandidates(options: {
   return { records: records.slice(0, limit), rerankedBy: 'none', diagnosticReason: lastDiagnostic }
 }
 
-/** `rerankRecallCandidates` 的语义别名导出，兼容模型精排调用入口。 */
-export const rerankRecallCandidatesWithModel = rerankRecallCandidates
-
 async function tryBailianRerank(params: {
   readonly ctx: Context
   readonly query: string

@@ -164,25 +164,6 @@ export function renderTutoringAffectDynamicContext(
   ].join('\n')
 }
 
-/**
- * 渲染单块 `<companion_tutoring_affect>` 教学情感与近期学习微轨迹上下文（兼容旧单条或数组签名）。
- * @param learningInput - 可选单条学习信号或按时间升序排列的近期学习轨迹数组。
- * @param nowOrStyle - 可选计算时间戳（毫秒）或用户教学风格偏好（默认 `'balanced'`）。
- * @param maybeNow - 当第二参数为教学风格时可选传入的计算时间戳（毫秒）。
- * @returns 包裹在 `<companion_tutoring_affect>` 标签内的引导文本。
- */
-export function renderTutoringAffectContext(
-  learningInput?: CompanionLearningSignal | readonly CompanionLearningSignal[],
-  nowOrStyle: number | CompanionTeachingStyle = Date.now(),
-  maybeNow?: number,
-): string {
-  const { styleHint, signalLines } = buildTutoringAffectLines(learningInput, nowOrStyle, maybeNow)
-  const headerLines = styleHint
-    ? [...BASE_TUTORING_AFFECT_LINES, TEACHING_STYLE_PRECEDENCE_LINE, styleHint]
-    : [...BASE_TUTORING_AFFECT_LINES]
-  return ['<companion_tutoring_affect>', ...headerLines, ...signalLines, '</companion_tutoring_affect>'].join('\n')
-}
-
 /** `renderExpressionContext` 可选挂载的零冗余灵魂联动上下文输入。 */
 export interface ExpressionContextOptions {
   readonly ambient?: CompanionAmbientNow

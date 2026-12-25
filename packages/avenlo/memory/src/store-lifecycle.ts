@@ -27,7 +27,7 @@ import {
 } from './fsrs.ts'
 import { errorMessage, newerIsoTimestamp, pickDefined, trustRankOf } from './internal-helpers.ts'
 export { newerIsoTimestamp, trustRankOf }
-import { computeBodySha256, computeCardRelativePath, type MemoryCardEditDiff } from './memory-cards.ts'
+import { computeBodySha256, computeCardRelativePath } from './memory-cards.ts'
 import { computeVersionCausalClosure, scopeKeyOf } from './ops-log.ts'
 import type { SubagentProposalRecord } from './runtime-db.ts'
 import { copies, sameSource } from './store-context.ts'
@@ -1489,34 +1489,6 @@ export class OwnerPlanRegistry {
   clearAll(): void {
     for (const id of [...this.plans.keys()]) this.cancel(id)
   }
-}
-
-/** Execute preview-confirmed local markdown card edit diffs with >50% bulk-delete fuse and secret refusal. */
-export async function executeLocalCardEdits(params: {
-  readonly memories: MemoryDocument
-  readonly diffs: readonly MemoryCardEditDiff[]
-  readonly forget: (id: MemoryId) => Promise<void>
-  readonly updateText: (id: MemoryId, newText: string) => Promise<void>
-}): Promise<{ readonly updated: number; readonly deleted: number; readonly skipped: number }> {
-  const { memories, diffs, forget, updateText } = params
-  const active = memoryValidity(memories)
-  const totalActive = memories.records.filter(row => active(row.id)).length
-  const pendingDeletes = diffs.filter(d => d.kind === 'deleted' && d.blockedReason === undefined)
-  if (totalActive >= 2 && pendingDeletes.length / totalActive > 0.5) {
-    throw new Error('memory: 触发防误删熔断（批量删除超过 50%），已拒绝提交。')
-  }
-  let updated = 0, deleted = 0, skipped = 0
-  for (const diff of diffs) {
-    if (diff.blockedReason !== undefined) { skipped += 1; continue }
-    try {
-      if (diff.kind === 'deleted') {
-        await forget(diff.id); deleted += 1
-      } else if (diff.newText !== undefined) {
-        refuseSecrets(diff.newText); refuseDeniedWrite(diff.newText); await updateText(diff.id, diff.newText); updated += 1
-      }
-    } catch { skipped += 1 }
-  }
-  return { updated, deleted, skipped }
 }
 
 /** Execute a deterministic {@link SubagentSettlementPlan} with conflict fallback and poison-pill isolation. */

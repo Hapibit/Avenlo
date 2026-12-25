@@ -78,10 +78,11 @@ export async function killWindowsProcessTree(
   pid: number,
   execFileImpl: ProcessTreeExecFile = defaultProcessTreeExecFile,
 ): Promise<boolean> {
+  const taskkillPath = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe')
   return await new Promise<boolean>((resolve) => {
     try {
       execFileImpl(
-        'taskkill.exe',
+        taskkillPath,
         ['/PID', String(pid), '/T', '/F'],
         { windowsHide: true, timeout: 5_000 },
         (error) => { resolve(error === null) },

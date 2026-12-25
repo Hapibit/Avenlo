@@ -8,7 +8,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
-import { peekPtcRuntime, registerReadonlyPtcTool, supportsFullReadonlySandbox } from './readonly-ptc.ts'
+import { peekPtcRuntime, READONLY_PTC_TOOL_NAME, registerReadonlyPtcTool, supportsFullReadonlySandbox } from './readonly-ptc.ts'
 import { installExplainSelfRepair } from './self-repair.ts'
 import { registerExplainTools } from './tools.ts'
 import { DEFAULT_MAX_WIDGET_BYTES } from './types.ts'
@@ -171,6 +171,46 @@ function mountOnRootAgents(
   })
 }
 
+interface SandboxStatusHandle {
+  status(): {
+    readonly backend?: unknown
+    readonly runner?: unknown
+    readonly provider?: unknown
+    readonly enforcement?: unknown
+  } | null | undefined
+}
+
+function isSandboxStatusHandle(value: unknown): value is SandboxStatusHandle {
+  return typeof value === 'object' && value !== null && 'status' in value && typeof value.status === 'function'
+}
+
+interface OptionalServiceReader {
+  get(name: string): unknown
+}
+
+function isOptionalServiceReader(value: unknown): value is OptionalServiceReader {
+  return typeof value === 'object' && value !== null && 'get' in value && typeof value.get === 'function'
+}
+
+function describeReadonlySandboxSkipReason(scope: Context): string {
+  const raw: unknown = isOptionalServiceReader(scope) ? scope.get('sandbox') : undefined
+  if (isSandboxStatusHandle(raw)) {
+    const status = raw.status()
+    if (status !== null && status !== undefined) {
+      const backend = status.backend ?? status.runner ?? status.provider
+      const enforcement = status.enforcement
+      const parts = [
+        typeof backend === 'string' && backend.length > 0 ? `backend=${backend}` : undefined,
+        typeof enforcement === 'string' && enforcement.length > 0 ? `enforcement=${enforcement}` : undefined,
+      ].filter((part): part is string => part !== undefined)
+      if (parts.length > 0) return `${parts.join(', ')}, platform=${process.platform}`
+    }
+  }
+  return process.platform === 'win32'
+    ? 'platform=win32 (partial windows-acl or non-full sandbox)'
+    : `platform=${process.platform} (non-full sandbox)`
+}
+
 /**
  * Mount `avenlo_explain_widget` on all live and newly created root Agents.
  * @param ctx - Host plugin fiber context.
@@ -195,9 +235,20 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     )
   })
 
+  let loggedReadonlyPtcSkip = false
   const mountReadonlyPtc = ctx.inject(['agents', 'tools', 'ptcRuntime' as keyof Context], async (scope) => {
     if (peekPtcRuntime(scope)?.supportsStrictReadOnlyProcess !== true) return
-    if (!await supportsFullReadonlySandbox(scope, lifetime.signal)) return
+    if (!await supportsFullReadonlySandbox(scope, lifetime.signal)) {
+      if (!loggedReadonlyPtcSkip && !lifetime.signal.aborted) {
+        loggedReadonlyPtcSkip = true
+        ctx.logger.info(
+          'avenlo-explain: skipping %s (%s); requires a full read-only process sandbox (e.g., macOS Seatbelt or Linux bwrap); partial sandboxes such as Windows ACL (windows-acl) are intentionally unsupported',
+          READONLY_PTC_TOOL_NAME,
+          describeReadonlySandboxSkipReason(scope),
+        )
+      }
+      return
+    }
     if (lifetime.signal.aborted) return
     mountOnRootAgents(scope, agent => registerReadonlyPtcTool(agent, scope, lifetime.signal))
   })

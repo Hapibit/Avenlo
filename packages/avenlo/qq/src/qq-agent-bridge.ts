@@ -25,9 +25,11 @@ import {
   DEFAULT_TASK_TIMEOUT_MS,
   EXPLICIT_TASK_RE,
   extractPureAssistantText,
+  formatPinnedSessionUnavailableMessage,
   GUI_TAKEOVER_DENIED_TOOLS,
   hasOwnedMessageQueuedInInbox,
   installRecursionLock,
+  isAgentInPlanMode,
   isClearComputerWorkIntent,
   isSessionEventLike,
   listEligibleDesktopRoots,
@@ -36,7 +38,9 @@ import {
   readSessionEvents,
   readTurnEndOutcome,
   splitReplyIntoQqChunks,
+  subscribeBridgeWaitNotices,
   summarizeTask,
+  type EligibleDesktopRoot,
   type StructuralAgentUserMessage,
   type StructuralBridgeAgent,
   type StructuralBridgeAgentsRegistry,
@@ -46,12 +50,16 @@ import {
   type StructuralSessionEvent,
 } from './qq-agent-bridge-helpers.ts'
 import {
+  classifyLlmErrorKind,
+  formatHonestLlmErrorDetail,
+  getSanitizedLlmErrorHint,
+} from './qq-llm-fallback.ts'
+import {
   captureOwnerQqPromises,
   type OwnerQqPromiseInput,
 } from './qq-promise-capture.ts'
 import { isRecord } from './qq-shared-utils.ts'
 import {
-  sliceUtf16Safe,
   type DshHostContextLike,
   type InboundQqMessage,
   type LoggerLike,
@@ -167,16 +175,22 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
 
   const isBridgeDisposed = (): boolean => disposed || deps.isDisposed()
 
-  const resolveTargetAgent = (): { readonly agent: StructuralBridgeAgent; readonly sessionId: string } | null => {
+  type TargetResolution =
+    | { readonly kind: 'found'; readonly agent: StructuralBridgeAgent; readonly sessionId: string }
+    | { readonly kind: 'none_open' }
+    | { readonly kind: 'pinned_unavailable'; readonly preferredSessionId: string; readonly available: readonly EligibleDesktopRoot[] }
+
+  const resolveTargetAgent = (): TargetResolution => {
     const eligible = listEligibleDesktopRoots(deps.ctx, deps.log)
-    if (eligible.length === 0) return null
+    if (eligible.length === 0) return { kind: 'none_open' }
     const preferred = deps.getPreferredSessionId()?.trim() || null
     if (preferred) {
       const exact = eligible.find(item => item.sessionId === preferred)
-      if (exact) return { agent: exact.agent, sessionId: exact.sessionId }
+      if (exact) return { kind: 'found', agent: exact.agent, sessionId: exact.sessionId }
+      return { kind: 'pinned_unavailable', preferredSessionId: preferred, available: eligible }
     }
     const first = eligible[0]
-    return first ? { agent: first.agent, sessionId: first.sessionId } : null
+    return first ? { kind: 'found', agent: first.agent, sessionId: first.sessionId } : { kind: 'none_open' }
   }
 
   const canSendToOwner = (ownerQq: QqUserId): boolean => (
@@ -342,6 +356,7 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
     let timeoutTimer: ReturnType<typeof setTimeout> | null = null
     let releaseLock: () => void = () => {}
     let unsubscribe: () => void = () => {}
+    let unsubscribeWaitNotices: () => void = () => {}
     let resolveCompletion!: (status: QqOwnerAgentTaskStatus) => void
     const completion = new Promise<QqOwnerAgentTaskStatus>((resolve) => {
       resolveCompletion = resolve
@@ -361,6 +376,7 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
         clearTimeout(timeoutTimer)
         timeoutTimer = null
       }
+      unsubscribeWaitNotices()
       unsubscribe()
       releaseLock()
       if (activeRun === run) activeRun = null
@@ -440,10 +456,13 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
         return
       }
       if (outcome.kind === 'error') {
-        const detail = outcome.errorMessage ? `（${sliceUtf16Safe(outcome.errorMessage, 140)}）` : ''
+        const rawDetail = outcome.errorMessage ? formatHonestLlmErrorDetail(outcome.errorMessage, 240) : 'unspecified error'
+        deps.log?.warn?.(`[avenlo-qq] desktop agent turn failed: ${rawDetail}`)
+        const kind = outcome.errorMessage ? classifyLlmErrorKind(outcome.errorMessage) : 'unknown'
+        const hint = kind === 'unknown' ? '执行时发生内部错误' : getSanitizedLlmErrorHint(kind)
         void finalize({
           status: 'failed',
-          notifyQqText: `电脑端任务执行出错了${detail}，你可以在电脑端会话里查看详情。`,
+          notifyQqText: `电脑端任务执行出错了（${hint}），你可以在电脑端会话里查看详情。`,
         }).then(undefined, (err: unknown) => {
           deps.log?.warn?.(`[avenlo-qq] failed turn finalize warning: ${err instanceof Error ? err.message : String(err)}`)
         })
@@ -463,6 +482,18 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
     }
 
     releaseLock = installRecursionLock(agent, deps.log)
+    unsubscribeWaitNotices = subscribeBridgeWaitNotices({
+      ctx: deps.ctx,
+      agent,
+      sessionId,
+      onWaitNotice: (message) => {
+        if (run.settled) return
+        void sendOwnerReply(ownerQq, message).then(undefined, (err: unknown) => {
+          deps.log?.warn?.(`[avenlo-qq] approval/question notice send warning: ${err instanceof Error ? err.message : String(err)}`)
+        })
+      },
+      log: deps.log,
+    })
     const sub = subscribeTargetSession(
       agent,
       sessionId,
@@ -529,10 +560,13 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
         agent.followup(userMsg)
       }
     } catch (err) {
-      const detail = err instanceof Error ? sliceUtf16Safe(err.message, 120) : String(err)
+      const rawDetail = formatHonestLlmErrorDetail(err, 240)
+      deps.log?.warn?.(`[avenlo-qq] agent dispatch failed: ${rawDetail}`)
+      const kind = classifyLlmErrorKind(err)
+      const hint = kind === 'unknown' ? '会话调度失败，请稍后重试' : getSanitizedLlmErrorHint(kind)
       void finalize({
         status: 'failed',
-        notifyQqText: `未能把任务交给电脑会话（${detail}）。`,
+        notifyQqText: `未能把任务交给电脑会话（${hint}），你可以在电脑端会话里查看详情。`,
       }).then(undefined, (finErr: unknown) => {
         deps.log?.warn?.(`[avenlo-qq] dispatch error finalize warning: ${finErr instanceof Error ? finErr.message : String(finErr)}`)
       })
@@ -552,10 +586,13 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
         },
         (err: unknown) => {
           if (run.settled) return
-          const detail = err instanceof Error ? `（${sliceUtf16Safe(err.message, 120)}）` : ''
+          const rawDetail = formatHonestLlmErrorDetail(err, 240)
+          deps.log?.warn?.(`[avenlo-qq] agent whenIdle failed: ${rawDetail}`)
+          const kind = classifyLlmErrorKind(err)
+          const hint = kind === 'unknown' ? '执行时发生内部错误' : getSanitizedLlmErrorHint(kind)
           return finalize({
             status: 'failed',
-            notifyQqText: `电脑端任务执行出错了${detail}，你可以在电脑端会话里查看详情。`,
+            notifyQqText: `电脑端任务执行出错了（${hint}），你可以在电脑端会话里查看详情。`,
           })
         },
       ).then(undefined, (err: unknown) => {
@@ -643,7 +680,7 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
       }
 
       const target = resolveTargetAgent()
-      if (!target) {
+      if (target.kind === 'none_open') {
         lastStatus = {
           status: 'failed',
           summary: summarizeTask(taskBody),
@@ -654,6 +691,25 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
           '电脑端当前没有打开的桌面会话，请先在电脑端新建或打开一个对话后再试。',
         )
         return { handled: true, action: 'no_session' }
+      }
+      if (target.kind === 'pinned_unavailable') {
+        lastStatus = {
+          status: 'failed',
+          summary: summarizeTask(taskBody),
+          updatedAtMs: now(),
+        }
+        await sendOwnerReply(
+          verifiedOwnerQq,
+          formatPinnedSessionUnavailableMessage(target.preferredSessionId, target.available),
+        )
+        return { handled: true, action: 'no_session' }
+      }
+
+      if (isAgentInPlanMode(deps.ctx, target.agent, deps.log)) {
+        await sendOwnerReply(
+          verifiedOwnerQq,
+          '提示：当前桌面会话处于只读计划模式（Plan Mode），本次任务只会规划方案，不会实际修改文件。',
+        )
       }
 
       const primaryQqMessageId = messageIds[0]
@@ -667,9 +723,11 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
             target.agent.steer(steerMsg)
           } catch (err) {
             currentRun.unregisterSteeredMessageId(steerMsg.id)
-            const detail = err instanceof Error ? sliceUtf16Safe(err.message, 120) : String(err)
+            const detail = formatHonestLlmErrorDetail(err, 240)
             deps.log?.warn?.(`[avenlo-qq] agent.steer failed: ${detail}`)
-            await sendOwnerReply(verifiedOwnerQq, `未能把补充要求插进当前任务（${detail}），原任务仍在继续执行。`)
+            const kind = classifyLlmErrorKind(err)
+            const hint = kind === 'unknown' ? '会话暂时无法接收补充指令' : getSanitizedLlmErrorHint(kind)
+            await sendOwnerReply(verifiedOwnerQq, `未能把补充要求插进当前任务（${hint}），原任务仍在继续执行。`)
             return {
               handled: true,
               action: 'steer_failed',

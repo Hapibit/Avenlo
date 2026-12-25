@@ -50,7 +50,8 @@ export function readSessionProjectionState(ctx: Context, session: Session, key: 
   return typeof reader.stateOf === 'function' ? reader.stateOf(session, key) : undefined
 }
 
-function checkPlanModeService(candidate: unknown, agent: Agent): boolean {
+/** Check whether a resolved `planMode` service restricts edits for `agent`. */
+export function checkPlanModeService(candidate: unknown, agent: Agent): boolean {
   if (!isPlainRecord(candidate)) return false
   const planService: PlanModeGuardLookup = candidate
   return typeof planService.isRestricted === 'function' && planService.isRestricted(agent)

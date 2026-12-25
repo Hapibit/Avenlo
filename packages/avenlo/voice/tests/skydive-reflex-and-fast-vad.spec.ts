@@ -7,9 +7,9 @@ import { renderLiveInstructions, SKYDIVE_LIVE_INSTRUCTIONS } from '../src/prompt
 import { MessageId } from '@deepseek-ai/dsh-llm'
 import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import {
-  classifySkydiveVoiceReflex,
+  classifySkydiveInstantKeyOrScroll,
+  classifySkydivePlayControl,
   executeSkydiveVoiceReflex,
-  isMilestoneOrQuestionSpeech,
   shouldSpeakSkydiveToolReply,
 } from '../src/skydive-reflex.js'
 import type { VoiceProvider, VoiceProviderEvents } from '../src/provider/types.js'
@@ -35,37 +35,34 @@ describe('Skydive voice reflex short-circuit, 500ms semantic VAD, and terse mile
   })
 
   it('classifies atomic directional/meta reflexes strictly without false-matching multi-clause utterances', () => {
-    expect(classifySkydiveVoiceReflex('上')).toEqual({ kind: 'key', key: 'ArrowUp', label: '上' })
-    expect(classifySkydiveVoiceReflex('按上')).toEqual({ kind: 'key', key: 'ArrowUp', label: '上' })
-    expect(classifySkydiveVoiceReflex('往左按')).toEqual({ kind: 'key', key: 'ArrowLeft', label: '左' })
-    expect(classifySkydiveVoiceReflex('向右按。')).toEqual({ kind: 'key', key: 'ArrowRight', label: '右' })
-    expect(classifySkydiveVoiceReflex('别按上')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('上')).toEqual({ kind: 'key', key: 'ArrowUp', label: '上' })
+    expect(classifySkydiveInstantKeyOrScroll('按上')).toEqual({ kind: 'key', key: 'ArrowUp', label: '上' })
+    expect(classifySkydiveInstantKeyOrScroll('往左按')).toEqual({ kind: 'key', key: 'ArrowLeft', label: '左' })
+    expect(classifySkydiveInstantKeyOrScroll('向右按。')).toEqual({ kind: 'key', key: 'ArrowRight', label: '右' })
+    expect(classifySkydiveInstantKeyOrScroll('别按上')).toBeUndefined()
     for (const question of ['上？', '打开记事本？', '停？', '按上？', 'Escape?']) {
-      expect(classifySkydiveVoiceReflex(question), question).toBeUndefined()
+      expect(classifySkydiveInstantKeyOrScroll(question), question).toBeUndefined()
+      expect(classifySkydivePlayControl(question), question).toBeUndefined()
     }
-    expect(classifySkydiveVoiceReflex('往左！')).toEqual({ kind: 'key', key: 'ArrowLeft', label: '左' })
-    expect(classifySkydiveVoiceReflex('down')).toEqual({ kind: 'key', key: 'ArrowDown', label: '下' })
-    expect(classifySkydiveVoiceReflex('回车')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('enter')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('空格')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('space')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('撤回')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('撤销')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('undo')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('快点！')).toEqual({ kind: 'play_control', action: 'faster' })
-    expect(classifySkydiveVoiceReflex('停')).toEqual({ kind: 'play_control', action: 'pause' })
-    expect(classifySkydiveVoiceReflex('停止自动操作。')).toEqual({ kind: 'play_control', action: 'stop' })
-    expect(classifySkydiveVoiceReflex('stop')).toEqual({ kind: 'play_control', action: 'stop' })
-    expect(classifySkydiveVoiceReflex('继续')).toEqual({ kind: 'play_control', action: 'resume' })
-    expect(classifySkydiveVoiceReflex('暂停，先看左侧那一列')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('打开我的浏览器搜索 2048')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('别按esc')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('点击设置')).toEqual({ kind: 'click', name: '设置', label: '设置' })
-    expect(classifySkydiveVoiceReflex('点击确定')).toBeUndefined()
-
-    expect(isMilestoneOrQuestionSpeech('已合成 512 方块')).toBe(true)
-    expect(isMilestoneOrQuestionSpeech('游戏结束了')).toBe(true)
-    expect(isMilestoneOrQuestionSpeech('已向左移动一步')).toBe(false)
+    expect(classifySkydiveInstantKeyOrScroll('往左！')).toEqual({ kind: 'key', key: 'ArrowLeft', label: '左' })
+    expect(classifySkydiveInstantKeyOrScroll('down')).toEqual({ kind: 'key', key: 'ArrowDown', label: '下' })
+    expect(classifySkydiveInstantKeyOrScroll('回车')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('enter')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('空格')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('space')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('撤回')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('撤销')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('undo')).toBeUndefined()
+    expect(classifySkydivePlayControl('快点！')).toEqual({ kind: 'play_control', action: 'faster' })
+    expect(classifySkydivePlayControl('停')).toEqual({ kind: 'play_control', action: 'pause' })
+    expect(classifySkydivePlayControl('停止自动操作。')).toEqual({ kind: 'play_control', action: 'stop' })
+    expect(classifySkydivePlayControl('stop')).toEqual({ kind: 'play_control', action: 'stop' })
+    expect(classifySkydivePlayControl('继续')).toEqual({ kind: 'play_control', action: 'resume' })
+    expect(classifySkydivePlayControl('暂停，先看左侧那一列')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('打开我的浏览器搜索 2048')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('别按esc')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('点击设置')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('点击确定')).toBeUndefined()
 
     // Bare mechanical acks stay silent, while substantive answers/outcomes/milestones speak naturally.
     for (const quiet of ['好了', '好的。', '行。', 'ok', '嗯。']) {
@@ -723,32 +720,7 @@ describe('Skydive voice reflex short-circuit, 500ms semantic VAD, and terse mile
     }
   })
 
-  it('classifies named open/click reflexes strictly and delegates ambiguous/not-found results', async () => {
-    expect(classifySkydiveVoiceReflex('打开谷歌浏览器')).toEqual({ kind: 'open', name: '谷歌浏览器', label: '谷歌浏览器' })
-    expect(classifySkydiveVoiceReflex('帮我点一下搜索')).toEqual({ kind: 'click', name: '搜索', label: '搜索' })
-    expect(classifySkydiveVoiceReflex('打开设置')).toEqual({ kind: 'open', name: '设置', label: '设置' })
-    expect(classifySkydiveVoiceReflex('点第一个')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('打开这个')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('不要打开chrome')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('请帮我打开桌面左上角非常长的一段应用程序名称')).toBeUndefined()
-
-    for (const destructive of [
-      '点击发送', '点击删除', '点清空', '点击付款', '点击支付', '点击提交',
-      '点击卸载', '点击注销', '点击关机', '点击重启', '点击格式化', '点一下删除', '点击确认',
-    ]) {
-      expect(classifySkydiveVoiceReflex(destructive)).toBeUndefined()
-    }
-    for (const compound of [
-      '点头', '点歌', '点外卖', '帮我点餐', '点菜', '点赞', '点名', '点评', '点燃', '点亮',
-    ]) {
-      expect(classifySkydiveVoiceReflex(compound)).toBeUndefined()
-    }
-    for (const multiClause of [
-      '打开微信发消息', '打开记事本写字', '点击发给张三', '打开设置告诉我', '点击查一下',
-    ]) {
-      expect(classifySkydiveVoiceReflex(multiClause)).toBeUndefined()
-    }
-
+  it('delegates ambiguous/not-found open/click quick actions and reports verified opens', async () => {
     const ctx = new Context()
     const dispatchSkydiveReflexKey = vi.fn()
     ctx.provide('avenloDesktopPulse', { dispatchSkydiveReflexKey })

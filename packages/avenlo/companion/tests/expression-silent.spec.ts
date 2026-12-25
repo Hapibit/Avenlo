@@ -240,6 +240,8 @@ it('broadcasts avenlo/panic-silent on panicSilence and skips redundant quantized
   expect(exact.mood.current.warmth).toBeCloseTo(0.376)
   const quantized = companion.quantizeCompanionSnapshotForPluginState(exact)
   expect('current' in quantized.mood).toBe(false)
+  expect('updatedAt' in quantized.mood).toBe(false)
+  expect(exact.mood.updatedAt).toBeGreaterThan(0)
   expect(quantized.mood.label).toBe('微调')
   expect(quantized.vitals).toBeDefined()
   expect('current' in quantized.vitals!).toBe(false)

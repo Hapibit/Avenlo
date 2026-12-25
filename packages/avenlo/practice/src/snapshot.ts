@@ -219,7 +219,7 @@ function sha256File(absPath: string): Promise<string> {
 async function spillToContentAddressedBackup(
   absPath: string,
   ensureBackupDir: () => Promise<string>,
-  committedBackups: Set<string>,
+  inFlightBackups: Map<string, Promise<void>>,
   ctx?: Context,
 ): Promise<{ readonly sha256: string; readonly backupPath: string }> {
   const dir = await ensureBackupDir()
@@ -235,11 +235,19 @@ async function spillToContentAddressedBackup(
     await pipeline(createReadStream(absPath), hasher, createWriteStream(stagePath, { mode: 0o600 }))
     const sha256 = hash.digest('hex')
     const backupPath = join(dir, `${sha256}.bak`)
-    if (committedBackups.has(sha256)) {
+    const existing = inFlightBackups.get(sha256)
+    if (existing !== undefined) {
+      await existing
       await rm(stagePath, { force: true })
     } else {
-      committedBackups.add(sha256)
-      await rename(stagePath, backupPath)
+      const commitPromise = rename(stagePath, backupPath)
+      inFlightBackups.set(sha256, commitPromise)
+      try {
+        await commitPromise
+      } catch (error: unknown) {
+        inFlightBackups.delete(sha256)
+        throw error
+      }
     }
     return { sha256, backupPath }
   } catch (error: unknown) {
@@ -501,13 +509,13 @@ export async function snapshotProtectedFiles(
   let totalBufferedBytes = 0
   let backupDirPath: string | undefined
   let backupDirPromise: Promise<string> | undefined
-  const committedBackups = new Set<string>()
+  const inFlightBackups = new Map<string, Promise<void>>()
   const ensureBackupDir = (): Promise<string> => {
     if (backupDirPromise === undefined) {
       backupDirPromise = (async () => {
         const dir = await mkdtemp(join(tmpdir(), 'avenlo-practice-snap-'))
-        await chmod(dir, 0o700)
         backupDirPath = dir
+        await chmod(dir, 0o700)
         return dir
       })()
     }
@@ -565,7 +573,7 @@ export async function snapshotProtectedFiles(
         sha256 = createHash('sha256').update(bytes).digest('hex')
       } else if (captureBytes) {
         hashedFiles += 1
-        const spilled = await spillToContentAddressedBackup(candidate.absPath, ensureBackupDir, committedBackups, options.ctx)
+        const spilled = await spillToContentAddressedBackup(candidate.absPath, ensureBackupDir, inFlightBackups, options.ctx)
         sha256 = spilled.sha256
         backupPath = spilled.backupPath
       } else {
@@ -601,6 +609,15 @@ export async function snapshotProtectedFiles(
       backupDirPath = await backupDirPromise
     } catch (error: unknown) {
       debugPracticeFallback(options.ctx, 'practice: temp backup dir creation failed (%s)', error)
+      if (backupDirPath !== undefined) {
+        const failedDir = backupDirPath
+        backupDirPath = undefined
+        try {
+          await rm(failedDir, { recursive: true, force: true })
+        } catch (cleanupErr: unknown) {
+          debugPracticeFallback(options.ctx, 'practice: failed temp backup dir cleanup skipped (%s)', cleanupErr)
+        }
+      }
     }
   }
 

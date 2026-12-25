@@ -21,7 +21,6 @@ import {
   applyForgetInDocument,
   applyProposeInDocument,
   applyStudyReviewInDocument,
-  executeLocalCardEdits,
   mergeUsage,
   newerIsoTimestamp,
   planSubagentSettlement,
@@ -475,14 +474,6 @@ describe('store-lifecycle: usage merge, expiry, study review & subagent Lead-Gat
       boundNotes: notes => [...notes],
     })
     expect(forgetOutcome.affected.has(rec.id)).toBe(true)
-
-    const fourRecords = [1, 2, 3, 4].map(i => makeRecord({ id: mid(`bulk-${String(i)}`), factId: mid(`fb-${String(i)}`) }))
-    await expect(executeLocalCardEdits({
-      memories: makeDoc({ records: fourRecords }),
-      diffs: fourRecords.slice(0, 3).map(r => ({ kind: 'deleted', id: r.id, cardPath: `${r.id}.md`, oldText: r.text })),
-      forget: async () => {},
-      updateText: async () => {},
-    })).rejects.toThrow('防误删熔断')
   })
 })
 

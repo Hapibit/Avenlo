@@ -1,5 +1,4 @@
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
-import type { SessionEvent } from '@deepseek-ai/dsh-session'
 
 /**
  * 拼接助手内容块中的非空文本块。
@@ -21,23 +20,6 @@ export function textFromBlocks(content: readonly ContentBlock[]): string {
  */
 export function hasToolCalls(content: readonly ContentBlock[]): boolean {
   return content.some(block => block.type === 'tool-call')
-}
-
-/**
- * 提取指定回合最后一条不含工具调用的助手文本回复。
- * @param events - 会话事件序列。
- * @param turn - 目标回合号。
- * @returns 最后一条纯文本回复；不存在时返回空字符串。
- */
-export function lastAssistantTextForTurn(events: readonly SessionEvent[], turn: number): string {
-  let text = ''
-  for (const event of events) {
-    if (event.type !== 'assistant/message' || event.data.turn !== turn) continue
-    if (hasToolCalls(event.data.message.content)) continue
-    const next = textFromBlocks(event.data.message.content)
-    if (next) text = next
-  }
-  return text
 }
 
 const TRAILING_CLOSERS = /^[”’"'）)】\]}]+/u

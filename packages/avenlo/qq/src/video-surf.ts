@@ -10,6 +10,7 @@ import {
   resolveDouyinViaOffscreenDriver,
   watchBiliVideoFrames,
   type BiliVideoshotTile,
+  type CropImageTileFn,
   type DouyinOffscreenDriver,
   type VideoLinkDigest,
 } from './bili-frame-watcher.ts'
@@ -557,6 +558,34 @@ async function resolveBiliTargetId(
  * @param opts - Optional transport hooks, risk ledger, and clock override.
  * @returns Normalized video digest or `null` when unavailable or blocked by risk control.
  */
+async function resolveBiliWbiKeys(
+  headers: Record<string, string>,
+  surf: CompanionSurfLedger | undefined,
+  opts: {
+    readonly fetchImpl?: typeof fetch | undefined
+    readonly resolveHostIps?: ((hostname: string) => Promise<readonly string[]>) | undefined
+  } | undefined,
+  nowMs: number,
+): Promise<{ readonly keys: BiliWbiCacheEntry | null; readonly riskCode?: number | undefined }> {
+  if (biliWbiKeyCache && biliWbiKeyCache.expiresAtMs > nowMs) {
+    return { keys: biliWbiKeyCache }
+  }
+  const nav = await fetchBiliJson('https://api.bilibili.com/x/web-interface/nav', headers, opts)
+  if (nav && typeof nav.code === 'number' && nav.code !== 0) {
+    surf?.recordRiskCode('bilibili', nav.code, nowMs)
+    if (BILI_RISK_CODES.has(nav.code)) return { keys: null, riskCode: nav.code }
+  }
+  const wbiImg = isRecord(nav?.data) && isRecord(nav.data.wbi_img) ? nav.data.wbi_img : null
+  const imgKey = extractWbiStem(wbiImg ? asSqlString(wbiImg.img_url) : undefined)
+  const subKey = extractWbiStem(wbiImg ? asSqlString(wbiImg.sub_url) : undefined)
+  if (imgKey && subKey) {
+    const keys: BiliWbiCacheEntry = { imgKey, subKey, expiresAtMs: nowMs + BILI_WBI_CACHE_TTL_MS }
+    biliWbiKeyCache = keys
+    return { keys }
+  }
+  return { keys: null }
+}
+
 export async function fetchBiliVideoDigest(
   urlOrId: string,
   opts?: {
@@ -587,23 +616,9 @@ export async function fetchBiliVideoDigest(
       if (buvid3) headers = { ...baseHeaders, Cookie: `buvid3=${buvid3}` }
     }
 
-    let wbiKeys: BiliWbiCacheEntry | null = biliWbiKeyCache && biliWbiKeyCache.expiresAtMs > nowMs
-      ? biliWbiKeyCache
-      : null
-    if (!wbiKeys) {
-      const nav = await fetchBiliJson('https://api.bilibili.com/x/web-interface/nav', headers, opts)
-      if (nav && typeof nav.code === 'number' && nav.code !== 0) {
-        opts?.surf?.recordRiskCode('bilibili', nav.code, nowMs)
-        if (BILI_RISK_CODES.has(nav.code)) return null
-      }
-      const wbiImg = isRecord(nav?.data) && isRecord(nav.data.wbi_img) ? nav.data.wbi_img : null
-      const imgKey = extractWbiStem(wbiImg ? asSqlString(wbiImg.img_url) : undefined)
-      const subKey = extractWbiStem(wbiImg ? asSqlString(wbiImg.sub_url) : undefined)
-      if (imgKey && subKey) {
-        wbiKeys = { imgKey, subKey, expiresAtMs: nowMs + BILI_WBI_CACHE_TTL_MS }
-        biliWbiKeyCache = wbiKeys
-      }
-    }
+    const wbi = await resolveBiliWbiKeys(headers, opts?.surf, opts, nowMs)
+    if (wbi.riskCode !== undefined) return null
+    const wbiKeys = wbi.keys
 
     const queryParams: Record<string, string | number> = target.bvid
       ? { bvid: target.bvid }
@@ -683,6 +698,7 @@ export async function runIdleSurfTick(input: {
   readonly llm?: DshLlmServiceLike | undefined
   readonly attachments?: DshAttachmentsServiceLike | undefined
   readonly preferredSelection?: { readonly provider: string; readonly model: string } | undefined
+  readonly cropImageTile?: CropImageTileFn | undefined
   readonly fetchImpl?: typeof fetch | undefined
   readonly resolveHostIps?: ((hostname: string) => Promise<readonly string[]>) | undefined
   readonly nowMs?: number | undefined
@@ -716,8 +732,19 @@ export async function runIdleSurfTick(input: {
     const headers: Record<string, string> = authCookie
       ? { Referer: 'https://www.bilibili.com/', Cookie: authCookie }
       : { Referer: 'https://www.bilibili.com/' }
+    const nowMs = input.nowMs ?? Date.now()
+    let popularQuery = 'ps=10&pn=1'
+    try {
+      const wbi = await resolveBiliWbiKeys(headers, input.surf, { fetchImpl: input.fetchImpl, resolveHostIps: input.resolveHostIps }, nowMs)
+      if (wbi.riskCode !== undefined) return { surfed: false, reason: `bilibili_api_code:${wbi.riskCode}` }
+      if (wbi.keys) {
+        popularQuery = signBiliWbiParams({ ps: 10, pn: 1 }, wbi.keys.imgKey, wbi.keys.subKey, Math.floor(nowMs / 1000)).query
+      }
+    } catch (wbiErr) {
+      input.log?.warn?.(`[avenlo-qq] Bilibili WBI key fetch skipped for popular feed: ${wbiErr instanceof Error ? wbiErr.message : String(wbiErr)}`)
+    }
     const json = await fetchBiliJson(
-      'https://api.bilibili.com/x/web-interface/popular?ps=10&pn=1',
+      `https://api.bilibili.com/x/web-interface/popular?${popularQuery}`,
       headers,
       { fetchImpl: input.fetchImpl, resolveHostIps: input.resolveHostIps },
     )
@@ -752,6 +779,7 @@ export async function runIdleSurfTick(input: {
         llm: input.llm,
         attachments: input.attachments,
         preferredSelection: input.preferredSelection,
+        cropImageTile: input.cropImageTile,
         fetchImpl: input.fetchImpl,
         resolveHostIps: input.resolveHostIps,
         nowMs: input.nowMs,

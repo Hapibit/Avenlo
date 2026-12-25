@@ -28,11 +28,6 @@ export function normalizeCommitmentKey(text: string): string {
   return text.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '').trim()
 }
 
-/** 归一化待办正文键（指向跨包统一 {@link normalizeCommitmentKey}）。 */
-export function normalizeTodoCommitmentKey(raw: string): string {
-  return normalizeCommitmentKey(raw)
-}
-
 function rowToTodoRecord(raw: unknown): TodoRecord {
   if (!isRecord(raw)) throw new Error('Invalid todo record')
   const status = raw['status']
@@ -238,7 +233,7 @@ export class TodoStore {
         signal?.throwIfAborted()
         // Validate existing rows fail-closed before mutating.
         const existing = readTodosInTx(prepare)
-        const normKey = normalizeTodoCommitmentKey(text)
+        const normKey = normalizeCommitmentKey(text)
         if (utteranceStartedAt !== undefined && isBlockedByCausalWatermarkInTx(prepare, text, normKey, utteranceStartedAt)) {
           this.cached = existing.map(item => ({ ...item }))
           return null
@@ -307,7 +302,7 @@ export class TodoStore {
         }
         const nextStatus = next.done ? 'done' : 'open'
         const resolvedAt = next.done ? (next.completedAt ?? at) : null
-        const normKey = normalizeTodoCommitmentKey(next.text)
+        const normKey = normalizeCommitmentKey(next.text)
         prepare(
           `UPDATE commitments
            SET text = ?, normalized_key = ?, due_at = ?, status = ?, last_reminded_at = ?, updated_at = ?, resolved_at = ?
@@ -349,7 +344,7 @@ export class TodoStore {
           `INSERT INTO commitment_tombstones (
              id, commitment_id, kind, normalized_key, text, resolved_at, reason, source
            ) VALUES (?, ?, 'todo', ?, ?, ?, 'removed', 'pet-todo')`,
-        ).run(`ct-${randomUUID()}`, id, normalizeTodoCommitmentKey(target.text), target.text, resolvedAt)
+        ).run(`ct-${randomUUID()}`, id, normalizeCommitmentKey(target.text), target.text, resolvedAt)
         this.cached = sortTodos(existing.filter(item => item.id !== id)).map(item => ({ ...item }))
         return 1
       })

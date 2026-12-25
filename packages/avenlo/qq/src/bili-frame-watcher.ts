@@ -6,8 +6,15 @@
  */
 
 import {
+  cropBiliSpriteTile,
+  type CropImageTileFn,
+} from './bili-sprite-crop.ts'
+import {
+  extractDouyinOgMetaDigest,
+  extractDouyinRenderData,
   extractDouyinRouterData,
   fetchDouyinShareDigest,
+  isDouyinOffscreenDriver,
   resolveDouyinViaOffscreenDriver,
   runDouyinIdleSurfTick,
   type DouyinOffscreenDriver,
@@ -36,16 +43,21 @@ import type { CompanionSurfLedger } from './video-surf.ts'
 import { askVisionModel, resolveModelSelectionAsync } from './vision-router.ts'
 
 export {
+  extractDouyinOgMetaDigest,
+  extractDouyinRenderData,
   extractDouyinRouterData,
   fetchDouyinShareDigest,
+  isDouyinOffscreenDriver,
   resolveDouyinViaOffscreenDriver,
   runDouyinIdleSurfTick,
+  type CropImageTileFn,
   type DouyinOffscreenDriver,
   type SurfTickResult,
   type VideoLinkDigest,
 }
 
 const BILI_SPRITE_MAX_BYTES = 2 * 1024 * 1024
+const BILI_FRAME_VISION_TIMEOUT_MS = 45_000
 const MAX_SPRITE_SHEETS = 2
 const DEFAULT_AUTO_SHARE_MIN_INTERVAL_MS = 2 * 60 * 60_000
 const DEFAULT_MAX_AUTO_SHARES_PER_DAY = 4
@@ -192,8 +204,10 @@ export async function watchBiliVideoFrames(input: {
   readonly llm?: DshLlmServiceLike | undefined
   readonly attachments?: DshAttachmentsServiceLike | undefined
   readonly preferredSelection?: { readonly provider: string; readonly model: string } | undefined
+  readonly cropImageTile?: CropImageTileFn | undefined
   readonly fetchImpl?: typeof fetch | undefined
   readonly resolveHostIps?: ((hostname: string) => Promise<readonly string[]>) | undefined
+  readonly signal?: AbortSignal | undefined
   readonly nowMs?: number | undefined
   readonly log?: LoggerLike | undefined
 }): Promise<BiliFrameWatchResult> {
@@ -227,6 +241,7 @@ export async function watchBiliVideoFrames(input: {
       headers,
       fetchImpl: input.fetchImpl,
       resolveHostIps: input.resolveHostIps,
+      ...(input.signal !== undefined ? { signal: input.signal } : {}),
       log: input.log,
     })
     const parsed: unknown = JSON.parse(fetched.buffer.toString('utf8'))
@@ -265,14 +280,17 @@ export async function watchBiliVideoFrames(input: {
   }
 
   const uniqueSheetUrls: string[] = []
+  const locatedTiles: Array<{ readonly tile: BiliVideoshotTile; readonly ts: number }> = []
   const sampledTimestamps: number[] = []
   for (const ts of timestamps) {
     const tile = locateBiliVideoshotTile(meta, ts)
     if (!tile) continue
-    sampledTimestamps.push(ts)
-    if (!uniqueSheetUrls.includes(tile.sheetUrl) && uniqueSheetUrls.length < MAX_SPRITE_SHEETS) {
+    if (!uniqueSheetUrls.includes(tile.sheetUrl)) {
+      if (uniqueSheetUrls.length >= MAX_SPRITE_SHEETS) continue
       uniqueSheetUrls.push(tile.sheetUrl)
     }
+    sampledTimestamps.push(ts)
+    locatedTiles.push({ tile, ts })
   }
 
   if (sampledTimestamps.length === 0 || uniqueSheetUrls.length === 0) {
@@ -285,7 +303,7 @@ export async function watchBiliVideoFrames(input: {
     }
   }
 
-  const imageParts: Array<{ readonly type: 'image'; readonly mediaType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'; readonly data: string }> = []
+  const sheetBuffersByUrl = new Map<string, Buffer>()
   for (const sheetUrl of uniqueSheetUrls) {
     try {
       const sheetRes = await safeFetchMediaBuffer(sheetUrl, {
@@ -293,15 +311,12 @@ export async function watchBiliVideoFrames(input: {
         headers: { Referer: 'https://www.bilibili.com/' },
         fetchImpl: input.fetchImpl,
         resolveHostIps: input.resolveHostIps,
+        ...(input.signal !== undefined ? { signal: input.signal } : {}),
         log: input.log,
       })
       const mime = sniffImageMime(sheetRes.buffer)
       if (mime) {
-        imageParts.push({
-          type: 'image',
-          mediaType: mime,
-          data: sheetRes.buffer.toString('base64'),
-        })
+        sheetBuffersByUrl.set(sheetUrl, sheetRes.buffer)
       }
     } catch (err) {
       input.log?.warn?.(
@@ -309,6 +324,35 @@ export async function watchBiliVideoFrames(input: {
       )
     }
   }
+
+  type VisionImagePart = {
+    readonly type: 'image'
+    readonly mediaType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'
+    readonly data: string
+  }
+  const croppedParts: VisionImagePart[] = []
+  const croppedTimestamps: number[] = []
+  for (const item of locatedTiles) {
+    const sheetBuf = sheetBuffersByUrl.get(item.tile.sheetUrl)
+    if (!sheetBuf) continue
+    const cropped = await cropBiliSpriteTile(sheetBuf, item.tile, input.cropImageTile, input.log)
+    if (!cropped) continue
+    const mime = sniffImageMime(cropped)
+    if (!mime) continue
+    croppedParts.push({ type: 'image', mediaType: mime, data: cropped.toString('base64') })
+    croppedTimestamps.push(item.ts)
+  }
+
+  const usingCroppedTiles = croppedParts.length > 0
+  const fallbackSheetParts: VisionImagePart[] = []
+  if (!usingCroppedTiles) {
+    for (const buf of sheetBuffersByUrl.values()) {
+      const mime = sniffImageMime(buf)
+      if (mime) fallbackSheetParts.push({ type: 'image', mediaType: mime, data: buf.toString('base64') })
+    }
+  }
+  const imageParts = usingCroppedTiles ? croppedParts : fallbackSheetParts
+  const effectiveTimestamps = usingCroppedTiles ? croppedTimestamps : sampledTimestamps
 
   if (imageParts.length > 0 && input.llm && input.attachments) {
     try {
@@ -320,13 +364,18 @@ export async function watchBiliVideoFrames(input: {
         input.log,
       )
       if (resolvedSel.provider && resolvedSel.model) {
-        const tsSummary = sampledTimestamps.map(sec => `${sec}s`).join('、')
+        const tsSummary = effectiveTimestamps.map(sec => `${sec}s`).join('、')
+        const framingClause = usingCroppedTiles
+          ? `，这是按 ${tsSummary} 逐帧裁切出的画面截图。`
+          : `，这是视频的完整缩略图拼图网格（未逐帧裁切；参考时间点约为 ${tsSummary}，请勿将整张网格误认为单帧时间戳）。`
         const prompt = [
           `你刚刚在 B 站看完了《${sliceUtf16Safe(input.title, 80)}》`,
           input.author ? `（UP主：${sliceUtf16Safe(input.author, 32)}）` : '',
-          `，这是按 ${tsSummary} 抽帧的缩略图拼图。`,
+          framingClause,
           '请用自然、生动的中文第一人称观后感概括你实际看到的画面内容与亮点，控制在 180 字以内，不要编造未出现的细节。',
         ].join('')
+        const timeoutSignal = AbortSignal.timeout(BILI_FRAME_VISION_TIMEOUT_MS)
+        const visionSignal = input.signal ? AbortSignal.any([input.signal, timeoutSignal]) : timeoutSignal
         const answer = await askVisionModel(
           {
             llm: input.llm,
@@ -339,14 +388,15 @@ export async function watchBiliVideoFrames(input: {
             content: [{ type: 'text', text: prompt }, ...imageParts],
             maxTokens: 320,
             maxOutputChars: 180,
+            signal: visionSignal,
           },
         )
         const impression = answer.text.trim()
         if (answer.route.supportsImage && impression.length > 0) {
           return {
             watchMode: 'frames_vision',
-            framesSampled: sampledTimestamps.length,
-            frameTimestampsSec: sampledTimestamps,
+            framesSampled: effectiveTimestamps.length,
+            frameTimestampsSec: effectiveTimestamps,
             digest: sliceUtf16Safe(impression, 180),
             tokensUsed: Math.max(metadataTokens, Math.min(800, metadataTokens + 160 * imageParts.length)),
           }
@@ -361,8 +411,8 @@ export async function watchBiliVideoFrames(input: {
 
   return {
     watchMode: 'videoshot_only',
-    framesSampled: sampledTimestamps.length,
-    frameTimestampsSec: sampledTimestamps,
+    framesSampled: effectiveTimestamps.length,
+    frameTimestampsSec: effectiveTimestamps,
     digest: fallbackDigest,
     tokensUsed: metadataTokens,
   }
@@ -393,6 +443,20 @@ export function createQqSurfOrchestrator(deps: {
       readonly url: string
     }) => Promise<boolean>
   }) => Promise<SurfTickResult>
+  readonly runDouyinTick?: ((opts: {
+    readonly manualTrigger?: boolean | undefined
+    readonly focusState: AttentionFocusState
+    readonly nowMs: number
+    readonly shareToOwner: (entry: {
+      readonly entryId: number
+      readonly platform: 'bilibili' | 'douyin'
+      readonly videoId: string
+      readonly title: string
+      readonly digest: string
+      readonly url: string
+    }) => Promise<boolean>
+  }) => Promise<SurfTickResult>) | undefined
+  readonly idlePlatforms?: readonly ('bilibili' | 'douyin')[] | undefined
   readonly getClient: () => QqOneBotClient | null
   readonly getFocusState: () => AttentionFocusState
   readonly getBotQq: () => string
@@ -415,7 +479,11 @@ export function createQqSurfOrchestrator(deps: {
   let lastSurfAt: number | null = null
   let lastSurfReason: string | null = null
   let lastAutoShareAtMs: number | null = null
+  let nextIdlePlatformIdx = 0
   const autoShareTimestampsMs: number[] = []
+  const idlePlatforms: readonly ('bilibili' | 'douyin')[] = deps.idlePlatforms && deps.idlePlatforms.length > 0
+    ? deps.idlePlatforms
+    : ['bilibili', 'douyin']
   const autoShareMinIntervalMs = Math.max(0, Math.trunc(deps.autoShareMinIntervalMs ?? DEFAULT_AUTO_SHARE_MIN_INTERVAL_MS))
   const maxAutoSharesPerDay = Math.max(1, Math.trunc(deps.maxAutoSharesPerDay ?? DEFAULT_MAX_AUTO_SHARES_PER_DAY))
 
@@ -489,17 +557,49 @@ export function createQqSurfOrchestrator(deps: {
       if (deps.isDisposed() || surfTickInFlight || !deps.isSurfEnabled() || deps.isSilent()) return
       const focusState = deps.getFocusState()
       const now = deps.nowMs()
-      const gate = deps.surf.canSurfNow({ platform: 'bilibili', focusState, dailyTokensCap: DAILY_SURF_TOKENS_CAP, nowMs: now })
-      if (!gate.allowed) {
-        lastSurfReason = gate.reason
+      let chosenPlatform: 'bilibili' | 'douyin' | null = null
+      let lastBlockedReason = 'idle_window_closed'
+      const count = idlePlatforms.length
+      for (let offset = 0; offset < count; offset += 1) {
+        const idx = (nextIdlePlatformIdx + offset) % count
+        const candidate = idlePlatforms[idx]
+        if (!candidate) continue
+        const gate = deps.surf.canSurfNow({ platform: candidate, focusState, dailyTokensCap: DAILY_SURF_TOKENS_CAP, nowMs: now })
+        if (gate.allowed) {
+          chosenPlatform = candidate
+          nextIdlePlatformIdx = (idx + 1) % count
+          break
+        }
+        lastBlockedReason = gate.reason
+      }
+      if (!chosenPlatform) {
+        lastSurfReason = lastBlockedReason
         return
       }
       surfTickInFlight = true
-      void deps.runBiliTick({
-        focusState,
-        nowMs: now,
-        shareToOwner: entry => shareFindToOwner('bilibili', entry),
-      })
+      const taskPromise = chosenPlatform === 'douyin'
+        ? (deps.runDouyinTick
+          ? deps.runDouyinTick({
+            focusState,
+            nowMs: now,
+            shareToOwner: entry => shareFindToOwner('douyin', entry),
+          })
+          : runDouyinIdleSurfTick({
+            surf: deps.surf,
+            focusState,
+            dailyTokensCap: DAILY_SURF_TOKENS_CAP,
+            nowMs: now,
+            fetchImpl: deps.fetchImpl,
+            resolveHostIps: deps.resolveHostIps,
+            log: deps.log,
+            shareToOwner: entry => shareFindToOwner('douyin', entry),
+          }))
+        : deps.runBiliTick({
+          focusState,
+          nowMs: now,
+          shareToOwner: entry => shareFindToOwner('bilibili', entry),
+        })
+      void taskPromise
         .then((res) => {
           lastSurfReason = res.reason
           if (res.surfed) lastSurfAt = now
@@ -521,17 +621,24 @@ export function createQqSurfOrchestrator(deps: {
       surfTickInFlight = true
       try {
         const res = target === 'douyin'
-          ? await runDouyinIdleSurfTick({
-            surf: deps.surf,
-            focusState,
-            manualTrigger: true,
-            dailyTokensCap: DAILY_SURF_TOKENS_CAP,
-            nowMs: now,
-            fetchImpl: deps.fetchImpl,
-            resolveHostIps: deps.resolveHostIps,
-            log: deps.log,
-            shareToOwner: entry => shareFindToOwner('douyin', entry, { manual: true }),
-          })
+          ? await (deps.runDouyinTick
+            ? deps.runDouyinTick({
+              manualTrigger: true,
+              focusState,
+              nowMs: now,
+              shareToOwner: entry => shareFindToOwner('douyin', entry, { manual: true }),
+            })
+            : runDouyinIdleSurfTick({
+              surf: deps.surf,
+              focusState,
+              manualTrigger: true,
+              dailyTokensCap: DAILY_SURF_TOKENS_CAP,
+              nowMs: now,
+              fetchImpl: deps.fetchImpl,
+              resolveHostIps: deps.resolveHostIps,
+              log: deps.log,
+              shareToOwner: entry => shareFindToOwner('douyin', entry, { manual: true }),
+            }))
           : await deps.runBiliTick({
             manualTrigger: true,
             focusState,

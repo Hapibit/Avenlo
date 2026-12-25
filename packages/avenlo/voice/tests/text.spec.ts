@@ -1,9 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { createAssistantMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
-import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import {
   extractSpokenSummary,
-  lastAssistantTextForTurn,
   resolveSpokenSelection,
   sanitizeSpeechSegment,
   selectSessionSpokenAnswer,
@@ -16,55 +13,6 @@ it('rejects a numbered oral selection outside the combined character budget', ()
   const second = `乙${'地'.repeat(110)}。`
   const candidates = new Map([[1, first], [2, second]])
   expect(resolveSpokenSelection('[1,2]', candidates, `${first}\n${second}`)).toBeUndefined()
-})
-
-function assistantMessage(turn: number, text: string): SessionEvent {
-  return {
-    type: 'assistant/message',
-    seq: SessionSeq(turn),
-    time: turn,
-    data: {
-      turn,
-      step: 1,
-      message: createAssistantMessage({
-        content: [{ type: 'text', text }],
-        source: { provider: 'mock', model: 'mock' },
-      }),
-      stream: [],
-    },
-    surfaceOp: 'append',
-  }
-}
-
-describe('lastAssistantTextForTurn', () => {
-  it('ignores assistant text from other turns', () => {
-    const events = [assistantMessage(6, 'old'), assistantMessage(7, 'now')]
-    expect(lastAssistantTextForTurn(events, 7)).toBe('now')
-    expect(lastAssistantTextForTurn(events, 6)).toBe('old')
-    expect(lastAssistantTextForTurn(events, 8)).toBe('')
-  })
-
-  it('does not mistake tool-call commentary for a final reply', () => {
-    const event = {
-      type: 'assistant/message',
-      seq: SessionSeq(7),
-      time: 7,
-      data: {
-        turn: 7,
-        step: 1,
-        message: createAssistantMessage({
-          content: [
-            { type: 'text', text: 'I am still checking.' },
-            { type: 'tool-call', id: ToolCallId('fixture-tool'), name: 'fixture', arguments: '{}' },
-          ],
-          source: { provider: 'mock', model: 'mock' },
-        }),
-        stream: [],
-      },
-      surfaceOp: 'append',
-    } satisfies SessionEvent
-    expect(lastAssistantTextForTurn([event], 7)).toBe('')
-  })
 })
 
 describe('SentenceChunker', () => {

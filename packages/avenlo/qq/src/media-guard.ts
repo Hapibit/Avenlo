@@ -2,7 +2,7 @@
 import { lookup } from 'node:dns/promises'
 import { request as httpsRequest } from 'node:https'
 import { isIP } from 'node:net'
-import { sanitizeRedirectHopHeaders, WINDOWS_DEVICE_PREFIX_RE } from './qq-shared-utils.ts'
+import { sanitizeRedirectHopHeaders } from './qq-shared-utils.ts'
 import type { LoggerLike } from './types.ts'
 
 /** Allowlisted media CDN host suffixes for QQ, Bilibili, and Douyin downloads. */
@@ -166,6 +166,7 @@ export interface SafeFetchOptions {
   readonly fetchImpl?: typeof fetch | undefined
   readonly resolveHostIps?: ((hostname: string) => Promise<readonly string[]>) | undefined
   readonly allowAnyPublicHttpsHost?: boolean | undefined
+  readonly signal?: AbortSignal | undefined
   readonly log?: LoggerLike | undefined
 }
 
@@ -178,9 +179,20 @@ function assertHttpsPort443(parsed: URL): void {
   }
 }
 
-async function withDeadline<T>(promise: Promise<T>, remainingMs: number, totalTimeoutMs: number): Promise<T> {
+function toAbortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new Error('Media request aborted')
+}
+
+async function withDeadline<T>(
+  promise: Promise<T>,
+  remainingMs: number,
+  totalTimeoutMs: number,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) throw toAbortError(signal)
   if (remainingMs <= 0) throw new Error(`Media request timed out after ${totalTimeoutMs} ms`)
   let timer: ReturnType<typeof setTimeout> | undefined
+  let onAbort: (() => void) | undefined
   try {
     return await Promise.race([
       promise,
@@ -188,10 +200,17 @@ async function withDeadline<T>(promise: Promise<T>, remainingMs: number, totalTi
         timer = setTimeout(() => {
           reject(new Error(`Media request timed out after ${totalTimeoutMs} ms`))
         }, remainingMs)
+        if (signal) {
+          onAbort = () => {
+            reject(toAbortError(signal))
+          }
+          signal.addEventListener('abort', onAbort, { once: true })
+        }
       }),
     ])
   } finally {
     if (timer !== undefined) clearTimeout(timer)
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort)
   }
 }
 
@@ -210,16 +229,23 @@ function fetchPinnedHttpsHop(
   timeoutMs: number,
   totalTimeoutMs: number,
   headers?: Record<string, string>,
+  signal?: AbortSignal,
 ): Promise<{ status: number; location: string | null; contentType: string; buffer: Buffer }> {
   assertHttpsPort443(parsed)
+  if (signal?.aborted) return Promise.reject(toAbortError(signal))
   const family: 4 | 6 = isIP(pinnedIp) === 6 ? 6 : 4
   return new Promise((resolve, reject) => {
     let settled = false
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined
+    let onAbort: (() => void) | undefined
     const clearTimer = (): void => {
       if (deadlineTimer !== undefined) {
         clearTimeout(deadlineTimer)
         deadlineTimer = undefined
+      }
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort)
+        onAbort = undefined
       }
     }
     const fail = (err: Error): void => {
@@ -302,6 +328,18 @@ function fetchPinnedHttpsHop(
     req.on('error', (err) => {
       fail(err)
     })
+    if (signal) {
+      onAbort = () => {
+        const err = toAbortError(signal)
+        req.destroy(err)
+        fail(err)
+      }
+      if (signal.aborted) {
+        onAbort()
+        return
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
     req.end()
   })
 }
@@ -335,7 +373,8 @@ export async function safeFetchMediaBuffer(url: string, opts: SafeFetchOptions):
     if (!opts.allowAnyPublicHttpsHost && !isAllowedMediaHost(parsed.hostname)) {
       throw new Error(`Blocked untrusted media host: ${parsed.hostname}`)
     }
-    const ips = await withDeadline(resolveIps(parsed.hostname), remainingMs(), timeoutMs)
+    if (opts.signal?.aborted) throw toAbortError(opts.signal)
+    const ips = await withDeadline(resolveIps(parsed.hostname), remainingMs(), timeoutMs, opts.signal)
     const pinnedIp = ips[0]
     if (!pinnedIp || ips.some(isPrivateOrLoopbackIp)) {
       throw new Error(`Blocked SSRF target IP for host ${parsed.hostname}`)
@@ -343,7 +382,7 @@ export async function safeFetchMediaBuffer(url: string, opts: SafeFetchOptions):
     const hopHeaders = opts.headers ? sanitizeRedirectHopHeaders(opts.headers, parsed.origin === initialOrigin) : undefined
 
     if (!opts.fetchImpl) {
-      const pinned = await fetchPinnedHttpsHop(parsed, pinnedIp, opts.maxBytes, remainingMs(), timeoutMs, hopHeaders)
+      const pinned = await fetchPinnedHttpsHop(parsed, pinnedIp, opts.maxBytes, remainingMs(), timeoutMs, hopHeaders, opts.signal)
       if (pinned.status >= 300 && pinned.status < 400) {
         if (!pinned.location || hop === maxHops) throw new Error(`Redirect failed at hop ${hop}`)
         currentUrl = new URL(pinned.location, parsed).toString()
@@ -353,15 +392,19 @@ export async function safeFetchMediaBuffer(url: string, opts: SafeFetchOptions):
       return { buffer: pinned.buffer, finalUrl: parsed.toString(), contentType: pinned.contentType, hops: hop }
     }
 
+    const hopSignal = opts.signal
+      ? AbortSignal.any([AbortSignal.timeout(remainingMs()), opts.signal])
+      : AbortSignal.timeout(remainingMs())
     const res = await withDeadline(
       opts.fetchImpl(parsed.toString(), {
         method: 'GET',
         redirect: 'manual',
-        signal: AbortSignal.timeout(remainingMs()),
+        signal: hopSignal,
         ...(hopHeaders ? { headers: hopHeaders } : {}),
       }),
       remainingMs(),
       timeoutMs,
+      opts.signal,
     )
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get('location')
@@ -380,7 +423,7 @@ export async function safeFetchMediaBuffer(url: string, opts: SafeFetchOptions):
       const reader = res.body.getReader()
       try {
         for (;;) {
-          const step = await withDeadline(reader.read(), remainingMs(), timeoutMs)
+          const step = await withDeadline(reader.read(), remainingMs(), timeoutMs, opts.signal)
           if (step.done) break
           total += step.value.byteLength
           if (total > opts.maxBytes) {
@@ -393,7 +436,7 @@ export async function safeFetchMediaBuffer(url: string, opts: SafeFetchOptions):
         reader.releaseLock()
       }
     } else {
-      const buf = Buffer.from(await withDeadline(res.arrayBuffer(), remainingMs(), timeoutMs))
+      const buf = Buffer.from(await withDeadline(res.arrayBuffer(), remainingMs(), timeoutMs, opts.signal))
       if (buf.byteLength > opts.maxBytes) throw new Error(`Media exceeded ${opts.maxBytes} bytes`)
       chunks.push(buf)
     }
@@ -415,37 +458,4 @@ export async function safeFetchMediaBuffer(url: string, opts: SafeFetchOptions):
  */
 export async function safeFetchArbitraryHttpsAudio(url: string, opts: SafeFetchOptions): Promise<SafeFetchedMedia> {
   return safeFetchMediaBuffer(url, { ...opts, allowAnyPublicHttpsHost: true })
-}
-
-const WINDOWS_UNC_PATH_RE = /^[\\/]{2}[^\\/]+[\\/]/u
-const WINDOWS_DRIVE_PATH_RE = /^[a-zA-Z]:[\\/]/u
-const PROTOCOL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u
-
-/**
- * Build network-isolated FFmpeg arguments (`-protocol_whitelist file,pipe`) for local frame extraction.
- * @param localFilePath - Staged local filesystem path (remote URLs, schemes, flags, and device paths are rejected).
- * @param atSec - Seek timestamp in seconds.
- * @param width - Output JPEG width in pixels.
- * @returns Safe FFmpeg CLI argument vector.
- */
-export function buildSafeLocalFfmpegArgs(localFilePath: string, atSec: number, width = 725): string[] {
-  const trimmed = localFilePath.trim()
-  if (!trimmed) throw new Error('Local media path must not be empty')
-  if (/[\x00-\x1f\x7f]/u.test(trimmed)) throw new Error('Control characters forbidden in FFmpeg path')
-  if (trimmed.startsWith('-')) throw new Error('Leading dash flag forbidden in FFmpeg path')
-  if (WINDOWS_DEVICE_PREFIX_RE.test(trimmed)) throw new Error('Windows device path forbidden in FFmpeg')
-  if (WINDOWS_UNC_PATH_RE.test(trimmed)) throw new Error('UNC path forbidden in FFmpeg')
-  if (!WINDOWS_DRIVE_PATH_RE.test(trimmed) && PROTOCOL_SCHEME_RE.test(trimmed)) {
-    throw new Error('Remote URL or protocol scheme forbidden in FFmpeg; stage local file first')
-  }
-  const sec = Math.max(0, Number.isFinite(atSec) ? atSec : 0).toFixed(2)
-  const safeWidth = Number.isFinite(width) ? width : 725
-  const w = Math.max(128, Math.min(1920, Math.trunc(safeWidth)))
-  return [
-    '-nostdin', '-hide_banner', '-loglevel', 'error',
-    '-protocol_whitelist', 'file,pipe',
-    '-ss', sec, '-i', trimmed,
-    '-frames:v', '1', '-vf', `scale=${w}:-2`,
-    '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
-  ]
 }

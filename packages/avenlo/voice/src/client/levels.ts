@@ -36,54 +36,8 @@ export function smoothLevel(previous: number, next: number, attack = 0.35, relea
   return previous + (next - previous) * alpha
 }
 
-const METER_FLOOR = 0.012
-
-export function meterHeights(input: number): number[] {
-  const energy = Math.sqrt(Math.max(0, Math.min(1, input)))
-  if (input < METER_FLOOR) return [0, 0, 0, 0, 0, 0, 0]
-  return [0.22, 0.4, 0.7, 1, 0.7, 0.4, 0.22].map((weight) => {
-    return Math.max(8, Math.round(energy * weight * 100))
-  })
-}
-
 /** Quantize a normalized 0–1 audio level to 2 decimal places to curb IPC/UI churn. */
 export function quantizeLevel(value: number): number {
   const clamped = Math.max(0, Math.min(1, value))
   return Math.round(clamped * 100) / 100
-}
-
-export function createLevelMonitor(
-  stream: MediaStream,
-  onLevel: (level: number) => void,
-): () => void {
-  const context = new AudioContext({ latencyHint: 'interactive' })
-  const source = context.createMediaStreamSource(stream)
-  const analyser = context.createAnalyser()
-  analyser.fftSize = 256
-  analyser.smoothingTimeConstant = 0.7
-  source.connect(analyser)
-  const buffer = new Uint8Array(new ArrayBuffer(analyser.fftSize))
-  let frame = 0
-  let smoothed = 0
-  let lastEmit = 0
-  let lastQuantized = -1
-  const tick = (now: number): void => {
-    smoothed = smoothLevel(smoothed, rmsFromAnalyser(analyser, buffer))
-    if (now - lastEmit >= 80) {
-      lastEmit = now
-      const quantized = quantizeLevel(smoothed)
-      if (quantized !== lastQuantized) {
-        lastQuantized = quantized
-        onLevel(quantized)
-      }
-    }
-    frame = window.requestAnimationFrame(tick)
-  }
-  frame = window.requestAnimationFrame(tick)
-  void context.resume()
-  return () => {
-    window.cancelAnimationFrame(frame)
-    source.disconnect()
-    if (context.state !== 'closed') void context.close()
-  }
 }

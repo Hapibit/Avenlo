@@ -79,16 +79,21 @@ const MULTILINE_CODE_INDICATOR_RE = new RegExp(
   'mu',
 )
 
+const PROMISE_TIME_ANCHOR = '(?:今天|今晚|今儿|明天|明早|明晨|明晚|后天|大后天|这周|本周|这礼拜|本礼拜|周末|下周|下礼拜|周一|周二|周三|周四|周五|周六|周日|周天|星期[一二三四五六日天]|礼拜[一二三四五六日天]|回头|下次|以后)(?:早上|上午|中午|下午|晚上|夜里)?'
+
 const EXPLICIT_PROMISE_RE = new RegExp(
   [
     '我答应你?|(?<![他她它谁])答应你|答应你的|我保证|我发誓|我承诺|说好了|一言为定|拉钩(?:上吊)?',
-    '|(?:明天|今晚|后天|大后天|周末|周六|周日|下周|下礼拜|回头|下次|以后)一定(?:会)?(?:陪|帮|带|去|给|做|看|买|写|把|早睡|按时|记得|改|完成)',
+    `|(?<!上)${PROMISE_TIME_ANCHOR}(?:我)?(?:一定|肯定)(?:会|要)?(?:陪|帮|带|去|给|做|看|买|办|联系|发|处理|写完|改完|写|改|把|在|早睡|按时|记得|完成|提交|整理|复查)`,
+    `|我(?<!上)${PROMISE_TIME_ANCHOR}(?:一定|肯定|会|要|准备)?(?:把|去|给|在|完成|写完|改完|提交|整理|复查|买|办|联系|发|处理|早睡|按时|陪|帮|改|写)`,
     '|一定(?:会)?(?:陪你|帮你|带你|给你|记得|早睡|按时吃饭)',
     '|\\bi\\s+promise\\s+to\\s+\\S+',
     '|\\bi\\s+promise\\s+(?:i\\s+will|i[\'’]ll|we[\'’]ll)\\s+\\S+',
   ].join(''),
   'iu',
 )
+
+const CLAUSE_SPLIT_RE = /[，,；;。！!？?\r\n]+/u
 
 function looksLikeCodeOrMarkupDump(raw: string): boolean {
   if (raw.includes('```')) return true
@@ -141,7 +146,17 @@ export function extractExplicitOwnerPromise(text: string): string | null {
   if (looksLikeSecretCredential(cleaned)) return null
   if (RETENTION_REFUSAL_RE.test(cleaned) || RETENTION_REFUSAL_RE.test(normalized)) return null
   if (QUESTION_RE.test(cleaned) || QUESTION_RE.test(normalized)) return null
-  if (NEGATION_RE.test(cleaned) || NEGATION_RE.test(normalized)) return null
+  const clauses = stripped.split(CLAUSE_SPLIT_RE).map(c => c.replace(/\s+/gu, ' ').trim()).filter(c => c.length > 0)
+  const hasNegatedClause = clauses.some(clause => NEGATION_RE.test(clause) || NEGATION_RE.test(clause.normalize('NFKC')))
+  if (hasNegatedClause) {
+    const matchedClause = clauses.find((clause) => {
+      const normClause = clause.normalize('NFKC')
+      if (NEGATION_RE.test(clause) || NEGATION_RE.test(normClause)) return false
+      if ((normClause.match(/[\p{L}\p{N}]/gu) ?? []).length < MIN_PROMISE_MEANINGFUL_CHARS) return false
+      return EXPLICIT_PROMISE_RE.test(clause) || EXPLICIT_PROMISE_RE.test(normClause)
+    })
+    return matchedClause === undefined ? null : sliceCodePointsSafe(matchedClause, MAX_PROMISE_CHARS)
+  }
   const meaningfulCount = (normalized.match(/[\p{L}\p{N}]/gu) ?? []).length
   if (meaningfulCount < MIN_PROMISE_MEANINGFUL_CHARS) return null
   if (!EXPLICIT_PROMISE_RE.test(cleaned) && !EXPLICIT_PROMISE_RE.test(normalized)) return null
@@ -254,7 +269,7 @@ export function inferPromiseDueAt(text: string, nowMs: number): number {
     return makeLocal(dayOffset, hour, minute)
   }
 
-  const nextWeekMatch = /下(?:周|星期|礼拜)([一二三四五六日天])/u.exec(norm)
+  const nextWeekMatch = /下(?:周|星期|礼拜)(一(?!定)|[二三四五六日天])/u.exec(norm)
   if (nextWeekMatch?.[1] !== undefined) {
     const targetIso = WEEKDAY_ISO_MAP[nextWeekMatch[1]]
     if (targetIso !== undefined) {
@@ -279,7 +294,7 @@ export function inferPromiseDueAt(text: string, nowMs: number): number {
     return makeLocal(0, 23, 0)
   }
 
-  const weekdayMatch = /(?<!上|下)(?:本|这)?(?:周|星期|礼拜)([一二三四五六日天])/u.exec(norm)
+  const weekdayMatch = /(?<!上|下)(?:本|这)?(?:周|星期|礼拜)(一(?!定)|[二三四五六日天])/u.exec(norm)
   if (weekdayMatch?.[1] !== undefined) {
     const targetIso = WEEKDAY_ISO_MAP[weekdayMatch[1]]
     if (targetIso !== undefined) {
@@ -301,6 +316,11 @@ export function inferPromiseDueAt(text: string, nowMs: number): number {
       return sunCandidate > nowMs ? sunCandidate : resolveWithClock(6, 21)
     }
     return resolveWithClock(6 - dayOfWeek, 21)
+  }
+
+  if (/(?<!上|下)(?:这|本)(?:周|礼拜|星期)/u.test(norm)) {
+    const currentIso = now.getDay() === 0 ? 7 : now.getDay()
+    return resolveWithClock(7 - currentIso, 21)
   }
 
   return 0

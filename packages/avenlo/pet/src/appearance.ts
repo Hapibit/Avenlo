@@ -205,21 +205,3 @@ export function resolveAppearance(manifest: unknown, assets: AppearanceAssets): 
   if (idleActions.length !== 1 || !idleAction) throw new Error('appearance requires exactly one idle action')
   return { id, version, actions, idleAction, scheduler: parseScheduler(input.scheduler, actions) }
 }
-
-/**
- * 从当前形象目录解析动作，并拒绝其他形象或旧版本的指令。
- * @param appearance 当前已校验形象。
- * @param request 动作名与取得目录时的形象身份。
- * @returns 同形象同版本的动作。
- */
-export function resolveAppearanceAction(
-  appearance: ValidatedAppearance,
-  request: { appearanceId: string; appearanceVersion: string; name: string },
-): AppearanceAction {
-  if (request.appearanceId !== appearance.id || request.appearanceVersion !== appearance.version) {
-    throw new Error('stale appearance action request')
-  }
-  const action = appearance.actions.find(candidate => candidate.name === request.name)
-  if (!action) throw new Error(`unknown appearance action: ${request.name}`)
-  return action
-}

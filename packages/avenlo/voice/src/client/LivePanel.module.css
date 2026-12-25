@@ -39,7 +39,7 @@
 .trigger:disabled { cursor: default; opacity: 0.55; }
 
 .icon, .inlineOrb { width: 20px; height: 20px; display: block; flex: none; }
-.icon { color: var(--dsw-alias-state-business-primary, #1677ff); }
+.icon { color: var(--dsw-alias-state-business-primary); }
 .trigger[data-error] .icon { color: var(--dsw-alias-state-error-primary); }
 
 .announcedStatus {

@@ -31,6 +31,14 @@ export interface DesktopWelcomeBackend {
   save(apiKey: string): Promise<{ ok: boolean }>
 }
 
+class RpcUnavailableError extends Error {}
+
+function isUnavailableRpcResult(result: Record<string, unknown>): boolean {
+  if (result.ok !== false || !isPlainRecord(result.error)) return false
+  const code = result.error.code
+  return code === 'NOT_FOUND' || code === 'METHOD_NOT_FOUND' || code === 'UNKNOWN_ENDPOINT'
+}
+
 /**
  * Authenticate the native HTTP client through the Web application's launch URL.
  * @param authenticatedUrl - URL supplied by the running Desktop Host.
@@ -46,6 +54,8 @@ export async function connectDesktopWelcome(
   const authenticated = await send(authenticatedUrl, { credentials: 'include' })
   await authenticated.body?.cancel()
   if (!authenticated.ok) throw new Error('desktop welcome: Web authentication failed')
+  let accountAvailable: boolean | undefined
+  let analyticsAvailable: boolean | undefined
   const invoke = async (
     request: { namespace: string; method: string; args: Record<string, unknown> },
     signal?: AbortSignal,
@@ -57,12 +67,19 @@ export async function connectDesktopWelcome(
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ type: 'client-request', rpcId, method, payload: { args: request.args } }),
     })
+    if (response.status === 404 || response.status === 405 || response.status === 501) {
+      throw new RpcUnavailableError(`desktop welcome: Web RPC endpoint unavailable (${method})`)
+    }
     if (!response.ok) throw new Error('desktop welcome: Web request failed')
     const envelope: unknown = await response.json()
     if (!isPlainRecord(envelope) || envelope.type !== 'server-response' || envelope.rpcId !== rpcId
-      || !isPlainRecord(envelope.result) || envelope.result.ok !== true) {
+      || !isPlainRecord(envelope.result)) {
       throw new Error('desktop welcome: Web RPC failed')
     }
+    if (isUnavailableRpcResult(envelope.result)) {
+      throw new RpcUnavailableError(`desktop welcome: Web RPC endpoint unavailable (${method})`)
+    }
+    if (envelope.result.ok !== true) throw new Error('desktop welcome: Web RPC failed')
     return envelope.result.value
   }
   const account = desktopAccountBackend(origin, invoke, cookies)
@@ -110,8 +127,18 @@ export async function connectDesktopWelcome(
       Object.assign(states, batch)
     }
     if (ref !== undefined && !isPlainRecord(states[ref])) throw new Error('desktop welcome: missing credential metadata')
+    let loggedIn = false
+    if (accountAvailable !== false) {
+      try {
+        loggedIn = (await account.state()).status === 'credential-stored'
+        accountAvailable = true
+      } catch (error) {
+        if (error instanceof RpcUnavailableError) accountAvailable = false
+        loggedIn = false
+      }
+    }
     return {
-      loggedIn: await account.state().then(value => value.status === 'credential-stored', () => false),
+      loggedIn,
       hasApiKey: Object.values(states).some(value => isPlainRecord(value) && value.configured === true),
       writable: ref !== undefined && isPlainRecord(states[ref]) && states[ref].writable === true,
       localePreference: localePreference(namespaces),
@@ -121,11 +148,33 @@ export async function connectDesktopWelcome(
     account,
     read,
     async analyticsEnabled() {
-      const enabled = await invoke({ namespace: 'productAnalytics', method: 'enabled', args: {} }, AbortSignal.timeout(1000))
-      if (typeof enabled !== 'boolean') throw new Error('desktop analytics: invalid collection policy')
-      return enabled
+      if (analyticsAvailable === false) return false
+      try {
+        const enabled = await invoke({ namespace: 'productAnalytics', method: 'enabled', args: {} }, AbortSignal.timeout(1000))
+        if (typeof enabled !== 'boolean') throw new Error('desktop analytics: invalid collection policy')
+        analyticsAvailable = true
+        return enabled
+      } catch (error) {
+        if (error instanceof RpcUnavailableError) {
+          analyticsAvailable = false
+          return false
+        }
+        throw error
+      }
     },
-    async report(event) { await invoke({ namespace: 'productAnalytics', method: 'report', args: { event } }, AbortSignal.timeout(1000)) },
+    async report(event) {
+      if (analyticsAvailable === false) return
+      try {
+        await invoke({ namespace: 'productAnalytics', method: 'report', args: { event } }, AbortSignal.timeout(1000))
+        analyticsAvailable = true
+      } catch (error) {
+        if (error instanceof RpcUnavailableError) {
+          analyticsAvailable = false
+          return
+        }
+        throw error
+      }
+    },
     async readLocalePreference() {
       const settings = await invoke({ namespace: 'settings', method: 'describe', args: {} })
       if (!isPlainRecord(settings) || !Array.isArray(settings.namespaces)) throw new Error('desktop welcome: missing settings namespaces')

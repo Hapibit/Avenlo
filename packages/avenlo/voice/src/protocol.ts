@@ -58,120 +58,10 @@ export type LiveServerEvent =
 
 export type LivePhase = 'connecting' | 'listening' | 'working' | 'speaking' | 'muted' | 'error'
 
-export function isLiveSessionProof(event: LiveServerEvent): boolean {
-  switch (event.type) {
-    case 'session.started':
-    case 'session.updated':
-    case 'input_transcript.added':
-    case 'output_transcript.added':
-    case 'turn.created':
-    case 'turn.delta':
-    case 'turn.done':
-    case 'delegation.created':
-      return true
-    default:
-      return false
-  }
-}
-
 type UnknownRecord = Record<string, unknown>
 
 function isRecord(value: unknown): value is UnknownRecord {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function parsePayload(payload: unknown): UnknownRecord | null {
-  let parsed = payload
-  if (typeof payload === 'string') {
-    try {
-      parsed = JSON.parse(payload)
-    } catch {
-      return null
-    }
-  }
-  return isRecord(parsed) ? parsed : null
-}
-
-function parseSessionEvent(
-  type: 'session.started' | 'session.updated',
-  payload: UnknownRecord,
-): LiveServerEvent | null {
-  const session = payload.session
-  if (isRecord(session) && typeof session.id === 'string') {
-    if (typeof session.instructions === 'string') {
-      return { type, session: { id: session.id, instructions: session.instructions } }
-    }
-    return { type, session: { id: session.id } }
-  }
-  return type === 'session.started' ? { type, session: { id: '' } } : null
-}
-
-function parseTranscriptAddedEvent(
-  type: 'input_transcript.added' | 'output_transcript.added',
-  payload: UnknownRecord,
-): LiveServerEvent | null {
-  const item = payload.item
-  if (!isRecord(item) || typeof item.text !== 'string') return null
-  return { type, item: { text: item.text } }
-}
-
-function parseTurnRole(payload: UnknownRecord): { role: 'user' | 'assistant'; transcript: string } | null {
-  const turn = payload.turn
-  if (!isRecord(turn) || (turn.role !== 'user' && turn.role !== 'assistant')) return null
-  if (typeof turn.transcript !== 'string') return null
-  return { role: turn.role, transcript: turn.transcript }
-}
-
-function parseTurnCreatedEvent(payload: UnknownRecord): LiveServerEvent | null {
-  const turn = parseTurnRole(payload)
-  return turn === null ? null : { type: 'turn.created', turn }
-}
-
-function parseTurnDeltaEvent(payload: UnknownRecord): LiveServerEvent | null {
-  return typeof payload.delta === 'string' ? { type: 'turn.delta', delta: payload.delta } : null
-}
-
-function parseTurnDoneEvent(payload: UnknownRecord): LiveServerEvent | null {
-  const turn = parseTurnRole(payload)
-  return turn === null ? null : { type: 'turn.done', turn }
-}
-
-function parseDelegationCreatedEvent(payload: UnknownRecord): LiveServerEvent | null {
-  const item = payload.item
-  if (!isRecord(item) || item.type !== 'delegation' || item.target !== 'client' || typeof item.id !== 'string') {
-    return null
-  }
-  if (!Array.isArray(item.content)) return null
-  const content: LiveInputTextContent[] = []
-  for (const candidate of item.content) {
-    if (!isRecord(candidate) || candidate.type !== 'input_text' || typeof candidate.text !== 'string') continue
-    content.push({ type: 'input_text', text: candidate.text })
-  }
-  return {
-    type: 'delegation.created',
-    item: { type: 'delegation', target: 'client', id: item.id, content },
-  }
-}
-
-function stringifyErrorValue(value: unknown): string | null {
-  if (typeof value === 'string') return value
-  if (value === undefined) return null
-  try {
-    const serialized: unknown = JSON.stringify(value)
-    return typeof serialized === 'string' ? serialized : null
-  } catch {
-    return null
-  }
-}
-
-function parseErrorEvent(payload: UnknownRecord): LiveServerEvent | null {
-  if (typeof payload.message === 'string') return { type: 'error', message: payload.message }
-  const error = payload.error
-  if (isRecord(error) && typeof error.message === 'string') {
-    return { type: 'error', message: error.message }
-  }
-  const message = stringifyErrorValue(error)
-  return message === null ? null : { type: 'error', message }
 }
 
 function parseUsageValue(value: unknown): number | string | undefined {
@@ -227,38 +117,6 @@ export function parseUsageMetrics(payload: UnknownRecord): LiveUsageMetric[] {
   return metrics
 }
 
-export function parseLiveServerEvent(payload: unknown): LiveServerEvent | null {
-  const parsed = parsePayload(payload)
-  if (!parsed || typeof parsed.type !== 'string') return null
-
-  switch (parsed.type) {
-    case 'session.started':
-    case 'session.updated':
-      return parseSessionEvent(parsed.type, parsed)
-    case 'output_audio.delta':
-      return typeof parsed.audio === 'string' ? { type: parsed.type, audio: parsed.audio } : null
-    case 'input_transcript.added':
-    case 'output_transcript.added':
-      return parseTranscriptAddedEvent(parsed.type, parsed)
-    case 'turn.created':
-      return parseTurnCreatedEvent(parsed)
-    case 'turn.delta':
-      return parseTurnDeltaEvent(parsed)
-    case 'turn.done':
-      return parseTurnDoneEvent(parsed)
-    case 'delegation.created':
-      return parseDelegationCreatedEvent(parsed)
-    case 'session.usage.updated':
-      return { type: 'session.usage.updated', metrics: parseUsageMetrics(parsed) }
-    case 'rate_limits.updated':
-      return { type: 'rate_limits.updated', metrics: parseUsageMetrics(parsed) }
-    case 'error':
-      return parseErrorEvent(parsed)
-    default:
-      return { type: 'unknown', wireType: parsed.type }
-  }
-}
-
 export function buildDelegationContextAppend(
   delegationItemId: string,
   text: string,
@@ -270,18 +128,6 @@ export function buildDelegationContextAppend(
     ...(channel === undefined ? {} : { channel }),
     content: [{ type: 'input_text', text }],
   }
-}
-
-export function buildSessionContextAppend(text: string, channel?: LiveContextChannel): LiveClientMessage {
-  return {
-    type: 'session.context.append',
-    ...(channel === undefined ? {} : { channel }),
-    content: [{ type: 'input_text', text }],
-  }
-}
-
-export function buildSessionClose(): LiveClientMessage {
-  return { type: 'session.close' }
 }
 
 function utf8ByteLength(codePoint: number): number {

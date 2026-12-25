@@ -413,7 +413,7 @@ export class StorePersistenceEngine {
               op: opOverride ?? (delta.replacedOldIds.length > 1 ? 'MERGE' : delta.replacedOldIds.length === 1 ? 'SUPERSEDE' : 'CREATE'),
               scopeKey: scopeKeyOf(primary.scope), recordIds: delta.changedRecords.map(r => r.id),
               replacesVersionIds: delta.replacedOldIds, derivedFromVersionIds: delta.derivedIds,
-              summary: primary.text.slice(0, 160),
+              summary: primary.text.length > 160 ? primary.text.slice(0, 160).replace(/[\uD800-\uDBFF]$/u, '') : primary.text,
               ...pickDefined({
                 sessionId: isSessionSource(primary.source) ? primary.source.sessionId : undefined,
                 slotKey: primary.slotKey, trustTier: primary.trustTier,

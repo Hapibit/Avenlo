@@ -11,13 +11,13 @@ import { convertPhysicalRectToDip, createPetWindow, petDisplayLayout, type PetWi
 import { readNativeWindowHandle } from './pet-window-win32.ts'
 import {
   PET_IPC, runDesktopTeardown,
-  type DesktopPetHudMessage, type PetCoDriveHudEvent, type PetR2ConfirmPayload, type PetR2DecisionEvent,
+  type DesktopPetHudMessage, type PetCoDriveHudEvent,
 } from './pet-ipc.ts'
 export { PET_IPC } from './pet-ipc.ts'
 import {
   ALLOWED_NOTICE_ACTION_HINTS, ASSET_MIMES, ASSET_ROLES, appearancePayload, bool, bounds, canonical, enumChoice,
   hasControlCharacter, identity, identityKeys, inputRectangle, inputRectangles, noticeText, numInRange, object, opt,
-  parsePetAssetBytes, parseR2ConfirmPayload, pickDefined, positive, recordBoundedSeen, sanitizeWorkText, text,
+  parsePetAssetBytes, pickDefined, positive, recordBoundedSeen, sanitizeWorkText, text,
   validateAssetDigest, validateBehaviorCommand, validateBubbleActions, validateBubbleCapsule, validateChatAffectCommand,
   validateCompanionStateCommand, validateCursorGazeMessage, validateDropFilesEvent, validateEdgePeekCommand,
   validateHome, validateNoticeImageName, validateSpeakingCommand, validateTodoNoticeItems, validateTodoRequestPayload,
@@ -34,8 +34,6 @@ export interface DesktopPetOptions {
   onSetVoiceHotkey?(hotkey: string): void
   /** Optional callback fired whenever aggregate desktop pet window visibility changes. */
   onVisibilityChange?(): void
-  /** Optional callback invoked when the user clicks Approve/Deny on an R2 confirmation card on Pet HUD. */
-  onR2Decision?(decision: PetR2DecisionEvent): void
 }
 
 interface CachedPetAsset {
@@ -54,8 +52,6 @@ export interface DesktopPetBroker {
   toggleVisibility(): boolean
   /** Push CoDrive gaze/phase & interrupt HUD state to live desktop pet windows. */
   publishCoDrive(event: PetCoDriveHudEvent): boolean
-  /** Render or dismiss an R2 high-risk confirmation card on live desktop pet windows. */
-  presentR2Confirm(payload: PetR2ConfirmPayload | null): boolean
   /** Lock live desktop pet windows into passive click-through/non-focusing mode while Skydive is active. */
   setSkydivePassive(passive: boolean): void
   /** Exclude or restore live desktop pet windows from OS screen capture while Skydive is active. */
@@ -123,11 +119,6 @@ const GESTURE_KINDS: readonly PetGestureKind[] = ['petting', 'poke', 'tickle', '
 const FEEDING_TREATS: readonly PetFeedingTreat[] = ['meal', 'drink', 'token']
 const RECEIPT_STATUSES = ['playing', 'ended', 'failed', 'cancelled'] as const
 const CALL_ACTIONS = ['hangup', 'mute', 'interrupt'] as const
-const R2_DECISIONS: Record<string, PetR2DecisionEvent['decision']> = {
-  'r2-approve-once': 'allow-once',
-  'r2-approve-session': 'allow-session',
-  'r2-deny': 'deny',
-}
 const SIMPLE_REPORT_EVENTS = ['stop-request', 'hide-request', 'panic-toggle', 'balance-request'] as const
 const SHA256_HEX = /^[a-f0-9]{64}$/u
 const UUID_V4 = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u
@@ -222,7 +213,6 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
   let nativeReminder: { requestId: string; cancel(): void } | undefined
   const nativeReminderSeen = new Map<string, number>()
   let lastReportedVisible = false
-  let pendingR2Confirm: PetR2ConfirmPayload | null = null
   let skydivePassive = false
   let captureExcluded = false
 
@@ -243,7 +233,8 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
     lease.owner.webContents.send(PET_IPC.event, lease.ownerToken === undefined ? tagged : { ...tagged, ownerToken: lease.ownerToken })
   }
   const send = (lease: Lease, message: PetDesktopMessage | DesktopPetHudMessage): void => {
-    if (leases.get(lease.petId) !== lease || lease.handle.window.isDestroyed()) throw new Error('pet window closed')
+    if (leases.get(lease.petId) !== lease || lease.handle.window.isDestroyed()
+      || lease.handle.window.webContents.isDestroyed()) throw new Error('pet window closed')
     lease.handle.window.webContents.send(PET_IPC.message, message)
   }
   const pushDisplays = (): void => {
@@ -360,7 +351,8 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
       if (!(details.isMainFrame ?? mainFrame)) return
       if (details.isSameDocument ?? inPlace) {
         const destination = URL.parse(details.url ?? url ?? '')
-        const current = URL.parse(ownerContents.mainFrame.url)
+        const mainFrame: Electron.WebFrameMain | null = ownerContents.isDestroyed() ? null : ownerContents.mainFrame
+        const current = mainFrame === null ? null : URL.parse(mainFrame.url)
         if (current && destination && !destination.username && !destination.password
           && current.protocol === destination.protocol && current.host === destination.host) return
       }
@@ -402,12 +394,6 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
     if (leases.get(lease.petId) !== lease || !lease.loaded || !lease.rendererReady) return
     settle(lease)
     if (!lease.readyAnnounced) { lease.readyAnnounced = true; notify(lease, { type: 'ready', generation: lease.generation }) }
-    if (pendingR2Confirm !== null) {
-      const r2Confirm = pendingR2Confirm
-      runDesktopTeardown('pet-ready-r2-confirm', () => {
-        send(lease, { type: 'r2-confirm', generation: lease.generation, payload: r2Confirm })
-      })
-    }
     if (skydivePassive) {
       runDesktopTeardown('pet-ready-skydive-passive', () => {
         send(lease, { type: 'skydive-passive', generation: lease.generation, passive: true })
@@ -576,16 +562,6 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
       const noticeId = opt(i.noticeId, v => text(v, 'noticeId', 128))
       const sessionId = opt(i.sessionId, v => text(v, 'sessionId', 128))
       const draft = opt(i.draft, v => text(v, 'draft', 512))
-      const r2Decision = noticeId?.startsWith('r2-confirm:') && Object.hasOwn(R2_DECISIONS, actionId) ? R2_DECISIONS[actionId] : undefined
-      if (noticeId !== undefined && r2Decision !== undefined) {
-        const token = noticeId.slice('r2-confirm:'.length)
-        if (token.length === 0 || pendingR2Confirm?.token !== token) return
-        const matched = pendingR2Confirm; pendingR2Confirm = null
-        options.onR2Decision?.(pickDefined({
-          token: matched.token, eventId: matched.eventId, sessionId: matched.sessionId, decision: r2Decision,
-        }))
-        return
-      }
       notify(l, pickDefined({ type: 'bubble-action' as const, generation: l.generation, actionId, noticeId, sessionId, draft }))
     },
     'asset-ack': (l, i) => {
@@ -1409,12 +1385,6 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
         }
       })
     },
-    presentR2Confirm(payload: PetR2ConfirmPayload | null): boolean {
-      if (disposed) return false
-      const sanitized = parseR2ConfirmPayload(payload)
-      pendingR2Confirm = sanitized
-      return broadcastHud('pet-r2-confirm-send', (lease) => { send(lease, { type: 'r2-confirm', generation: lease.generation, payload: sanitized }) })
-    },
     setSkydivePassive(passive: boolean): void {
       if (disposed || skydivePassive === passive) return
       skydivePassive = passive
@@ -1430,7 +1400,7 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
     },
     dispose() {
       if (disposed) return
-      disposed = true; pendingR2Confirm = null; skydivePassive = false; captureExcluded = false
+      disposed = true; skydivePassive = false; captureExcluded = false
       nativeReminder?.cancel(); nativeReminderSeen.clear(); cleanupCore()
       ownerToken = undefined; ownerEpoch = undefined; latestGenerations.clear()
     },

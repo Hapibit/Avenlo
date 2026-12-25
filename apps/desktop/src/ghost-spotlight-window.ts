@@ -170,9 +170,10 @@ export function createGhostSpotlight(options: GhostSpotlightOptions = {}): Ghost
 
   const pushViewState = (): void => {
     if (disposed || win === undefined || win.isDestroyed() || !loaded) return
+    const contents = win.webContents
+    if (typeof contents.isDestroyed === 'function' && contents.isDestroyed()) return
     if (isSameSpotlightViewState(lastPushedViewState, pendingViewState)) return
     lastPushedViewState = pendingViewState
-    const contents = win.webContents
     if (typeof contents.send === 'function') {
       const sendIpc = contents.send.bind(contents)
       runDesktopTeardown('spotlight-push-ipc', () => {
@@ -239,6 +240,14 @@ export function createGhostSpotlight(options: GhostSpotlightOptions = {}): Ghost
       win = undefined; loaded = false; shownForCurrentLoad = false
       win32StylesApplied = false; lastPushedViewState = undefined; visible = false
     }
+    const teardownFailedWindow = (): void => {
+      resetWindowState(created)
+      if (!created.isDestroyed()) {
+        runDesktopTeardown('spotlight-failed-destroy', () => {
+          created.destroy()
+        })
+      }
+    }
     const markLoaded = (): void => {
       if (disposed || win !== created || created.isDestroyed()) return
       loaded = true
@@ -256,14 +265,15 @@ export function createGhostSpotlight(options: GhostSpotlightOptions = {}): Ghost
     contents.on('will-redirect', preventNavigation)
     contents.setWindowOpenHandler(() => ({ action: 'deny' }))
     contents.on('did-finish-load', markLoaded)
+    contents.on('render-process-gone', teardownFailedWindow)
+    contents.on('preload-error', teardownFailedWindow)
 
     created.once('closed', () => { resetWindowState(created) })
 
     win = created
     void created.loadURL(documentUrl).then(markLoaded).catch((error: unknown) => {
       console.warn('[ghost-spotlight] failed to load spotlight URL:', error instanceof Error ? error.message : String(error))
-      resetWindowState(created)
-      if (!created.isDestroyed()) created.destroy()
+      teardownFailedWindow()
     })
     return created
   }

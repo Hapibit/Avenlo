@@ -7,8 +7,9 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import { MemoryStore } from '../src/store.ts'
 import { closeRuntimeDb } from '../src/runtime-db.ts'
+import { closeCoreDb, openCoreDb } from '../src/core-db.ts'
 import { advanceFsrsState, classifyTransferability, computeFsrsRetrievability, computeStudyReviewUrgency, createInitialFsrsState, extractDeterministicSlotKey } from '../src/fsrs.ts'
-import { appendMemoryOpAndHead, computeVersionCausalClosure, readMemoryOpsSince } from '../src/ops-log.ts'
+import { appendMemoryOpInTx, computeVersionCausalClosure, readMemoryOpsSince } from '../src/ops-log.ts'
 import { resolveWorkspaceAnchors } from '../src/memory-cards.ts'
 import { inferMemoryMetadata } from '../src/confirmation-policy.ts'
 import { EXTERNAL_TAINT_TOOL_RE, SHELL_EXEC_TOOL_RE, isLiveNonSubagentRoot, isSubagentExternallyTainted, renderSubagentWorkspaceSnapshot, sanitizeEvidenceRefs } from '../src/subagent-bridge.ts'
@@ -31,6 +32,7 @@ afterEach(async () => {
     const dir = tempDirs.pop()
     if (dir !== undefined) {
       closeRuntimeDb(dir)
+      closeCoreDb(dir)
       await rm(dir, { recursive: true, force: true })
     }
   }
@@ -898,7 +900,7 @@ describe('Memory architecture invariants (Plan redline, FSRS-6, causal closure, 
 
     // 6. Ops journal lives in avenlo-core.sqlite memory_ops table (zero legacy .jsonl files created)
     const opsDir = await makeTempDir('avenlo-p1-ops-')
-    await appendMemoryOpAndHead(opsDir, {
+    openCoreDb(opsDir).withImmediateTx((db, prepare) => appendMemoryOpInTx(db, prepare, {
       commitSeq: 1,
       txId: 'tx_core_1',
       at: '2026-09-15T00:00:00.000Z',
@@ -908,8 +910,8 @@ describe('Memory architecture invariants (Plan redline, FSRS-6, causal closure, 
       replacesVersionIds: [],
       derivedFromVersionIds: [],
       summary: 'sep',
-    }, 'inst_test')
-    await appendMemoryOpAndHead(opsDir, {
+    }, 'inst_test'))
+    openCoreDb(opsDir).withImmediateTx((db, prepare) => appendMemoryOpInTx(db, prepare, {
       commitSeq: 2,
       txId: 'tx_core_2',
       at: '2026-10-05T00:00:00.000Z',
@@ -919,7 +921,7 @@ describe('Memory architecture invariants (Plan redline, FSRS-6, causal closure, 
       replacesVersionIds: [],
       derivedFromVersionIds: [],
       summary: 'oct',
-    }, 'inst_test')
+    }, 'inst_test'))
     expect(existsSync(join(opsDir, 'memory-ops-2026-10.jsonl'))).toBe(false)
     expect(existsSync(join(opsDir, 'commit-head.json'))).toBe(false)
     const ops = await readMemoryOpsSince(opsDir, 0)
@@ -1121,7 +1123,7 @@ describe('Memory architecture invariants (Plan redline, FSRS-6, causal closure, 
     // 8. ops-log handles invalid dates + crash-truncated trailing line cleanly
     const opsDir = await makeTempDir('avenlo-p1-ops-r1-')
     await writeFile(join(opsDir, 'memory-ops.jsonl'), '{"truncated":true', 'utf8')
-    await appendMemoryOpAndHead(opsDir, {
+    openCoreDb(opsDir).withImmediateTx((db, prepare) => appendMemoryOpInTx(db, prepare, {
       commitSeq: 1,
       txId: 'tx_bad_date',
       at: '2026-13-99T99:99:99Z',
@@ -1131,7 +1133,7 @@ describe('Memory architecture invariants (Plan redline, FSRS-6, causal closure, 
       replacesVersionIds: [],
       derivedFromVersionIds: [],
       summary: 'bad-date-fallback',
-    }, 'inst_r1')
+    }, 'inst_r1'))
     const recoveredOps = await readMemoryOpsSince(opsDir, Number.NaN)
     expect(recoveredOps.map(o => o.txId)).toEqual(['tx_bad_date'])
 

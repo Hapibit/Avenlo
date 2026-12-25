@@ -306,7 +306,7 @@ it('keeps compaction-basic modelPolicies and preCompactRatio aligned across ever
   const baseline = compactionConfig('standard')
   expect(baseline['preCompactRatio']).toBe(0.85)
   expect(Array.isArray(baseline['modelPolicies'])).toBe(true)
-  expect((baseline['modelPolicies'] as readonly unknown[]).length).toBeGreaterThanOrEqual(4)
+  expect((baseline['modelPolicies'] as readonly unknown[]).length).toBeGreaterThanOrEqual(6)
   for (const preset of presets) {
     const cfg = compactionConfig(preset)
     expect(cfg['preCompactRatio']).toBe(baseline['preCompactRatio'])
@@ -361,14 +361,22 @@ it('resolves every preset compaction-basic config cleanly with proportional 1M-w
       }
     }
 
-    for (const model of ['qwen-plus', 'qwen-flash'] as const) {
+    for (const model of ['qwen3.8-omni-flash', 'qwen-plus', 'qwen-flash'] as const) {
       const qwenPolicy = resolveTargetPolicy(resolved, { provider: 'aliyun-bailian', model })
+      expect(resolved.modelPolicies.some(p => p.provider === 'aliyun-bailian' && p.model === model), `${preset} explicit policy for ${model}`).toBe(true)
       const qwenSpec = resolveCompactSpec(qwenPolicy, 1_000_000, 16_384)
       expect(qwenSpec.progressiveMaskTokens, `${preset} ${model} progressiveMaskTokens`).toBe(720_000)
       expect(qwenSpec.thresholdTokens, `${preset} ${model} thresholdTokens`).toBe(900_000)
       expect(qwenSpec.retainTokens, `${preset} ${model} retainTokens`).toBe(137_706)
       expect(qwenSpec.preCompactTokens, `${preset} ${model} preCompactTokens`).toBe(765_000)
     }
+
+    expect(resolved.modelPolicies.some(p => p.provider === 'aliyun-bailian' && p.model === 'qwen-vl-max'), `${preset} explicit policy for qwen-vl-max`).toBe(true)
+    const qwenVlPolicy = resolveTargetPolicy(resolved, { provider: 'aliyun-bailian', model: 'qwen-vl-max' })
+    const qwenVlSpec = resolveCompactSpec(qwenVlPolicy, 131_072, 8_192)
+    expect(qwenVlSpec.thresholdTokens, `${preset} qwen-vl-max thresholdTokens`).toBeGreaterThan(0)
+    expect(qwenVlSpec.retainTokens, `${preset} qwen-vl-max retainTokens`).toBeGreaterThan(0)
+    expect(qwenVlSpec.retainTokens, `${preset} qwen-vl-max retain < threshold`).toBeLessThan(qwenVlSpec.thresholdTokens)
 
     const deepseekPolicy = resolveTargetPolicy(resolved, { provider: 'deepseek-official', model: 'deepseek-flash' })
     const deepseek1MSpec = resolveCompactSpec(deepseekPolicy, 1_048_576, 256_000)

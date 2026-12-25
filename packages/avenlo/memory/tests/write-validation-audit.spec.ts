@@ -16,7 +16,6 @@ import {
 import { closeAllCoreDbs } from '../src/core-db.ts'
 import { detectProspectiveIntent, ProspectiveMemoryStore } from '../src/prospective-memory.ts'
 import { MemoryStore } from '../src/store.ts'
-import { executeLocalCardEdits } from '../src/store-lifecycle.ts'
 import { verifyLocalCardEditDiffs } from '../src/store-policy.ts'
 import { normalizeMemoryWriteArgs } from '../src/tools-arg-aliases.ts'
 import type { MemoryId } from '../src/types.ts'
@@ -300,7 +299,7 @@ describe('memory write validation audit regressions (P0/P1/P2)', () => {
     }, 'remember')
     expect(normalized.expires_at).toBe('2026-12-31T00:00:00.000Z')
 
-    // P1-7: server-side diff verification drops forged diffs & delete fuse triggers at >= 2 active records
+    // P1-7: server-side diff verification drops forged diffs
     const realId = 'm-real' as MemoryId
     const forgedId = 'm-forged' as MemoryId
     const verified = verifyLocalCardEditDiffs(
@@ -312,32 +311,5 @@ describe('memory write validation audit regressions (P0/P1/P2)', () => {
     )
     expect(verified).toHaveLength(1)
     expect(verified[0]?.id).toBe(realId)
-
-    const nowIso = new Date().toISOString()
-    const makeRec = (id: string) => ({
-      id: id as MemoryId,
-      factId: `f-${id}` as MemoryId,
-      category: 'user_fact' as const,
-      text: `fact-${id}`,
-      scope: { kind: 'global' as const },
-      source: { kind: 'owner-ui' as const, operationId: id, detail: 'ui', nature: 'reported' as const },
-      status: 'active' as const,
-      createdAt: nowIso,
-      approvedAt: nowIso,
-      approvedBy: 'owner-ui',
-      useCount: 0,
-      lastUsedAt: nowIso,
-    })
-    const rec1 = makeRec('1')
-    const rec2 = makeRec('2')
-    await expect(executeLocalCardEdits({
-      memories: { format: 2, drafts: [], records: [rec1, rec2], approvals: [], evolutions: [], cautious: false },
-      diffs: [
-        { id: rec1.id, cardPath: '1.md', kind: 'deleted', oldText: rec1.text },
-        { id: rec2.id, cardPath: '2.md', kind: 'deleted', oldText: rec2.text },
-      ],
-      forget: async () => {},
-      updateText: async () => {},
-    })).rejects.toThrow(/防误删熔断/)
   })
 })

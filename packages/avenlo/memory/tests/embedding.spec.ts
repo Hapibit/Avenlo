@@ -3,7 +3,6 @@ import {
   BAILIAN_BEIJING_EMBEDDINGS_URL,
   BAILIAN_SINGAPORE_EMBEDDINGS_URL,
   EMBEDDING_BATCH_LIMIT,
-  embedTextDetailed,
   embedTextsDetailed,
   isOfficialBailianEmbeddingEndpoint,
   resolveEmbeddingsEndpoint,
@@ -13,16 +12,16 @@ afterEach(() => { vi.unstubAllGlobals() })
 
 it('does not make a request until the reference embedder is configured', async () => {
   const fetch = vi.fn(); vi.stubGlobal('fetch', fetch)
-  expect(await embedTextDetailed({ baseUrl: '', model: '' }, 'synthetic note')).toEqual({ vector: null, reason: 'config-incomplete:baseUrl' })
+  expect(await embedTextsDetailed({ baseUrl: '', model: '' }, ['synthetic note'])).toEqual({ vectors: null, reason: 'config-incomplete:baseUrl' })
   expect(fetch).not.toHaveBeenCalled()
 })
 
 it('uses Mneme compatible endpoint normalization and the configured model with finite vectors', async () => {
   const fetch = vi.fn(async () => new Response(JSON.stringify({ data: [{ embedding: [.25, -.5, 1] }] }), { status: 200 }))
   vi.stubGlobal('fetch', fetch)
-  expect(await embedTextDetailed({ baseUrl: 'http://127.0.0.1:1234/v1/', model: 'test-model', apiKey: 'synthetic-key' }, 'synthetic note')).toEqual({ vector: [.25, -.5, 1], reason: null })
+  expect(await embedTextsDetailed({ baseUrl: 'http://127.0.0.1:1234/v1/', model: 'test-model', apiKey: 'synthetic-key' }, ['synthetic note'])).toEqual({ vectors: [[.25, -.5, 1]], reason: null })
   expect(fetch).toHaveBeenCalledWith('http://127.0.0.1:1234/v1/embeddings', expect.objectContaining({
-    method: 'POST', body: JSON.stringify({ model: 'test-model', input: 'synthetic note' }),
+    method: 'POST', body: JSON.stringify({ model: 'test-model', input: ['synthetic note'] }),
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer synthetic-key' },
   }))
 })
@@ -31,21 +30,21 @@ it('keeps a full embeddings endpoint and permits an explicitly configured unauth
   const fetch = vi.fn(async (_url: string, _init: RequestInit) =>
     new Response(JSON.stringify({ data: [{ embedding: [1, 0] }] }), { status: 200 }))
   vi.stubGlobal('fetch', fetch)
-  expect((await embedTextDetailed({ baseUrl: 'http://localhost:1234/v1/embeddings', model: 'local' }, 'note')).vector).toEqual([1, 0])
+  expect((await embedTextsDetailed({ baseUrl: 'http://localhost:1234/v1/embeddings', model: 'local' }, ['note'])).vectors?.[0]).toEqual([1, 0])
   expect(fetch.mock.calls[0]![0]).toBe('http://localhost:1234/v1/embeddings')
   expect(fetch.mock.calls[0]![1].headers).not.toHaveProperty('Authorization')
 })
 
 it('rejects malformed vectors and never returns an upstream error body containing private input', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => new Response('synthetic-private-body', { status: 401 })))
-  expect(await embedTextDetailed({ baseUrl: 'http://localhost/v1', model: 'local' }, 'synthetic-private-body')).toEqual({ vector: null, reason: 'http-401' })
+  expect(await embedTextsDetailed({ baseUrl: 'http://localhost/v1', model: 'local' }, ['synthetic-private-body'])).toEqual({ vectors: null, reason: 'http-401' })
   vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ data: [{ embedding: [1, null] }] }), { status: 200 })))
-  expect(await embedTextDetailed({ baseUrl: 'http://localhost/v1', model: 'local' }, 'note')).toEqual({ vector: null, reason: 'response-no-vector' })
+  expect(await embedTextsDetailed({ baseUrl: 'http://localhost/v1', model: 'local' }, ['note'])).toEqual({ vectors: null, reason: 'response-no-vector' })
 })
 
 it('rejects oversize text instead of silently embedding a truncated prefix', async () => {
   const fetch = vi.fn(); vi.stubGlobal('fetch', fetch)
-  expect(await embedTextDetailed({ baseUrl: 'http://localhost/v1', model: 'local' }, '字'.repeat(8001))).toEqual({ vector: null, reason: 'input-too-long' })
+  expect(await embedTextsDetailed({ baseUrl: 'http://localhost/v1', model: 'local' }, ['字'.repeat(8001)])).toEqual({ vectors: null, reason: 'input-too-long' })
   expect(fetch).not.toHaveBeenCalled()
 })
 
@@ -56,7 +55,7 @@ it('preserves caller cancellation instead of treating a stopped operation as key
     request.signal!.throwIfAborted()
     return new Response()
   }))
-  await expect(embedTextDetailed({ baseUrl: 'http://localhost/v1', model: 'local' }, 'note', controller.signal)).rejects.toThrow('test cancelled')
+  await expect(embedTextsDetailed({ baseUrl: 'http://localhost/v1', model: 'local' }, ['note'], controller.signal)).rejects.toThrow('test cancelled')
 })
 
 it('sends up to 16 texts via embedTextsDetailed, reorders by index, and validates dimensions and finite numbers', async () => {

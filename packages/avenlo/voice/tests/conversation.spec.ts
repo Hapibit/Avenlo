@@ -11,7 +11,7 @@ import {
 } from '@deepseek-ai/dsh-session'
 import { presentFinalTranscript, type TranscriptSession } from '../src/conversation.ts'
 import { LIVE_HEAR_COMMAND, LIVE_SAY_COMMAND } from '../src/ids.ts'
-import { parseLiveServerEvent } from '../src/protocol.ts'
+import type { LiveServerEvent } from '../src/protocol.ts'
 import { emptyTranscriptState, ingestLiveEvent, type TranscriptState } from '../src/transcript.ts'
 
 function sessionLog(seed: SessionEvent[] = []): TranscriptSession & { readonly log: SessionEvent[] } {
@@ -42,10 +42,8 @@ function sessionLog(seed: SessionEvent[] = []): TranscriptSession & { readonly l
 function presentFromLive(
   session: TranscriptSession,
   state: TranscriptState,
-  payload: unknown,
+  event: LiveServerEvent,
 ): TranscriptState {
-  const event = parseLiveServerEvent(payload)
-  if (event === null) throw new Error('expected a live event')
   const result = ingestLiveEvent(state, event)
   if (result === null) return state
   const updates = Array.isArray(result) ? result : [result]
@@ -123,17 +121,14 @@ describe('presentFinalTranscript', () => {
   it('does not append a hear command for ASR fragments, only the assembled utterance after turn.done', () => {
     const session = sessionLog()
     let state = emptyTranscriptState()
-    const fragments = [
+    const fragments: LiveServerEvent[] = [
       { type: 'input_transcript.added', item: { text: ' Yeah' } },
-      {
-        type: 'turn.created',
-        turn: { id: 'turn_1', role: 'user', transcript: ' Yeah', start_ms: 1000, end_ms: 1200 },
-      },
-      { type: 'turn.delta', delta: ' Yo', turn_id: 'turn_1' },
+      { type: 'turn.created', turn: { role: 'user', transcript: ' Yeah' } },
+      { type: 'turn.delta', delta: ' Yo' },
       { type: 'input_transcript.added', item: { text: ' 23号' } },
     ]
-    for (const payload of fragments) {
-      state = presentFromLive(session, state, payload)
+    for (const event of fragments) {
+      state = presentFromLive(session, state, event)
     }
     expect(session.log.map(event => event.type)).toEqual([])
 

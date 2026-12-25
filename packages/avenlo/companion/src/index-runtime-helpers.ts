@@ -27,8 +27,8 @@ import type { CompanionOwnerChatPromiseInput, CompanionSnapshot } from './types.
 
 export { isPersonalHistoryIsolatedLens, readMemorySessionLens, type CompanionMemoryLens }
 
-/** 投射至全局 `pluginState` 的离散模拟心情载荷（剥离连续 `current` 浮点，杜绝 KV-Cache 漂移）。 */
-export type CompanionPluginStateMood = Omit<CompanionSnapshot['mood'], 'current'>
+/** 投射至全局 `pluginState` 的离散模拟心情载荷（剥离连续 `current` 浮点与易变 `updatedAt` 时间戳，杜绝 KV-Cache 漂移）。 */
+export type CompanionPluginStateMood = Omit<CompanionSnapshot['mood'], 'current' | 'updatedAt'>
 
 /** 投射至全局 `pluginState` 的离散模拟生理载荷（剥离连续 `current` 浮点，保留离散标签与体感提示）。 */
 export type CompanionPluginStateVitals = Omit<NonNullable<CompanionSnapshot['vitals']>, 'current'>
@@ -348,14 +348,14 @@ export function zeroCompanionContinuousFloats(payload: CompanionPluginStatePaylo
 }
 
 /**
- * 将投射至 `pluginState` 的模拟心情与生理快照剥离连续 `current` 浮点，并过滤已由 `<companion_expression>` 独立投影的
+ * 将投射至 `pluginState` 的模拟心情与生理快照剥离连续 `current` 浮点与易变 `mood.updatedAt`，并过滤已由 `<companion_expression>` 独立投影的
  * `subjective_insight` 避免双写，不改动原始 Store 精确快照。
  * @param snapshot - `CompanionStore.snapshot()` 返回的已结算全局快照。
- * @returns 不含连续 `current` 浮点的离散全局快照副本。
+ * @returns 不含连续 `current` 浮点与 `mood.updatedAt` 的离散全局快照副本。
  */
 export function quantizeCompanionSnapshotForPluginState(snapshot: CompanionSnapshot): CompanionPluginStateSnapshot {
   const dedupedGrowth = snapshot.growth.filter(item => item.stream !== 'subjective_insight')
-  const { current: _moodCurrent, ...moodWithoutCurrent } = snapshot.mood
+  const { current: _moodCurrent, updatedAt: _moodUpdatedAt, ...moodWithoutCurrent } = snapshot.mood
   if (snapshot.vitals === undefined) {
     return { ...snapshot, growth: dedupedGrowth, mood: moodWithoutCurrent }
   }

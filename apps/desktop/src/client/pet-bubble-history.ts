@@ -148,6 +148,7 @@ const BUBBLE_HISTORY_COPY: Readonly<Record<DesktopPetLocale, PetBubbleHistoryCop
 const DEFAULT_MAX_HISTORY = 20
 
 const TRANSIENT_PLACEHOLDER_TEXTS = new Set([
+  // zh
   '等待所属会话连接桌宠。',
   '正在准备形象。',
   '形象已准备，等待保存确认。',
@@ -158,6 +159,26 @@ const TRANSIENT_PLACEHOLDER_TEXTS = new Set([
   '正在按住对讲，松开即发送…',
   '已松开对讲，正在处理…',
   '我想想跟你说什么好…',
+  // en
+  'Waiting for the owning session to connect.',
+  'Connecting…',
+  'Connecting...',
+  'Preparing appearance.',
+  'Appearance ready; waiting for save confirmation.',
+  'Thinking…',
+  'Thinking...',
+  'Let me think…',
+  'Let me think...',
+  'Checking balance…',
+  'Checking balance...',
+  'Transcribing and sending…',
+  'Transcribing and sending...',
+  'Holding to talk — release to send…',
+  'Holding to talk — release to send...',
+  'Released; processing…',
+  'Released; processing...',
+  'Thinking of what to say…',
+  'Thinking of what to say...',
 ])
 
 /** Infer a concise history source category from notice metadata when no explicit source was provided. */

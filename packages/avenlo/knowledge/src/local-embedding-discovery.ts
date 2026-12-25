@@ -5,7 +5,7 @@
  */
 
 import { resolveLocalEmbeddingConfig } from './local-embedding.ts'
-import { CONTROL_CHAR_PATTERN, hasCanonicalLoopbackAuthority } from './shared/utils.ts'
+import { CONTROL_CHAR_PATTERN, hasCanonicalLoopbackAuthority, isPlainRecord } from './shared/utils.ts'
 import type {
   LocalEmbeddingCandidate,
   LocalEmbeddingProbeOutcome,
@@ -105,10 +105,6 @@ interface ResolvedProbeTarget {
   readonly baseUrl: string
   readonly probeUrl: string
   readonly endpoint: string
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function compareStringsDeterministically(left: string, right: string): number {
@@ -224,12 +220,12 @@ function resolveLoopbackTarget(target: LocalEmbeddingProbeTarget): ResolvedProbe
 }
 
 function extractOllamaModels(payload: unknown): readonly string[] | null {
-  if (!isPlainObject(payload) || !Array.isArray(payload.models)) return null
+  if (!isPlainRecord(payload) || !Array.isArray(payload.models)) return null
   const rows: readonly unknown[] = payload.models
   const seen = new Set<string>()
   const models: string[] = []
   for (const row of rows) {
-    if (!isPlainObject(row)) continue
+    if (!isPlainRecord(row)) continue
     const rawName = typeof row.name === 'string' && row.name.trim().length > 0
       ? row.name
       : typeof row.model === 'string'
@@ -246,12 +242,12 @@ function extractOllamaModels(payload: unknown): readonly string[] | null {
 }
 
 function extractOpenAiModels(payload: unknown): readonly string[] | null {
-  if (!isPlainObject(payload) || !Array.isArray(payload.data)) return null
+  if (!isPlainRecord(payload) || !Array.isArray(payload.data)) return null
   const rows: readonly unknown[] = payload.data
   const seen = new Set<string>()
   const models: string[] = []
   for (const row of rows) {
-    if (!isPlainObject(row) || typeof row.id !== 'string') continue
+    if (!isPlainRecord(row) || typeof row.id !== 'string') continue
     const trimmed = row.id.trim()
     if (trimmed.length > 0 && !seen.has(trimmed)) {
       seen.add(trimmed)

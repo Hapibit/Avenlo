@@ -3,12 +3,7 @@ import { stat } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import {
-  BUILTIN_WHALE_VOICE_META,
-  BUILTIN_WHALE_VOICE_REF_URL,
-  arrayBufferToBase64,
-  loadBuiltinWhaleVoiceBase64,
-} from '../src/client/builtin-whale-voice.js'
+import { arrayBufferToBase64 } from '../src/client/builtin-whale-voice.js'
 import { LiveVoiceSettings, type LiveVoiceSettingsProps } from '../src/client/LiveSettings.js'
 import { zh } from '../src/client/locales.js'
 
@@ -44,9 +39,6 @@ const stubSettingsProps: LiveVoiceSettingsProps = {
   useResource: unusedGlobalSource,
 }
 
-const sampleBytes = new Uint8Array([0x49, 0x44, 0x33, 0x04, 0x00, 0x01, 0x02, 0x03])
-const expectedSampleBase64 = Buffer.from(sampleBytes).toString('base64')
-
 beforeEach(() => {
   vi.restoreAllMocks()
 })
@@ -62,47 +54,10 @@ it('ships bigfish-whale-ref.mp3 (> 40 KB) and converts multi-chunk audio buffers
   const info = await stat(assetPath)
   expect(info.size).toBeGreaterThan(40_000)
 
-  expect(BUILTIN_WHALE_VOICE_REF_URL).toContain('bigfish-whale-ref.mp3')
-  expect(BUILTIN_WHALE_VOICE_META).toEqual({
-    name: '鲸鱼娘 · 大肥鱼',
-    mime: 'audio/mpeg',
-    omniPrefix: 'whale',
-    ttsPrefix: 'whaletts',
-  })
-
   // Exceeds 0x8000 chunk size to cover multi-chunk base64 encoding.
   const large = new Uint8Array(0x8000 + 17)
   for (let i = 0; i < large.length; i += 1) large[i] = i % 251
   expect(arrayBufferToBase64(large.buffer)).toBe(Buffer.from(large).toString('base64'))
-
-  const controller = new AbortController()
-  const fetchMock = vi.fn(async () => new Response(sampleBytes, { status: 200 }))
-  vi.stubGlobal('fetch', fetchMock)
-
-  const loaded = await loadBuiltinWhaleVoiceBase64(controller.signal)
-  expect(loaded).toBe(expectedSampleBase64)
-  expect(fetchMock).toHaveBeenCalledWith(BUILTIN_WHALE_VOICE_REF_URL, { signal: controller.signal })
-
-  fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }))
-  await expect(loadBuiltinWhaleVoiceBase64()).rejects.toThrow('404')
-})
-
-it('decodes inlined data: base64 URLs directly without calling fetch and honors pre-aborted signals', async () => {
-  const fetchMock = vi.fn()
-  vi.stubGlobal('fetch', fetchMock)
-
-  const dataUri = `data:audio/mpeg;base64,${expectedSampleBase64}`
-  await expect(loadBuiltinWhaleVoiceBase64(undefined, dataUri)).resolves.toBe(expectedSampleBase64)
-  expect(fetchMock).not.toHaveBeenCalled()
-
-  await expect(loadBuiltinWhaleVoiceBase64(undefined, 'data:audio/mpeg;base64,   ')).rejects.toThrow('empty')
-  await expect(loadBuiltinWhaleVoiceBase64(undefined, 'data:text/plain,not-base64')).rejects.toThrow('base64')
-  expect(fetchMock).not.toHaveBeenCalled()
-
-  const aborted = new AbortController()
-  aborted.abort(new Error('cancelled by user'))
-  await expect(loadBuiltinWhaleVoiceBase64(aborted.signal, dataUri)).rejects.toThrow('cancelled by user')
-  expect(fetchMock).not.toHaveBeenCalled()
 })
 
 it('hides unavailable Bailian TTS presets without key, keeps Whale Girl selectable, exposes speech rate & cache clear without preview/volume controls', async () => {

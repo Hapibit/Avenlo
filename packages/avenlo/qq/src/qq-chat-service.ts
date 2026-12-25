@@ -102,7 +102,8 @@ function parseConversationScope(scopeKey: string, ownerQq: string | null): Parse
   return null
 }
 
-function isValidConversationScopeKey(scopeKey: string): boolean {
+/** Validate whether a QQ conversation scope key is `'owner_main'`, `'social_dm:qq:<id>'`, or `'social_group:qq:<id>'`. */
+export function isValidConversationScopeKey(scopeKey: string): boolean {
   if (scopeKey === 'owner_main') return true
   if (scopeKey.startsWith('social_dm:qq:')) return QQ_ID_RE.test(scopeKey.slice('social_dm:qq:'.length))
   if (scopeKey.startsWith('social_group:qq:')) return QQ_ID_RE.test(scopeKey.slice('social_group:qq:'.length))
@@ -297,7 +298,7 @@ export class QqChatService {
         scopeKey,
         targetType,
         targetId,
-        displayName: displayName || (isOwner ? `Owner (${maskIdentifier(targetId)})` : targetId),
+        displayName: displayName || (isOwner ? '主人' : targetId),
         trustStatus,
         lastMessage: '',
         lastAt: 0,

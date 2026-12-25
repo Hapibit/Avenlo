@@ -6,6 +6,7 @@
  */
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { ObservationCaptureStore } from './capture-store.ts'
+import { isAbortOrTimeoutError } from './internal-utils.ts'
 import { wrapUntrustedDesktopData } from './skydive-structural-guards.ts'
 import type { CaptureGeometry, ObservationBackend, ObservedWindow, UiElementNode, UiTreeSnapshot } from './types.ts'
 import { reportObservationUnexpectedFallback, sanitizeUiText, scrubUiSecretValue } from './ui-tree-utils.ts'
@@ -22,7 +23,8 @@ const INTERACTIVE_ROLES = new Set([
   'treeitem', 'switch', 'toggle',
 ])
 
-function normalizeElementRole(role: string): string {
+/** Normalize a UIA control role string by stripping `ControlType.` prefix and `Control` suffix. */
+export function normalizeElementRole(role: string): string {
   return role.trim().toLowerCase().replace(/^controltype\./u, '').replace(/control$/u, '')
 }
 
@@ -54,13 +56,6 @@ function mapCenterToImage(
   const imgX = Math.max(0, Math.min(outputWidth - 1, Math.round(((cx - captureLeft) * outputWidth) / cropWidth)))
   const imgY = Math.max(0, Math.min(outputHeight - 1, Math.round(((cy - captureTop) * outputHeight) / cropHeight)))
   return { x: imgX, y: imgY }
-}
-
-function isAbortOrTimeoutError(error: unknown): boolean {
-  if (error instanceof DOMException || error instanceof Error) {
-    return error.name === 'AbortError' || error.name === 'TimeoutError'
-  }
-  return false
 }
 
 /**

@@ -21,14 +21,17 @@ import { isLiveRootAgent, isPersonalHistoryIsolatedLens, isRecord, isSafeRoleTex
 import type { CompanionStore } from './store.ts'
 import type { GrowthNodeLayer, GrowthStreamKind } from './types.ts'
 
-const GROWTH_CORE_TABLES = ['im_identities', 'qq_chat_messages', 'memories', 'memory_tombstones'] as const
+const GROWTH_CORE_TABLES = ['im_identities', 'qq_chat_messages', 'memories', 'memory_cues', 'memory_tombstones'] as const
 
 const MAX_QQ_TURNS = 24
+const MAX_VOICE_CUES = 12
 const MAX_MEMORIES_TOTAL = 24
 const MAX_MEMORIES_PER_SURFACE = 12
 const MAX_DESKTOP_TURNS = 16
 const MAX_TRAITS_PER_EVOLUTION = 3
 export const MAX_CROSS_SURFACE_ITEM_CHARS = 140
+const VOICE_CUE_SESSION_PREFIX = 'avenlo-pet:voice:'
+const SKYDIVE_SESSION_PREFIX = 'avenlo-skydive-'
 
 export interface CrossSurfaceMemoryEvidence {
   readonly id: string
@@ -44,6 +47,7 @@ export interface DesktopSessionSnippetBucket {
 
 export interface CrossSurfaceGrowthMaterial {
   readonly qqMessages: readonly string[]
+  readonly voiceCues: readonly string[]
   readonly memories: readonly CrossSurfaceMemoryEvidence[]
   readonly desktopSnippets: readonly string[]
   readonly allowedMemoryIds: ReadonlySet<string>
@@ -137,6 +141,67 @@ function readVerifiedQqMessages(
     desc.push(`${prefix}${clean}`)
   }
   return { messages: desc.reverse(), latestQqMessageId }
+}
+
+function parseTimestampMs(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  if (typeof value === 'string' && value.trim().length > 0) {
+    const parsed = Date.parse(value)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return undefined
+}
+
+function isAllowedVoiceCueSession(ctx: Context, rawSessionId: string): boolean {
+  const trimmed = rawSessionId.trim()
+  if (!trimmed.startsWith(VOICE_CUE_SESSION_PREFIX)) return false
+  const origin = trimmed.slice(VOICE_CUE_SESSION_PREFIX.length).trim()
+  if (origin.startsWith(SKYDIVE_SESSION_PREFIX)) return false
+  return origin.length === 0 || !isPersonalHistoryIsolatedLens(readMemorySessionLens(ctx, origin))
+}
+
+function readVerifiedVoiceCues(
+  ctx: Context,
+  prepare: (sql: string) => StatementSync,
+  tables: ReadonlySet<string>,
+  tombstones: CoreTombstoneMatcher,
+  logDebug: (msg: string, err: unknown) => void,
+): readonly string[] {
+  if (!tables.has('memory_cues')) return []
+  const rows = prepare(
+    "SELECT session_id, created_at, payload_json FROM memory_cues WHERE session_id LIKE 'avenlo-pet:voice:%' ORDER BY created_at DESC LIMIT 24",
+  ).all()
+  const desc: string[] = []
+  const seen = new Set<string>()
+  for (const row of rows) {
+    if (desc.length >= MAX_VOICE_CUES || !isRecord(row)) continue
+    if (typeof row['payload_json'] !== 'string' || row['payload_json'].trim().length === 0) continue
+    let payload: unknown
+    try {
+      payload = JSON.parse(row['payload_json'])
+    } catch (error: unknown) {
+      logDebug('companion: cross-surface growth skipped malformed voice cue JSON: %s', error)
+      continue
+    }
+    if (!isRecord(payload)) continue
+    if (payload['sharing'] === 'session' || payload['scopeKind'] === 'session' || payload['shared'] === false) continue
+    const rawSessionId = typeof row['session_id'] === 'string' ? row['session_id'] : ''
+    const payloadSessionId = typeof payload['sessionId'] === 'string' ? payload['sessionId'] : ''
+    if (!isAllowedVoiceCueSession(ctx, rawSessionId)) continue
+    if (payloadSessionId.length > 0 && !isAllowedVoiceCueSession(ctx, payloadSessionId)) continue
+    const createdAtMs = parseTimestampMs(row['created_at']) ?? parseTimestampMs(payload['at'])
+    if (createdAtMs === undefined) continue
+    if (tombstones.matches(payload['snippet'])) continue
+    const prefix = `${formatClockHm(createdAtMs)} 语音: `
+    const maxLen = Math.max(1, MAX_CROSS_SURFACE_ITEM_CHARS - Array.from(prefix).length)
+    const clean = sanitizeCrossSurfaceSnippet(payload['snippet'], maxLen, true)
+    if (clean === undefined || tombstones.matches(clean)) continue
+    const dedupKey = clean.normalize('NFKC').toLowerCase()
+    if (seen.has(dedupKey)) continue
+    seen.add(dedupKey)
+    desc.push(`${prefix}${clean}`)
+  }
+  return desc.reverse()
 }
 
 function readGlobalActiveMemories(
@@ -316,30 +381,42 @@ export async function collectCrossSurfaceGrowthMaterial(
   const logDebug = (msg: string, err: unknown): void => { ctx.logger.debug(msg, err) }
   const emptyDbData: {
     readonly qqMessages: readonly string[]
+    readonly voiceCues: readonly string[]
     readonly latestQqMessageId: number | undefined
     readonly memories: readonly CrossSurfaceMemoryEvidence[]
     readonly tombstones: CoreTombstoneMatcher
-  } = { qqMessages: [], latestQqMessageId: undefined, memories: [], tombstones: { matches: () => false } }
+  } = { qqMessages: [], voiceCues: [], latestQqMessageId: undefined, memories: [], tombstones: { matches: () => false } }
   const dbData = store.coreDb().withRead((_db, prepare) => {
     const tables = inspectCoreTables(prepare, GROWTH_CORE_TABLES)
     const tombstones = loadCoreTombstoneMatcher(prepare, tables, logDebug)
     const qq = readVerifiedQqMessages(prepare, tables, tombstones)
+    const voiceCues = readVerifiedVoiceCues(ctx, prepare, tables, tombstones, logDebug)
     const memories = readGlobalActiveMemories(prepare, tables, nowMs, logDebug)
-    return { qqMessages: qq.messages, latestQqMessageId: qq.latestQqMessageId, memories, tombstones }
+    return { qqMessages: qq.messages, voiceCues, latestQqMessageId: qq.latestQqMessageId, memories, tombstones }
   }, emptyDbData)
 
   const desktopSnippets = await readLiveDesktopRootSnippets(ctx, recentBuckets, dbData.tombstones, signal)
   const allowedMemoryIds = new Set(dbData.memories.map(item => item.id))
   const hasQq = dbData.qqMessages.length > 0 || dbData.memories.some(item => item.isQq)
   const hasDesktop = desktopSnippets.length > 0 || dbData.memories.some(item => !item.isQq)
-  const sourceLabel = hasQq && hasDesktop
-    ? '跨端相处演化（QQ + 电脑）'
-    : hasQq
-      ? '跨端相处演化（QQ 主人私聊）'
-      : '跨端相处演化（电脑全局相处）'
-  const surfaceDesc = hasQq && hasDesktop ? 'QQ + 电脑' : hasQq ? 'QQ 主人私聊' : '电脑全局相处'
+  const hasVoice = dbData.voiceCues.length > 0
+  const surfaceParts: string[] = []
+  if (hasQq) surfaceParts.push('QQ')
+  if (hasDesktop) surfaceParts.push('电脑')
+  if (hasVoice) surfaceParts.push('语音')
+  const surfaceDesc = !hasVoice
+    ? (hasQq && hasDesktop ? 'QQ + 电脑' : hasQq ? 'QQ 主人私聊' : '电脑全局相处')
+    : surfaceParts.join(' + ')
+  const sourceLabel = !hasVoice
+    ? (hasQq && hasDesktop
+      ? '跨端相处演化（QQ + 电脑）'
+      : hasQq
+        ? '跨端相处演化（QQ 主人私聊）'
+        : '跨端相处演化（电脑全局相处）')
+    : `跨端相处演化（${surfaceDesc}）`
   return {
     qqMessages: dbData.qqMessages,
+    voiceCues: dbData.voiceCues,
     memories: dbData.memories,
     desktopSnippets,
     allowedMemoryIds,
@@ -409,6 +486,7 @@ export function buildCrossSurfaceGrowthPrompt(
     persona.style.custom.trim().length > 0 ? `表达风格约定：${clipBoundedText(persona.style.custom, 180)}` : '',
     existing.length > 0 ? `当前已有成长特征（请勿生成同义重复条目）：\n- ${existing.join('\n- ')}` : '当前尚无任何成长特征。',
     material.qqMessages.length > 0 ? `近期 QQ 与主人私聊互动（真实发生）：\n- ${material.qqMessages.join('\n- ')}` : '',
+    material.voiceCues.length > 0 ? `近期实时语音通话互动摘录（真实发生）：\n- ${material.voiceCues.join('\n- ')}` : '',
     memoryLines.length > 0
       ? `主人跨端全局活跃记忆（每条附带真实 memory_id，若某条成长特征源于下列记忆，必须在 evidenceMemoryIds 中填写对应的精确 memory_id）：\n${memoryLines.join('\n')}`
       : '',
@@ -429,9 +507,16 @@ export function buildCrossSurfaceGrowthPrompt(
 export function parseCrossSurfaceProposals(
   parsed: Record<string, unknown>,
   material: CrossSurfaceGrowthMaterial,
-): { readonly proposals: readonly ParsedGrowthProposal[]; readonly modelSummary: string | undefined } {
+): {
+  readonly proposals: readonly ParsedGrowthProposal[]
+  readonly modelSummary: string | undefined
+  readonly filteredCount: number
+  readonly filteredReasons: readonly string[]
+} {
   const rawTraits = Array.isArray(parsed['traits']) ? parsed['traits'] : []
   const proposals: ParsedGrowthProposal[] = []
+  let filteredCount = 0
+  const filteredReasons: string[] = []
   for (const entry of rawTraits) {
     if (proposals.length >= MAX_TRAITS_PER_EVOLUTION) break
     let rawText: unknown
@@ -448,15 +533,23 @@ export function parseCrossSurfaceProposals(
       rawWeight = entry['weight']
       rawEvidence = entry['evidenceMemoryIds']
     } else {
+      filteredCount += 1
+      filteredReasons.push('候选条目格式无效')
       continue
     }
-    if (typeof rawText !== 'string') continue
+    if (typeof rawText !== 'string') {
+      filteredCount += 1
+      filteredReasons.push('候选文本缺失')
+      continue
+    }
     let cleanText: string
     try {
       cleanText = growthCandidate(rawText)
       checkGrowthRetention([cleanText], cleanText)
     } catch (error: unknown) {
       if (!(error instanceof Error)) throw error
+      filteredCount += 1
+      filteredReasons.push(error.message.replace(/^companion:\s*/u, '').trim())
       continue
     }
     const layer: GrowthNodeLayer = isValidGrowthLayer(rawLayer) ? rawLayer : 'trait'
@@ -498,5 +591,5 @@ export function parseCrossSurfaceProposals(
       modelSummary = undefined
     }
   }
-  return { proposals, modelSummary }
+  return { proposals, modelSummary, filteredCount, filteredReasons }
 }

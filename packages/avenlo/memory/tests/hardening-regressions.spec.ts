@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { isRelatedReplacementTarget, matchesReplacement } from '../src/authority.ts'
 import { analyzeCausalBeliefRipple } from '../src/causal-belief-ripple.ts'
 import { memoryId, type MemoryDocument } from '../src/durable.ts'
-import { embedTextDetailed, embedTextsDetailed } from '../src/embedding.ts'
+import { embedTextsDetailed } from '../src/embedding.ts'
 import { closeAllCoreDbs, openCoreDb, resolveCoreDbPath } from '../src/core-db.ts'
 import {
   closeAllEpisodicTimelineDbs,
@@ -31,7 +31,7 @@ afterEach(async () => {
 })
 
 describe('memory backend hardening regressions', () => {
-  it('cancels unread HTTP response bodies on non-OK status in embedTextDetailed and embedTextsDetailed', async () => {
+  it('cancels unread HTTP response bodies on non-OK status in embedTextsDetailed', async () => {
     const cancelSingle = vi.fn(async () => undefined)
     const cancelBatch = vi.fn(async () => undefined)
     const fetchMock = vi.fn()
@@ -40,8 +40,8 @@ describe('memory backend hardening regressions', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     const cfg = { baseUrl: 'http://127.0.0.1:11434/v1', model: 'm' }
-    await expect(embedTextDetailed(cfg, 'hello')).resolves.toEqual({ vector: null, reason: 'http-500' })
-    await expect(embedTextsDetailed(cfg, ['hello'])).resolves.toEqual({ vectors: null, reason: 'http-502' })
+    await expect(embedTextsDetailed(cfg, ['hello'])).resolves.toEqual({ vectors: null, reason: 'http-500' })
+    await expect(embedTextsDetailed(cfg, ['hello', 'world'])).resolves.toEqual({ vectors: null, reason: 'http-502' })
     expect(cancelSingle).toHaveBeenCalledTimes(1)
     expect(cancelBatch).toHaveBeenCalledTimes(1)
   })

@@ -49,7 +49,7 @@ export function installDesktopShortcuts(
     ?.replace('Meta+', 'Command+').replace(/Arrow(Up|Down|Left|Right)$/u, '$1')
   const sendMenuClose = (): void => {
     const window = getWindow()
-    if (window === undefined || window.isDestroyed() || !window.isFocused() || !window.isEnabled()
+    if (window === undefined || window.isDestroyed() || window.webContents.isDestroyed() || !window.isFocused() || !window.isEnabled()
       || revision === undefined || recording || overlayInput(window).blocked) return
     window.webContents.send(DESKTOP_IPC.shortcutsInput, { kind: 'menu', commandId: 'page.close', revision })
   }
@@ -65,8 +65,11 @@ export function installDesktopShortcuts(
     closeBinding = close?.issue === null && close.conflicts.length === 0 ? close.binding : null
     if (wasEnabled !== (revision !== undefined) || previousAccelerator !== closeAccelerator()) updateMenu()
     const window = getWindow()
-    if (window !== undefined && !window.isDestroyed() && window.webContents.mainFrame.url.startsWith('dsh-app://app/')) {
-      window.webContents.send(DESKTOP_IPC.shortcutsChanged, snapshot)
+    if (window !== undefined && !window.isDestroyed()) {
+      const mainFrame: Electron.WebFrameMain | null = window.webContents.isDestroyed() ? null : window.webContents.mainFrame
+      if (mainFrame !== null && mainFrame.url.startsWith('dsh-app://app/')) {
+        window.webContents.send(DESKTOP_IPC.shortcutsChanged, snapshot)
+      }
     }
   }
   const persistence = desktopKeybindings(userData, platform, publish)
@@ -126,6 +129,7 @@ export function installDesktopShortcuts(
       if (event.isMainFrame && !event.isSameDocument) clear()
     }
     const beforeInput = (event: Electron.Event, input: Input): void => {
+      if (contents.isDestroyed()) { resetInput(); return }
       const overlay = overlayInput(window)
       if (overlay.revision !== overlayRevision) { resetInput(); overlayRevision = overlay.revision }
       if (overlay.blocked) { event.preventDefault(); return }
@@ -196,6 +200,7 @@ export function installDesktopShortcuts(
       while (guestName === undefined && !main && embedding.parent !== null && embedding.parent !== contents.mainFrame) {
         embedding = embedding.parent
       }
+      if (window.webContents.isDestroyed()) return
       window.webContents.send(DESKTOP_IPC.shortcutsInput, { kind: guestName === undefined ? main ? 'keyboard' : 'iframe' : 'webview',
         revision, frameName: guestName ?? (main ? '' : embedding.name),
         code: binding.code, ...(binding.secondCode === undefined ? {} : { secondCode: binding.secondCode }),
@@ -227,6 +232,7 @@ export function installDesktopShortcuts(
       if (window === undefined || window.isDestroyed() || overlayInput(window).blocked) return
       const contents = [...guestInputs].find(([guest, owner]) => owner.window === window && !guest.isDestroyed() && guest.isFocused())?.[0]
         ?? window.webContents
+      if (contents.isDestroyed()) return
       contents.focus()
       const previous = editingInput
       editingInput = contents

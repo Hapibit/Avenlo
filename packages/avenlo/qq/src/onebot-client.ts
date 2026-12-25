@@ -23,7 +23,8 @@ export interface WebSocketLike {
   readonly readyState: number
   send(data: string): void
   close(): void
-  on(event: 'open' | 'close', listener: () => void): void
+  on(event: 'open', listener: () => void): void
+  on(event: 'close', listener: (code?: number, reason?: Buffer | string) => void): void
   on(event: 'message', listener: (data: Buffer | string) => void): void
   on(event: 'error', listener: (err: Error) => void): void
 }
@@ -131,6 +132,10 @@ function toAbortError(signal: AbortSignal): Error {
 }
 
 const MAX_INGRESS_DEDUP_KEYS = 2_048
+const DEFAULT_RECONNECT_BASE_MS = 3_000
+const MAX_RECONNECT_DELAY_MS = 30_000
+const AUTH_FAILURE_CLOSE_CODES: ReadonlySet<number> = new Set([1008, 4001, 4003])
+const AUTH_FAILURE_HTTP_RE = /\b(?:401|403|unauthorized|forbidden|invalid\s+token|bad\s+token)\b/iu
 
 /** Deduplicated OneBot v11 WebSocket JSON-RPC client with `< 10 ms` outbound panic-silent latch and ingress dedup. */
 export class QqOneBotClient {
@@ -139,6 +144,8 @@ export class QqOneBotClient {
   #seq = 0
   #disposed = false
   #silentLatch = false
+  #reconnectAttempt = 0
+  #lastError: string | null = null
   #status: 'connected' | 'reconnecting' | 'disconnected' | 'disabled' = 'disconnected'
   #reconnectTimer: ReturnType<typeof setTimeout> | null = null
   readonly #seenInboundKeys = new Set<string>()
@@ -159,6 +166,11 @@ export class QqOneBotClient {
   /** Current WebSocket gateway lifecycle status. */
   get status(): 'connected' | 'reconnecting' | 'disconnected' | 'disabled' {
     return this.#status
+  }
+
+  /** Last terminal connection or authentication error message, or `null` when healthy. */
+  get lastError(): string | null {
+    return this.#lastError
   }
 
   /** Whether outbound QQ message actions are physically blocked by Panic Silent. */
@@ -185,8 +197,24 @@ export class QqOneBotClient {
     return this.#connectPromise
   }
 
+  #markAuthFailure(detail: string): void {
+    if (this.#reconnectTimer) {
+      clearTimeout(this.#reconnectTimer)
+      this.#reconnectTimer = null
+    }
+    this.#reconnectAttempt = 0
+    this.#lastError = `OneBot authentication failed (${detail}); reconnect paused until credentials are updated.`
+    this.#status = 'disabled'
+    this.#opts.log?.warn?.(`[avenlo-qq] ${this.#lastError}`)
+  }
+
   #scheduleReconnect(): void {
-    if (this.#disposed || this.#reconnectTimer) return
+    if (this.#disposed || this.#reconnectTimer || this.#status === 'disabled') return
+    const explicitDelay = this.#opts.reconnectDelayMs
+    const delayMs = explicitDelay !== undefined
+      ? explicitDelay
+      : Math.min(MAX_RECONNECT_DELAY_MS, DEFAULT_RECONNECT_BASE_MS * (2 ** Math.min(this.#reconnectAttempt, 4)))
+    this.#reconnectAttempt += 1
     this.#status = 'reconnecting'
     this.#reconnectTimer = setTimeout(() => {
       this.#reconnectTimer = null
@@ -194,13 +222,18 @@ export class QqOneBotClient {
         const msg = e instanceof Error ? e.message : String(e)
         this.#opts.log?.warn?.(`[avenlo-qq] reconnect failed: ${msg}`)
       })
-    }, this.#opts.reconnectDelayMs ?? 3_000)
+    }, delayMs)
   }
 
   async #openSocket(): Promise<void> {
     if (this.#reconnectTimer) {
       clearTimeout(this.#reconnectTimer)
       this.#reconnectTimer = null
+    }
+    if (this.#status === 'disabled') {
+      this.#status = 'disconnected'
+      this.#lastError = null
+      this.#reconnectAttempt = 0
     }
     const headers: Record<string, string> = this.#opts.token ? { Authorization: `Bearer ${this.#opts.token}` } : {}
     const create = this.#opts.createSocket ?? (async (u: string, h: Record<string, string>) => {
@@ -211,11 +244,19 @@ export class QqOneBotClient {
     try {
       ws = await create(this.#opts.wsUrl, headers)
     } catch (err) {
-      this.#scheduleReconnect()
+      const msg = err instanceof Error ? err.message : String(err)
+      if (AUTH_FAILURE_HTTP_RE.test(msg)) {
+        this.#markAuthFailure(msg)
+      } else {
+        this.#scheduleReconnect()
+      }
       throw err
     }
     ws.on('error', (err) => {
       this.#opts.log?.warn?.(`[avenlo-qq] OneBot socket error: ${err.message}`)
+      if (AUTH_FAILURE_HTTP_RE.test(err.message)) {
+        this.#markAuthFailure(err.message)
+      }
     })
     if (this.#disposed) {
       try {
@@ -233,10 +274,16 @@ export class QqOneBotClient {
       this.#opts.log?.warn?.(`[avenlo-qq] previous socket close warning: ${msg}`)
     }
     this.#ws = ws
-    if (ws.readyState === 1) this.#status = 'connected'
+    if (ws.readyState === 1) {
+      this.#status = 'connected'
+      this.#reconnectAttempt = 0
+      this.#lastError = null
+    }
     ws.on('open', () => {
       if (this.#ws !== ws) return
       this.#status = 'connected'
+      this.#reconnectAttempt = 0
+      this.#lastError = null
     })
     ws.on('message', (raw) => {
       if (this.#ws !== ws) return
@@ -281,7 +328,7 @@ export class QqOneBotClient {
         this.#opts.log?.warn?.(`[avenlo-qq] bad OneBot frame: ${msg}`)
       }
     })
-    ws.on('close', () => {
+    ws.on('close', (code?: number, reason?: Buffer | string) => {
       if (this.#ws !== ws) return
       this.#ws = null
       this.#rejectAll('OneBot socket closed')
@@ -289,6 +336,12 @@ export class QqOneBotClient {
         this.#status = 'disconnected'
         return
       }
+      if (typeof code === 'number' && AUTH_FAILURE_CLOSE_CODES.has(code)) {
+        const reasonText = reason ? (typeof reason === 'string' ? reason : reason.toString('utf8')).trim() : ''
+        this.#markAuthFailure(reasonText ? `code ${code}: ${reasonText}` : `code ${code}`)
+        return
+      }
+      if (this.#status === 'disabled') return
       this.#scheduleReconnect()
     })
   }

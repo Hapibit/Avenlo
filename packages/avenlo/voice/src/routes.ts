@@ -1,7 +1,5 @@
-import { STATUS_CODES, type IncomingMessage, type ServerResponse } from 'node:http'
-import type { Duplex } from 'node:stream'
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
-import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { WebSocketServer, type WebSocket } from 'ws'
 import { generateOrReadVoicePreview, parseVoicePreviewInput, VoicePreviewError } from './aliyun/preview.js'
@@ -26,7 +24,7 @@ import { isCompanionMuted } from './companion-context.js'
 import type { LiveCallHandle, LiveCallRegistry, VoiceTransport } from './controller.js'
 import { liveFailureBody, liveFailureFromUnknown, LiveVoiceError, voiceConnectionError } from './failure.js'
 import { DEFAULT_LIVE_TRANSPORT, type LiveConnectionCode, type VoiceProviderKind } from './kinds.js'
-import { errorMessage, json, readJson, trustedRequest, writeSse } from './http.js'
+import { admissionError, errorMessage, json, readJson, rejectUpgrade, voiceRequestRejection, writeSse } from './http.js'
 import { asPlainRecord, nonEmptyStringField, pickDefined } from './host-utils.js'
 import {
   LEGACY_ACTION_HEADER,
@@ -118,19 +116,6 @@ function isAllowedPreviewVoice(
   }
   return ALIYUN_TTS_SYSTEM_VOICES.some(voice => voice === voiceId)
     || custom.some(voice => voice.id === voiceId && (voice.targetModel === undefined || voice.targetModel === ALIYUN_TTS_VOICE_MODEL))
-}
-
-function voiceRequestRejection(ctx: Context, req: IncomingMessage): 401 | 403 | undefined {
-  if (!trustedRequest(req)) return 403
-  const admission = ctx.get('connection')?.admit(req)
-  if (admission === undefined) return 401
-  if ('rejection' in admission) return admission.rejection
-  const kind: string = admission.peer.principal.kind
-  return kind === 'owner' ? undefined : 403
-}
-
-function admissionError(rejection: 401 | 403): string {
-  return rejection === 401 ? 'authentication required' : 'forbidden'
 }
 
 function guardVoiceRoute(
@@ -742,18 +727,6 @@ function registerAudioUpgrade(webCtx: Context, registry: LiveCallRegistry): void
       sockets.close()
     }
   }, 'avenlo-voice audio upgrade')
-}
-
-function rejectUpgrade(socket: Duplex, status: number, message: string): void {
-  if (socket.destroyed) return
-  const body = JSON.stringify({ error: message })
-  socket.end(
-    `HTTP/1.1 ${status} ${STATUS_CODES[status] ?? 'Error'}\r\n`
-    + 'content-type: application/json; charset=utf-8\r\n'
-    + `content-length: ${Buffer.byteLength(body)}\r\n`
-    + 'cache-control: no-store\r\nconnection: close\r\n\r\n'
-    + body,
-  )
 }
 
 function closeQuietly(ws: WebSocket, code: number, reason: string, logger?: Context['logger']): void {

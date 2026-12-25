@@ -662,4 +662,22 @@ describe('Phase 1A: PolicyRevision tracking and three-stage subagent TaskMandate
 
     await racingRoot.dispose()
   })
+
+  it('invalidates avenlo_browser_* tools when the observation policy revision advances', () => {
+    const mandate = {
+      mandateId: 'browser-mandate',
+      rootSessionId: SessionId('browser-root'),
+      revisionSnapshot: { practice: 1, observation: 2, knowledge: 0, silent: 0 },
+      createdAt: new Date().toISOString(),
+    }
+    expect(practice.findStaleMandateDomains('avenlo_browser_click', mandate, {
+      practice: 1, observation: 3, knowledge: 0, silent: 0,
+    })).toEqual(['observation'])
+    expect(practice.findStaleMandateDomains('avenlo_browser_navigate', mandate, {
+      practice: 1, observation: 2, knowledge: 0, silent: 0,
+    })).toEqual([])
+    expect(practice.findStaleMandateDomains('read', mandate, {
+      practice: 1, observation: 3, knowledge: 0, silent: 0,
+    })).toEqual([])
+  })
 })

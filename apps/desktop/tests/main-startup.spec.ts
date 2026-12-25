@@ -36,6 +36,7 @@ const harness = await vi.hoisted(async () => {
   }
   const windows: FakeWindow[] = []
   let windowFailure: Error | undefined
+  let trayFailure: Error | undefined
   const powerMonitor = new EventEmitter()
   const hosts: FakeHost[] = []
   const handlers = new Map<string, InvokeHandler>()
@@ -190,11 +191,12 @@ const harness = await vi.hoisted(async () => {
     readonly setToolTip = vi.fn()
     readonly setContextMenu = vi.fn()
     readonly destroy = vi.fn()
-    constructor(readonly image: unknown) { super(); trays.push(this) }
+    constructor(readonly image: unknown) { super(); if (trayFailure !== undefined) throw trayFailure; trays.push(this) }
   }
   const shellDialog = { isOpen: false, focus: vi.fn() }
   return {
     failWindow(error: Error) { windowFailure = error },
+    failTray(error: Error) { trayFailure = error },
     windows, hosts, handlers, app, FakeWindow, FakeHost, powerMonitor, nativeTheme, analytics,
     trays, FakeTray, shellDialog,
     menu, popup, socketHeaders: vi.fn(), loginShell, readLoginShell, readLocalePreference, updateCheck, updateDownload, updateInstall,
@@ -249,6 +251,7 @@ const harness = await vi.hoisted(async () => {
       powerMonitor.removeAllListeners()
       app.isPackaged = true
       windowFailure = undefined
+      trayFailure = undefined
       pluginsEnabled = false
       closeWindowsOnQuit = false
       prepareUpdate = undefined
@@ -1356,6 +1359,16 @@ describe('desktop main startup', () => {
     const relabels = harness.trays[0]!.setContextMenu.mock.calls.length
     harness.ipcOn.mock.calls.find(call => call[0] === DESKTOP_IPC.localeChanged)![1]({ sender: window.webContents, senderFrame: window.webContents.mainFrame }, 'zh')
     expect(harness.trays[0]!.setContextMenu.mock.calls.length).toBe(relabels + 1)
+  })
+
+  it('closes the main window instead of hiding it when Windows tray creation fails', async () => {
+    harness.failTray(new Error('tray unavailable'))
+    await readyWorkspace()
+    const window = harness.windows[0]!
+    expect(harness.trays).toHaveLength(0)
+    window.close()
+    expect(window.hide).not.toHaveBeenCalled()
+    expect(window.isDestroyed()).toBe(true)
   })
 
   it('registers the Chromium autoplay policy switch before startup completes', async () => {

@@ -3,6 +3,7 @@
  * shared between the Electron main-process Ghost Spotlight controller and its sandboxed
  * renderer (`dsh-app://pet/spotlight.html`).
  */
+import { isPlainRecord } from './record-guard.ts'
 
 export const SPOTLIGHT_DOCUMENT_URL = 'dsh-app://pet/spotlight.html'
 export const SPOTLIGHT_UPDATE_CHANNEL = 'spotlight:update'
@@ -123,24 +124,6 @@ export interface NormalizedCoDriveFrame {
   readonly label?: string
   readonly reason?: string
   readonly annotation?: GhostSpotlightAnnotation
-}
-
-/** Downlink frame shape emitted by Host `$events` stream. */
-export type RemoteEventDownlinkFrame =
-  | { readonly type: 'ready'; readonly clientId: string }
-  | { readonly type: 'emit'; readonly event: string; readonly args: readonly unknown[] }
-  | {
-    readonly type: 'waterfall'
-    readonly event: string
-    readonly eventId: string
-    readonly agentId: string
-    readonly request: Readonly<Record<string, unknown>>
-  }
-  | { readonly type: 'cancel'; readonly eventId: string }
-
-/** Narrow unknown value to a plain key-value record. */
-export function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 /** Validate a finite positive bounding box (`w > 0 && h > 0`). */
@@ -416,19 +399,6 @@ export function resolveOverlayWindowLayout(
   }
 }
 
-/** Extract the trailing `[r2-preview:<token>]` correlation token from an R2 question detail string. */
-export function parseR2PreviewToken(detail: string | undefined): string | undefined {
-  if (detail === undefined) return undefined
-  const matches = [...detail.matchAll(/\[r2-preview:([^\]]+)\]/gu)]
-  const last = matches.at(-1)?.[1]?.trim()
-  return last || undefined
-}
-
-/** Validate a Host `$events` downlink frame structure. */
-export function isRemoteEventDownlinkFrame(value: unknown): value is RemoteEventDownlinkFrame {
-  return isPlainRecord(value) && typeof value.type === 'string'
-}
-
 /** Resolve user-facing Pet HUD pause notice text for a CoDrive interrupt reason. */
 export function toCoDrivePausedHudText(reason: string | undefined): string {
   if (reason === 'double_escape') return CODRIVE_DOUBLE_ESC_HUD_TEXT
@@ -441,77 +411,6 @@ export function toHostCoDriveInterruptReason(reason: string): 'wm_input' | 'esc'
   if (reason === 'esc' || reason === 'escape') return 'esc'
   if (reason === 'double_escape' || reason === 'corner_slam' || reason === 'panic') return 'panic'
   return 'wm_input'
-}
-
-/** Pending `$events` R2 consent waterfall record correlated by preview token. */
-export interface PendingR2RemoteEvent {
-  readonly eventId: string
-  readonly agentId: string
-  readonly questionId: string
-  readonly token: string
-  readonly actionSummary: string
-  readonly targetLabel: string
-  readonly detail: string
-  readonly options: ReadonlyArray<{ readonly label: string }>
-}
-
-/** Validate that a streamed or fetched R2 preview carries a non-empty base64 PNG body with PNG signature. */
-export function hasValidR2PreviewImage(preview: Record<string, unknown>): boolean {
-  return typeof preview.pngBase64 === 'string'
-    && preview.pngBase64.length >= 12
-    && /^iVBORw0KGgo[A-Za-z0-9+/=]*$/u.test(preview.pngBase64)
-}
-
-/** Build a collision-free length-prefixed cache key for `(sessionId, token)` R2 previews. */
-export function buildR2PreviewCacheKey(sessionId: string, token: string): string {
-  return `${sessionId.length}:${sessionId}:${token}`
-}
-
-/** Extract a pending R2 consent record from a `$events` `user-questions/request` waterfall frame. */
-export function extractPendingR2Question(frame: {
-  readonly eventId: string
-  readonly agentId: string
-  readonly request?: unknown
-}): PendingR2RemoteEvent | null {
-  if (!isPlainRecord(frame.request) || !Array.isArray(frame.request.questions)) return null
-  const r2Question = frame.request.questions.find(
-    (item): item is Record<string, unknown> => isPlainRecord(item) && item.id === 'avenlo-control-r2-consent',
-  )
-  if (r2Question === undefined) return null
-
-  const questionText = typeof r2Question.question === 'string' ? r2Question.question : '高风险 R2 操作确认'
-  const detail = typeof r2Question.detail === 'string' ? r2Question.detail : ''
-  const token = parseR2PreviewToken(detail) ?? frame.eventId
-  const optionsList: Array<{ readonly label: string }> = Array.isArray(r2Question.options)
-    ? r2Question.options.flatMap(opt => (
-      isPlainRecord(opt) && typeof opt.label === 'string' ? [{ label: opt.label }] : []
-    ))
-    : []
-
-  return {
-    eventId: frame.eventId,
-    agentId: frame.agentId,
-    questionId: 'avenlo-control-r2-consent',
-    token,
-    actionSummary: questionText,
-    targetLabel: '',
-    detail: detail.replace(/\s*\[r2-preview:[^\]]+\]/gu, '').trim(),
-    options: optionsList,
-  }
-}
-
-/** Resolve the localized Host option label matching a Pet R2 confirmation decision. */
-export function resolveR2DecisionAnswerLabel(
-  options: ReadonlyArray<{ readonly label: string }>,
-  decision: 'allow-once' | 'allow-session' | 'deny',
-): string {
-  if (decision === 'allow-once') {
-    return options.find(opt => /一次|\bonce\b/iu.test(opt.label))?.label ?? '仅此一次允许'
-  }
-  if (decision === 'allow-session') {
-    return options.find(opt => /会话|\bsession\b/iu.test(opt.label))?.label ?? '本会话内允许'
-  }
-  return options.find(opt => /拒绝|\b(?:deny|reject|cancel|decline)\b|don['’]t\s+allow/iu.test(opt.label))?.label ?? '拒绝'
 }
 
 /** Extract a verified Host RPC response payload matching `rpcId`. */

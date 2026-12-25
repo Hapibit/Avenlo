@@ -56,6 +56,7 @@ interface AdmittedUtterance {
   readonly utterance: ActiveUtterance
   claimToken?: number
   mutatedOs?: boolean
+  executedQuickActionCallIds?: Set<string>
 }
 
 interface FinalWaiter {
@@ -434,6 +435,9 @@ export class SkydiveOmniBrain {
         'The user asked a read-only visual question or did not authorize desktop input; answer verbally without touching the desktop.',
       )
     }
+    if (call.callId && admitted.executedQuickActionCallIds?.has(call.callId)) {
+      return reject('already_executed', false, 'Desktop input already ran for this tool call; do not re-execute quick actions.')
+    }
     this.inFlightQuickActions += 1
     let outcome: SkydiveVoiceReflexOutcome
     try {
@@ -449,6 +453,10 @@ export class SkydiveOmniBrain {
     }
     if (outcome.kind === 'done' || (outcome.kind === 'denied' && outcome.mutatedOs === true)) {
       admitted.mutatedOs = true
+      if (call.callId) {
+        admitted.executedQuickActionCallIds ??= new Set<string>()
+        admitted.executedQuickActionCallIds.add(call.callId)
+      }
     }
     if (call.signal?.aborted || this.epoch !== epoch || this.admitted !== admitted || this.isInactive()
       || this.host.lifecycle.isSupersededByVerifiedSpeech(admitted.id)) {

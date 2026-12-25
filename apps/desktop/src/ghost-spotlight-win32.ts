@@ -31,8 +31,9 @@ const SWP_FRAMECHANGED = 0x0020
 
 export interface SpotlightWebContentsLike {
   on(event: 'will-navigate' | 'will-frame-navigate' | 'will-redirect', listener: (event: { preventDefault(): void }) => void): unknown
-  on(event: 'did-finish-load', listener: () => void): unknown
+  on(event: 'did-finish-load' | 'render-process-gone' | 'preload-error', listener: (...args: unknown[]) => void): unknown
   setWindowOpenHandler(handler: () => { action: 'deny' }): void
+  isDestroyed?(): boolean
   send?(channel: string, ...args: unknown[]): void
   executeJavaScript?(code: string): Promise<unknown>
 }

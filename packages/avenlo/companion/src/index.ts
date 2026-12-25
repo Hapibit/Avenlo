@@ -44,6 +44,7 @@ import {
 } from './kv-cache-shield.ts'
 import { registerCompanionTools } from './tools.ts'
 import { CompanionUiRemote } from './remote.ts'
+export { TokenUsageUiRemote } from './token-usage-remote.ts'
 import { CompanionGenerationBridge } from './generation.ts'
 import { CrossSurfaceGrowthCoordinator } from './cross-surface-growth.ts'
 import { CompanionLifeScheduler } from './life-scheduler.ts'
@@ -338,9 +339,19 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       ctx.logger.warn('companion: attention arbiter wakeup task %s failed: %s', taskId, error)
     },
   })
+  const crossSurfaceGrowthRef: { current?: CrossSurfaceGrowthCoordinator } = {}
   const stopRhythmTracker = attachDesktopRhythmTracker(ctx, rhythmStore, () => store.silent(), lifetime.signal, (snap) => {
     const signal = extractArbiterFocusFromPulse(snap)
-    if (signal !== undefined) attentionArbiter.updateFocusSignal(signal)
+    if (signal === undefined) return
+    const prevFocus = attentionArbiter.getFocusLevel()
+    const nextFocus = attentionArbiter.updateFocusSignal(signal)
+    if (
+      (prevFocus === 'L0_CODING_FLOW' || prevFocus === 'DND_OR_CALL')
+      && nextFocus !== 'L0_CODING_FLOW'
+      && nextFocus !== 'DND_OR_CALL'
+    ) {
+      void crossSurfaceGrowthRef.current?.syncQqTurnsAndMaybeAutoEvolve()
+    }
   })
   ctx.effect(() => async () => {
     stopRhythmTracker()
@@ -360,6 +371,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   const crossSurfaceGrowth = new CrossSurfaceGrowthCoordinator(ctx, store, lifetime.signal, () => {
     publishTarget.current?.()
   }, { arbiter: attentionArbiter })
+  crossSurfaceGrowthRef.current = crossSurfaceGrowth
   ctx.effect(() => () => { crossSurfaceGrowth.dispose() })
   const scheduler = new CompanionLifeScheduler(ctx, store, generation, lifetime.signal, () => {
     publishTarget.current?.()
@@ -504,17 +516,35 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       publish()
     }
   }
+  const activeChatTurns = new Set<string>()
   ctx.effect(() => {
     const offPanic = ctx.on('avenlo/panic-silent', (silent) => { attentionArbiter.setPanicSilent(silent) }, { global: true })
     const offSilent = ctx.on('avenlo/silent-changed', (silent) => {
       if (!silent) attentionArbiter.setPanicSilent(false)
       else attentionArbiter.rescheduleWakeups()
     }, { global: true })
+    const offPromiseFulfilled = ctx.on('avenlo/promise-fulfilled', (info) => {
+      if (lifetime.signal.aborted) return
+      const text = info.text.trim()
+      if (text.length === 0) return
+      const chars = Array.from(text)
+      const clipped = chars.length > 60 ? `${chars.slice(0, 60).join('')}…` : text
+      void attentionArbiter.dispatchProactiveDelivery({
+        eventKey: `promise_fulfilled:${info.id}`,
+        category: 'promise_fulfilled',
+        text: `真棒，这个约定兑现啦：「${clipped}」`,
+        nowMs: info.settledAt,
+      }).catch((deliveryError: unknown) => {
+        ctx.logger.debug('companion: promise-fulfilled notice delivery skipped: %s', deliveryError)
+      })
+    }, { global: true })
     const offSessionEvent = ctx.on('session/event', (session, event) => {
       if (event.type === 'turn/start') {
+        activeChatTurns.add(session.id)
         attentionArbiter.updateFocusSignal({ activeChatTurn: true, lastChatActivityAt: event.time })
       } else if (event.type === 'turn/end') {
-        attentionArbiter.updateFocusSignal({ activeChatTurn: false, lastChatActivityAt: event.time })
+        activeChatTurns.delete(session.id)
+        attentionArbiter.updateFocusSignal({ activeChatTurn: activeChatTurns.size > 0, lastChatActivityAt: event.time })
       } else if (event.type === 'user/message') {
         maybeCaptureDesktopOwnerPromise({ ctx, store, session, event, signal: lifetime.signal, onRecorded: () => { publish(); emitCompanionUpdated(ctx, 'life') } })
       }
@@ -557,9 +587,14 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     return () => {
       offPanic()
       offSilent()
+      offPromiseFulfilled()
       offSessionEvent()
       offDomain()
       offMemoryChanged()
+      if (activeChatTurns.size > 0) {
+        activeChatTurns.clear()
+        attentionArbiter.updateFocusSignal({ activeChatTurn: false })
+      }
     }
   })
   const triggerStartupReconcile = () => {
@@ -772,6 +807,9 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     }
     scope.on('agent/created', async ({ agent }) => { await install(agent) })
     scope.on('agent/disposed', ({ agent }) => {
+      if (activeChatTurns.delete(agent.session.id)) {
+        attentionArbiter.updateFocusSignal({ activeChatTurn: activeChatTurns.size > 0 })
+      }
       const fiber = installed.get(agent)
       installed.delete(agent)
       postures.get(agent)?.clear()
@@ -788,6 +826,9 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       }
     })
     scope.on('session/disposed', (session) => {
+      if (activeChatTurns.delete(session.id)) {
+        attentionArbiter.updateFocusSignal({ activeChatTurn: activeChatTurns.size > 0 })
+      }
       evictExpressionSession(session.id)
     })
     scope.effect(() => async () => {

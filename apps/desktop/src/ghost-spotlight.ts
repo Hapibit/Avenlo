@@ -2,31 +2,26 @@
  * Click-through Ghost Spotlight overlay window (`dsh-app://pet/spotlight.html`) with
  * Win32 `WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` enforcement via `loadWin32Koffi()`,
  * mixed-DPI multi-monitor bounding box placement via `convertPhysicalRectToDip`, pure-coordinate
- * bullseye + click ripple + dry-run preview rendering, and Host `ObservationUiRemote` CoDrive / R2 bridge.
+ * bullseye + click ripple + dry-run preview rendering, and Host `ObservationUiRemote` CoDrive bridge.
  */
 import { randomUUID } from 'node:crypto'
 import { screen, type Rectangle } from 'electron'
 import WebSocket, { type RawData } from 'ws'
 import {
   parseRemoteStreamServerMessage,
-  REMOTE_EVENT_RESULT_ENDPOINT,
-  REMOTE_EVENT_STREAM_ENDPOINT,
   REMOTE_STREAM_MUX_PATH,
 } from '@deepseek-ai/dsh-api-gateway/stream-protocol'
 import {
   runDesktopTeardown,
   type PetCoDriveHudEvent,
-  type PetR2ConfirmPayload,
-  type PetR2DecisionEvent,
 } from './pet-ipc.ts'
 import {
-  buildPointTargetRect, buildR2PreviewCacheKey, extractPendingR2Question, hasValidR2PreviewImage,
-  isPlainRecord, isRemoteEventDownlinkFrame, isValidSpotlightRect,
+  buildPointTargetRect,
   parseCoDriveFrame, parseHostRpcEnvelopeValue, parseSettingsCornerFailSafe,
-  resolveR2DecisionAnswerLabel, toCoDrivePausedHudText, toHostCoDriveInterruptReason,
+  toCoDrivePausedHudText, toHostCoDriveInterruptReason,
   type CoDriveControlState,
-  type PendingR2RemoteEvent,
 } from './ghost-spotlight-protocol.ts'
+import { isPlainRecord } from './record-guard.ts'
 import {
   createGhostSpotlight,
   type GhostSpotlightHandle,
@@ -56,7 +51,6 @@ export {
 export interface CoDrivePetBridgeTarget {
   isVisible(): boolean
   publishCoDrive(event: PetCoDriveHudEvent): boolean
-  presentR2Confirm(payload: PetR2ConfirmPayload | null): boolean
 }
 
 export interface CoDriveMuxSocket {
@@ -77,15 +71,12 @@ export interface ObservationCoDriveBridgeOptions {
   readonly createSocket?: (url: string, cookie: string) => CoDriveMuxSocket
   readonly fetchFn?: (input: string, init?: RequestInit) => Promise<Response>
   readonly reconnectDelayMs?: number
-  readonly r2StreamDedupWaitMs?: number
 }
 
 export interface ObservationCoDriveBridge {
   connect(hostUrl: string, hostCookie: string): void
   disconnect(): void
   handleWmInputInterrupt(event: WmInputInterruptEvent): void
-  handleR2Decision(decision: PetR2DecisionEvent): Promise<void>
-  yieldPendingR2ToWeb(): Promise<void>
   dispose(): void
 }
 
@@ -102,15 +93,14 @@ function rawDataToUtf8(data: RawData): string {
 }
 
 /**
- * Bridge Host `ObservationUiRemote` (`watchCoDrive`, `watchR2Prompt`, `getR2Preview`, `interruptCoDrive`)
- * and `$events` R2 confirmations into Electron's Ghost Spotlight, `WM_INPUT` hardware lease, and Pet HUD.
+ * Bridge Host `ObservationUiRemote` (`watchCoDrive`, `watchSettings`, `interruptCoDrive`)
+ * into Electron's Ghost Spotlight, `WM_INPUT` hardware lease, and Pet HUD.
  */
 export function createObservationCoDriveBridge(options: ObservationCoDriveBridgeOptions): ObservationCoDriveBridge {
   const { spotlight, wmInputLease, pet } = options
   const createSocket = options.createSocket ?? ((url, cookie) => new WebSocket(url, { headers: { cookie } }))
   const fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init))
   const reconnectDelayMs = options.reconnectDelayMs ?? 500
-  const r2StreamDedupWaitMs = options.r2StreamDedupWaitMs ?? 80
 
   const screenMod: unknown = screen
   let cachedDisplayBounds: Rectangle[] | undefined
@@ -145,18 +135,13 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
   let socketOpen = false
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
   let reconnectAttempts = 0
-  let eventClientId: string | undefined
-  const watchedR2Sessions = new Set<string>()
-  const pendingR2ByEventId = new Map<string, PendingR2RemoteEvent>()
-  const deliveredR2PreviewsByToken = new Map<string, Record<string, unknown>>()
-  const r2StreamWaiters = new Map<string, Set<() => void>>()
   interface PendingInterrupt {
     readonly sessionId: string
     readonly reason: 'wm_input' | 'esc' | 'panic'
     readonly takeoverId: string | undefined
     readonly requestId: string
     readonly hudText: string
-    readonly localReleased: boolean
+    readonly localReleaseStatus: 'released' | 'skipped' | 'failed'
     readonly abort: AbortController
     readonly unavailable?: true
     timer?: ReturnType<typeof setTimeout>
@@ -164,7 +149,6 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
     confirmed?: boolean
   }
   const pendingWsInterrupts = new Map<string, PendingInterrupt>()
-  const skydiveSessions = new Set<string>()
   let lastNotifiedControlState: CoDriveControlState | undefined
   const notifyControlState = (next: CoDriveControlState): void => {
     if (lastNotifiedControlState === next) return
@@ -186,55 +170,6 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
   const clearLease = (): void => { leaseAttemptSeq += 1; activeLease = undefined }
   const isConfirmedLease = (sessionId: string, takeoverId: string): boolean =>
     activeLease !== undefined && activeLease.confirmed && activeLease.sessionId === sessionId && activeLease.takeoverId === takeoverId
-
-  const rememberStreamR2Preview = (sessionId: string, token: string, preview: Record<string, unknown>): void => {
-    if (sessionId.length === 0 || token.length === 0 || !hasValidR2PreviewImage(preview)) return
-    const key = buildR2PreviewCacheKey(sessionId, token)
-    if (!deliveredR2PreviewsByToken.has(key) && deliveredR2PreviewsByToken.size >= 16) {
-      const oldest = deliveredR2PreviewsByToken.keys().next().value
-      if (oldest !== undefined) deliveredR2PreviewsByToken.delete(oldest)
-    }
-    deliveredR2PreviewsByToken.set(key, preview)
-    const waiters = r2StreamWaiters.get(key)
-    if (waiters !== undefined) {
-      r2StreamWaiters.delete(key)
-      for (const wake of [...waiters]) wake()
-    }
-  }
-
-  const waitForR2StreamPreview = (sessionId: string, token: string, timeoutMs: number): Promise<void> => {
-    const key = buildR2PreviewCacheKey(sessionId, token)
-    if (deliveredR2PreviewsByToken.has(key) || timeoutMs <= 0) return Promise.resolve()
-    return new Promise((resolve) => {
-      let settled = false
-      const finish = (): void => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        const set = r2StreamWaiters.get(key)
-        if (set !== undefined) {
-          set.delete(finish)
-          if (set.size === 0) r2StreamWaiters.delete(key)
-        }
-        resolve()
-      }
-      const timer = setTimeout(() => { finish() }, timeoutMs)
-      if (typeof timer.unref === 'function') timer.unref()
-      let waiters = r2StreamWaiters.get(key)
-      if (waiters === undefined) {
-        waiters = new Set()
-        r2StreamWaiters.set(key, waiters)
-      }
-      waiters.add(finish)
-    })
-  }
-
-  const clearR2StreamWaiters = (): void => {
-    for (const waiters of [...r2StreamWaiters.values()]) {
-      for (const wake of [...waiters]) wake()
-    }
-    r2StreamWaiters.clear()
-  }
 
   const isMuxSocketOpen = (): boolean =>
     socket !== undefined && socketOpen && (socket.readyState === undefined || socket.readyState === WebSocket.OPEN)
@@ -282,7 +217,7 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
     if (disposed || latestInterrupt !== pending) return
     const confirmed = isPlainRecord(receipt) && receipt.interrupted === true
       && (!pending.takeoverId || (receipt.takeoverId === pending.takeoverId && receipt.requestId === pending.requestId))
-      && (receipt.releasedModifiers === true || (receipt.modifierStatus === 'not_needed' && pending.localReleased))
+      && (receipt.releasedModifiers === true || (receipt.modifierStatus === 'not_needed' && pending.localReleaseStatus !== 'failed'))
     if (confirmed) pending.confirmed = true
     if ((confirmed || pending.reason === 'panic') && activeLease !== undefined && activeLease.takeoverId === pending.takeoverId && activeLease.sessionId === pending.sessionId) {
       clearLease()
@@ -312,7 +247,8 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
     const pending: PendingInterrupt = {
       sessionId: event.sessionId, takeoverId: activeLease?.takeoverId, requestId: randomUUID(), abort: new AbortController(),
       reason: hostReason, hudText: toCoDrivePausedHudText(event.reason),
-      localReleased: event.releasedModifiers, ...(preserveUnavailable ? { unavailable: true } : {}),
+      localReleaseStatus: event.localReleaseStatus ?? (event.releasedModifiers ? 'released' : 'failed'),
+      ...(preserveUnavailable ? { unavailable: true } : {}),
     }
     latestInterrupt = pending
     const streamId = `interrupt:${pending.requestId}`
@@ -393,47 +329,6 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
     return true
   }
 
-  const sendEventResult = async (
-    eventId: string,
-    outcome: { readonly kind: 'next' } | { readonly kind: 'result'; readonly value: unknown },
-  ): Promise<void> => {
-    if (eventClientId === undefined || connectedHostUrl === undefined || connectedCookie === undefined) return
-    await invokeHostRpc(REMOTE_EVENT_RESULT_ENDPOINT, {
-      clientId: eventClientId,
-      eventId,
-      outcome,
-    }).catch(() => undefined)
-  }
-
-  const isSkydiveR2Suppressed = (sessionId: string): boolean =>
-    skydiveSessions.has(sessionId) || sessionId.startsWith('avenlo-skydive-')
-
-  const ensureWatchingR2Session = (sessionId: string): void => {
-    const trimmed = sessionId.trim()
-    if (trimmed.length === 0 || isSkydiveR2Suppressed(trimmed) || watchedR2Sessions.has(trimmed) || socket === undefined) return
-    if (watchedR2Sessions.size >= 8) {
-      const oldest = watchedR2Sessions.values().next().value
-      if (oldest !== undefined) {
-        watchedR2Sessions.delete(oldest)
-        const targetSocket = socket
-        runDesktopTeardown('spotlight-ws-evict-cancel', () => {
-          targetSocket.send(JSON.stringify({ type: 'cancel', streamId: `r2:${oldest}` }))
-        })
-      }
-    }
-    watchedR2Sessions.add(trimmed)
-    try {
-      socket.send(JSON.stringify({
-        type: 'open',
-        streamId: `r2:${trimmed}`,
-        endpoint: 'avenloObservation/watchR2Prompt',
-        payload: { args: { sessionId: trimmed } },
-      }))
-    } catch {
-      watchedR2Sessions.delete(trimmed)
-    }
-  }
-
   const handleCoDriveFrame = (raw: unknown): void => {
     const frame = parseCoDriveFrame(raw)
     if (frame === null) return
@@ -441,21 +336,9 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
     else if (!frame.active && lastNotifiedControlState === 'executing'
       && (frame.reason === 'panic' || frame.reason === 'disabled' || frame.reason === 'turn_end')) notifyControlState('idle')
 
-    if (frame.requireConfirmedPointer && frame.sessionId.length > 0) {
-      skydiveSessions.add(frame.sessionId)
-      if (watchedR2Sessions.delete(frame.sessionId) && socket !== undefined) {
-        const targetSocket = socket
-        runDesktopTeardown('spotlight-ws-skydive-r2-cancel', () => {
-          targetSocket.send(JSON.stringify({ type: 'cancel', streamId: `r2:${frame.sessionId}` }))
-        })
-      }
-    }
     const isDryRunPreview = frame.phase === 'spotlight'
       && ((frame.mode === 'dry_run' && !frame.ripple) || frame.annotation !== undefined)
     const isNonTakeoverFrame = frame.active && (frame.phase === 'background' || isDryRunPreview)
-    if (frame.sessionId.length > 0) {
-      ensureWatchingR2Session(frame.sessionId)
-    }
     if (!frame.active && frame.reason === 'speculation_aborted') {
       const canHideDryRun = activeLease === undefined || !activeLease.spotlightActive || activeLease.dryRunPreviewActive
       if (activeLease !== undefined) activeLease.dryRunPreviewActive = false
@@ -588,161 +471,15 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
     })
   }
 
-  const yieldPendingR2 = (pending: PendingR2RemoteEvent): void => {
-    pendingR2ByEventId.delete(pending.eventId)
-    deliveredR2PreviewsByToken.delete(buildR2PreviewCacheKey(pending.agentId, pending.token))
-    void sendEventResult(pending.eventId, { kind: 'next' })
-  }
-
-  const presentPreviewPayload = (
-    preview: Record<string, unknown>,
-    pending: PendingR2RemoteEvent,
-  ): void => {
-    const { token, agentId: sessionId } = pending
-    if (pendingR2ByEventId.get(pending.eventId) !== pending) return
-    if (preview.token !== token || preview.sessionId !== sessionId) { yieldPendingR2(pending); return }
-    const actionSummary = typeof preview.actionSummary === 'string'
-      ? preview.actionSummary
-      : pending.actionSummary
-    const targetLabel = typeof preview.targetLabel === 'string'
-      ? preview.targetLabel
-      : pending.targetLabel
-    const pngBase64 = hasValidR2PreviewImage(preview) && typeof preview.pngBase64 === 'string'
-      ? preview.pngBase64
-      : undefined
-    const bounds = isValidSpotlightRect(preview.bounds) ? preview.bounds : undefined
-    const snippet = typeof preview.ocrOrUiaSnippet === 'string' ? preview.ocrOrUiaSnippet : undefined
-
-    pet.publishCoDrive({
-      active: true,
-      sessionId,
-      phase: 'escalate_prompt',
-      ...(bounds === undefined ? {} : { targetRect: bounds }),
-      label: actionSummary,
-    })
-    if (!pet.isVisible()) { yieldPendingR2(pending); return }
-    const onceOpt = pending.options.find(opt => /一次|\bonce\b/iu.test(opt.label))?.label
-    const sessionOpt = pending.options.find(opt => /会话|\bsession\b/iu.test(opt.label))?.label
-    const denyOpt = pending.options.find(opt => /拒绝|\b(?:deny|reject|cancel|decline)\b|don['’]t\s+allow/iu.test(opt.label))?.label
-    const presented = pet.presentR2Confirm({
-      token,
-      eventId: pending.eventId,
-      sessionId,
-      actionSummary,
-      targetLabel,
-      detail: snippet ?? pending.detail,
-      ...(pngBase64 === undefined ? {} : { previewDataUrl: `data:image/png;base64,${pngBase64}` }),
-      ...(onceOpt === undefined ? {} : { approveOnceLabel: onceOpt }),
-      ...(sessionOpt === undefined ? {} : { approveSessionLabel: sessionOpt }),
-      ...(denyOpt === undefined ? {} : { denyLabel: denyOpt }),
-    })
-    if (!presented) yieldPendingR2(pending)
-  }
-
-  const handleR2StreamFrame = (sessionId: string, raw: unknown): void => {
-    if (isSkydiveR2Suppressed(sessionId.trim())) return
-    if (raw === null) {
-      if (pendingR2ByEventId.size === 0) {
-        deliveredR2PreviewsByToken.clear()
-        pet.presentR2Confirm(null)
-      }
-      return
-    }
-    if (!isPlainRecord(raw) || raw.sessionId !== sessionId) return
-    const token = typeof raw.token === 'string' ? raw.token : ''
-    rememberStreamR2Preview(sessionId, token, raw)
-    const matchingPending = [...pendingR2ByEventId.values()].find(item => item.token === token && item.agentId === sessionId)
-    if (matchingPending) presentPreviewPayload(raw, matchingPending)
-  }
-
-  const handleRemoteEventFrame = async (raw: unknown): Promise<void> => {
-    if (!isRemoteEventDownlinkFrame(raw)) return
-    if (raw.type === 'ready') {
-      eventClientId = typeof raw.clientId === 'string' ? raw.clientId : undefined
-      return
-    }
-    if (raw.type === 'cancel') {
-      const removed = pendingR2ByEventId.get(raw.eventId)
-      pendingR2ByEventId.delete(raw.eventId)
-      if (removed !== undefined) {
-        const key = buildR2PreviewCacheKey(removed.agentId, removed.token)
-        deliveredR2PreviewsByToken.delete(key)
-        const waiters = r2StreamWaiters.get(key)
-        if (waiters !== undefined) {
-          for (const wake of [...waiters]) wake()
-        }
-        pet.presentR2Confirm(null)
-      }
-      return
-    }
-    if (raw.type !== 'waterfall' || raw.event !== 'user-questions/request') return
-    if (typeof raw.agentId === 'string' && isSkydiveR2Suppressed(raw.agentId.trim())) {
-      await sendEventResult(raw.eventId, { kind: 'next' })
-      return
-    }
-    const pending = extractPendingR2Question(raw)
-    if (pending === null || !pet.isVisible() || pendingR2ByEventId.size > 0) {
-      await sendEventResult(raw.eventId, { kind: 'next' })
-      return
-    }
-    pendingR2ByEventId.set(raw.eventId, pending)
-    ensureWatchingR2Session(raw.agentId)
-    pet.publishCoDrive({
-      active: true,
-      sessionId: raw.agentId,
-      phase: 'escalate_prompt',
-      label: pending.actionSummary,
-    })
-
-    const cacheKey = buildR2PreviewCacheKey(raw.agentId, pending.token)
-    let streamPreview = deliveredR2PreviewsByToken.get(cacheKey)
-    if (streamPreview === undefined && isMuxSocketOpen() && watchedR2Sessions.has(raw.agentId)) {
-      await waitForR2StreamPreview(raw.agentId, pending.token, r2StreamDedupWaitMs)
-      streamPreview = deliveredR2PreviewsByToken.get(cacheKey)
-    }
-
-    if (!pendingR2ByEventId.has(raw.eventId)) return
-    if (streamPreview !== undefined) {
-      presentPreviewPayload(streamPreview, pending)
-      return
-    }
-
-    const preview = await invokeHostRpc('avenloObservation/getR2Preview', {
-      sessionId: raw.agentId,
-      token: pending.token,
-    }).catch(() => undefined)
-
-    if (!pendingR2ByEventId.has(raw.eventId)) return
-    const lateStreamPreview = deliveredR2PreviewsByToken.get(cacheKey)
-    if (lateStreamPreview !== undefined) {
-      presentPreviewPayload(lateStreamPreview, pending)
-    } else if (isPlainRecord(preview)) {
-      presentPreviewPayload(preview, pending)
-    } else {
-      presentPreviewPayload({
-        token: pending.token,
-        sessionId: raw.agentId,
-        actionSummary: pending.actionSummary,
-        targetLabel: pending.targetLabel,
-      }, pending)
-    }
-  }
-
   const teardownSocket = (): void => {
     if (spotlight.isVisible()) spotlight.hide()
     clearReconnectTimer()
     socketOpen = false
-    eventClientId = undefined
-    watchedR2Sessions.clear()
-    skydiveSessions.clear()
     if (lastNotifiedControlState === 'executing') notifyControlState('idle')
-    pendingR2ByEventId.clear()
-    deliveredR2PreviewsByToken.clear()
     for (const streamId of [...pendingWsInterrupts.keys()]) finishInterrupt(streamId)
     latestInterrupt = undefined
     wmInputLease.stopLease()
     clearLease()
-    clearR2StreamWaiters()
     const current = socket
     socket = undefined
     if (current !== undefined) {
@@ -773,12 +510,6 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
       }))
       ws.send(JSON.stringify({
         type: 'open',
-        streamId: 'events',
-        endpoint: REMOTE_EVENT_STREAM_ENDPOINT,
-        payload: { args: {} },
-      }))
-      ws.send(JSON.stringify({
-        type: 'open',
         streamId: 'settings',
         endpoint: 'avenloObservation/watchSettings',
         payload: { args: {} },
@@ -799,7 +530,6 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
         return
       }
       if (frame.type === 'error' || frame.type === 'end') {
-        if (frame.streamId.startsWith('r2:')) watchedR2Sessions.delete(frame.streamId.slice(3))
         if (frame.streamId === 'codrive') {
           // An ended cursor stream cannot keep a visible marker or an input lease alive.
           scheduleReconnect()
@@ -811,17 +541,9 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
         handleCoDriveFrame(frame.value)
         return
       }
-      if (frame.streamId === 'events') {
-        void handleRemoteEventFrame(frame.value)
-        return
-      }
       if (frame.streamId === 'settings') {
         const cornerFailSafe = parseSettingsCornerFailSafe(frame.value)
         if (cornerFailSafe !== undefined) wmInputLease.configureFailSafe?.({ cornerFailSafe })
-        return
-      }
-      if (frame.streamId.startsWith('r2:')) {
-        handleR2StreamFrame(frame.streamId.slice(3), frame.value)
       }
     })
 
@@ -830,15 +552,12 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
       spotlight.hide()
       socket = undefined
       socketOpen = false
-      eventClientId = undefined
-      watchedR2Sessions.clear()
       if (lastNotifiedControlState === 'executing') notifyControlState('paused')
       const hasTakeover = activeLease !== undefined && !latestInterrupt
       if (hasTakeover) wmInputLease.releaseModifiers()
       wmInputLease.stopLease()
       clearLease()
       for (const streamId of pendingWsInterrupts.keys()) fallbackInterrupt(streamId)
-      clearR2StreamWaiters()
       const maxDelay = Math.max(reconnectDelayMs, 30_000)
       const baseDelay = Math.min(maxDelay, reconnectDelayMs * 2 ** reconnectAttempts)
       reconnectAttempts = Math.min(reconnectAttempts + 1, 10)
@@ -873,41 +592,9 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
       teardownSocket()
       options.onTakeoverChange?.('idle')
       spotlight.hide()
-      pet.presentR2Confirm(null)
     },
 
     handleWmInputInterrupt: requestInterrupt,
-
-    async handleR2Decision(decision: PetR2DecisionEvent): Promise<void> {
-      const targetPending = decision.eventId !== undefined ? pendingR2ByEventId.get(decision.eventId)
-        : [...pendingR2ByEventId.values()].find(item => item.token === decision.token && item.agentId === decision.sessionId)
-      if (!targetPending || targetPending.agentId !== decision.sessionId || targetPending.token !== decision.token) {
-        if (pendingR2ByEventId.size === 0) pet.presentR2Confirm(null)
-        return
-      }
-      pet.presentR2Confirm(null)
-      pendingR2ByEventId.delete(targetPending.eventId)
-      deliveredR2PreviewsByToken.delete(buildR2PreviewCacheKey(targetPending.agentId, targetPending.token))
-
-      const selectedLabel = resolveR2DecisionAnswerLabel(targetPending.options, decision.decision)
-
-      await sendEventResult(targetPending.eventId, {
-        kind: 'result',
-        value: {
-          answers: [{ id: targetPending.questionId, selected: [selectedLabel] }],
-        },
-      })
-    },
-
-    async yieldPendingR2ToWeb(): Promise<void> {
-      if (pendingR2ByEventId.size === 0) return
-      const pendingList = [...pendingR2ByEventId.values()]
-      pendingR2ByEventId.clear()
-      deliveredR2PreviewsByToken.clear()
-      clearR2StreamWaiters()
-      pet.presentR2Confirm(null)
-      await Promise.all(pendingList.map(item => sendEventResult(item.eventId, { kind: 'next' })))
-    },
 
     dispose(): void {
       if (disposed) return

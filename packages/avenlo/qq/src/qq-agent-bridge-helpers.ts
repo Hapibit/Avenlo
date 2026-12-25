@@ -7,6 +7,15 @@
 
 import { randomUUID } from 'node:crypto'
 import { basename } from 'node:path'
+import {
+  createBridgeTurnTracker,
+  extractPureAssistantText,
+  readAssistantMessageContentFromEvent,
+  readTurnEndOutcome,
+  readUserMessageIdFromEvent,
+  type BridgeTurnTracker,
+  type OwnedInboxQueueState,
+} from './qq-agent-bridge-tracker.ts'
 import { isRecord } from './qq-shared-utils.ts'
 import { QQ_LIST_CONTACTS_TOOL_NAME, QQ_SEND_TOOL_NAME } from './qq-tools.ts'
 import {
@@ -14,6 +23,16 @@ import {
   type DshHostContextLike,
   type LoggerLike,
 } from './types.ts'
+
+export {
+  createBridgeTurnTracker,
+  extractPureAssistantText,
+  readAssistantMessageContentFromEvent,
+  readTurnEndOutcome,
+  readUserMessageIdFromEvent,
+  type BridgeTurnTracker,
+  type OwnedInboxQueueState,
+}
 
 export const SKYDIVE_SESSION_PREFIX = 'avenlo-skydive-'
 export const DEFAULT_SLOW_NOTICE_MS = 1_500
@@ -424,73 +443,6 @@ export function isClearComputerWorkIntent(text: string): boolean {
 }
 
 /**
- * Extract pure visible assistant text from a single `assistant/message` content array.
- * Returns `null` whenever any `tool-call` block is present (intermediate tool step) or no text exists;
- * `reasoning` blocks are always excluded so thinking traces and tool JSON never leak to QQ.
- * @param content - Assistant message content block list.
- * @returns Pure text reply or `null`.
- */
-export function extractPureAssistantText(content: unknown): string | null {
-  if (!Array.isArray(content)) return null
-  const parts: string[] = []
-  for (const block of content) {
-    if (!isRecord(block)) continue
-    if (block.type === 'tool-call') return null
-    if (block.type === 'text' && typeof block.text === 'string') {
-      const trimmed = block.text.trim()
-      if (trimmed) parts.push(trimmed)
-    }
-  }
-  return parts.length > 0 ? parts.join('\n') : null
-}
-
-export function readUserMessageIdFromEvent(event: StructuralSessionEvent): string | null {
-  if (event.type !== 'user/message') return null
-  if (isRecord(event.data)) {
-    if (typeof event.data.id === 'string' && event.data.id.trim()) return event.data.id.trim()
-    if (isRecord(event.data.message) && typeof event.data.message.id === 'string' && event.data.message.id.trim()) {
-      return event.data.message.id.trim()
-    }
-  }
-  if (isRecord(event.message) && typeof event.message.id === 'string' && event.message.id.trim()) {
-    return event.message.id.trim()
-  }
-  return null
-}
-
-export function readAssistantMessageContentFromEvent(event: StructuralSessionEvent): unknown {
-  if (event.type !== 'assistant/message') return null
-  if (isRecord(event.data)) {
-    if (isRecord(event.data.message) && Array.isArray(event.data.message.content)) {
-      return event.data.message.content
-    }
-    if (Array.isArray(event.data.content)) {
-      return event.data.content
-    }
-  }
-  if (isRecord(event.message) && Array.isArray(event.message.content)) {
-    return event.message.content
-  }
-  return null
-}
-
-export function readTurnEndOutcome(event: StructuralSessionEvent): {
-  readonly kind: 'completed' | 'aborted' | 'error'
-  readonly errorMessage?: string | undefined
-} {
-  const data = isRecord(event.data) ? event.data : undefined
-  const reason = isRecord(data?.reason) ? data.reason : undefined
-  const kind = typeof reason?.kind === 'string' ? reason.kind : 'completed'
-  if (kind === 'aborted') return { kind: 'aborted' }
-  if (kind === 'error') {
-    const errObj = isRecord(reason?.error) ? reason.error : undefined
-    const msg = typeof errObj?.message === 'string' ? errObj.message.trim() : ''
-    return { kind: 'error', ...(msg ? { errorMessage: msg } : {}) }
-  }
-  return { kind: 'completed' }
-}
-
-/**
  * Split a long desktop agent reply into surrogate-safe QQ message chunks (`<= 600` UTF-16 units, up to 4 chunks).
  * @param rawText - Pure assistant reply text.
  * @param maxChunkChars - Maximum UTF-16 code units per chunk (default `600`).
@@ -598,9 +550,6 @@ export function readFallbackAssistantReply(
   return lastPureText
 }
 
-/** Result of inspecting `agent.inbox` for still-queued owned QQ bridge messages. */
-export type OwnedInboxQueueState = 'queued' | 'not_queued' | 'unavailable'
-
 export function hasOwnedMessageQueuedInInbox(
   agent: StructuralBridgeAgent | undefined,
   ownedIds: ReadonlySet<string>,
@@ -629,95 +578,141 @@ export function hasOwnedMessageQueuedInInbox(
   return 'not_queued'
 }
 
-/**
- * Per-task turn isolation state machine that prevents a QQ-initiated `steer` or racing `followup`
- * from leaking a concurrent desktop turn's `assistant/message` or settling/unlocking early on desktop's `turn/end`.
- */
-export interface BridgeTurnTracker {
-  readonly addOwnedMessageId: (messageId: string) => void
-  readonly removeOwnedMessageId: (messageId: string) => void
-  readonly getReplyFloorSeq: () => number
-  readonly canReadFallback: () => boolean
-  readonly observeInboxDiscarded: (messageId: string) =>
-    | { readonly action: 'ignore' }
-    | { readonly action: 'all_discarded' }
-  readonly observe: (event: StructuralSessionEvent) =>
-    | { readonly action: 'ignore'; readonly clearReply?: boolean | undefined }
-    | { readonly action: 'assistant_text'; readonly text: string }
-    | { readonly action: 'settle_turn'; readonly event: StructuralSessionEvent }
+interface StructuralPlanModeService {
+  isRestricted?(agent: unknown): boolean
+  isEnabled?(agent: unknown): boolean
 }
 
-export function createBridgeTurnTracker(params: {
-  readonly initialMessageId: string
-  readonly dispatchMode: 'followup' | 'steer'
-  readonly startSeq: number
-  readonly inspectInbox?: ((ownedIds: ReadonlySet<string>) => OwnedInboxQueueState) | undefined
-}): BridgeTurnTracker {
-  const ownedIds = new Set<string>([params.initialMessageId])
-  const pendingOwnedIds = new Set<string>([params.initialMessageId])
-  let phase: 'followup_pending' | 'awaiting_our_user_message' | 'ours_active' =
-    params.dispatchMode === 'steer' ? 'awaiting_our_user_message' : 'followup_pending'
-  let replyFloorSeq = params.startSeq
+interface StructuralAgentPresetsService {
+  serviceFor(agent: unknown, key: string): unknown
+}
 
-  const checkInbox = (): OwnedInboxQueueState => (
-    params.inspectInbox ? params.inspectInbox(ownedIds) : 'unavailable'
-  )
+function isAgentPresetsService(value: unknown): value is StructuralAgentPresetsService {
+  return isRecord(value) && typeof value.serviceFor === 'function'
+}
 
-  return {
-    addOwnedMessageId(messageId: string): void {
-      if (!messageId) return
-      ownedIds.add(messageId)
-      pendingOwnedIds.add(messageId)
-    },
-    removeOwnedMessageId(messageId: string): void {
-      if (!messageId) return
-      ownedIds.delete(messageId)
-      pendingOwnedIds.delete(messageId)
-    },
-    getReplyFloorSeq(): number {
-      return replyFloorSeq
-    },
-    canReadFallback(): boolean {
-      return phase !== 'awaiting_our_user_message' && checkInbox() !== 'queued'
-    },
-    observeInboxDiscarded(messageId: string) {
-      if (!messageId || !ownedIds.has(messageId)) return { action: 'ignore' }
-      pendingOwnedIds.delete(messageId)
-      if (phase === 'ours_active') return { action: 'ignore' }
-      if (pendingOwnedIds.size > 0 || checkInbox() === 'queued') return { action: 'ignore' }
-      return { action: 'all_discarded' }
-    },
-    observe(event: StructuralSessionEvent) {
-      if (event.type === 'user/message') {
-        const msgId = readUserMessageIdFromEvent(event)
-        if (msgId && ownedIds.has(msgId)) {
-          pendingOwnedIds.delete(msgId)
-          phase = 'ours_active'
-          if (typeof event.seq === 'number') replyFloorSeq = event.seq
-        } else if (phase === 'followup_pending') {
-          phase = 'awaiting_our_user_message'
-        }
-        return { action: 'ignore', clearReply: true }
+/**
+ * Safely detect whether the target desktop Agent is currently in read-only Plan Mode,
+ * checking Preset-isolated `agentPresets.serviceFor(agent, 'planMode')`, `agent.ctx.get('planMode')`,
+ * and root `ctx.get('planMode')`.
+ */
+export function isAgentInPlanMode(ctx: DshHostContextLike, agent: StructuralBridgeAgent, log?: LoggerLike): boolean {
+  let plan: unknown
+  const presets = readHostService(ctx, 'agentPresets')
+  if (isAgentPresetsService(presets)) {
+    try {
+      plan = presets.serviceFor(agent, 'planMode')
+    } catch (err) {
+      log?.warn?.(`[avenlo-qq] agentPresets.serviceFor(planMode) skipped: ${err instanceof Error ? err.message : String(err)}`)
+      plan = undefined
+    }
+  }
+  if (plan === undefined && typeof agent.ctx?.get === 'function') {
+    plan = agent.ctx.get('planMode')
+  }
+  if (plan === undefined) {
+    plan = readHostService(ctx, 'planMode')
+  }
+  if (!isRecord(plan)) return false
+  const typed = plan as StructuralPlanModeService
+  try {
+    if (typeof typed.isRestricted === 'function') return typed.isRestricted(agent)
+    if (typeof typed.isEnabled === 'function') return typed.isEnabled(agent)
+  } catch (err) {
+    log?.warn?.(`[avenlo-qq] planMode check skipped: ${err instanceof Error ? err.message : String(err)}`)
+    return false
+  }
+  return false
+}
+
+/** Format an honest QQ reply when the pinned `ownerAgentSessionId` is closed or missing. */
+export function formatPinnedSessionUnavailableMessage(
+  preferredSessionId: string,
+  available: readonly EligibleDesktopRoot[],
+): string {
+  const list = available.slice(0, 6).map(item => `• ${item.label} [${item.sessionId}]`).join('\n')
+  return [
+    `指定的桌面会话（${preferredSessionId}）当前已关闭或不可用，未自动切换到其他会话。`,
+    `当前已打开的会话：\n${list}`,
+    '请在电脑端「QQ 分身 → 远程干活」重新选择会话后再发指令。',
+  ].join('\n')
+}
+
+function readApprovalToolName(req: unknown): string {
+  if (!isRecord(req)) return '敏感工具'
+  for (const key of ['toolName', 'name', 'tool', 'action'] as const) {
+    const val = req[key]
+    if (typeof val === 'string' && val.trim()) return sliceUtf16Safe(val.trim(), 48)
+  }
+  return '敏感工具'
+}
+
+/**
+ * Subscribe to `'approval/request'` and `'user-questions/request'` waterfall events scoped to
+ * `targetSessionId`, invoking `onWaitNotice` at most once per distinct wait kind/tool and ALWAYS
+ * delegating cleanly via `next()` so desktop prompts never deadlock.
+ */
+export function subscribeBridgeWaitNotices(params: {
+  readonly ctx: DshHostContextLike
+  readonly agent: StructuralBridgeAgent
+  readonly sessionId: string
+  readonly onWaitNotice: (message: string) => void
+  readonly log?: LoggerLike | undefined
+}): () => void {
+  const { ctx, agent, sessionId, onWaitNotice, log } = params
+  const emitter = agent.ctx && typeof agent.ctx.on === 'function' ? agent.ctx : ctx
+  if (typeof emitter.on !== 'function') return () => {}
+  const isAgentScoped = emitter === agent.ctx
+  const notifiedKeys = new Set<string>()
+  const unsubs: Array<() => void> = []
+
+  const matchesScope = (scopeThis: unknown, req: unknown): boolean => {
+    if (isAgentScoped) return true
+    if (scopeThis === agent) return true
+    if (isRecord(scopeThis) && (scopeThis.id === agent.id || (isRecord(scopeThis.session) && scopeThis.session.id === sessionId))) {
+      return true
+    }
+    if (isRecord(req)) {
+      if (req.agent === agent) return true
+      if (typeof req.sessionId === 'string' && req.sessionId === sessionId) return true
+      if (typeof agent.id === 'string' && typeof req.agentId === 'string' && req.agentId === agent.id) return true
+    }
+    return false
+  }
+
+  const offApproval = emitter.on('approval/request', function (this: unknown, req: unknown, next: unknown) {
+    if (matchesScope(this, req)) {
+      const toolName = readApprovalToolName(req)
+      const dedupKey = `approval:${toolName}`
+      if (!notifiedKeys.has(dedupKey)) {
+        notifiedKeys.add(dedupKey)
+        onWaitNotice(`桌面会话正在等待你确认工具「${toolName}」的操作，请切回电脑端处理以免 3 分钟超时。`)
       }
-      if (event.type === 'assistant/message') {
-        if (phase === 'awaiting_our_user_message') return { action: 'ignore' }
-        if (phase === 'followup_pending' && checkInbox() === 'queued') return { action: 'ignore' }
-        const pure = extractPureAssistantText(readAssistantMessageContentFromEvent(event))
-        return pure !== null ? { action: 'assistant_text', text: pure } : { action: 'ignore' }
+    }
+    return typeof next === 'function' ? (next as () => unknown)() : undefined
+  })
+  if (typeof offApproval === 'function') unsubs.push(offApproval)
+
+  const offQuestion = emitter.on('user-questions/request', function (this: unknown, req: unknown, next: unknown) {
+    if (matchesScope(this, req) && !notifiedKeys.has('user-questions')) {
+      notifiedKeys.add('user-questions')
+      onWaitNotice('桌面会话正在等待你回答提问，请切回电脑端查看以免 3 分钟超时。')
+    }
+    return typeof next === 'function' ? (next as () => unknown)() : undefined
+  })
+  if (typeof offQuestion === 'function') unsubs.push(offQuestion)
+
+  let cleaned = false
+  return () => {
+    if (cleaned) return
+    cleaned = true
+    for (const off of unsubs) {
+      try {
+        off()
+      } catch (err) {
+        log?.warn?.(`[avenlo-qq] wait-notice unsubscribe warning: ${err instanceof Error ? err.message : String(err)}`)
       }
-      if (event.type === 'turn/end') {
-        if (checkInbox() === 'queued') {
-          phase = 'awaiting_our_user_message'
-          return { action: 'ignore', clearReply: true }
-        }
-        if (phase === 'awaiting_our_user_message') {
-          const outcome = readTurnEndOutcome(event)
-          if (outcome.kind === 'completed') return { action: 'ignore', clearReply: true }
-        }
-        return { action: 'settle_turn', event }
-      }
-      return { action: 'ignore' }
-    },
+    }
   }
 }
 

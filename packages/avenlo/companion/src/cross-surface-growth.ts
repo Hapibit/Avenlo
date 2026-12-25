@@ -265,6 +265,18 @@ export class CrossSurfaceGrowthCoordinator {
       }, { global: true }),
     )
     this.listeners.push(
+      ctx.on('avenlo/silent-changed', (silent) => {
+        if (this.isInactive() || silent) return
+        void this.syncQqTurnsAndMaybeAutoEvolve()
+      }, { global: true }),
+    )
+    this.listeners.push(
+      ctx.on('avenlo/panic-silent', (silent) => {
+        if (this.isInactive() || silent) return
+        void this.syncQqTurnsAndMaybeAutoEvolve()
+      }, { global: true }),
+    )
+    this.listeners.push(
       store.coreDb().subscribeDomainChanged((event) => {
         if (this.isInactive() || (event.domain !== 'memory' && event.domain !== 'qq')) return
         void this.enqueueTurnSync({ desktopDelta: 0 })
@@ -314,7 +326,7 @@ export class CrossSurfaceGrowthCoordinator {
   }): Promise<void> {
     const task = this.turnSyncChain.then(async () => {
       if (this.isInactive()) return
-      const outcome = await this.store.updateGrowthAutoEvolution((current, prepare) => {
+      await this.store.updateGrowthAutoEvolution((current, prepare) => {
         const qq = countNewQqOwnerInboundInTx(prepare, current.lastCountedQqMessageId ?? 0)
         const totalDelta = input.desktopDelta + qq.count
         if (totalDelta === 0 && qq.maxId === undefined) return undefined
@@ -327,7 +339,7 @@ export class CrossSurfaceGrowthCoordinator {
           ...pickDefined({ lastCountedQqMessageId: nextMaxQqId }),
         }
       }, this.lifetime)
-      if (outcome.changed) this.maybeTriggerAutoEvolution()
+      if (!this.isInactive()) this.maybeTriggerAutoEvolution()
     })
     this.turnSyncChain = task.catch((error: unknown) => {
       if (!this.isInactive()) {
@@ -357,6 +369,27 @@ export class CrossSurfaceGrowthCoordinator {
     return true
   }
 
+  private recordAutoEvolutionDeferred(error: unknown): void {
+    const raw = error instanceof Error ? error.message : String(error)
+    const concise = raw.replace(/^companion:\s*/u, '').replaceAll(/\s+/gu, ' ').trim()
+    const chars = Array.from(concise)
+    const clipped = chars.length <= 120 ? concise : `${chars.slice(0, 120).join('')}…`
+    const summary = `自动跨端演化暂缓：${clipped || '未知原因'}`
+    void this.store.updateGrowthAutoEvolution(current => ({
+      ...current,
+      growthLastEvolveSummary: summary,
+    }), this.lifetime).then((outcome) => {
+      if (outcome.changed && !this.isInactive()) {
+        this.publish()
+        emitCompanionUpdated(this.ctx, 'growth')
+      }
+    }, (persistError: unknown) => {
+      if (!this.isInactive()) {
+        this.ctx.logger.debug('companion: persist auto evolution deferral summary skipped: %s', persistError)
+      }
+    })
+  }
+
   private maybeTriggerAutoEvolution(): void {
     const nowMs = Date.now()
     if (!this.canRunAutoEvolution(nowMs)) return
@@ -367,6 +400,7 @@ export class CrossSurfaceGrowthCoordinator {
         'companion: auto cross-surface growth evolution failed: %s',
         error instanceof Error ? error.message : String(error),
       )
+      this.recordAutoEvolutionDeferred(error)
     })
   }
 
@@ -467,6 +501,7 @@ export class CrossSurfaceGrowthCoordinator {
       nowMs,
     )
     const hasAnyMaterial = material.qqMessages.length > 0
+      || material.voiceCues.length > 0
       || material.memories.length > 0
       || material.desktopSnippets.length > 0
 
@@ -512,10 +547,17 @@ export class CrossSurfaceGrowthCoordinator {
       }
     }
     signal.throwIfAborted()
-    const { proposals, modelSummary } = parseCrossSurfaceProposals(parsed, material)
+    const { proposals, modelSummary, filteredCount, filteredReasons } = parseCrossSurfaceProposals(parsed, material)
+    if (filteredCount > 0) {
+      this.ctx.logger.debug(
+        'companion: cross-surface growth filtered %d candidate(s): %s',
+        filteredCount,
+        [...new Set(filteredReasons)].join('; '),
+      )
+    }
 
     const addedTraits: string[] = []
-    let notRetained = 0
+    let notRetained = filteredCount
     for (const proposal of proposals) {
       signal.throwIfAborted()
       const commit = await this.store.addGrowth({
@@ -534,12 +576,18 @@ export class CrossSurfaceGrowthCoordinator {
     const prefix = trigger === 'auto' ? '自动跨端演化' : '跨端演化'
     const fallbackSummary = addedTraits.length > 0
       ? `${prefix}新增 ${addedTraits.length} 条成长特征（来源：${material.surfaceDesc}）`
-      : `${prefix}复盘完成（${material.surfaceDesc}），暂无需新增成长特征`
-    const summary = modelSummary !== undefined && addedTraits.length === 0
-      ? `${prefix}（${material.surfaceDesc}）：${modelSummary}`
-      : addedTraits.length > 0 && modelSummary !== undefined
-        ? `${prefix}新增 ${addedTraits.length} 条（${material.surfaceDesc}）：${modelSummary}`
-        : fallbackSummary
+      : notRetained > 0
+        ? `${prefix}复盘完成（${material.surfaceDesc}），${notRetained} 条候选被保留策略过滤`
+        : `${prefix}复盘完成（${material.surfaceDesc}），暂无需新增成长特征`
+    const summary = addedTraits.length === 0 && notRetained > 0
+      ? (modelSummary !== undefined
+        ? `${prefix}（${material.surfaceDesc}），${notRetained} 条候选被保留策略过滤（${modelSummary}）`
+        : fallbackSummary)
+      : modelSummary !== undefined && addedTraits.length === 0
+        ? `${prefix}（${material.surfaceDesc}）：${modelSummary}`
+        : addedTraits.length > 0 && modelSummary !== undefined
+          ? `${prefix}新增 ${addedTraits.length} 条（${material.surfaceDesc}）：${modelSummary}`
+          : fallbackSummary
 
     await this.store.updateGrowthAutoEvolution(current => ({
       ...current,

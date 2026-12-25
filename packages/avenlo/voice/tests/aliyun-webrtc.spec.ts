@@ -6,7 +6,6 @@ import { AliyunVoiceProvider } from '../src/aliyun/client.js'
 import {
   aliyunWebRtcRealtimeUrl,
   buildAliyunSessionUpdate,
-  supportsAliyunWebRtc,
 } from '../src/aliyun/protocol.js'
 import {
   AliyunWebRtcSession,
@@ -16,7 +15,7 @@ import {
 } from '../src/aliyun/webrtc.js'
 import { LiveCallRegistry } from '../src/controller.js'
 import type { LiveUiEvent } from '../src/events.js'
-import { classifySkydiveVoiceReflex } from '../src/skydive-reflex.js'
+import { classifySkydiveInstantKeyOrScroll } from '../src/skydive-reflex.js'
 import { VoiceTraceTracker } from '../src/voice-trace-tracker.js'
 import { LlmAttemptId } from '@deepseek-ai/dsh-llm'
 import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
@@ -124,9 +123,8 @@ describe('Aliyun WebRTC continuous H.264 protocol & SDP signaling', () => {
       .toBe('https://ws-live01.cn-beijing.maas.aliyuncs.com/api/v1/webrtc/realtime?model=qwen3.8-omni-flash-realtime')
     expect(aliyunWebRtcRealtimeUrl('wss://ws-sg02.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/realtime', 'qwen3.8-omni-flash-realtime'))
       .toBe('https://ws-sg02.ap-southeast-1.maas.aliyuncs.com/api/v1/webrtc/realtime?model=qwen3.8-omni-flash-realtime')
-    expect(supportsAliyunWebRtc('https://ws-live01.cn-beijing.maas.aliyuncs.com', 'qwen3.8-omni-flash-realtime')).toBe(true)
 
-    expect(supportsAliyunWebRtc('https://dashscope.aliyuncs.com', 'qwen3.8-omni-flash-realtime')).toBe(false)
+    expect(() => aliyunWebRtcRealtimeUrl('https://dashscope.aliyuncs.com', 'qwen3.8-omni-flash-realtime')).toThrow()
     expect(() => aliyunWebRtcRealtimeUrl('https://evil.example.com', 'qwen3.8-omni-flash-realtime')).toThrow()
     expect(() => aliyunWebRtcRealtimeUrl('https://user:pass@ws-live01.cn-beijing.maas.aliyuncs.com', 'qwen3.8-omni-flash-realtime')).toThrow()
     expect(() => aliyunWebRtcRealtimeUrl('https://ws-live01.cn-beijing.maas.aliyuncs.com:8443', 'qwen3.8-omni-flash-realtime')).toThrow()
@@ -279,18 +277,18 @@ describe('Aliyun WebRTC continuous H.264 protocol & SDP signaling', () => {
   })
 
   it('classifies only minimal Route A reflexes and sends named clicks to Route B agent', () => {
-    expect(classifySkydiveVoiceReflex('下一页')).toEqual({ kind: 'key', key: 'PageDown', label: '下一页' })
-    expect(classifySkydiveVoiceReflex('上一页')).toEqual({ kind: 'key', key: 'PageUp', label: '上一页' })
-    expect(classifySkydiveVoiceReflex('按esc')).toEqual({ kind: 'key', key: 'Escape', label: 'Esc' })
-    expect(classifySkydiveVoiceReflex('往下滚')).toEqual({ kind: 'scroll', deltaY: -4, label: '向下滚动' })
-    expect(classifySkydiveVoiceReflex('scroll up')).toEqual({ kind: 'scroll', deltaY: 4, label: '向上滚动' })
-    expect(classifySkydiveVoiceReflex('撤销')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('undo')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('点击设置')).toEqual({ kind: 'click', name: '设置', label: '设置' })
-    expect(classifySkydiveVoiceReflex('点击确定')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('双击报表')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('右键刷新')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('点击设置然后输入测试')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('下一页')).toEqual({ kind: 'key', key: 'PageDown', label: '下一页' })
+    expect(classifySkydiveInstantKeyOrScroll('上一页')).toEqual({ kind: 'key', key: 'PageUp', label: '上一页' })
+    expect(classifySkydiveInstantKeyOrScroll('按esc')).toEqual({ kind: 'key', key: 'Escape', label: 'Esc' })
+    expect(classifySkydiveInstantKeyOrScroll('往下滚')).toEqual({ kind: 'scroll', deltaY: -4, label: '向下滚动' })
+    expect(classifySkydiveInstantKeyOrScroll('scroll up')).toEqual({ kind: 'scroll', deltaY: 4, label: '向上滚动' })
+    expect(classifySkydiveInstantKeyOrScroll('撤销')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('undo')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('点击设置')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('点击确定')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('双击报表')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('右键刷新')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('点击设置然后输入测试')).toBeUndefined()
   })
 
   it('tracks local_reflex and avenlo_observe_act events in VoiceTraceTracker', () => {

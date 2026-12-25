@@ -3,12 +3,14 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync, StatementSync } from 'node:sqlite'
+import { Worker } from 'node:worker_threads'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WorkerTaskAbortedError } from '../src/shared/abort.ts'
 import { cosine, normalizeVector } from '../src/shared/vector.ts'
 import { canonicalDbPathKey } from '../src/raglite/doc-block-cache.ts'
 import {
   closeRagliteDatabases,
+  executeRagliteCheckRevision,
   executeRagliteRemove,
   executeRagliteReplace,
   executeRagliteSearch,
@@ -985,5 +987,76 @@ describe('RAGLite incremental dense vector matrix & prepared statement caching',
     // Closing via flipped casing closes the handle opened under baseDbPath
     closeRagliteDatabases(flippedDbPath)
     expect(getRagliteVectorCacheStats(baseDbPath).preparedStatements).toBe(0)
+  })
+
+  it('Wave 3: skips out-of-range chunkIndex embeddings before INSERT and honors busy_timeout before schema header reads', async () => {
+    const dbPath = join(tempDir, 'wave3-sqlite', 'raglite-sqlite-v1.sqlite')
+    const doc = makeDoc('bounds', 'v1', [{ text: 'single valid chunk' }])
+    executeRagliteReplace({
+      dbPath,
+      source: doc,
+      vectorModel: 'embed-v1',
+      segments: [
+        { chunkIndex: -1, segmentIndex: 0, vector: [0, 1, 0, 0] },
+        { chunkIndex: 1.5, segmentIndex: 0, vector: [0, 0, 1, 0] },
+        { chunkIndex: 99, segmentIndex: 0, vector: [0, 0, 0, 1] },
+        { chunkIndex: 0, segmentIndex: 0, vector: [1, 0, 0, 0] },
+      ],
+    })
+    const inspect = new DatabaseSync(dbPath)
+    try {
+      const row = inspect.prepare('SELECT COUNT(*) AS count FROM raglite_embeddings').get() as { count: number }
+      expect(row.count).toBe(1)
+    } finally {
+      inspect.close()
+    }
+    const search = executeRagliteSearch({
+      dbPath,
+      query: 'single',
+      active: [doc],
+      limit: 5,
+      embedding: { modelKey: 'embed-v1', vector: [1, 0, 0, 0] },
+    })
+    expect(search.hits).toHaveLength(1)
+    expect(getRagliteVectorCacheStats(dbPath).docCount).toBe(1)
+
+    // Close cached handle so reopening runs ensureRagliteSchema while another connection holds EXCLUSIVE lock.
+    closeRagliteDatabases(dbPath)
+    let readyResolve: (() => void) | undefined
+    const ready = new Promise<void>((resolve) => { readyResolve = resolve })
+    const worker = new Worker(
+      `const { parentPort, workerData } = require('node:worker_threads');
+       import('node:sqlite').then(({ DatabaseSync }) => {
+         const locker = new DatabaseSync(workerData.dbPath);
+         locker.exec('BEGIN EXCLUSIVE;');
+         parentPort.postMessage('locked');
+         setTimeout(() => {
+           locker.exec('COMMIT;');
+           locker.close();
+         }, 200);
+       }).catch((err) => { parentPort.postMessage({ error: String(err) }); });`,
+      { eval: true, workerData: { dbPath } },
+    )
+    const workerExit = new Promise<number>((resolve, reject) => {
+      worker.once('exit', resolve)
+      worker.once('error', reject)
+    })
+    worker.once('message', (msg) => {
+      if (msg === 'locked') readyResolve?.()
+    })
+    try {
+      await ready
+      const status = executeRagliteCheckRevision({
+        dbPath,
+        path: doc.path,
+        sha256: doc.sha256,
+        vectorModel: 'embed-v1',
+        expectedSegments: 1,
+      })
+      expect(status.hasChunks).toBe(true)
+      expect(status.hasVectors).toBe(true)
+    } finally {
+      await workerExit
+    }
   })
 })

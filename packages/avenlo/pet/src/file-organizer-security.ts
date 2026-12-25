@@ -16,12 +16,14 @@ const COPY_CHUNK_BYTES = 262_144
 
 const targetDirMutexTails = new Map<string, Promise<void>>()
 
-function dedupKey(filePath: string): string {
+/** Normalize a filesystem path into a deduplication key (case-insensitive on Windows). */
+export function pathDedupKey(filePath: string): string {
   const norm = normalize(filePath)
   return process.platform === 'win32' ? norm.toLowerCase() : norm
 }
 
-function splitNameAndExt(fileName: string): { readonly stem: string; readonly ext: string } {
+/** Split a filename into its stem and extension (including leading dot when present). */
+export function splitNameAndExt(fileName: string): { readonly stem: string; readonly ext: string } {
   const ext = extname(fileName)
   const stem = ext ? fileName.slice(0, -ext.length) : fileName
   return { stem, ext }
@@ -68,7 +70,7 @@ function validateTargetDirectoryPath(
     throw new Error('pet: invalid warehouseDir path (NTFS ADS or Windows reserved device name is forbidden)')
   }
   const parsedRoot = normalize(parse(normalized).root)
-  if (!allowBareRoot && dedupKey(normalized) === dedupKey(parsedRoot)) {
+  if (!allowBareRoot && pathDedupKey(normalized) === pathDedupKey(parsedRoot)) {
     throw new Error('pet: bare drive root warehouseDir is forbidden')
   }
   if (isRestricted(normalized)) {
@@ -125,7 +127,7 @@ async function resolveSafeTargetRealPath(
     }
 
     const parent = dirname(probe)
-    if (parent === probe || dedupKey(probe) === dedupKey(parsedRoot)) {
+    if (parent === probe || pathDedupKey(probe) === pathDedupKey(parsedRoot)) {
       break
     }
     const base = probe.slice(parent.endsWith('\\') || parent.endsWith('/') ? parent.length : parent.length + 1)
@@ -265,7 +267,7 @@ export async function resolveSafeSourceRealPath(
 }
 
 async function withTargetDirMutex<T>(destDir: string, action: () => Promise<T>): Promise<T> {
-  const key = dedupKey(destDir)
+  const key = pathDedupKey(destDir)
   const previous = targetDirMutexTails.get(key) ?? Promise.resolve()
   let releaseCurrent!: () => void
   const currentGate = new Promise<void>((resolve) => { releaseCurrent = resolve })

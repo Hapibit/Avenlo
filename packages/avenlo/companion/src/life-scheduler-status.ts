@@ -27,6 +27,53 @@ export interface CompanionScheduleTriggerResult {
   readonly reason?: CompanionScheduleSkipReason
 }
 
+/** 为晚间日记与睡前记忆巩固保留的每日后台令牌安全底线。 */
+export const NIGHTLY_DIARY_DREAM_RESERVED_TOKENS = 4_000
+
+const NON_CRITICAL_ESTIMATED_TOKENS: Readonly<Partial<Record<CompanionScheduleSlot, number>>> = {
+  schedule: 1_024,
+  dayplan: 2_048,
+  'review-weekly': 1_536,
+  'review-monthly': 1_536,
+}
+
+/** 判定非关键生活槽位是否应主动让出剩余后台令牌预算给尚未执行的晚间日记与做梦巩固。 */
+export function shouldDeferSlotForNightlyBudget(params: {
+  readonly slot: CompanionScheduleSlot
+  readonly diaryEnabled: boolean
+  readonly hasDiaryToday: boolean
+  readonly budget: { readonly maxTokens: number; readonly usedTokens: number } | undefined
+}): boolean {
+  if (params.slot === 'diary' || !params.diaryEnabled || params.hasDiaryToday || params.budget === undefined) return false
+  if (params.budget.maxTokens <= NIGHTLY_DIARY_DREAM_RESERVED_TOKENS) return false
+  const estimated = NON_CRITICAL_ESTIMATED_TOKENS[params.slot] ?? 1_024
+  return (params.budget.maxTokens - params.budget.usedTokens - estimated) < NIGHTLY_DIARY_DREAM_RESERVED_TOKENS
+}
+
+/** 收集并去重晚间睡前巩固的候选会话标识列表。 */
+export function collectDreamCandidateIds(params: {
+  readonly autoScheduleSessionId: string | null
+  readonly liveRootIds: readonly string[]
+  readonly fallbackSessionId: string
+  readonly pendingPetIds: readonly unknown[]
+}): readonly string[] {
+  const candidateIds: string[] = []
+  const seenIds = new Set<string>()
+  const addCandidate = (candidate: string | null | undefined): void => {
+    const trimmed = candidate?.trim() ?? ''
+    if (trimmed.length === 0 || seenIds.has(trimmed)) return
+    seenIds.add(trimmed)
+    candidateIds.push(trimmed)
+  }
+  addCandidate(params.autoScheduleSessionId)
+  for (const id of params.liveRootIds) addCandidate(id)
+  if (candidateIds.length === 0) addCandidate(params.fallbackSessionId)
+  for (const petSid of params.pendingPetIds) {
+    if (typeof petSid === 'string') addCandidate(petSid)
+  }
+  return candidateIds
+}
+
 /** 睡前记忆巩固未上报用量时的保守后台令牌估算值。 */
 export const DEFAULT_DREAM_ESTIMATED_TOKENS = 1_024
 

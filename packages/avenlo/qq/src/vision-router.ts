@@ -48,6 +48,7 @@ export const VISION_NEGATIVE_CACHE_TTL_MS = 5 * 60 * 1000
 /** Model identifier excluded from vision routing (`'provider/model'`, `'provider::model'`, or `{ provider, model }`). */
 export type VisionModelExclusion = string | { readonly provider: string; readonly model: string }
 const VISION_STREAM_TIMEOUT_MS = 30_000
+const DEFAULT_MAX_LLM_STREAM_CHARS = 16_384
 const MAX_WIDENED_TOKENS = 4_000
 const MAX_PROBES_PER_PROVIDER = 6
 const MAX_TOTAL_VISION_PROBES = 18
@@ -55,6 +56,14 @@ const UNSUPPORTED_REASONING_CODE_RE = /\bUNSUPPORTED_REASONING_EFFORT\b/u
 const REASONING_EFFORT_TERM_RE = /\breasoning[\s_-]*effort\b/iu
 const UNSUPPORTED_PARAM_TERM_RE = /\b(?:unsupported|invalid|unknown|not[\s_-]?supported|unrecognized|does\s+not\s+support)\b/iu
 const NON_PARAM_TRANSIENT_ERR_RE = /\b(?:rate[\s_-]*limit|too\s+many\s+requests|quota|timeout|timed[\s_-]*out|429|503|504)\b/iu
+const VISION_PROVIDER_LEVEL_ERR_RE = /\b(?:401|402|403|unauthorized|forbidden|authentication|api[\s_-]*key|credential|quota)\b/iu
+const VISION_RETRYABLE_ERR_RE = new RegExp(
+  [
+    '\\b(?:401|402|403|404|408|429|500|502|503|504)\\b',
+    '|\\b(?:econnrefused|econnreset|etimedout|enotfound|ehostunreach|epipe|eai_again|fetch\\s+failed|network\\s+error|socket\\s+hang\\s+up|timed?\\s*out|timeout|unauthorized|forbidden|authentication|api[\\s_-]*key|credential|quota|rate[\\s_-]*limit|overloaded|service[\\s_-]*unavailable|bad[\\s_-]*gateway)\\b',
+  ].join(''),
+  'iu',
+)
 const VISION_MODEL_HINT_RE = /(?:^|[-_/.])(?:vl|vision|omni|flash|4o|gemini|claude|sonnet|haiku)(?:$|[-_/.])/iu
 const REASONING_MODEL_HINT_RE = /(?:^|[-_/.])(?:r1|reasoner|thinking|o1|o3|o4|qwq)(?:$|[-_/.])/iu
 /** Regex detecting runtime image-modality rejections (including `UNSUPPORTED_CONTENT`). */
@@ -373,12 +382,18 @@ export async function resolveVisionRoute(
   ctx: { readonly llm: DshLlmServiceLike; readonly nowMs?: (() => number) | undefined; readonly log?: LoggerLike | undefined },
   preferred: VisionRoutePreference,
   ttlMs = VISION_CAPABILITY_TTL_MS,
-  opts?: { readonly excludeModels?: readonly VisionModelExclusion[] | undefined },
+  opts?: {
+    readonly excludeModels?: readonly VisionModelExclusion[] | undefined
+    readonly excludeProviders?: readonly string[] | undefined
+  },
 ): Promise<VisionRoute> {
   const now = ctx.nowMs?.() ?? Date.now()
   const excluded = normalizeExcludedModels(opts?.excludeModels)
+  const excludedProviders = new Set((opts?.excludeProviders ?? []).map(p => p.trim()).filter(Boolean))
   const isBlocked = (provider: string, model: string): boolean => (
-    excluded.has(modelCacheKey(provider, model)) || isVisionModelRejected(provider, model, now)
+    excludedProviders.has(provider.trim())
+    || excluded.has(modelCacheKey(provider, model))
+    || isVisionModelRejected(provider, model, now)
   )
 
   const pref = isBlocked(preferred.provider, preferred.model)
@@ -457,13 +472,13 @@ export async function resolveVisionRoute(
     return null
   }
 
-  if (preferred.provider && configuredProviders.includes(preferred.provider)) {
+  if (preferred.provider && configuredProviders.includes(preferred.provider) && !excludedProviders.has(preferred.provider)) {
     const sameProviderHit = await probeProviderModels(preferred.provider, 'same-provider-vision-fallback')
     if (sameProviderHit) return sameProviderHit
   }
 
   for (const providerId of configuredProviders) {
-    if (providerId === preferred.provider) continue
+    if (providerId === preferred.provider || excludedProviders.has(providerId)) continue
     const crossProviderHit = await probeProviderModels(providerId, 'cross-provider-vision-fallback')
     if (crossProviderHit) return crossProviderHit
   }
@@ -550,33 +565,119 @@ export function buildReasoningEffortConfigure(
   }
 }
 
+function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (signal === undefined) return promise
+  return new Promise<T>((resolve, reject) => {
+    const abortError = (): Error => (signal.reason instanceof Error ? signal.reason : new Error('aborted'))
+    let settled = false
+    const onAbort = (): void => {
+      if (settled) return
+      settled = true
+      reject(abortError())
+    }
+    if (signal.aborted) {
+      settled = true
+      reject(abortError())
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        if (!settled) {
+          settled = true
+          resolve(value)
+        }
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort)
+        if (!settled) {
+          settled = true
+          reject(error instanceof Error ? error : new Error(String(error)))
+        }
+      },
+    )
+  })
+}
+
+function appendBoundedText(
+  current: string,
+  addition: string,
+  maxChars: number,
+): { readonly next: string; readonly hitCap: boolean } {
+  if (maxChars <= 0) return { next: '', hitCap: true }
+  const remaining = maxChars - current.length
+  if (remaining <= 0) return { next: current, hitCap: true }
+  if (addition.length <= remaining) {
+    return { next: current + addition, hitCap: current.length + addition.length >= maxChars }
+  }
+  const piece = addition.slice(0, remaining + 1)
+  return { next: sliceUtf16Safe(current + piece, maxChars), hitCap: true }
+}
+
 /** Consume an LLM stream iterable into aggregated text, optional finish reason, and reasoning token usage. */
 export async function consumeLlmTextStream(
   stream: AsyncIterable<DshLlmStreamChunk>,
-  opts?: { readonly signal?: AbortSignal | undefined; readonly trim?: boolean | undefined },
+  opts?: {
+    readonly signal?: AbortSignal | undefined
+    readonly trim?: boolean | undefined
+    readonly maxChars?: number | undefined
+  },
 ): Promise<{
   readonly text: string
   readonly finishReason?: string | undefined
   readonly reasoningTokens: number
+  readonly usage?: DshLlmStreamChunk['usage'] | undefined
 }> {
+  const rawMaxChars = opts?.maxChars ?? DEFAULT_MAX_LLM_STREAM_CHARS
+  const maxChars = Number.isFinite(rawMaxChars) ? Math.max(0, Math.trunc(rawMaxChars)) : DEFAULT_MAX_LLM_STREAM_CHARS
   let deltaText = ''
   let blockEndText = ''
   let finishReason: string | undefined
   let reasoningTokens = 0
-  for await (const chunk of stream) {
-    opts?.signal?.throwIfAborted()
-    if ((chunk.type === 'text-delta' || chunk.type === 'text') && chunk.text) {
-      deltaText += chunk.text
-    } else if (chunk.type === 'block-end' && chunk.block?.type === 'text' && chunk.block.text) {
-      blockEndText += chunk.block.text
-    } else if (chunk.type === 'usage' && typeof chunk.usage?.reasoningTokens === 'number') {
-      reasoningTokens = chunk.usage.reasoningTokens
-    } else if (chunk.type === 'finish' && chunk.reason) {
-      finishReason = chunk.reason.kind
-      if (chunk.reason.failure) {
-        const failMsg = `${chunk.reason.failure.code ?? ''} ${chunk.reason.failure.message ?? 'stream failed'}`.trim()
-        throw new Error(failMsg)
+  let lastUsage: DshLlmStreamChunk['usage'] | undefined
+  opts?.signal?.throwIfAborted()
+  const iterator = stream[Symbol.asyncIterator]()
+  let completed = false
+  try {
+    while (true) {
+      opts?.signal?.throwIfAborted()
+      const step = await raceAbort(iterator.next(), opts?.signal)
+      if (step.done) {
+        completed = true
+        break
       }
+      opts?.signal?.throwIfAborted()
+      const chunk = step.value
+      if ((chunk.type === 'text-delta' || chunk.type === 'text') && chunk.text) {
+        const bounded = appendBoundedText(deltaText, chunk.text, maxChars)
+        deltaText = bounded.next
+        if (bounded.hitCap) break
+      } else if (chunk.type === 'block-end' && chunk.block?.type === 'text' && chunk.block.text) {
+        const bounded = appendBoundedText(blockEndText, chunk.block.text, maxChars)
+        blockEndText = bounded.next
+        if (deltaText.length === 0 && bounded.hitCap) break
+      } else if (chunk.type === 'usage' && chunk.usage !== undefined) {
+        lastUsage = chunk.usage
+        if (typeof chunk.usage.reasoningTokens === 'number') reasoningTokens = chunk.usage.reasoningTokens
+      } else if (chunk.type === 'finish' && chunk.reason) {
+        finishReason = chunk.reason.kind
+        if (chunk.reason.failure) {
+          const failMsg = `${chunk.reason.failure.code ?? ''} ${chunk.reason.failure.message ?? 'stream failed'}`.trim()
+          throw new Error(failMsg)
+        }
+      }
+    }
+  } finally {
+    if (!completed && typeof iterator.return === 'function') {
+      void Promise.resolve().then(() => iterator.return?.()).catch((closeErr: unknown) => {
+        if (!opts?.signal?.aborted) {
+          console.warn(
+            '[avenlo-qq] vision stream iterator close failed:',
+            closeErr instanceof Error ? closeErr.message : String(closeErr),
+          )
+        }
+      })
     }
   }
   const text = opts?.trim
@@ -586,6 +687,7 @@ export async function consumeLlmTextStream(
     text,
     ...(finishReason !== undefined ? { finishReason } : {}),
     reasoningTokens,
+    ...(lastUsage !== undefined ? { usage: lastUsage } : {}),
   }
 }
 
@@ -605,8 +707,22 @@ async function executeLlmVision(
   readonly finishReason?: string | undefined
   readonly reasoningTokens?: number | undefined
 }> {
-  if (llm.generate) return llm.generate(req)
   const signal = req.signal ?? AbortSignal.timeout(VISION_STREAM_TIMEOUT_MS)
+  signal.throwIfAborted()
+  if (llm.generate) {
+    const generateReq = { ...req, signal }
+    let pending: Promise<{
+      readonly text: string
+      readonly finishReason?: string | undefined
+      readonly reasoningTokens?: number | undefined
+    }>
+    try {
+      pending = Promise.resolve(llm.generate(generateReq))
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)))
+    }
+    return raceAbort(pending, signal)
+  }
   const streamReq = {
     provider: req.provider,
     model: req.model,
@@ -638,7 +754,7 @@ async function executeLlmVision(
   } else {
     throw new Error('ctx.llm missing generate/stream')
   }
-  return consumeLlmTextStream(chunks)
+  return consumeLlmTextStream(chunks, { signal, maxChars: DEFAULT_MAX_LLM_STREAM_CHARS })
 }
 
 /**
@@ -707,10 +823,50 @@ export async function askVisionModel(
     res = await call(effort, maxTokens)
   } catch (err) {
     const errText = err instanceof Error ? err.message : String(err)
+    const causeText = err instanceof Error && err.cause instanceof Error ? ` ${err.cause.message}` : ''
+    const combinedErr = `${errText}${causeText}`
     if (effort !== undefined && isUnsupportedReasoningEffortError(errText)) {
       effort = undefined
       retriedWithoutReasoning = true
       res = await call(undefined, maxTokens)
+    } else if (!opts.signal?.aborted && VISION_RETRYABLE_ERR_RE.test(combinedErr)) {
+      const nextExcluded: VisionModelExclusion[] = [
+        ...(opts.excludeModels ?? []),
+        { provider: route.provider, model: route.model },
+      ]
+      const fallbackRoute = await resolveVisionRoute(ctx, opts.preferred, VISION_CAPABILITY_TTL_MS, {
+        excludeModels: nextExcluded,
+        ...(VISION_PROVIDER_LEVEL_ERR_RE.test(combinedErr) ? { excludeProviders: [route.provider] } : {}),
+      })
+      if (
+        !fallbackRoute.supportsImage
+        || (fallbackRoute.provider === route.provider && fallbackRoute.model === route.model)
+      ) {
+        throw err
+      }
+      ctx.log?.warn?.(
+        `[avenlo-qq] vision model ${route.provider}/${route.model} failed (${sliceUtf16Safe(combinedErr, 120)}); retrying once on ${fallbackRoute.provider}/${fallbackRoute.model}`,
+      )
+      const fbEfforts = capabilityCache.get(`${fallbackRoute.provider}::${fallbackRoute.model}`)?.efforts
+      const fbEffort = pickReasoningEffort(fbEfforts, fallbackRoute.reasoningEffort)
+      attempts += 1
+      res = await executeLlmVision(ctx.llm, {
+        provider: fallbackRoute.provider,
+        model: fallbackRoute.model,
+        content,
+        maxTokens,
+        ...(fbEffort !== undefined ? { reasoningEffort: fbEffort } : {}),
+        ...(opts.systemPrompt !== undefined ? { systemPrompt: opts.systemPrompt } : {}),
+        ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+      })
+      return {
+        route: fallbackRoute,
+        text: opts.maxOutputChars ? sliceUtf16Safe(res.text, opts.maxOutputChars) : res.text,
+        attempts,
+        retriedWithoutReasoning,
+        widenedMaxTokens,
+        finalMaxTokens: maxTokens,
+      }
     } else {
       throw err
     }

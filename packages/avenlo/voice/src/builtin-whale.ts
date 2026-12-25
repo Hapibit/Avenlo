@@ -78,6 +78,7 @@ const inflightEnrollments = new Map<string, Promise<string | undefined>>()
 const failedEnrollCooldowns = new Map<string, number>()
 const runtimeTtsStates = new Map<string, 'deploying' | 'ready' | 'failed'>()
 const warmupPollTimers = new Map<string, ReturnType<typeof setTimeout>>()
+let warmupEpoch = 0
 
 function sleepAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
   if (signal?.aborted) return Promise.resolve(false)
@@ -119,22 +120,29 @@ function cancelWarmupPoll(key: string): void {
   }
 }
 
-function scheduleWarmupReadinessPoll(config: AliyunConfig, voiceId: string, stepIndex = 0): void {
-  if (process.env.VITEST === 'true' || stepIndex < 0) return
+function scheduleWarmupReadinessPoll(
+  config: AliyunConfig,
+  voiceId: string,
+  stepIndex = 0,
+  epoch = warmupEpoch,
+): void {
+  if (process.env.VITEST === 'true' || stepIndex < 0 || epoch !== warmupEpoch) return
   const delay = WARMUP_POLL_DELAYS_MS.at(stepIndex)
   if (delay === undefined) return
   const key = enrollDedupKey('tts', config)
   cancelWarmupPoll(key)
   const timer = setTimeout(() => {
     warmupPollTimers.delete(key)
+    if (epoch !== warmupEpoch) return
     void queryAliyunTtsVoiceCached(config, voiceId).then((status) => {
+      if (epoch !== warmupEpoch) return
       if (status === 'OK') {
         runtimeTtsStates.set(key, 'ready')
         return
       }
       if (status === 'DEPLOYING') {
         runtimeTtsStates.set(key, 'deploying')
-        scheduleWarmupReadinessPoll(config, voiceId, stepIndex + 1)
+        scheduleWarmupReadinessPoll(config, voiceId, stepIndex + 1, epoch)
         return
       }
       if (status === 'UNDEPLOYED') {
@@ -144,8 +152,9 @@ function scheduleWarmupReadinessPoll(config: AliyunConfig, voiceId: string, step
         })
       }
     }).catch(() => {
+      if (epoch !== warmupEpoch) return
       if (stepIndex + 1 < WARMUP_POLL_DELAYS_MS.length) {
-        scheduleWarmupReadinessPoll(config, voiceId, stepIndex + 1)
+        scheduleWarmupReadinessPoll(config, voiceId, stepIndex + 1, epoch)
       }
     })
   }, delay)
@@ -307,6 +316,26 @@ export async function ensureBuiltinWhaleOmniVoice(
     return stored.builtinWhale.omniVoiceId
   }
   return runDeduplicatedEnroll('omni', config, options?.forceRetry, async () => {
+    try {
+      const listed = await listAliyunTtsVoices(config, {
+        prefix: BUILTIN_WHALE_OMNI_PREFIX,
+        targetModel: ALIYUN_DEFAULT_MODEL,
+      })
+      const matchesOmniWhale = (item: { readonly voiceId: string; readonly targetModel: string }): boolean => {
+        const lower = item.voiceId.toLowerCase()
+        return item.targetModel === ALIYUN_DEFAULT_MODEL
+          && lower.includes(BUILTIN_WHALE_OMNI_PREFIX)
+          && !lower.includes(BUILTIN_WHALE_TTS_PREFIX)
+      }
+      const existing = listed.find(item => item.status === 'OK' && matchesOmniWhale(item))
+        ?? listed.find(item => item.status === 'DEPLOYING' && matchesOmniWhale(item))
+      if (existing !== undefined) {
+        await persistBuiltinWhaleId('omni', config, existing.voiceId)
+        return existing.voiceId
+      }
+    } catch (error: unknown) {
+      console.warn('[avenlo-voice] builtin-whale Omni voice list unavailable, falling back to clone:', briefErrorMessage(error))
+    }
     const created = await createAliyunVoice(config, {
       audioDataUri: await loadBuiltinWhaleAudioDataUri(),
       targetModel: ALIYUN_DEFAULT_MODEL,
@@ -333,6 +362,7 @@ async function waitForTtsVoiceReady(
   pollIntervalMs: number,
 ): Promise<boolean> {
   const key = enrollDedupKey('tts', config)
+  const startEpoch = warmupEpoch
   const deadline = Date.now() + Math.max(0, pollBudgetMs)
   for (;;) {
     if (signal?.aborted) return false
@@ -354,7 +384,9 @@ async function waitForTtsVoiceReady(
         runtimeTtsStates.set(key, 'deploying')
         const remaining = deadline - Date.now()
         if (remaining <= 0) {
-          scheduleWarmupReadinessPoll(config, voiceId, 0)
+          if (startEpoch === warmupEpoch) {
+            scheduleWarmupReadinessPoll(config, voiceId, 0, startEpoch)
+          }
           return false
         }
         const ok = await sleepAbortable(Math.min(pollIntervalMs, remaining), signal)
@@ -445,6 +477,7 @@ export function describeBuiltinWhaleTtsState(
 
 /** 清理后台内置鲸鱼娘审核轮询定时器（供插件卸载时调用）。 */
 export function disposeBuiltinWhaleWarmupTimers(): void {
+  warmupEpoch += 1
   for (const timer of warmupPollTimers.values()) clearTimeout(timer)
   warmupPollTimers.clear()
 }

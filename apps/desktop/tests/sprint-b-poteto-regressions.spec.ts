@@ -20,7 +20,6 @@ import {
   type GhostSpotlightHandle,
 } from '../src/ghost-spotlight.ts'
 import type { WmInputLeaseHandle } from '../src/wm-input-lease.ts'
-import type { PetR2ConfirmPayload } from '../src/pet-ipc.ts'
 
 class FakeMuxSocket extends EventEmitter implements CoDriveMuxSocket {
   readyState = 1
@@ -171,7 +170,7 @@ describe('Sprint B Poteto Regressions (P1-D1..P1-D4)', () => {
     const bridge = createObservationCoDriveBridge({
       spotlight,
       wmInputLease: lease,
-      pet: { isVisible: () => true, publishCoDrive: () => true, presentR2Confirm: () => true },
+      pet: { isVisible: () => true, publishCoDrive: () => true },
       createSocket: () => ws,
       fetchFn,
       reconnectDelayMs: 60_000,
@@ -212,7 +211,7 @@ describe('Sprint B Poteto Regressions (P1-D1..P1-D4)', () => {
     const bridge = createObservationCoDriveBridge({
       spotlight,
       wmInputLease: lease,
-      pet: { isVisible: () => true, publishCoDrive: () => true, presentR2Confirm: () => true },
+      pet: { isVisible: () => true, publishCoDrive: () => true },
       createSocket: () => ws,
       fetchFn,
       onTakeoverChange: (s) => { statuses.push(s) },
@@ -255,97 +254,11 @@ describe('Sprint B Poteto Regressions (P1-D1..P1-D4)', () => {
     expect(statuses).not.toContain('watching')
   })
 
-  it('P1-D4: yields concurrent second R2 to Web UI via next AND yields active R2 when pet fails to present / hides', async () => {
-    const ws = new FakeMuxSocket()
-    const lease = makeLeaseStub(true)
-    const spotlight = makeSpotlightStub()
-    let petVisible = true
-    let presentResult = true
-    const presented: Array<PetR2ConfirmPayload | null> = []
-    const eventOutcomes: Array<{ eventId: string; outcome: Record<string, unknown> }> = []
-    const fetchFn = vi.fn(async (_input: string, init?: RequestInit) => {
-      const body = parseInitJson(init) as { rpcId: string; method: string; payload: { args: Record<string, unknown> } }
-      if (body.method === '$events/result') {
-        eventOutcomes.push({
-          eventId: String(body.payload.args.eventId),
-          outcome: body.payload.args.outcome as Record<string, unknown>,
-        })
-      }
-      if (body.method === 'avenloObservation/getR2Preview') {
-        return makeRpcJsonResponse(body.rpcId, {
-          token: body.payload.args.token,
-          sessionId: body.payload.args.sessionId,
-        })
-      }
-      return makeRpcJsonResponse(body.rpcId, {})
-    })
-
-    const bridge = createObservationCoDriveBridge({
-      spotlight,
-      wmInputLease: lease,
-      pet: {
-        isVisible: () => petVisible,
-        publishCoDrive: () => true,
-        presentR2Confirm: (payload) => { presented.push(payload); return presentResult },
-      },
-      createSocket: () => ws,
-      fetchFn,
-      r2StreamDedupWaitMs: 0,
-    })
-    cleanups.push(() => { bridge.dispose() })
-
-    bridge.connect('http://127.0.0.1:41234', 'dsh=ok')
-    ws.emit('open')
-    ws.emitFrame({ type: 'item', streamId: 'events', value: { type: 'ready', clientId: 'cli-1' } })
-
-    const makeR2Frame = (eventId: string, agentId: string, token: string) => ({
-      type: 'item',
-      streamId: 'events',
-      value: {
-        type: 'waterfall',
-        event: 'user-questions/request',
-        eventId,
-        agentId,
-        request: {
-          questions: [{
-            id: 'avenlo-control-r2-consent',
-            question: `高风险操作 [${token}]`,
-            detail: `详情 [r2-preview:${token}]`,
-            options: [{ label: '允许本次' }, { label: '允许本会话' }, { label: '拒绝' }],
-          }],
-        },
-      },
-    })
-
-    // First R2 opens on visible pet
-    ws.emitFrame(makeR2Frame('evt-1', 'sess-a', 'tok-1'))
-    await vi.waitFor(() => {
-      expect(presented.some(p => p?.eventId === 'evt-1')).toBe(true)
-    })
-
-    // Concurrent second R2 from Session B MUST NOT overwrite evt-1 -> must yield { kind: 'next' } to Web UI!
-    ws.emitFrame(makeR2Frame('evt-2', 'sess-b', 'tok-2'))
-    await vi.waitFor(() => {
-      expect(eventOutcomes.some(e => e.eventId === 'evt-2' && e.outcome.kind === 'next')).toBe(true)
-    })
-    expect(presented.some(p => p?.eventId === 'evt-2')).toBe(false)
-
-    // When pet is subsequently hidden, active evt-1 MUST yield { kind: 'next' } back to Web UI instead of deadlocking!
-    petVisible = false
-    presentResult = false
-    const bridgeWithYield = bridge as typeof bridge & { yieldPendingR2ToWeb?: () => Promise<void> }
-    expect(typeof bridgeWithYield.yieldPendingR2ToWeb).toBe('function')
-    await bridgeWithYield.yieldPendingR2ToWeb?.()
-    expect(eventOutcomes.some(e => e.eventId === 'evt-1' && e.outcome.kind === 'next')).toBe(true)
-  })
-
-  it('4B-4G/S6: enforces single-owner lease binding, suppresses watching on inactive ack, preserves unconfirmed interrupt, isolates R2 keys, yields mismatch, and guards malformed R2 requests', async () => {
+  it('4B-4D/S6: enforces single-owner lease binding, suppresses watching on inactive ack, and preserves unconfirmed interrupt', async () => {
     const sockets: FakeMuxSocket[] = []
     const lease = makeLeaseStub(true)
     const spotlight = makeSpotlightStub()
     const statuses: string[] = []
-    const presented: Array<PetR2ConfirmPayload | null> = []
-    const eventOutcomes: Array<{ eventId: string; outcome: Record<string, unknown> }> = []
     const confirmResolvers: Array<{
       args: { input: { sessionId: string; takeoverId: string } }
       rpcId: string
@@ -360,16 +273,6 @@ describe('Sprint B Poteto Regressions (P1-D1..P1-D4)', () => {
         })
         return makeRpcJsonResponse(body.rpcId, value)
       }
-      if (body.method === '$events/result') {
-        eventOutcomes.push({ eventId: String(body.payload.args.eventId), outcome: body.payload.args.outcome as Record<string, unknown> })
-        return makeRpcJsonResponse(body.rpcId, {})
-      }
-      if (body.method === 'avenloObservation/getR2Preview') {
-        return makeRpcJsonResponse(body.rpcId, {
-          token: 'wrong-token',
-          sessionId: body.payload.args.sessionId,
-        })
-      }
       if (body.method === 'avenloObservation/interruptCoDrive') {
         return new Promise<Response>(() => {})
       }
@@ -382,7 +285,6 @@ describe('Sprint B Poteto Regressions (P1-D1..P1-D4)', () => {
       pet: {
         isVisible: () => true,
         publishCoDrive: () => true,
-        presentR2Confirm: (payload) => { presented.push(payload); return true },
       },
       createSocket: () => {
         const ws = new FakeMuxSocket()
@@ -390,7 +292,6 @@ describe('Sprint B Poteto Regressions (P1-D1..P1-D4)', () => {
         return ws
       },
       fetchFn,
-      r2StreamDedupWaitMs: 0,
       onTakeoverChange: (status) => { statuses.push(status) },
     })
     cleanups.push(() => { bridge.dispose() })
@@ -398,7 +299,6 @@ describe('Sprint B Poteto Regressions (P1-D1..P1-D4)', () => {
     bridge.connect('http://127.0.0.1:41234', 'dsh=ok')
     let ws = sockets[0]!
     ws.emit('open')
-    ws.emitFrame({ type: 'item', streamId: 'events', value: { type: 'ready', clientId: 'cli-4' } })
 
     // 4B (Option B): inactive frame confirms Esc-only lease without 'watching';
     // subsequent active spotlight emits 'watching' without re-confirming.
@@ -436,14 +336,12 @@ describe('Sprint B Poteto Regressions (P1-D1..P1-D4)', () => {
     bridge.connect('http://127.0.0.1:41234', 'dsh=ok')
     ws = sockets[1]!
     ws.emit('open')
-    ws.emitFrame({ type: 'item', streamId: 'events', value: { type: 'ready', clientId: 'cli-4' } })
     ws.emitFrame({ type: 'item', streamId: 'codrive', value: { active: true, sessionId: 'sess-s6', phase: 'spotlight', mode: 'live', takeoverId: 't-s6', point: { x: 10, y: 10 } } })
     const s6First = confirmResolvers.at(-1)!
     bridge.disconnect()
     bridge.connect('http://127.0.0.1:41234', 'dsh=ok')
     ws = sockets[2]!
     ws.emit('open')
-    ws.emitFrame({ type: 'item', streamId: 'events', value: { type: 'ready', clientId: 'cli-4' } })
     statuses.length = 0
     ws.emitFrame({ type: 'item', streamId: 'codrive', value: { active: true, sessionId: 'sess-s6', phase: 'spotlight', mode: 'live', takeoverId: 't-s6', point: { x: 10, y: 10 } } })
     const s6Second = confirmResolvers.at(-1)!
@@ -461,52 +359,5 @@ describe('Sprint B Poteto Regressions (P1-D1..P1-D4)', () => {
     ws.emitFrame({ type: 'item', streamId: 'codrive', value: { active: true, sessionId: 'sess-s6', phase: 'spotlight', mode: 'live', takeoverId: 't-s6-new', point: { x: 40, y: 40 } } })
     expect(confirmResolvers).toHaveLength(confirmsBeforeInterrupt)
     expect(statuses).toEqual(['stopping'])
-
-    // 4E: NUL-separated sessionId/token pairs do not collide;
-    // mismatched preview yields { kind: 'next' } instead of locking out future R2.
-    const pngB64 = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082', 'hex').toString('base64')
-    ws.emitFrame({ type: 'item', streamId: 'r2:a\0b', value: { sessionId: 'a\0b', token: 'c', pngBase64: pngB64, actionSummary: 'LEGIT' } })
-    ws.emitFrame({ type: 'item', streamId: 'r2:a', value: { sessionId: 'a', token: 'b\0c', pngBase64: pngB64, actionSummary: 'POISON' } })
-    ws.emitFrame({
-      type: 'item',
-      streamId: 'events',
-      value: {
-        type: 'waterfall',
-        event: 'user-questions/request',
-        eventId: 'evt-legit-nul',
-        agentId: 'a\0b',
-        request: { questions: [{ id: 'avenlo-control-r2-consent', question: '确认？', detail: '[r2-preview:c]', options: [{ label: '允许一次' }, { label: '拒绝' }] }] },
-      },
-    })
-    await vi.waitFor(() => {
-      expect(presented.some(p => p?.eventId === 'evt-legit-nul' && p.actionSummary === 'LEGIT')).toBe(true)
-    })
-    await bridge.yieldPendingR2ToWeb()
-    ws.emitFrame({
-      type: 'item',
-      streamId: 'events',
-      value: {
-        type: 'waterfall',
-        event: 'user-questions/request',
-        eventId: 'evt-mismatch',
-        agentId: 'clean-sess',
-        request: { questions: [{ id: 'avenlo-control-r2-consent', question: '确认？', detail: '[r2-preview:expected-tok]', options: [{ label: '允许一次' }, { label: '拒绝' }] }] },
-      },
-    })
-    await vi.waitFor(() => {
-      expect(eventOutcomes.some(e => e.eventId === 'evt-mismatch' && e.outcome.kind === 'next')).toBe(true)
-    })
-
-    // 4G: malformed user-questions/request missing .request does not throw unhandled TypeError.
-    const unhandled: unknown[] = []
-    const onUnhandled = (err: unknown) => { unhandled.push(err) }
-    process.on('unhandledRejection', onUnhandled)
-    try {
-      ws.emitFrame({ type: 'item', streamId: 'events', value: { type: 'waterfall', event: 'user-questions/request', eventId: 'evt-bad', agentId: 's-bad' } })
-      await new Promise(resolve => setTimeout(resolve, 10))
-      expect(unhandled).toHaveLength(0)
-    } finally {
-      process.off('unhandledRejection', onUnhandled)
-    }
   })
 })

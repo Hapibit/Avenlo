@@ -248,7 +248,7 @@ export class TaskMandateRegistry {
 /** Determine which policy domains relevant to `toolName` have advanced beyond `mandate.revisionSnapshot`. */
 export function findStaleMandateDomains(toolName: string, mandate: TaskMandate, current: PolicyRevisionVector): PolicyRevisionDomain[] {
   const checked: PolicyRevisionDomain[] = ['practice', 'silent']
-  if (toolName.startsWith('avenlo_observe_')) checked.push('observation')
+  if (toolName.startsWith('avenlo_observe_') || toolName.startsWith('avenlo_browser_')) checked.push('observation')
   if (toolName.startsWith('avenlo_kb_')) checked.push('knowledge')
   return checked.filter(domain =>
     current[domain] >= Number.MAX_SAFE_INTEGER || current[domain] > mandate.revisionSnapshot[domain],

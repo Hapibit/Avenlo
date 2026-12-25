@@ -1,7 +1,18 @@
 import { createHash } from 'node:crypto'
-import { isAllowedMediaHost, safeFetchMediaBuffer } from './media-guard.ts'
+import { constants as fsConstants } from 'node:fs'
+import { lstat, open, realpath } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { basename } from 'node:path'
+import { DEFAULT_MEDIA_TIMEOUT_MS, isAllowedMediaHost, safeFetchMediaBuffer } from './media-guard.ts'
 import type { QqOneBotClient } from './onebot-client.ts'
-import { BILI_HOST_RE, DOUYIN_HOST_RE, sniffImageMime } from './qq-shared-utils.ts'
+import {
+  BILI_HOST_RE,
+  DOUYIN_HOST_RE,
+  isSameOrParentPath,
+  sniffImageMime,
+  WINDOWS_DEVICE_PREFIX_RE,
+  WINDOWS_RESERVED_DEVICE_RE,
+} from './qq-shared-utils.ts'
 import {
   canHarvestWithinHourlyCap,
   MAX_STICKER_BYTES,
@@ -16,7 +27,12 @@ import {
   type QqTurnPrincipal,
   type VoiceAsrServiceLike,
 } from './types.ts'
-import { extractUrlFromQqArkJson, fetchVideoLinkDigest, type CompanionSurfLedger } from './video-surf.ts'
+import {
+  extractUrlFromQqArkJson,
+  fetchVideoLinkDigest,
+  type CompanionSurfLedger,
+  type DouyinOffscreenDriver,
+} from './video-surf.ts'
 import {
   askVisionModel,
   isImageModalityRejectionError,
@@ -337,6 +353,120 @@ export async function summarizeImagesViaVisionFallback(params: {
  * @param params - Batch, principal, stores, service handles, and cancellation callbacks.
  * @returns Notes, admitted direct image parts, raw image parts, and external media taint flag.
  */
+const PROTOCOL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u
+const WINDOWS_DRIVE_PATH_RE = /^[a-zA-Z]:[\\/]/u
+
+/**
+ * Resolve canonical local audio root directories allowed for OneBot `get_record` file reads.
+ * @param stateDir - Optional managed QQ/NapCat state directory.
+ * @returns Non-empty list of allowed root paths.
+ */
+export function resolveAllowedLocalAudioRoots(stateDir?: string): readonly string[] {
+  const roots: string[] = []
+  const cleanState = stateDir?.trim()
+  if (cleanState) roots.push(cleanState)
+  const osTmp = tmpdir().trim()
+  if (osTmp && !roots.includes(osTmp)) roots.push(osTmp)
+  return roots
+}
+
+/**
+ * Safely read a local NapCat-converted WAV file (blocking Windows NT device prefixes,
+ * reserved device names, control characters, protocol schemes, symlinks, non-regular files,
+ * canonical root escapes when `allowedRoots` is specified, non-RIFF/WAVE payloads, and files > 16 MiB).
+ */
+async function readLocalRecordWavBytes(
+  rawPath: string,
+  opts?: {
+    readonly allowedRoots?: readonly string[] | undefined
+    readonly log?: LoggerLike | undefined
+  },
+): Promise<Uint8Array> {
+  const log = opts?.log
+  const trimmed = rawPath.trim()
+  if (!trimmed || /[\x00-\x1f\x7f]/u.test(trimmed)) return new Uint8Array(0)
+  if (WINDOWS_DEVICE_PREFIX_RE.test(trimmed) || WINDOWS_RESERVED_DEVICE_RE.test(basename(trimmed))) {
+    log?.warn?.('[avenlo-qq] blocked Windows device path for inbound voice record')
+    return new Uint8Array(0)
+  }
+  if (!WINDOWS_DRIVE_PATH_RE.test(trimmed) && PROTOCOL_SCHEME_RE.test(trimmed)) {
+    return new Uint8Array(0)
+  }
+  try {
+    const preStat = await lstat(trimmed)
+    if (preStat.isSymbolicLink() || !preStat.isFile() || preStat.size <= 0 || preStat.size > MAX_RAW_WAV_BYTES) {
+      log?.warn?.('[avenlo-qq] rejected unsafe/oversized local voice record file')
+      return new Uint8Array(0)
+    }
+    const canonicalPath = await realpath(trimmed)
+    if (
+      WINDOWS_DEVICE_PREFIX_RE.test(canonicalPath)
+      || WINDOWS_RESERVED_DEVICE_RE.test(basename(canonicalPath))
+    ) {
+      log?.warn?.('[avenlo-qq] blocked canonical Windows device path for inbound voice record')
+      return new Uint8Array(0)
+    }
+    const allowedRoots = opts?.allowedRoots?.map(root => root.trim()).filter(Boolean) ?? []
+    if (allowedRoots.length === 0) {
+      log?.warn?.('[avenlo-qq] blocked local voice record: no allowedLocalAudioRoots configured')
+      return new Uint8Array(0)
+    }
+    let contained = false
+    for (const cleanRoot of allowedRoots) {
+      try {
+        const canonicalRoot = await realpath(cleanRoot)
+        if (isSameOrParentPath(canonicalRoot, canonicalPath)) {
+          contained = true
+          break
+        }
+      } catch (err) {
+        const code = err instanceof Error && 'code' in err ? err.code : undefined
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+          log?.warn?.(`[avenlo-qq] allowedLocalAudioRoots realpath skipped: ${err instanceof Error ? err.message : String(err)}`)
+        }
+      }
+    }
+    if (!contained) {
+      log?.warn?.('[avenlo-qq] blocked local voice record outside allowed audio roots')
+      return new Uint8Array(0)
+    }
+    const openFlags = fsConstants.O_RDONLY | (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0)
+    const handle = await open(canonicalPath, openFlags)
+    try {
+      const fdStat = await handle.stat()
+      if (!fdStat.isFile() || fdStat.size <= 0 || fdStat.size > MAX_RAW_WAV_BYTES) {
+        return new Uint8Array(0)
+      }
+      if (preStat.ino !== 0 && (fdStat.ino !== preStat.ino || fdStat.dev !== preStat.dev)) {
+        log?.warn?.('[avenlo-qq] rejected local voice record replaced between stat and open')
+        return new Uint8Array(0)
+      }
+      const buf = Buffer.allocUnsafe(fdStat.size)
+      let offset = 0
+      while (offset < fdStat.size) {
+        const { bytesRead } = await handle.read(buf, offset, fdStat.size - offset, offset)
+        if (bytesRead === 0) break
+        offset += bytesRead
+      }
+      const data = offset === fdStat.size ? buf : buf.subarray(0, offset)
+      if (
+        data.length < 12
+        || data.subarray(0, 4).toString('ascii') !== 'RIFF'
+        || data.subarray(8, 12).toString('ascii') !== 'WAVE'
+      ) {
+        log?.warn?.('[avenlo-qq] rejected local voice record: missing RIFF/WAVE header')
+        return new Uint8Array(0)
+      }
+      return new Uint8Array(data)
+    } finally {
+      await handle.close()
+    }
+  } catch (err) {
+    log?.warn?.(`[avenlo-qq] local voice record read skipped: ${err instanceof Error ? err.message : String(err)}`)
+    return new Uint8Array(0)
+  }
+}
+
 export async function preprocessBatchMedia(params: {
   readonly batch: readonly InboundQqMessage[]
   readonly principal: QqTurnPrincipal
@@ -352,6 +482,11 @@ export async function preprocessBatchMedia(params: {
   readonly now: () => number
   readonly withTimeout: <T>(timeoutMs: number, fn: (signal: AbortSignal) => Promise<T>) => Promise<T>
   readonly isCancelled: () => boolean
+  readonly getBiliCookie?: (() => string | null) | undefined
+  readonly getDouyinOffscreenDriver?: (() => DouyinOffscreenDriver | null | undefined) | undefined
+  readonly allowedLocalAudioRoots?: readonly string[] | undefined
+  readonly fetchImpl?: typeof fetch | undefined
+  readonly resolveHostIps?: ((hostname: string) => Promise<readonly string[]>) | undefined
   readonly log?: LoggerLike | undefined
 }): Promise<BatchMediaPreprocessResult> {
   const { batch, principal, client, llm, attachments, voiceAsr, now, isCancelled, log } = params
@@ -376,6 +511,31 @@ export async function preprocessBatchMedia(params: {
                 if (rec?.base64) {
                   if (rec.base64.length > MAX_RAW_WAV_BASE64_CHARS) return new Uint8Array(0)
                   return Uint8Array.from(Buffer.from(rec.base64, 'base64'))
+                }
+                if (rec?.file) {
+                  const localBytes = await readLocalRecordWavBytes(rec.file, {
+                    allowedRoots: params.allowedLocalAudioRoots,
+                    log,
+                  })
+                  if (localBytes.byteLength > 0) return localBytes
+                }
+                const recordUrl = rec?.url?.trim() ?? ''
+                if (recordUrl && /^https?:/iu.test(recordUrl)) {
+                  try {
+                    const fetched = await params.withTimeout(
+                      DEFAULT_MEDIA_TIMEOUT_MS,
+                      signal => safeFetchMediaBuffer(recordUrl, {
+                        maxBytes: MAX_RAW_WAV_BYTES,
+                        fetchImpl: params.fetchImpl,
+                        resolveHostIps: params.resolveHostIps,
+                        signal,
+                        log,
+                      }),
+                    )
+                    return new Uint8Array(fetched.buffer)
+                  } catch (err) {
+                    log?.warn?.(`[avenlo-qq] voice record URL fallback skipped: ${err instanceof Error ? err.message : String(err)}`)
+                  }
                 }
                 return new Uint8Array(0)
               }
@@ -405,14 +565,32 @@ export async function preprocessBatchMedia(params: {
     Promise.allSettled(
       stickerFetchTasks.map(async (item) => {
         if (isCancelled()) return null
-        const fetched = await safeFetchMediaBuffer(item.url, { maxBytes: MAX_STICKER_BYTES, log })
+        const fetched = await params.withTimeout(
+          DEFAULT_MEDIA_TIMEOUT_MS,
+          signal => safeFetchMediaBuffer(item.url, {
+            maxBytes: MAX_STICKER_BYTES,
+            fetchImpl: params.fetchImpl,
+            resolveHostIps: params.resolveHostIps,
+            signal,
+            log,
+          }),
+        )
         return { buffer: fetched.buffer, summary: item.summary }
       }),
     ),
     Promise.allSettled(
       imageFetchUrls.map(async (url) => {
         if (isCancelled()) return null
-        const fetched = await safeFetchMediaBuffer(url, { maxBytes: 10 * 1024 * 1024, log })
+        const fetched = await params.withTimeout(
+          DEFAULT_MEDIA_TIMEOUT_MS,
+          signal => safeFetchMediaBuffer(url, {
+            maxBytes: 10 * 1024 * 1024,
+            fetchImpl: params.fetchImpl,
+            resolveHostIps: params.resolveHostIps,
+            signal,
+            log,
+          }),
+        )
         const mime = sniffImageMime(fetched.buffer)
         if (!mime) {
           log?.warn?.('[avenlo-qq] image preprocess skipped: unrecognized image bytes')
@@ -429,7 +607,15 @@ export async function preprocessBatchMedia(params: {
       videoUrls.map(async (url) => {
         if (isCancelled()) return null
         const t = now()
-        const digest = await fetchVideoLinkDigest(url, { surf: params.surf, nowMs: t, log })
+        const digest = await fetchVideoLinkDigest(url, {
+          surf: params.surf,
+          nowMs: t,
+          getBiliCookie: params.getBiliCookie,
+          offscreenDriver: params.getDouyinOffscreenDriver?.() ?? undefined,
+          fetchImpl: params.fetchImpl,
+          resolveHostIps: params.resolveHostIps,
+          log,
+        })
         if (!digest) return null
         try {
           const validUrl = validateChatLinkUrl(url, digest.platform, digest.videoId)

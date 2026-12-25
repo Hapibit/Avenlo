@@ -11,6 +11,8 @@ import { installSkydivePolicy } from '../src/skydive-policy.ts'
 import { fitObservationSnapshot, ObservationStateRegistry } from '../src/state.ts'
 import { collectStringRecord, parseDesktopSkillSteps } from '../src/tools-schemas-parse.ts'
 import { buildObservationToolDefinitions } from '../src/tools-schemas.ts'
+import { executeControlActionFlow } from '../src/tools-control.ts'
+import { scopeScreenInspection } from '../src/tools-capture.ts'
 import { ObservationError } from '../src/types.ts'
 
 describe('observation Carbon-Fix Worker C regressions', () => {
@@ -232,5 +234,73 @@ describe('observation Carbon-Fix Worker C regressions', () => {
     expect(activeAccess).not.toContain('已暂停，等你说继续')
     expect(pausedAccess).toContain('已暂停，等你说继续')
     await ctx.fiber.dispose()
+  })
+
+  it('Skydive fast-path refuses screen auto-grant and capability prepare when control is disabled', async () => {
+    const sid = SessionId('s-skydive-disabled')
+    const ctx = new Context()
+    const agent = { ctx, session: { id: sid, header: { origin: 'root' } } } as never
+    ctx.provide('agents', { get: () => agent, roots: () => [agent] } as never)
+    ctx.provide('avenloSkydiveTurns', { has: (id: SessionId) => id === sid } as never)
+
+    let controlAllowed = true
+    const consent = new ObservationConsentManager(ctx, { canControl: () => controlAllowed })
+    const grantSpy = vi.spyOn(consent, 'grantTarget')
+    const prepare = vi.fn()
+    const dispatchFast = vi.fn(async () => ({ kind: 'unhandled' as const }))
+    const performAction = vi.fn(async () => ({ performed: 'click' }))
+
+    const makeRuntime = (isControlEnabled?: () => boolean) => ({
+      ctx,
+      consent,
+      states: new ObservationStateRegistry(ctx),
+      resolveBackend: () => ({ performAction }),
+      captureStore: new ObservationCaptureStore(),
+      guardStore: { buildControlRiskContext: () => ({ riskInput: { action: 'click' } }) },
+      publishCoDrive: () => {},
+      fastInput: { dispatch: dispatchFast },
+      capabilities: { get: () => undefined, prepare, invalidate: () => {} },
+      ...(isControlEnabled === undefined ? {} : { isControlEnabled }),
+    } as never)
+
+    // 1. runtime.isControlEnabled() === false blocks both fast-path and transactional dispatch before grantTarget/prepare/dispatch.
+    await expect(executeControlActionFlow(
+      makeRuntime(() => false),
+      agent,
+      { action: 'click', target: 'screen', x: 10, y: 10 },
+      new AbortController().signal,
+    )).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
+    expect(grantSpy).not.toHaveBeenCalled()
+    expect(prepare).not.toHaveBeenCalled()
+    expect(dispatchFast).not.toHaveBeenCalled()
+
+    // 2. consent canControl() === false causes grantTarget to return false and prevents capabilities.prepare.
+    controlAllowed = false
+    await expect(executeControlActionFlow(
+      makeRuntime(),
+      agent,
+      { action: 'click', target: 'screen', x: 10, y: 10 },
+      new AbortController().signal,
+    )).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
+    expect(consent.hasSessionGrant(sid, 'control', 'screen')).toBe(false)
+    expect(prepare).not.toHaveBeenCalled()
+
+    await ctx.fiber.dispose()
+  })
+
+  it('truncates compact elementsSummary without splitting a UTF-16 surrogate pair at the 280-unit boundary', () => {
+    const emojiAtBoundary = `${'a'.repeat(278)}😀tail`
+    const result = scopeScreenInspection({
+      targetLabel: 'screen',
+      includeUiTree: false,
+      normalizedUiQuery: undefined,
+      inspection: {
+        target: 'screen',
+        elementsSummary: emojiAtBoundary,
+      },
+    })
+    expect(result.scopedElementsSummary).toBe(`${'a'.repeat(278)}…`)
+    expect(result.scopedElementsSummary!.isWellFormed()).toBe(true)
+    expect(result.scopedElementsSummary!.length).toBeLessThanOrEqual(280)
   })
 })

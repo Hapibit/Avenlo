@@ -26,6 +26,7 @@ import {
   QqStickerVault,
   resolveQqTurnPrincipal,
   resolveVisionRoute,
+  watchBiliVideoFrames,
   type AvenloCoreDbPort,
   type DshLlmServiceLike,
   type InboundQqMessage,
@@ -842,6 +843,7 @@ describe('P1 #4B & #4C: Outbound owner video links auto-logged to surf ledger + 
         return { surfed: true, reason: 'surfed_popular_bilibili', entryId, sharedToOwner: shared }
       },
       getClient: () => client,
+      idlePlatforms: ['bilibili'],
       getFocusState: () => 'L2_IDLE_TRANSITION',
       getBotQq: () => '123456',
       getSelfName: () => 'Avenlo',
@@ -871,6 +873,79 @@ describe('P1 #4B & #4C: Outbound owner video links auto-logged to surf ledger + 
     expect(manualRes.sharedToOwner).toBe(true)
     expect(sentNotes).toHaveLength(2)
 
+    raw.close()
+  })
+
+  it('routes manual triggerNow({ platform: "douyin" }) through injected runDouyinTick and passes a bounded AbortSignal to askVisionModel', async () => {
+    const raw = new DatabaseSync(':memory:')
+    const memory = new QqMemoryAdapter(raw)
+    const surf = new CompanionSurfLedger(raw)
+    const ownerId = asQqUserId('10001')
+    memory.bindVerifiedOwner(ownerId, 'Owner', 1_000)
+    const chat = new QqChatService({
+      sql: raw, memory, rateLimiter: new QqOutboundRateLimiter(),
+      getClient: () => null, getBotQq: () => '123456', getOwnerQqFallback: () => ownerId,
+      getSelfName: () => 'Avenlo', isSilent: () => false,
+    })
+    const runBiliTick = vi.fn(async () => ({ surfed: false, reason: 'bili_not_expected' }))
+    const runDouyinTick = vi.fn(async () => ({ surfed: true, reason: 'injected_douyin_ok' }))
+    const orch = createQqSurfOrchestrator({
+      surf, memory, chat, rateLimiter: new QqOutboundRateLimiter(),
+      runBiliTick,
+      runDouyinTick,
+      getClient: () => null,
+      getFocusState: () => 'L2_IDLE_TRANSITION',
+      getBotQq: () => '123456',
+      getSelfName: () => 'Avenlo',
+      isSurfEnabled: () => true,
+      isShareToOwnerEnabled: () => false,
+      isSilent: () => false,
+      isDisposed: () => false,
+      nowMs: () => 1_000_000,
+    })
+
+    const res = await orch.triggerNow({ platform: 'douyin' })
+    expect(res).toEqual({ surfed: true, reason: 'injected_douyin_ok' })
+    expect(runDouyinTick).toHaveBeenCalledTimes(1)
+    expect(runBiliTick).not.toHaveBeenCalled()
+
+    const seenSignals: Array<AbortSignal | undefined> = []
+    const pngBytes = makePng(7)
+    const watchRes = await watchBiliVideoFrames({
+      bvid: 'BV1SignalTst',
+      title: '信号超时测试',
+      author: 'UP',
+      desc: 'desc',
+      durationSec: 60,
+      frameCount: 1,
+      preferredSelection: { provider: 'p1', model: 'v1' },
+      llm: {
+        listProviders: () => [{ id: 'p1' }],
+        listModels: async () => [{ id: 'v1', inputModalities: ['image'] }],
+        resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }),
+        stream: (req) => {
+          seenSignals.push(req.signal)
+          return (async function* () {
+            yield { type: 'text-delta' as const, text: '画面清晰' }
+          })()
+        },
+      },
+      attachments: { admitPromptContent: async content => content },
+      fetchImpl: async (input) => {
+        const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (u.includes('videoshot')) {
+          return new Response(JSON.stringify({
+            code: 0,
+            data: { pvdata: '', img_x_len: 1, img_y_len: 1, img_x_size: 16, img_y_size: 16, image: ['https://i0.hdslb.com/sheet.png'], index: [0, 30] },
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        return new Response(new Uint8Array(pngBytes), { status: 200, headers: { 'content-type': 'image/png' } })
+      },
+      resolveHostIps: async () => ['93.184.216.34'],
+      nowMs: 1_000_000,
+    })
+    expect(watchRes.watchMode).toBe('frames_vision')
+    expect(seenSignals[0]).toBeInstanceOf(AbortSignal)
     raw.close()
   })
 })

@@ -30,7 +30,7 @@ import {
   reserveBackgroundExtraCall,
   resolveDailyBackgroundBudgetWindow,
 } from '../src/budget-ledger.ts'
-import { enrichMemoryCardsWithModel, rerankRecallCandidatesWithModel } from '../src/llm-index.ts'
+import { enrichMemoryCardsWithModel, rerankRecallCandidates } from '../src/llm-index.ts'
 import { tryBackgroundText } from '../src/remote-background-text.ts'
 import { MemoryStore } from '../src/store.ts'
 import { collectPromotableUsageEntries } from '../src/store-usage-promotion.ts'
@@ -412,7 +412,7 @@ describe('memory audit P0/P1/P2 fixes (#01, #03, #04, #05, #13)', () => {
       session: { id: SessionId('sess-ds-rerank') },
       options: { provider: 'deepseek', model: 'deepseek-chat' },
     }
-    const res = await rerankRecallCandidatesWithModel({
+    const res = await rerankRecallCandidates({
       ctx: strictCtx as never,
       agent: agent as never,
       query: '数据库迁移规范',
@@ -433,7 +433,7 @@ describe('memory audit P0/P1/P2 fixes (#01, #03, #04, #05, #13)', () => {
     await mountAgentLoopTestDependencies(realCtx)
     const realAdapter = new RecordingTextAdapter('[2, 1]', 'medium' as ReasoningEffortId)
     realCtx.llm.registerAdapter(['deepseek'], realAdapter)
-    const realRes = await rerankRecallCandidatesWithModel({
+    const realRes = await rerankRecallCandidates({
       ctx: realCtx,
       agent: agent as never,
       query: '数据库迁移规范',
@@ -467,7 +467,7 @@ describe('memory audit P0/P1/P2 fixes (#01, #03, #04, #05, #13)', () => {
         return undefined
       },
     }
-    const mismatchRes = await rerankRecallCandidatesWithModel({
+    const mismatchRes = await rerankRecallCandidates({
       ctx: mismatchCtx as never,
       agent: agent as never,
       query: '数据库迁移规范',
@@ -541,7 +541,7 @@ describe('memory audit P0/P1/P2 fixes (#01, #03, #04, #05, #13)', () => {
     exhaustedLedger.grant(emptyWin, 10, 10, 'tiny-cap')
     const fetchSpy = vi.fn()
     vi.stubGlobal('fetch', fetchSpy)
-    const bailianSkipped = await rerankRecallCandidatesWithModel({
+    const bailianSkipped = await rerankRecallCandidates({
       ctx: { get: () => undefined } as never,
       query: '测试查询',
       records,
@@ -558,7 +558,7 @@ describe('memory audit P0/P1/P2 fixes (#01, #03, #04, #05, #13)', () => {
     expect(fetchSpy).not.toHaveBeenCalled()
 
     const prepareSpy = vi.fn()
-    const llmSkipped = await rerankRecallCandidatesWithModel({
+    const llmSkipped = await rerankRecallCandidates({
       ctx: { get: (k: string) => (k === 'llm' ? { prepareCall: prepareSpy, stream: vi.fn() } : undefined) } as never,
       agent: {
         status: 'running',
@@ -581,7 +581,7 @@ describe('memory audit P0/P1/P2 fixes (#01, #03, #04, #05, #13)', () => {
     // Fallback attempt in rerank consumes distinct creditId suffix when tryGenerateEphemeral returns non-text
     const twoAttemptLedger = new BudgetLedger({ inMemoryOnly: true })
     twoAttemptLedger.grant('rerank-win', 100_000, 100_000, 'seed')
-    const rerankFallbackRes = await rerankRecallCandidatesWithModel({
+    const rerankFallbackRes = await rerankRecallCandidates({
       ctx: {
         get: (k: string) => (k === 'llm' ? {
           stream: () => (async function* () {

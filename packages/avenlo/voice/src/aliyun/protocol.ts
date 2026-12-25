@@ -183,22 +183,6 @@ export function aliyunWebRtcRealtimeUrl(baseUrl: string, model: string, options?
   return url.toString()
 }
 
-/**
- * Return whether `baseUrl` and `model` can negotiate Alibaba Cloud Model Studio WebRTC realtime video+audio.
- * @param baseUrl - Configured DashScope/MaaS base URL.
- * @param model - Realtime model identifier.
- * @param options - Optional flags (`allowLoopback: true` for test fixtures).
- * @returns `true` when `/api/v1/webrtc/realtime` is supported for this endpoint.
- */
-export function supportsAliyunWebRtc(baseUrl: string, model: string, options?: AliyunRealtimeUrlOptions): boolean {
-  try {
-    aliyunWebRtcRealtimeUrl(baseUrl, model, options)
-    return true
-  } catch {
-    return false
-  }
-}
-
 /** Function tool the realtime model calls to hand work to the backend agent. */
 function aliyunToolDefinition(skydive = false): Record<string, unknown> {
   return {

@@ -12,6 +12,7 @@ import {
 } from './growth-evolution-config.ts'
 import { checkNoCredentialRetention, growthCandidateKey } from './growth-retention.ts'
 import { HomeLifeStore } from './life-store.ts'
+import { writeKvJson } from './life-store-sqlite.ts'
 import type { HomeSchedule, LifeCommand, LifeSettings } from './life.ts'
 import {
   MAX_USER_ADDRESSES, MAX_USER_ADDRESS_BYTES, applyMoodEvent, applyVitalsEvent, createCircadianVitals,
@@ -350,13 +351,6 @@ function readKvJsonInTx(prepare: (sql: string) => StatementSync, key: string): u
   const row = prepare('SELECT value_json FROM companion_kv WHERE key = ?').get(key) as { value_json?: unknown } | undefined
   return typeof row?.value_json === 'string' ? JSON.parse(row.value_json) : undefined
 }
-function writeKvJsonInTx(prepare: (sql: string) => StatementSync, key: string, value: unknown, now = Date.now()): void {
-  prepare(
-    `INSERT INTO companion_kv (key, value_json, updated_at)
-     VALUES (?, ?, ?)
-     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-  ).run(key, JSON.stringify(value), now)
-}
 
 /** 在当前 SQLite 事务/只读查询中加载人设基础信息、全部 `persona_insights`（按物理证据表对齐）与共学亮点。 */
 export function readPersonaDocumentInTx(prepare: (sql: string) => StatementSync): PersistedPersonaDocument | undefined {
@@ -450,9 +444,9 @@ export function writePersonaInTx(
   now = Date.now(),
 ): void {
   const { growth } = persona
-  writeKvJsonInTx(prepare, PERSONA_BASE_KV_KEY, { format: 1, persona: stripAutoEvolutionFieldsForPersonaBase(persona) }, now)
+  writeKvJson(prepare, PERSONA_BASE_KV_KEY, { format: 1, persona: stripAutoEvolutionFieldsForPersonaBase(persona) }, now)
   if (learningHighlights !== undefined) {
-    writeKvJsonInTx(prepare, LEARNING_HIGHLIGHTS_KV_KEY, { format: 1, items: sanitizeLearningHighlights(learningHighlights) }, now)
+    writeKvJson(prepare, LEARNING_HIGHLIGHTS_KV_KEY, { format: 1, items: sanitizeLearningHighlights(learningHighlights) }, now)
   }
 
   const existingRows = prepare('SELECT id FROM persona_insights').all() as { id?: unknown }[]
@@ -516,7 +510,7 @@ export function writeLearningHighlightsDb(
     db.withImmediateTx((_db, prepare) => {
       signal?.throwIfAborted()
       if (readKvJsonInTx(prepare, PERSONA_BASE_KV_KEY) === undefined) throw new Error('companion: persona record disappeared')
-      writeKvJsonInTx(prepare, LEARNING_HIGHLIGHTS_KV_KEY, { format: 1, items: sanitized })
+      writeKvJson(prepare, LEARNING_HIGHLIGHTS_KV_KEY, { format: 1, items: sanitized })
     })
     return Promise.resolve()
   } catch (error: unknown) {
@@ -567,7 +561,7 @@ export function readMoodFromDb(db: CompanionCoreDb): MoodState | undefined {
 }
 
 export function writeMoodInTx(prepare: (sql: string) => StatementSync, mood: MoodState, now = Date.now()): void {
-  writeKvJsonInTx(prepare, MOOD_KV_KEY, { format: 1, mood }, now)
+  writeKvJson(prepare, MOOD_KV_KEY, { format: 1, mood }, now)
 }
 
 export function readVitalsInTx(prepare: (sql: string) => StatementSync): VitalsState | undefined {
@@ -591,7 +585,7 @@ export function readVitalsInTx(prepare: (sql: string) => StatementSync): VitalsS
 }
 
 export function writeVitalsInTx(prepare: (sql: string) => StatementSync, vitals: VitalsState, now = Date.now()): void {
-  writeKvJsonInTx(prepare, VITALS_KV_KEY, { format: 1, vitals }, now)
+  writeKvJson(prepare, VITALS_KV_KEY, { format: 1, vitals }, now)
 }
 
 /** 打开并初始化单一权威 `avenlo-core.sqlite` 中的生活、身体、人设、心情与生理状态。 */
@@ -668,7 +662,7 @@ export function saveBaselineRecord(db: CompanionCoreDb, signal?: AbortSignal): P
       checkBase(current)
       const baseline: PersonaBaseline = { name: current.name, description: current.description, style: structuredClone(current.style) }
       signal?.throwIfAborted()
-      writeKvJsonInTx(prepare, PERSONA_BASELINE_KV_KEY, { format: 1, baseline })
+      writeKvJson(prepare, PERSONA_BASELINE_KV_KEY, { format: 1, baseline })
     })
     return Promise.resolve()
   } catch (error: unknown) {

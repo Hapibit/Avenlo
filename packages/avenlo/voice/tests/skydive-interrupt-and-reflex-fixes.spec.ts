@@ -5,7 +5,7 @@ import { LiveCallRegistry } from '../src/controller.js'
 import { renderLiveInstructions } from '../src/prompts.js'
 import type { VoiceProvider, VoiceProviderEvents, VoiceProviderSession } from '../src/provider/types.js'
 import {
-  classifySkydiveVoiceReflex,
+  classifySkydiveInstantKeyOrScroll,
   executeSkydiveVoiceReflex,
 } from '../src/skydive-reflex.js'
 import { UtteranceLifecycleMachine } from '../src/utterance-lifecycle.js'
@@ -124,9 +124,9 @@ describe('Skydive mid-task interrupt, VAD noise grace, and LLM-native routing fi
   })
 
   it('delegates requires_control_review reflex denials cleanly and keeps minimal KEY_REFLEX_RULES', async () => {
-    expect(classifySkydiveVoiceReflex('上')).toEqual({ kind: 'key', key: 'ArrowUp', label: '上' })
-    expect(classifySkydiveVoiceReflex('往左')).toEqual({ kind: 'key', key: 'ArrowLeft', label: '左' })
-    expect(classifySkydiveVoiceReflex('第一个动作向上')).toBeUndefined()
+    expect(classifySkydiveInstantKeyOrScroll('上')).toEqual({ kind: 'key', key: 'ArrowUp', label: '上' })
+    expect(classifySkydiveInstantKeyOrScroll('往左')).toEqual({ kind: 'key', key: 'ArrowLeft', label: '左' })
+    expect(classifySkydiveInstantKeyOrScroll('第一个动作向上')).toBeUndefined()
 
     const hostCtx = new Context()
     hostCtx.provide('avenloDesktopPulse' as never, {

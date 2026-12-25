@@ -11,6 +11,7 @@ import {
   createBoundedBase64Cache,
   preprocessBatchMedia,
   recordOutboundOwnerVideoLinks,
+  resolveAllowedLocalAudioRoots,
   summarizeImagesViaVisionFallback,
   type BoundedBase64Cache,
 } from './media-preprocess.ts'
@@ -19,11 +20,14 @@ import type { QqOneBotClient } from './onebot-client.ts'
 import type { QqChatService } from './qq-chat-service.ts'
 import {
   buildMultiTurnLlmMessages,
-  generateTurnReply,
   resolveOwnerCoreMemoriesForTurn,
   stabilizeEpochChunkedHistory,
   type DesktopOwnerMemoryHit,
 } from './qq-history.ts'
+import {
+  createOwnerFailureReplyLimiter,
+  executeTurnLlmWithFallbacks,
+} from './qq-llm-fallback.ts'
 import {
   captureOwnerQqPromises,
   type OwnerQqPromiseInput,
@@ -59,7 +63,7 @@ import {
   type QqTurnPrincipal,
   type VoiceAsrServiceLike,
 } from './types.ts'
-import type { CompanionSurfLedger } from './video-surf.ts'
+import type { CompanionSurfLedger, DouyinOffscreenDriver } from './video-surf.ts'
 import {
   isImageModalityRejectionError,
   markVisionModelRejected,
@@ -111,6 +115,9 @@ export interface QqTurnPipelineDeps {
   readonly getLlm: () => DshLlmServiceLike | undefined
   readonly getAttachments: () => DshAttachmentsServiceLike | undefined
   readonly getVoiceAsr: () => VoiceAsrServiceLike | undefined
+  readonly getBiliCookie?: (() => string | null) | undefined
+  readonly getDouyinOffscreenDriver?: (() => DouyinOffscreenDriver | null | undefined) | undefined
+  readonly stateDir?: string | undefined
   readonly getFocusState: () => AttentionFocusState
   readonly getModelSelection: () => { readonly provider: string; readonly model: string }
   readonly isSilent: () => boolean
@@ -127,6 +134,7 @@ export interface QqTurnPipelineDeps {
   readonly interestKeywords?: readonly string[] | undefined
   readonly botNames?: readonly string[] | undefined
   readonly nowMs?: (() => number) | undefined
+  readonly onTokenUsage?: ((provider: string, model: string, usage: NonNullable<import('./types.ts').DshLlmStreamChunk['usage']>) => void) | undefined
   readonly log?: LoggerLike | undefined
 }
 
@@ -186,6 +194,7 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
     }
   }
   const scopeQueue = new ScopeTurnQueue()
+  const ownerFailureLimiter = createOwnerFailureReplyLimiter()
   const disposeController = new AbortController()
   let inFlightController = new AbortController()
   let disposed = false
@@ -509,6 +518,9 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
       llm,
       attachments,
       voiceAsr: deps.getVoiceAsr(),
+      getBiliCookie: deps.getBiliCookie,
+      getDouyinOffscreenDriver: deps.getDouyinOffscreenDriver,
+      allowedLocalAudioRoots: resolveAllowedLocalAudioRoots(deps.stateDir),
       stickers: deps.stickers,
       surf: deps.surf,
       selection,
@@ -569,37 +581,46 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
       allowAmbientSkip,
       nowMs: turnNowMs,
     })
-    const turnMessages = buildMultiTurnLlmMessages({
-      history: priorChatHistory,
-      principal,
-      currentUserPrompt: userPrompt,
-      currentDynamicPrefix: dynamicPrefix,
-      currentImageParts: media.directImageParts,
-      epochChunked: true,
-      assistantProvider: selection.provider,
-      assistantModel: selection.model,
-    })
-
-    let replyText: string
-    let usedNotes = [...combinedNotes]
-    try {
-      replyText = await withTurnSignal(TURN_LLM_TIMEOUT_MS, combinedTurnSignal, isOwnerRevoked, signal => generateTurnReply(llm, {
-        provider: selection.provider,
-        model: selection.model,
-        system,
-        messages: turnMessages,
-        maxTokens: MAX_REPLY_TOKENS,
-        hasImages: media.directImageParts.length > 0,
-        signal,
-      }))
-    } catch (err) {
-      if (isTurnCancelled()) {
-        return { action: 'skipped', reason: resolveCancelReason(isOwnerRevoked, isSuperseded) }
-      }
-      const errMsg = err instanceof Error ? err.message : String(err)
-      if (media.directImageParts.length > 0 && attachments && isImageModalityRejectionError(errMsg)) {
-        markVisionModelRejected(selection.provider, selection.model, { nowMs: now(), reason: 'runtime-image-rejected' })
-        const fallbackNotes = await summarizeImagesViaVisionFallback({
+    const llmOutcome = await executeTurnLlmWithFallbacks({
+      llm,
+      selection,
+      system,
+      userPrompt,
+      basePrompt,
+      quoteNotes,
+      mediaNotes: media.notes,
+      directImageParts: media.directImageParts,
+      hasVisionFallback: Boolean(attachments),
+      maxTokens: MAX_REPLY_TOKENS,
+      timeoutMs: TURN_LLM_TIMEOUT_MS,
+      scopeKey: principal.scopeKey,
+      surface: principal.surface,
+      limiter: ownerFailureLimiter,
+      onUsage: deps.onTokenUsage,
+      canSendOwnerError: Boolean(client && client.status === 'connected'),
+      sendOwnerError: text => (client ? sendToTarget(client, principal, [{ type: 'text', data: { text } }], isTurnCancelled) : Promise.resolve(false)),
+      recordOwnerErrorChat: (text, atMs) => {
+        deps.chat?.recordMessage({
+          scopeKey: principal.scopeKey,
+          direction: 'out',
+          senderId: deps.getBotQq?.().trim() || 'avenlo',
+          senderName: companionContext?.name || 'Avenlo',
+          text,
+          createdAt: atMs,
+        })
+      },
+      buildMessages: (sel, prompt, imgParts) => buildMultiTurnLlmMessages({
+        history: priorChatHistory,
+        principal,
+        currentUserPrompt: prompt,
+        currentDynamicPrefix: dynamicPrefix,
+        currentImageParts: imgParts,
+        epochChunked: true,
+        assistantProvider: sel.provider,
+        assistantModel: sel.model,
+      }),
+      summarizeFallbackNotes: () => (attachments
+        ? summarizeImagesViaVisionFallback({
           llm,
           attachments,
           selection,
@@ -610,34 +631,20 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
           isCancelled: isTurnCancelled,
           log: deps.log,
         })
-        if (isTurnCancelled()) {
-          return { action: 'skipped', reason: resolveCancelReason(isOwnerRevoked, isSuperseded) }
-        }
-        usedNotes = [...quoteNotes, ...media.notes, ...fallbackNotes]
-        const fallbackEnv = formatExternalNotesEnvelope(usedNotes)
-        const fallbackPrompt = fallbackEnv ? `${basePrompt}\n${fallbackEnv}`.trim() : basePrompt
-        const fallbackMessages = buildMultiTurnLlmMessages({
-          history: priorChatHistory,
-          principal,
-          currentUserPrompt: fallbackPrompt,
-          currentDynamicPrefix: dynamicPrefix,
-          epochChunked: true,
-          assistantProvider: selection.provider,
-          assistantModel: selection.model,
-        })
-        replyText = await withTurnSignal(TURN_LLM_TIMEOUT_MS, combinedTurnSignal, isOwnerRevoked, signal => generateTurnReply(llm, {
-          provider: selection.provider,
-          model: selection.model,
-          system,
-          messages: fallbackMessages,
-          maxTokens: MAX_REPLY_TOKENS,
-          hasImages: false,
-          signal,
-        }))
-      } else {
-        throw err
-      }
-    }
+        : Promise.resolve([])),
+      formatNotesEnvelope: formatExternalNotesEnvelope,
+      markVisionRejected: () => {
+        markVisionModelRejected(selection.provider, selection.model, { nowMs: now(), reason: 'runtime-image-rejected' })
+      },
+      isImageRejection: isImageModalityRejectionError,
+      withTimeout: (timeoutMs, fn) => withTurnSignal(timeoutMs, combinedTurnSignal, isOwnerRevoked, fn),
+      isCancelled: isTurnCancelled,
+      cancelReason: () => resolveCancelReason(isOwnerRevoked, isSuperseded),
+      nowMs: now,
+      log: deps.log,
+    })
+    if (!llmOutcome.ok) return { action: 'skipped', reason: llmOutcome.reason }
+    const replyText = llmOutcome.text
 
     if (!replyText) return { action: 'skipped', reason: 'empty_llm_reply' }
     if (principal.surface === 'qq_group' && !explicitGroupTrigger && SKIP_REPLY_RE.test(replyText)) {

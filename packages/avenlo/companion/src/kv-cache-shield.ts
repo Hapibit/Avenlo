@@ -15,7 +15,7 @@ import type {
   UserAddressEntry,
   MoodState,
 } from './types.ts'
-import { bucketMinutesStep, lruSet, pickDefined } from './shared.ts'
+import { bucketMinutesStep, lruSet, parseClockMinutes, pickDefined } from './shared.ts'
 
 /** 静态搭子表达边界段落名称，挂载在较低排序的 `systemPrompt.section` 以常驻前缀缓存。 */
 export const COMPANION_PERSONA_STATIC_SECTION_NAME = 'avenlo-companion:persona-static'
@@ -56,18 +56,6 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 
 function pad2(value: number): string {
   return String(value).padStart(2, '0')
-}
-
-function parseClockMinutes(clock: string, allow2400: boolean): number | null {
-  const match = /^(\d{1,2}):(\d{2})$/u.exec(clock.trim())
-  if (match === null) return null
-  const hour = Number(match[1])
-  const minute = Number(match[2])
-  if (!Number.isInteger(hour) || !Number.isInteger(minute) || minute < 0 || minute > 59 || hour < 0 || hour > 24) {
-    return null
-  }
-  if (hour === 24 && (!allow2400 || minute !== 0)) return null
-  return hour * 60 + minute
 }
 
 function formatClockMinutes(totalMinutes: number): string {

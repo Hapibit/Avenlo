@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { toAbortError } from './abort-error.ts'
 import { reportKnowledgeUnexpectedFallback } from './events.ts'
 import { MAX_PDF_INDEX_PAGES, MAX_PDF_PAGE_CHARS, MAX_PDF_TEXT_BYTES } from './parsers.ts'
+import { isPlainRecord } from './shared/utils.ts'
 import type {
   KnowledgeLocalPdfOcrStatus,
   KnowledgeOcrCheckItem,
@@ -149,18 +150,14 @@ function defaultSkippedChecklist(): readonly KnowledgeOcrCheckItem[] {
   }))
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
 function normalizeInspectionReport(raw: unknown): KnowledgeOcrInspectionResult | undefined {
-  if (!isRecord(raw) || typeof raw.ready !== 'boolean' || !Array.isArray(raw.items)) {
+  if (!isPlainRecord(raw) || typeof raw.ready !== 'boolean' || !Array.isArray(raw.items)) {
     return undefined
   }
   const rawItems: readonly unknown[] = raw.items
   const byName = new Map<string, Record<string, unknown>>()
   for (const entry of rawItems) {
-    if (isRecord(entry) && typeof entry.name === 'string') {
+    if (isPlainRecord(entry) && typeof entry.name === 'string') {
       byName.set(entry.name, entry)
     }
   }
@@ -367,7 +364,7 @@ function isPersistentReply(
   readonly failure?: unknown
   readonly engineUninitialized?: unknown
 } {
-  return isRecord(value) && typeof value.id === 'number' && typeof value.ok === 'boolean'
+  return isPlainRecord(value) && typeof value.id === 'number' && typeof value.ok === 'boolean'
 }
 
 /**

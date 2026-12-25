@@ -7,7 +7,6 @@ import {
   LIVE_STATUS_ROUTE,
   LIVE_STOP_ROUTE,
   LIVE_CANCEL_ROUTE,
-  LIVE_VOICES_PREVIEW_ROUTE,
 } from '../ids.js'
 import {
   isLiveClientErrorCode,
@@ -105,19 +104,6 @@ export class LiveCallError extends Error {
   }
 }
 
-/** 音色试听请求失败，保留结构化错误码和能力标志以便前端给出精准提示。 */
-export class VoicePreviewApiError extends Error {
-  constructor(
-    readonly status: number,
-    readonly code: string,
-    message: string,
-    readonly supported = true,
-  ) {
-    super(message)
-    this.name = 'VoicePreviewApiError'
-  }
-}
-
 function liveErrorFromBody(parsed: unknown, status: number, fallback: string): LiveCallError {
   if (!isPlainRecord(parsed)) {
     return new LiveCallError(fallback, status === 401 ? 'auth' : status >= 500 ? 'network' : 'unknown', status, undefined, status)
@@ -154,46 +140,6 @@ async function readJson<T>(response: Response): Promise<T> {
 export async function fetchLiveStatus(signal?: AbortSignal, skydive = false, dial = false): Promise<LiveStatus> {
   const route = skydive ? `${LIVE_STATUS_ROUTE}?skydive=1` : dial ? `${LIVE_STATUS_ROUTE}?dial=1` : LIVE_STATUS_ROUTE
   return readJson<LiveStatus>(await fetchWithTimeout(route, pickDefined({ signal }), CONTROL_HTTP_TIMEOUT_MS))
-}
-
-/**
- * 请求服务端返回指定音色的 WAV 试听音频（命中磁盘缓存或现场合成）。
- * @param input - 试听类型（`tts` 或 `omni`）、音色 ID 与可选取消信号。
- * @returns 可转为 ObjectURL 的 WAV Blob。
- */
-export async function fetchVoicePreview(input: {
-  kind: 'tts' | 'omni'
-  voiceId: string
-  signal?: AbortSignal
-}): Promise<Blob> {
-  const response = await fetch(LIVE_VOICES_PREVIEW_ROUTE, {
-    method: 'POST',
-    cache: 'no-store',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ kind: input.kind, voiceId: input.voiceId }),
-    credentials: 'same-origin',
-    ...pickDefined({ signal: input.signal }),
-  })
-  if (!response.ok) {
-    let code = 'PREVIEW_FAILED'
-    let message = ''
-    let supported = true
-    try {
-      const parsed: unknown = await response.json()
-      if (isPlainRecord(parsed)) {
-        if (typeof parsed.error === 'string' && parsed.error.length > 0) code = parsed.error
-        if (typeof parsed.message === 'string' && parsed.message.length > 0) message = parsed.message
-        if (typeof parsed.supported === 'boolean') supported = parsed.supported
-      }
-    } catch (error) {
-      // Fall back to status-based error when non-JSON body is returned.
-      if (!(error instanceof SyntaxError)) {
-        console.debug('[avenlo-voice] voice preview error body parse skipped:', error)
-      }
-    }
-    throw new VoicePreviewApiError(response.status, code, message, supported)
-  }
-  return response.blob()
 }
 
 function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
@@ -237,10 +183,6 @@ export async function startLiveCall(input: VoiceCallIntent & {
     CALL_START_TIMEOUT_MS,
     input.signal,
   )
-}
-
-export async function stopLiveCall(callToken: string): Promise<void> {
-  await postJson(LIVE_STOP_ROUTE, { callToken }, CONTROL_HTTP_TIMEOUT_MS)
 }
 
 async function requestConfirmedStop(payload: { callToken: string } | { sessionId: string }): Promise<void> {

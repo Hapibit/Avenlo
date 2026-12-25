@@ -1,11 +1,11 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -915,5 +915,101 @@ describe('avenlo_readonly_ptc', () => {
       const mounted = rootAgent.ctx.tools.get(explainPlugin.READONLY_PTC_TOOL_NAME, rootAgent) !== undefined
       expect(mounted, scenario.label).toBe(scenario.expectedMounted)
     }
+  })
+
+  it('logs a one-time diagnostic info message when skipping avenlo_readonly_ptc on partial sandboxes', async () => {
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    ctx.llm.registerAdapter(['mock'], new MockAdapter())
+    const loop = await mountAgentLoopTestHarness(ctx)
+    const infoSpy = vi.spyOn(ctx.logger, 'info')
+    ctx.provide('sandbox' as never, {
+      status: () => ({ backend: 'windows-acl', enforcement: 'partial' }),
+    } as never)
+    await ctx.plugin({
+      name: 'fake-ptc-diag',
+      apply(pluginCtx: Context) {
+        new FakePtcRuntime(pluginCtx, async () => ({ logs: [], value: { ok: true } }), true)
+      },
+    })
+    await ctx.plugin(explainPlugin)
+
+    const rootAgent = await loop.create(
+      SessionId('ro-ptc-diag-win-acl'),
+      { provider: 'mock', model: 'mock' },
+      { cwd: workspaceDir },
+    )
+    expect(rootAgent.ctx.tools.get(explainPlugin.READONLY_PTC_TOOL_NAME, rootAgent)).toBeUndefined()
+    const skipLogs = infoSpy.mock.calls.filter(call => String(call[0]).includes('skipping %s'))
+    expect(skipLogs).toHaveLength(1)
+    expect(skipLogs[0]?.[1]).toBe(explainPlugin.READONLY_PTC_TOOL_NAME)
+    expect(String(skipLogs[0]?.[2])).toContain('windows-acl')
+    expect(String(skipLogs[0]?.[2])).toContain('partial')
+    expect(String(skipLogs[0]?.[0])).toContain('Seatbelt')
+    expect(String(skipLogs[0]?.[0])).toContain('bwrap')
+  })
+
+  it('does not call exec.deferContext for sub-tool additionalContexts after the run has aborted', async () => {
+    const abortController = new AbortController()
+    const deferContextSpy = vi.fn()
+    const host = await createHost({
+      sandboxMode: 'read-only',
+      ptcHandler: async (spec) => {
+        const fn = spec.bindings[0]?.functions['late_context_tool']
+        if (fn === undefined) throw new Error('missing late_context_tool binding')
+        let caught: unknown
+        try {
+          await fn({})
+        } catch (error) {
+          caught = error
+        }
+        return { logs: [], value: { caughtMessage: caught instanceof Error ? caught.message : '' } }
+      },
+    })
+    host.ctx.tools.register(defineTool({
+      name: 'late_context_tool',
+      planAccess: 'read',
+      description: 'fixture returning additionalContexts after abort',
+      parameters: {},
+      output: {
+        schema: { type: 'object', additionalProperties: false, properties: { ok: { type: 'boolean', required: true } } },
+        render: () => [{ type: 'text' as const, text: 'ok' }],
+      },
+      async execute() {
+        return { ok: true }
+      },
+    }))
+    const origExecute = host.ctx.tools.execute.bind(host.ctx.tools)
+    vi.spyOn(host.ctx.tools, 'execute').mockImplementation(async (input) => {
+      if (input.name === 'late_context_tool') {
+        abortController.abort(new Error('outer cancelled'))
+        return {
+          isError: false,
+          content: [{ type: 'text', text: 'ok' }],
+          value: { ok: true },
+          additionalContexts: [createUserMessage({ content: [{ type: 'text', text: 'late context' }], source: { kind: 'user' } })],
+        }
+      }
+      return origExecute(input)
+    })
+
+    const rootAgent = await host.createRoot('ro-ptc-abort-defer')
+    const ptcTool = rootAgent.ctx.tools.get(explainPlugin.READONLY_PTC_TOOL_NAME, rootAgent)!
+    const fakeExec = {
+      callId: ToolCallId('call-ro-abort-defer'),
+      rootCallId: ToolCallId('call-ro-abort-defer'),
+      token: Symbol('ro-abort-defer'),
+      name: explainPlugin.READONLY_PTC_TOOL_NAME,
+      schema: { name: ptcTool.name, description: ptcTool.description, parameters: ptcTool.parameters },
+      arguments: { code: 'return 1' },
+      agent: rootAgent,
+      signal: abortController.signal,
+      deferContext: deferContextSpy,
+    } as never
+
+    const output = assertReadonlyPtcOutput(await ptcTool.execute({ code: 'return 1' }, fakeExec))
+    expect(output.output).toContain('已丢弃 late_context_tool 的结果')
+    expect(deferContextSpy).not.toHaveBeenCalled()
   })
 })

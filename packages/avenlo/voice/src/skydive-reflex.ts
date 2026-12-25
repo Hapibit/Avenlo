@@ -216,9 +216,6 @@ export const KEY_REFLEX_RULES: ReadonlyArray<readonly [RegExp, string, string]> 
   [/^(?:按\s*esc|escape|esc)$/iu, 'Escape', 'Esc'],
 ]
 
-/** Maximum character length for a quick-action open/click target name from raw ASR text. */
-export const MAX_SKYDIVE_TARGET_NAME_CHARS = 16
-
 /** Maximum character length for a structured `desktop_quick_action` tool target name. */
 export const MAX_SKYDIVE_STRUCTURED_TARGET_NAME_CHARS = 48
 
@@ -238,7 +235,6 @@ const PLAY_CONTROL_RULES: ReadonlyArray<readonly [RegExp, 'pause' | 'faster' | '
   [/^(?:停止(?:自动)?(?:操作|控制|控屏|执行)?|别动|stop|stop\s+playing)$/iu, 'stop'],
 ]
 
-const MILESTONE_OR_QUESTION_RE = /(?:完成|结束|失败|错误|无法|权限|授权|确认|暂停|卡住|游戏结束|达成|目标|256|512|1024|2048|game\s*over|done|failed|confirm|[?？])/iu
 const HIGH_SIGNAL_SKYDIVE_REPLY_RE = new RegExp(
   '(?:失败|错误|无法|找不到|没找到|未找到|打不开|点不了|权限|授权|确认|暂停|卡住|拦截|阻止|不支持|异常|超时'
   + '|游戏结束|达成|目标|合成|256|512|1024|2048'
@@ -259,8 +255,6 @@ const ROUTINE_ACTION_CONFIRM_RE = new RegExp(
   'iu',
 )
 
-const NAMED_TARGET_RE = /^(?:帮我|请)?(打开|启动|运行|点击|点一下|单击|点)\s*(.{1,16})$/u
-const NAMED_TARGET_REJECT_RE = /(?:第.|这|那|它|上面|下面|左边|右边|中间|这里|那里|一下$|^一下|我的|你的|然后|并且|玩|输入|查找|^浏览器$|^\d+$|.+\s*搜索|搜索\s*.+)/u
 const STRUCTURED_TARGET_REJECT_RE = /^(?:这|这个|那|那个|它|这里|那里|上面|下面|左边|右边|中间|一下|浏览器|\d+)$/u
 const MULTI_CLAUSE_TASK_RE = /(?:发消息|写字|发给|告诉|查一下)/u
 const DESTRUCTIVE_NORMALIZED_RE = new RegExp(
@@ -296,7 +290,6 @@ function normalizeTargetIdentity(raw: string): string {
     .replace(/[-_\s]*(?:快捷方式|shortcut)$/iu, '')
     .replace(/(?![+#])[\p{Cf}\s\p{P}\p{S}]/gu, '')
 }
-const BARE_DIAN_COMPOUND_RE = /^(?:点头|点歌|点外卖|点菜|点餐|点赞|点名|点评|点燃|点亮)/u
 const NAMED_TARGET_TRAIL_RE = /(?:一下|吧|呗|啊|呀|[\s。！？.!?,，、;；:：…~～])+$/u
 const NAMED_TARGET_HEAD_RE = /^[\s。！？.!?,，、;；:：…~～]+/u
 
@@ -556,44 +549,6 @@ export function isNegatedForSkydiveReflex(rawText: string, reflex?: SkydiveVoice
   return !trailing.some(c => cue.test(c))
 }
 
-/** Classify a short spoken command across all safe reflex categories (used by tests & play-control matching). */
-export function classifySkydiveVoiceReflex(rawText: string): SkydiveVoiceReflex | undefined {
-  const playControl = classifySkydivePlayControl(rawText)
-  if (playControl !== undefined) return playControl
-  const trimmed = rawText.trim()
-  if (/[?？]\s*$/u.test(trimmed)) return undefined
-  const text = trimmed.replace(TRIM_PUNCT_RE, '').trim()
-  if (text.length === 0 || text.length > MAX_REFLEX_CHARS) return undefined
-  if (isNegatedSkydiveUtterance(text)) return undefined
-  for (const [pattern, key, label] of KEY_REFLEX_RULES) {
-    if (pattern.test(text)) return { kind: 'key', key, label }
-  }
-  for (const [pattern, deltaY, label] of SCROLL_REFLEX_RULES) {
-    if (pattern.test(text)) return { kind: 'scroll', deltaY, label }
-  }
-  const named = NAMED_TARGET_RE.exec(text)
-  if (named !== null) {
-    const verb = named[1]
-    const rawUntrimmed = named[2].replace(NAMED_TARGET_HEAD_RE, '').trim()
-    const rawTarget = rawUntrimmed.replace(NAMED_TARGET_TRAIL_RE, '').trim()
-    const kind = verb === '打开' || verb === '启动' || verb === '运行' ? 'open' : 'click'
-    const isBareDianCompound = verb === '点' && BARE_DIAN_COMPOUND_RE.test(`点${rawTarget}`)
-    const isDestructiveTarget = isDestructiveQuickTarget(rawTarget)
-    const isMultiClauseTask = MULTI_CLAUSE_TASK_RE.test(rawUntrimmed)
-    if (
-      rawTarget.length > 0
-      && rawTarget.length <= MAX_SKYDIVE_TARGET_NAME_CHARS
-      && !isBareDianCompound
-      && !isDestructiveTarget
-      && !isMultiClauseTask
-      && !NAMED_TARGET_REJECT_RE.test(rawTarget)
-    ) {
-      return { kind, name: rawTarget, label: rawTarget }
-    }
-  }
-  return undefined
-}
-
 const ALLOWED_REFLEX_KEYS_LOWER: ReadonlyMap<string, { readonly key: string; readonly label: string }> = new Map(
   KEY_REFLEX_RULES.map(([, key, label]) => [key.toLowerCase(), { key, label }]),
 )
@@ -720,10 +675,6 @@ export function isSkydiveControlEpochStale(
   if (current === undefined) return false
   if (expectedEpoch === undefined) return current > 0
   return current !== expectedEpoch
-}
-
-export function isMilestoneOrQuestionSpeech(text: string): boolean {
-  return MILESTONE_OR_QUESTION_RE.test(text)
 }
 
 /**

@@ -36,7 +36,7 @@ import {
   stepMouseDeadzone,
   type WmInputInterruptEvent,
 } from '../src/wm-input-lease.ts'
-import { PET_IPC, type PetCoDriveHudEvent, type PetR2ConfirmPayload } from '../src/pet-ipc.ts'
+import { PET_IPC, type PetCoDriveHudEvent } from '../src/pet-ipc.ts'
 
 function makeRawMouseBuffer(hDevice: bigint, pointerSize: 4 | 8 = 8): Buffer {
   const hdrSize = pointerSize === 8 ? 24 : 16
@@ -184,7 +184,8 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
     expect(totalMs).toBeLessThan(10)
     expect(hookActive).toBe(false)
     expect(lease.isActive()).toBe(false)
-    // Human wm_input takeover MUST NOT call releaseModifiers() to disturb the human's own key/mouse press.
+    // Human wm_input takeover skips releaseModifiers() to avoid disturbing the human's own key/mouse press,
+    // so it reports releasedModifiers: false honestly instead of claiming an unverified release.
     expect(releaseSpy).not.toHaveBeenCalled()
     expect(interrupts).toHaveLength(1)
     expect(interrupts[0]!.elapsedMs).toBeGreaterThanOrEqual(0)
@@ -193,7 +194,8 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
       sessionId: 'sess-co-1',
       reason: 'wm_input',
       elapsedMs: interrupts[0]!.elapsedMs,
-      releasedModifiers: true,
+      releasedModifiers: false,
+      localReleaseStatus: 'skipped',
     })
 
     // Re-arm lease and verify VK_ESCAPE keeps custom hook alive for 600ms double_escape escalation
@@ -211,6 +213,7 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
       reason: 'esc',
       elapsedMs: interrupts[1]!.elapsedMs,
       releasedModifiers: true,
+      localReleaseStatus: 'released',
     })
 
     // Second Esc within 600ms fires double_escape and tears down the custom hook
@@ -616,11 +619,10 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
     expect(win.destroyed).toBe(true)
   })
 
-  it('bridges watchCoDrive, <10ms wm_input interrupt, and R2 preview/settlement over ObservationUiRemote & $events', async () => {
+  it('bridges watchCoDrive and <10ms wm_input interrupt over ObservationUiRemote without dead R2 streams', async () => {
     const fakeSockets: FakeMuxSocket[] = []
     const fetchCalls: Array<{ readonly url: string; readonly body: Record<string, unknown> }> = []
     const publishedCoDrive: PetCoDriveHudEvent[] = []
-    const presentedR2: Array<PetR2ConfirmPayload | null> = []
 
     const spotlight = createGhostSpotlight({
       platform: 'linux',
@@ -639,18 +641,13 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
       },
     })
 
-    let petVisible = true
     const bridgeRef = createObservationCoDriveBridge({
       spotlight,
       wmInputLease,
       pet: {
-        isVisible: () => petVisible,
+        isVisible: () => true,
         publishCoDrive: (event) => {
           publishedCoDrive.push(event)
-          return true
-        },
-        presentR2Confirm: (payload) => {
-          presentedR2.push(payload)
           return true
         },
       },
@@ -663,25 +660,6 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
         const rawBody = typeof init?.body === 'string' ? init.body : '{}'
         const body = JSON.parse(rawBody) as Record<string, unknown>
         fetchCalls.push({ url: input, body })
-        if (input.endsWith('/api/avenloObservation/getR2Preview')) {
-          return new Response(JSON.stringify({
-            type: 'server-response',
-            rpcId: body.rpcId,
-            result: {
-              ok: true,
-              value: {
-                token: 'tok-r2-1',
-                sessionId: 'sess-1',
-                actionSummary: '点击「发送」',
-                targetLabel: 'WeChat',
-                bounds: { x: 400, y: 300, w: 80, h: 32 },
-                ocrOrUiaSnippet: '发送',
-                pngBase64: Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]), Buffer.from('IHDRfake-png-bytes')]).toString('base64'),
-                expiresAt: Date.now() + 60_000,
-              },
-            },
-          }))
-        }
         return new Response(JSON.stringify({
           type: 'server-response',
           rpcId: body.rpcId,
@@ -694,10 +672,9 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
     bridgeRef.connect('http://127.0.0.1:4123/?token=abc', 'dsh=cookie')
     const sock = fakeSockets[0]!
     sock.emit('open')
-    expect(sock.sent).toHaveLength(3)
+    expect(sock.sent).toHaveLength(2)
     expect(JSON.parse(sock.sent[0]!)).toMatchObject({ endpoint: 'avenloObservation/watchCoDrive' })
-    expect(JSON.parse(sock.sent[1]!)).toMatchObject({ endpoint: '$events' })
-    expect(JSON.parse(sock.sent[2]!)).toMatchObject({ endpoint: 'avenloObservation/watchSettings' })
+    expect(JSON.parse(sock.sent[1]!)).toMatchObject({ endpoint: 'avenloObservation/watchSettings' })
 
     // 1. CoDrive spotlight frame activates lease + shows spotlight + updates Pet HUD
     sock.emit('message', JSON.stringify({
@@ -757,196 +734,10 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
       input: { sessionId: 'sess-1', reason: 'wm_input' },
     })
 
-    // 3. $events R2 confirmation prompt fetches preview and presents R2 card on Pet HUD, then settles on decision
-    sock.emit('message', JSON.stringify({
-      type: 'item',
-      streamId: 'events',
-      value: { type: 'ready', clientId: 'client-r2-1' },
-    }))
-    sock.emit('message', JSON.stringify({
-      type: 'item',
-      streamId: 'events',
-      value: {
-        type: 'waterfall',
-        event: 'user-questions/request',
-        eventId: 'ev-r2-1',
-        agentId: 'sess-1',
-        request: {
-          questions: [{
-            id: 'avenlo-control-r2-consent',
-            question: '高风险确认（R2）：是否允许执行「发送」？',
-            detail: '风险原因：发送按钮 [r2-preview:tok-r2-1]',
-            options: [{ label: '仅此一次允许' }, { label: '本会话内允许' }, { label: '拒绝' }],
-          }],
-        },
-      },
-    }))
-    const expectedPngBase64 = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]), Buffer.from('IHDRfake-png-bytes')]).toString('base64')
-    await vi.waitFor(() => {
-      expect(presentedR2.at(-1)).toMatchObject({
-        token: 'tok-r2-1',
-        eventId: 'ev-r2-1',
-        sessionId: 'sess-1',
-        actionSummary: '点击「发送」',
-        previewDataUrl: `data:image/png;base64,${expectedPngBase64}`,
-      })
-    })
-    expect(publishedCoDrive.at(-1)).toMatchObject({ active: true, phase: 'escalate_prompt' })
-
-    // Settle Host $events/result via handleR2Decision
-    await bridgeRef.handleR2Decision({
-      token: 'tok-r2-1',
-      eventId: 'ev-r2-1',
-      sessionId: 'sess-1',
-      decision: 'allow-once',
-    })
-    const resultCall = fetchCalls.find(call => call.url.endsWith('/api/$events/result'))
-    expect(resultCall).toBeDefined()
-    expect((resultCall!.body.payload as { args: unknown }).args).toEqual({
-      clientId: 'client-r2-1',
-      eventId: 'ev-r2-1',
-      outcome: {
-        kind: 'result',
-        value: {
-          answers: [{ id: 'avenlo-control-r2-consent', selected: ['仅此一次允许'] }],
-        },
-      },
-    })
-
     // Verify PET_IPC channel names exist
     expect(PET_IPC.coDrive).toBe('dsh:pet:co-drive')
-    expect(PET_IPC.r2Confirm).toBe('dsh:pet:r2-confirm')
-    expect(PET_IPC.r2Decision).toBe('dsh:pet:r2-decision')
 
-    // 4. Streamed `r2:` preview frame deduplicates getR2Preview HTTP lookup, and handleR2Decision supports allow-session & deny.
-    const validPngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
-    const previewCountBeforeStream = fetchCalls.filter(c => c.url.endsWith('/api/avenloObservation/getR2Preview')).length
-    sock.emit('message', JSON.stringify({
-      type: 'item',
-      streamId: 'r2:sess-1',
-      value: {
-        token: 'tok-r2-stream',
-        sessionId: 'sess-1',
-        actionSummary: '批量删除草稿',
-        targetLabel: 'Mail',
-        bounds: { x: 100, y: 120, w: 60, h: 28 },
-        ocrOrUiaSnippet: '删除',
-        pngBase64: validPngBytes.toString('base64'),
-        expiresAt: Date.now() + 60_000,
-      },
-    }))
-    sock.emit('message', JSON.stringify({
-      type: 'item',
-      streamId: 'events',
-      value: {
-        type: 'waterfall',
-        event: 'user-questions/request',
-        eventId: 'ev-r2-stream',
-        agentId: 'sess-1',
-        request: {
-          questions: [{
-            id: 'avenlo-control-r2-consent',
-            question: '高风险确认（R2）：是否允许批量删除？',
-            detail: '风险原因：删除 [r2-preview:tok-r2-stream]',
-            options: [{ label: '仅此一次允许' }, { label: '本会话内允许' }, { label: '拒绝' }],
-          }],
-        },
-      },
-    }))
-    await flushMicrotasks()
-    expect(fetchCalls.filter(c => c.url.endsWith('/api/avenloObservation/getR2Preview'))).toHaveLength(
-      previewCountBeforeStream,
-    )
-    await bridgeRef.handleR2Decision({
-      token: 'tok-r2-stream',
-      eventId: 'ev-r2-stream',
-      sessionId: 'sess-1',
-      decision: 'allow-session',
-    })
-    const allowSessionCall = fetchCalls.filter(c => c.url.endsWith('/api/$events/result')).at(-1)
-    expect((allowSessionCall!.body.payload as { args: unknown }).args).toEqual({
-      clientId: 'client-r2-1',
-      eventId: 'ev-r2-stream',
-      outcome: {
-        kind: 'result',
-        value: {
-          answers: [{ id: 'avenlo-control-r2-consent', selected: ['本会话内允许'] }],
-        },
-      },
-    })
-
-    // 5. deny decision routes exact '拒绝' label.
-    sock.emit('message', JSON.stringify({
-      type: 'item',
-      streamId: 'events',
-      value: {
-        type: 'waterfall',
-        event: 'user-questions/request',
-        eventId: 'ev-r2-deny',
-        agentId: 'sess-1',
-        request: {
-          questions: [{
-            id: 'avenlo-control-r2-consent',
-            question: '确认提交？',
-            detail: '[r2-preview:tok-r2-1]',
-            options: [{ label: '仅此一次允许' }, { label: '本会话内允许' }, { label: '拒绝' }],
-          }],
-        },
-      },
-    }))
-    await vi.waitFor(() => {
-      expect(presentedR2.at(-1)?.eventId).toBe('ev-r2-deny')
-    })
-    await bridgeRef.handleR2Decision({
-      token: 'tok-r2-1',
-      eventId: 'ev-r2-deny',
-      sessionId: 'sess-1',
-      decision: 'deny',
-    })
-    const denyCall = fetchCalls.filter(c => c.url.endsWith('/api/$events/result')).at(-1)
-    expect((denyCall!.body.payload as { args: unknown }).args).toEqual({
-      clientId: 'client-r2-1',
-      eventId: 'ev-r2-deny',
-      outcome: {
-        kind: 'result',
-        value: {
-          answers: [{ id: 'avenlo-control-r2-consent', selected: ['拒绝'] }],
-        },
-      },
-    })
-
-    // 6. When pet.isVisible() === false, user-questions/request bypasses Pet card and resolves immediately with { kind: 'next' }.
-    const presentedCountBeforeHidden = presentedR2.length
-    petVisible = false
-    sock.emit('message', JSON.stringify({
-      type: 'item',
-      streamId: 'events',
-      value: {
-        type: 'waterfall',
-        event: 'user-questions/request',
-        eventId: 'ev-r2-hidden',
-        agentId: 'sess-1',
-        request: {
-          questions: [{
-            id: 'avenlo-control-r2-consent',
-            question: '隐藏态确认',
-            detail: '[r2-preview:tok-r2-hidden]',
-            options: [{ label: '仅此一次允许' }, { label: '拒绝' }],
-          }],
-        },
-      },
-    }))
-    await flushMicrotasks()
-    expect(presentedR2).toHaveLength(presentedCountBeforeHidden)
-    const hiddenCall = fetchCalls.filter(c => c.url.endsWith('/api/$events/result')).at(-1)
-    expect((hiddenCall!.body.payload as { args: unknown }).args).toEqual({
-      clientId: 'client-r2-1',
-      eventId: 'ev-r2-hidden',
-      outcome: { kind: 'next' },
-    })
-    petVisible = true
-
-    // 7. CoDrive phase: 'background' drops WM_INPUT lease & hides spotlight cleanly.
+    // 3. CoDrive phase: 'background' drops WM_INPUT lease & hides spotlight cleanly.
     sock.emit('message', JSON.stringify({
       type: 'item',
       streamId: 'codrive',
@@ -972,7 +763,7 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
     expect(spotlight.isVisible()).toBe(false)
     expect(publishedCoDrive.at(-1)).toMatchObject({ active: true, sessionId: 'sess-1', phase: 'background' })
 
-    // 8. disconnect() closes socket, stops lease, hides spotlight, and clears R2 modal via presentR2Confirm(null).
+    // 4. disconnect() closes socket, stops lease, and hides spotlight.
     sock.emit('message', JSON.stringify({
       type: 'item',
       streamId: 'codrive',
@@ -988,7 +779,6 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
     expect(sock.closed).toBe(true)
     expect(wmInputLease.isActive()).toBe(false)
     expect(spotlight.isVisible()).toBe(false)
-    expect(presentedR2.at(-1)).toBeNull()
 
     bridgeRef.dispose()
   })
@@ -1191,7 +981,6 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
       pet: {
         isVisible: () => true,
         publishCoDrive: () => true,
-        presentR2Confirm: () => true,
       },
       createSocket: () => new FakeMuxSocket(),
       fetchFn: async (input, init) => {
@@ -1413,7 +1202,6 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
       pet: {
         isVisible: () => true,
         publishCoDrive: () => true,
-        presentR2Confirm: () => true,
       },
       createSocket: () => {
         const s = new FakeMuxSocket()
@@ -1809,5 +1597,72 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
       0,
       0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020,
     )
+  })
+
+  it('confirms wm_input takeover when Host replies not_needed (skipped local release), while keeping genuine release failures unconfirmed', async () => {
+    const takeoverStates: string[] = []
+    let triggerRawInput!: (buf: Uint8Array) => void
+    const releaseSpy = vi.fn(() => false)
+    const wmInputLease = createWmInputLease({
+      onInterrupt: (event) => { bridgeRef.handleWmInputInterrupt(event) },
+      releaseInputHook: releaseSpy,
+      registerHook: (cb) => { triggerRawInput = cb; return () => {} },
+      cornerPollIntervalMs: 0,
+    })
+    const spotlight = createGhostSpotlight({
+      platform: 'linux',
+      createWindow: opts => new FakeSpotlightWindow(opts),
+      screenApi: { screenToDipPoint: pt => pt },
+    })
+    let hostModifierStatus: 'not_needed' | 'failed' = 'not_needed'
+    const bridgeRef = createObservationCoDriveBridge({
+      spotlight,
+      wmInputLease,
+      pet: { isVisible: () => true, publishCoDrive: () => true },
+      onTakeoverChange: (state) => { takeoverStates.push(state) },
+      createSocket: () => new FakeMuxSocket(),
+      fetchFn: async (_input, init) => {
+        const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as { rpcId?: string }
+        return new Response(JSON.stringify({
+          type: 'server-response',
+          rpcId: body.rpcId,
+          result: {
+            ok: true,
+            value: { interrupted: true, elapsedMs: 1, releasedModifiers: false, modifierStatus: hostModifierStatus },
+          },
+        }))
+      },
+    })
+    try {
+      bridgeRef.connect('http://127.0.0.1:4123/?token=abc', 'dsh=cookie')
+      // 1. Human wm_input skips synthetic KEYUP intentionally; Host modifierStatus=not_needed confirms cleanly.
+      expect(wmInputLease.startLease('sess-wm-verified')).toBe(true)
+      triggerRawInput(makeRawMouseBuffer(0x300n))
+      await vi.waitFor(() => {
+        expect(takeoverStates).toEqual(['stopping', 'idle'])
+      })
+      expect(releaseSpy).not.toHaveBeenCalled()
+
+      // 2. Human wm_input still reports unconfirmed when Host fails to release its held modifiers.
+      takeoverStates.length = 0
+      hostModifierStatus = 'failed'
+      expect(wmInputLease.startLease('sess-wm-verified')).toBe(true)
+      triggerRawInput(makeRawMouseBuffer(0x300n))
+      await vi.waitFor(() => {
+        expect(takeoverStates).toEqual(['stopping', 'unconfirmed'])
+      })
+
+      // 3. Explicit Esc interrupt whose local release failed stays unconfirmed even when Host replies not_needed.
+      takeoverStates.length = 0
+      hostModifierStatus = 'not_needed'
+      expect(wmInputLease.startLease('sess-esc-failed')).toBe(true)
+      triggerRawInput(makeRawKeyboardBuffer(0x300n, 0x1b))
+      await vi.waitFor(() => {
+        expect(takeoverStates).toEqual(['stopping', 'unconfirmed'])
+      })
+      expect(releaseSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      bridgeRef.dispose()
+    }
   })
 })

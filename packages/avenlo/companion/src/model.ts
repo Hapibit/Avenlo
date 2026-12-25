@@ -286,7 +286,8 @@ function mod24(value: number): number {
   return ((value % 24) + 24) % 24
 }
 
-function localDecimalHour(ms: number): number {
+/** 将 Unix 毫秒时间戳转换为本地十进制小时（0–24）。 */
+export function localDecimalHour(ms: number): number {
   const date = new Date(ms)
   return date.getHours() + date.getMinutes() / 60 + date.getSeconds() / 3600 + date.getMilliseconds() / 3_600_000
 }

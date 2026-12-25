@@ -19,7 +19,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ContextFormed, MessageId, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
-import { isPlanModeActiveForAgent } from './tool-deferral-recovery.ts'
+import { checkPlanModeService, isPlanModeActiveForAgent } from './tool-deferral-recovery.ts'
 import { isPlainRecord } from './tool-deferral-search.ts'
 import { EXPLAIN_TOOL_NAME } from './types.ts'
 
@@ -104,7 +104,6 @@ interface TurnRepairState {
 }
 
 interface OptionalServiceLookup { get(name: string): unknown }
-interface PlanModeGuardLookup { isRestricted?(agent: Agent): boolean }
 interface PresetServiceLookup { serviceFor?(agent: Agent, name: string): unknown }
 
 /** Create empty facts for a newly started turn. */
@@ -323,12 +322,6 @@ function extractTextBlocks(content: unknown): string {
     }
   }
   return parts.join('\n')
-}
-
-function checkPlanModeService(candidate: unknown, agent: Agent): boolean {
-  if (!isPlainRecord(candidate)) return false
-  const planService: PlanModeGuardLookup = candidate
-  return typeof planService.isRestricted === 'function' && planService.isRestricted(agent)
 }
 
 function isPlanModeRestricted(ctx: Context, agent: Agent): boolean {

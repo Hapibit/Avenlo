@@ -198,7 +198,6 @@ describe('Phase B Desktop Refactor (P0-MM-1, P0-SEC-2, P1-SPOT-1)', () => {
       pet: {
         isVisible: () => true,
         publishCoDrive: () => true,
-        presentR2Confirm: () => true,
       },
       createSocket: () => {
         const s = Object.assign(new EventEmitter(), { readyState: 1, close: vi.fn(), send: vi.fn() })
@@ -211,18 +210,17 @@ describe('Phase B Desktop Refactor (P0-MM-1, P0-SEC-2, P1-SPOT-1)', () => {
     const sock = sockets[0]!
     sock.emit('open')
 
-    // Frame 0: initial beginCoDriveSession paused frame on real UUID opens r2:<uuid>;
-    // once requireConfirmedPointer: true arrives on Frame 1, the bridge MUST cancel r2:<uuid>!
+    // Frame 0: initial beginCoDriveSession paused frame arms lease without opening dead R2/events streams
     sock.emit('message', JSON.stringify({
       type: 'item',
       streamId: 'codrive',
       value: { active: false, sessionId: uuidSession, takeoverId: 'tk-uuid-1', phase: 'paused' },
     }))
-    expect(sock.send).toHaveBeenCalledWith(expect.stringContaining(`"streamId":"r2:${uuidSession}"`))
+    expect(sock.send.mock.calls.some(([raw]) => String(raw).includes('"r2:') || String(raw).includes('events'))).toBe(false)
     expect(startLease).toHaveBeenCalledTimes(1)
     sock.send.mockClear()
 
-    // Frame 1: real UUID + requireConfirmedPointer: true resumes paused lease ONCE, cancels r2 stream, and hides unconfirmed spotlight
+    // Frame 1: real UUID + requireConfirmedPointer: true resumes paused lease ONCE and hides unconfirmed spotlight
     sock.emit('message', JSON.stringify({
       type: 'item',
       streamId: 'codrive',
@@ -237,7 +235,6 @@ describe('Phase B Desktop Refactor (P0-MM-1, P0-SEC-2, P1-SPOT-1)', () => {
       },
     }))
     await vi.waitFor(() => { expect(takeoverStates.at(-1)).toBe('watching') })
-    expect(sock.send).toHaveBeenCalledWith(JSON.stringify({ type: 'cancel', streamId: `r2:${uuidSession}` }))
     expect(startLease).toHaveBeenCalledTimes(2)
     if (process.platform === 'win32') {
       expect(show).not.toHaveBeenCalled()

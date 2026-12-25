@@ -763,4 +763,73 @@ describe('Phase A Core SQLite L4 Invariants (avenlo-core.sqlite)', () => {
       store.close()
     }
   })
+
+  it('Wave 3: transient read errors never poison tombstone cache, resolveCoreDbPath handles uppercase .SQLITE, and op summary truncation is surrogate-safe', async () => {
+    const dir = await makeTempDir('avenlo-wave3-memory-')
+    // 1. Case-insensitive .sqlite path detection
+    expect(resolveCoreDbPath(join(dir, 'CUSTOM.SQLITE'))).toBe(join(dir, 'CUSTOM.SQLITE'))
+    expect(resolveCoreDbPath(join(dir, 'Mixed.Sqlite'))).toBe(join(dir, 'Mixed.Sqlite'))
+
+    // 2. Single-read tombstone cache resilience across transient read failures
+    const coreDb = openCoreDb(dir)
+    const tombstones = new MemoryTombstoneStore(dir, coreDb)
+    try {
+      const secretText = '我对头孢类抗生素严重过敏'
+      await tombstones.recordForget([{
+        id: 'mem-transient-1' as MemoryId,
+        text: secretText,
+        scope: { kind: 'global' },
+        category: 'user_fact',
+      }], 'transient-test')
+      expect(tombstones.list()).toHaveLength(1)
+      expect(tombstones.isTombstoned(secretText, { kind: 'global' })).toBe(true)
+
+      // Advance DB rev via a peer store, then simulate a transient SQLITE_BUSY/read error on tombstones
+      const peer = new MemoryTombstoneStore(dir, coreDb)
+      const secondText = '我的银行卡密码绝对不要记住'
+      await peer.recordForget([{
+        id: 'mem-transient-2' as MemoryId,
+        text: secondText,
+        scope: { kind: 'global' },
+        category: 'user_fact',
+      }], 'peer-forget')
+
+      const withReadSpy = vi.spyOn(coreDb, 'withRead').mockReturnValue(undefined)
+      try {
+        expect(tombstones.list()).toHaveLength(1)
+        expect(tombstones.isTombstoned(secretText, { kind: 'global' })).toBe(true)
+      } finally {
+        withReadSpy.mockRestore()
+      }
+
+      // After transient error clears, cache was NOT poisoned at the new rev and reloads both tombstones
+      expect(tombstones.list()).toHaveLength(2)
+      expect(tombstones.isTombstoned(secretText, { kind: 'global' })).toBe(true)
+      expect(tombstones.isTombstoned(secondText, { kind: 'global' })).toBe(true)
+    } finally {
+      coreDb.close()
+    }
+
+    // 3. Surrogate-safe memory_ops.summary truncation at 160 UTF-16 code units
+    const storeDir = await makeTempDir('avenlo-wave3-summary-')
+    const store = await MemoryStore.open(storeDir)
+    const sid = SessionId('wave3-summary-sess')
+    const wsId = WorkspaceId('wave3-summary-ws')
+    const view: MemoryView = { sessionId: sid, workspaceId: wsId }
+    try {
+      const textWithBoundaryEmoji = `${'a'.repeat(159)}🚀suffix`
+      await store.remember({
+        category: 'user_fact',
+        text: textWithBoundaryEmoji,
+        scope: { kind: 'global' },
+        source: { sessionId: sid, seqs: [1], detail: 'surrogate-test', nature: 'reported' },
+      }, view)
+      const ops = await readMemoryOpsSince(storeDir, 0)
+      const opSummary = ops.at(-1)?.summary
+      expect(opSummary).toBe('a'.repeat(159))
+      expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(opSummary ?? '')).toBe(false)
+    } finally {
+      store.close()
+    }
+  })
 })

@@ -473,6 +473,7 @@ describe('Carbon-Fix Worker D regressions', () => {
         return { surfed: true, reason: 'surfed_popular_bilibili', entryId, sharedToOwner: shared }
       },
       getClient: () => fake.client,
+      idlePlatforms: ['bilibili'],
       getFocusState: () => 'L2_IDLE_TRANSITION',
       getBotQq: () => '123456',
       getSelfName: () => '小满',

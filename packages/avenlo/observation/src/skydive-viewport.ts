@@ -3,9 +3,7 @@
  * projection helpers, cross-display mismatch gating, and millisecond point-level security probe contracts.
  * @module @deepseek-ai/dsh-avenlo-observation/src/skydive-viewport
  */
-import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { norm1000ToPixel } from './capture-geometry-utils.ts'
-import type { ObservationCaptureStore } from './capture-store.ts'
 import type {
   CaptureGeometry,
   FastMousePoint,
@@ -38,67 +36,6 @@ export function viewportToProjectionBounds(viewport: WebRtcStreamViewport): Phys
     width: Math.max(1, Math.trunc(viewport.physicalBounds.width)),
     height: Math.max(1, Math.trunc(viewport.physicalBounds.height)),
   }
-}
-
-function rectsIntersect(a: PhysicalProjectionBounds, b: PhysicalProjectionBounds): boolean {
-  return a.left < b.left + b.width
-    && a.left + a.width > b.left
-    && a.top < b.top + b.height
-    && a.top + a.height > b.top
-}
-
-function classifyDisplayIdNamespace(id: string): 'numeric' | 'indexed' | 'win32_device' | 'other' {
-  if (/^\d+$/u.test(id)) return 'numeric'
-  if (/^(?:screen|monitor):\d+$/iu.test(id)) return 'indexed'
-  if (/^\\\\\.\\display\d+$/iu.test(id)) return 'win32_device'
-  return 'other'
-}
-
-function pointInsideRect(x: number, y: number, rect: PhysicalProjectionBounds): boolean {
-  return x >= rect.left && x < rect.left + rect.width && y >= rect.top && y < rect.top + rect.height
-}
-
-/**
- * Detect whether the active target window resides on a different physical display than the
- * immutable {@link WebRtcStreamViewport} currently streamed to the multimodal model.
- */
-export function isCrossDisplayViewportMismatch(
-  captureStore: ObservationCaptureStore,
-  sessionId: SessionId,
-  viewport: WebRtcStreamViewport,
-  targetGeometry: CaptureGeometry | undefined,
-): boolean {
-  const vpRect = viewportToProjectionBounds(viewport)
-  const fgWin = captureStore.getLastWindows(sessionId).find(w => w.isForeground === true)
-  // Foreground window physical center is immune to 8px DWM shadow overhang and displayId namespace drift.
-  if (fgWin?.bounds !== undefined && fgWin.bounds.width > 0 && fgWin.bounds.height > 0) {
-    const cx = fgWin.bounds.x + fgWin.bounds.width / 2
-    const cy = fgWin.bounds.y + fgWin.bounds.height / 2
-    if (!pointInsideRect(cx, cy, vpRect)) return true
-  }
-  const vpDisplayId = viewport.displayId.trim()
-  const fgDisplayId = fgWin?.displayId?.trim()
-  if (
-    vpDisplayId.length > 0
-    && fgDisplayId !== undefined
-    && fgDisplayId.length > 0
-    && vpDisplayId.toLowerCase() !== fgDisplayId.toLowerCase()
-  ) {
-    const vpNs = classifyDisplayIdNamespace(vpDisplayId)
-    const fgNs = classifyDisplayIdNamespace(fgDisplayId)
-    // Only compare display IDs belonging to the same namespace (never fail Electron numeric ID vs 'primary'/'screen:1').
-    if (vpNs !== 'other' && vpNs === fgNs) return true
-  }
-  if (targetGeometry !== undefined && targetGeometry.cropWidth > 0 && targetGeometry.cropHeight > 0) {
-    const targetRect: PhysicalProjectionBounds = {
-      left: targetGeometry.captureLeft,
-      top: targetGeometry.captureTop,
-      width: targetGeometry.cropWidth,
-      height: targetGeometry.cropHeight,
-    }
-    if (!rectsIntersect(vpRect, targetRect)) return true
-  }
-  return false
 }
 
 /** Resolve projection bounds prioritizing an immutable bound {@link WebRtcStreamViewport}. */

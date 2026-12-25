@@ -24,6 +24,23 @@ export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/** Return `true` when an error represents an explicit cancellation (`AbortError`) or timeout (`TimeoutError`). */
+export function isAbortOrTimeoutError(error: unknown): boolean {
+  if (error instanceof DOMException || error instanceof Error) {
+    return error.name === 'AbortError' || error.name === 'TimeoutError'
+  }
+  return false
+}
+
+/** Format an error as a safe, secret-free diagnostic tag (`<name>` or `<name>:<code>`). */
+export function sanitizeSecurityError(error: unknown): string {
+  if (error instanceof Error) {
+    const code = 'code' in error && typeof error.code === 'string' ? `:${error.code}` : ''
+    return `${error.name}${code}`
+  }
+  return typeof error
+}
+
 /** Execute an asynchronous task while racing against `signal` abort notifications. */
 export async function runWithAbortSignal<T>(signal: AbortSignal, task: () => Promise<T>): Promise<T> {
   if (signal.aborted) throw toAbortedObservationError(signal.reason)

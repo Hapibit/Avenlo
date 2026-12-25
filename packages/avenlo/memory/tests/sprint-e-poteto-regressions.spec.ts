@@ -605,7 +605,7 @@ describe('Sprint E Memory Poteto Regressions (P1-M1..M3 + P2-M1)', () => {
       expect(store.search(query, undefined, 5, view).map(r => r.id)).toEqual([targetRec.id, recFirst.id])
     }
 
-    // 1. mutate: checkWriteGate rejection & throwing change()
+    // 1. mutate: checkWriteGateSync rejection & throwing change()
     await resetPrefsCache()
     bumpPrefsOnDisk()
     await expect(store.remember({

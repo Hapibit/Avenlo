@@ -661,10 +661,6 @@ export async function readAliyunKey(ctx: Context): Promise<string | undefined> {
   return (await resolveAliyunKeyState(ctx)).apiKey
 }
 
-export async function aliyunKeyConfigured(ctx: Context, env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
-  return (await resolveAliyunConfigFor(ctx, env)).apiKey.length > 0
-}
-
 async function storeCredentialApiKey(ctx: Context, ref: CredentialKey, apiKey: string): Promise<boolean> {
   const credentials = credentialProvider(ctx)
   if (credentials === undefined || typeof credentials.modifyRecord !== 'function') return false
@@ -781,18 +777,4 @@ export async function resolveAliyunConfigFor(
     ...(workspaceId === undefined ? {} : { workspaceId }),
     ...(region === undefined ? {} : { region }),
   }
-}
-
-/**
- * 读取当前持久化配置中选中的实时语音服务提供方类型（默认回退 `'aliyun'`）。
- * @param _ctx - Host Cordis 上下文。
- * @param _env - 环境变量来源。
- * @returns 当前生效的 {@link VoiceProviderKind}。
- */
-export async function selectLiveProviderKindFor(
-  _ctx: Context,
-  _env: NodeJS.ProcessEnv = process.env,
-): Promise<VoiceProviderKind> {
-  const stored = await readStoredProviderConfig()
-  return stored.provider === 'openai-compatible' ? 'openai-compatible' : 'aliyun'
 }

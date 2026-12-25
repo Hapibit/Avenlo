@@ -1,7 +1,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it, vi } from 'vitest'
 import { SkydiveRouter } from '../src/skydive-router.js'
-import { classifySkydiveVoiceReflex } from '../src/skydive-reflex.js'
+import { classifySkydiveInstantKeyOrScroll, classifySkydivePlayControl } from '../src/skydive-reflex.js'
 import { UtteranceLifecycleMachine } from '../src/utterance-lifecycle.js'
 import type { ActiveUtterance, VoiceTurnTrace } from '../src/controller-helpers.js'
 
@@ -47,7 +47,7 @@ describe('SkydiveRouter (2-route collapse: local_reflex vs agent)', () => {
     })
 
     const up = '往上'
-    router.dispatchVerifiedUtterance('u1', up, makeUtterance(up), classifySkydiveVoiceReflex(up))
+    router.dispatchVerifiedUtterance('u1', up, makeUtterance(up), classifySkydiveInstantKeyOrScroll(up))
     await vi.waitFor(() => { expect(dispatchSkydiveReflexKey).toHaveBeenCalledTimes(1) })
     expect(dispatchSkydiveReflexKey).toHaveBeenCalledWith('sess-r2', { kind: 'key', key: 'ArrowUp', label: '上', traceId: 'trace-往上' })
     expect(recordReflexRequest).toHaveBeenCalledTimes(1)
@@ -56,7 +56,7 @@ describe('SkydiveRouter (2-route collapse: local_reflex vs agent)', () => {
     expect(routes[0]).toEqual({ route: 'local_reflex', reason: 'key' })
 
     const stop = 'stop'
-    router.dispatchVerifiedUtterance('u2', stop, makeUtterance(stop), classifySkydiveVoiceReflex(stop))
+    router.dispatchVerifiedUtterance('u2', stop, makeUtterance(stop), classifySkydivePlayControl(stop))
     await vi.waitFor(() => { expect(handleSkydivePlayControl).toHaveBeenCalledWith('sess-r2', 'stop') })
     expect(acks).toEqual(['已暂停。'])
     expect(delegations).toEqual([])
@@ -89,14 +89,13 @@ describe('SkydiveRouter (2-route collapse: local_reflex vs agent)', () => {
       dispatchDelegation: (_id, text) => { delegations.push(text) },
     })
 
-    // Named click classifies as a strictly-unique Route A reflex; pure semantic phrases go straight to Route B agent.
-    expect(classifySkydiveVoiceReflex('点击设置')).toEqual({ kind: 'click', name: '设置', label: '设置' })
+    // Pure semantic phrases go straight to Route B agent.
     router.dispatchVerifiedUtterance('u-sem', '帮我看看设置里有什么', uSemantic, undefined)
     expect(delegations).toEqual(['帮我看看设置里有什么'])
     expect(routes[0]).toEqual({ route: 'agent', reason: 'semantic_task' })
 
     // Explicit zero-input denial on Route A releases claim and falls back to Route B agent.
-    router.dispatchVerifiedUtterance('u-fb', 'Esc', makeUtterance('Esc'), classifySkydiveVoiceReflex('Esc'))
+    router.dispatchVerifiedUtterance('u-fb', 'Esc', makeUtterance('Esc'), classifySkydiveInstantKeyOrScroll('Esc'))
     await vi.waitFor(() => { expect(delegations).toEqual(['帮我看看设置里有什么', 'Esc']) })
     expect(routes.slice(1)).toEqual([
       { route: 'local_reflex', reason: 'key' },
@@ -357,7 +356,7 @@ describe('SkydiveRouter (2-route collapse: local_reflex vs agent)', () => {
     })
 
     // Utterance-owned reflex is in flight when a concurrent session-owned play_control arrives.
-    router.dispatchVerifiedUtterance('u-open', '打开设置', makeUtterance('打开设置'), classifySkydiveVoiceReflex('打开设置'))
+    router.dispatchVerifiedUtterance('u-open', '打开设置', makeUtterance('打开设置'), { kind: 'open', name: '设置', label: '设置' })
     router.dispatchSessionOwnedReflex(
       { kind: 'play_control', action: 'pause' },
       () => {},
@@ -372,8 +371,8 @@ describe('SkydiveRouter (2-route collapse: local_reflex vs agent)', () => {
     const openDeferred = Promise.withResolvers<{ handled: boolean; reason?: string }>()
     dispatchSkydiveReflexKey.mockImplementationOnce(() => openDeferred.promise)
     dispatchSkydiveReflexKey.mockResolvedValueOnce({ handled: true })
-    router.dispatchVerifiedUtterance('u-open-2', '打开画图', makeUtterance('打开画图'), classifySkydiveVoiceReflex('打开画图'))
-    router.dispatchVerifiedUtterance('u-key-2', '左', makeUtterance('左'), classifySkydiveVoiceReflex('左'))
+    router.dispatchVerifiedUtterance('u-open-2', '打开画图', makeUtterance('打开画图'), { kind: 'open', name: '画图', label: '画图' })
+    router.dispatchVerifiedUtterance('u-key-2', '左', makeUtterance('左'), classifySkydiveInstantKeyOrScroll('左'))
     openDeferred.resolve({ handled: false, reason: 'target_not_found' })
     await vi.waitFor(() => { expect(delegations).toEqual(['打开设置', '打开画图']) })
     await hostCtx.fiber.dispose()

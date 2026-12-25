@@ -93,7 +93,8 @@ import { registerLiveVoiceRoutes } from '../src/routes.js'
 import { ALIYUN_CREDENTIAL_KEY, readStoredProviderConfig, writeProviderConfig } from '../src/settings.js'
 import { QWEN_OMNI_DEFAULT_VOICE, QWEN_OMNI_VOICES } from '../src/aliyun/voices-catalog.js'
 import { resolveAliyunConfig, type AliyunConfig } from '../src/aliyun/config.js'
-import { generateOrReadVoicePreview, MAX_PREVIEW_CACHE_FILES, type PreviewKind, wrapPcm16AsWav } from '../src/aliyun/preview.js'
+import { generateOrReadVoicePreview, MAX_PREVIEW_CACHE_FILES, type PreviewKind } from '../src/aliyun/preview.js'
+import { encodePcm16ToWav } from '../src/host-utils.js'
 import { resolveLiveVoice } from '../src/voices.js'
 import { createFakeAliyunProvider, createHttpExchange, createTestAgent, provideOwnerAdmission } from './test-doubles.ts'
 
@@ -190,7 +191,7 @@ it.each<{ field: string; kind: PreviewKind; config: AliyunConfig }>([
   { field: 'credential', kind: 'omni', config: { ...previewScope, apiKey: 'synthetic-rotated-key' } },
 ])('does not reuse a clone preview when the effective $field changes', async ({ kind, config }) => {
   const request = { kind, voiceId: 'synthetic-clone-same-id' }
-  const wav = wrapPcm16AsWav(Buffer.from([1, 2, 3, 4]))
+  const wav = encodePcm16ToWav(Buffer.from([1, 2, 3, 4]), 24_000)
   const original = vi.fn(async () => wav)
   const denied = new Error('The new workspace does not own the clone')
   await expect(generateOrReadVoicePreview(previewScope, request, { [kind]: original })).resolves.toEqual(wav)
@@ -222,7 +223,7 @@ it('regenerates auditions when the route falls back to a rotated environment cre
 })
 
 it('keeps the same per-home cache identity when first auditions run concurrently', async () => {
-  const tts = vi.fn(async () => wrapPcm16AsWav(Buffer.from([1, 2, 3, 4])))
+  const tts = vi.fn(async () => encodePcm16ToWav(Buffer.from([1, 2, 3, 4]), 24_000))
   const first = { kind: 'tts', voiceId: 'longanyang' } as const
   const other = { kind: 'tts', voiceId: 'longanhuan' } as const
   await Promise.all([first, other].map(request => generateOrReadVoicePreview(previewScope, request, { tts })))
@@ -239,7 +240,7 @@ it('can still synthesize an audition when the cache key metadata is invalid', as
   await mkdir(root, { recursive: true })
   await writeFile(join(root, '.cache-key-v1'), Buffer.alloc(33))
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
-  const wav = wrapPcm16AsWav(Buffer.from([1, 2, 3, 4]))
+  const wav = encodePcm16ToWav(Buffer.from([1, 2, 3, 4]), 24_000)
   try {
     await expect(generateOrReadVoicePreview(previewScope, { kind: 'tts', voiceId: 'longanyang' }, {
       tts: async () => wav,
@@ -635,7 +636,7 @@ describe('POST /plugins/avenlo-voice/voices/preview and C2/D1 route guarantees',
         const mtime = new Date(baseTime + idx * 1000)
         await utimes(f, mtime, mtime)
       }
-      const newest = wrapPcm16AsWav(Buffer.from([4, 3, 2, 1]))
+      const newest = encodePcm16ToWav(Buffer.from([4, 3, 2, 1]), 24_000)
       await generateOrReadVoicePreview(
         { apiKey: 'sk-preview-allowlist', baseUrl: 'https://dashscope.aliyuncs.com', model: 'qwen3.8-omni-flash-realtime' },
         { kind: 'tts', voiceId: 'longanhuan_v3' },

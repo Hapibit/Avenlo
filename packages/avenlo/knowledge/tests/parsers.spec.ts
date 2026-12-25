@@ -864,4 +864,21 @@ describe('compact TOC detection and trailing-dot heuristic headings', () => {
     expect(subChunk).toBeDefined()
     expect(subChunk?.text).toContain('CRC64')
   })
+
+  it('truncates XLSX sheetTableHeader at 300 UTF-16 code units without splitting surrogate pairs', async () => {
+    const boundaryHeader = `${'h'.repeat(299)}🚀tail`
+    const xlsxBytes = buildTestXlsx([
+      {
+        name: 'EmojiSheet',
+        rows: [
+          [boundaryHeader],
+          ['row-2-value'],
+        ],
+      },
+    ])
+    const lines = await extractXlsxLines(xlsxBytes)
+    expect(lines).toHaveLength(2)
+    expect(lines[1]?.tableHeader).toBe('h'.repeat(299))
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(lines[1]?.tableHeader ?? '')).toBe(false)
+  })
 })

@@ -727,7 +727,7 @@ export interface RegisterGraphToolsOptions {
 function summarizeLargeGraph(rawText: string, byteLength: number): string {
   try {
     const doc: unknown = JSON.parse(rawText)
-    if (!isRecord(doc)) return rawText.slice(0, MAX_GRAPH_READ_INLINE_BYTES)
+    if (!isRecord(doc)) return clipUtf8Buffer(Buffer.from(rawText, 'utf8'), MAX_GRAPH_READ_INLINE_BYTES).toString('utf8')
     const rawNodes: unknown[] = Array.isArray(doc.nodes) ? doc.nodes : []
     const rawEdges: unknown[] = Array.isArray(doc.edges) ? doc.edges : []
     const nodes = rawNodes.slice(0, 200).map(item => isRecord(item)
@@ -750,7 +750,7 @@ function summarizeLargeGraph(rawText: string, byteLength: number): string {
       hint: '图文件较大，已返回结构索引（含准确全文件 hash）；请使用 avenlo_graph_patch 增量修改，或用 avenlo_graph_read_material 按 node_id 读取节点详情。',
     })
   } catch {
-    return rawText.slice(0, MAX_GRAPH_READ_INLINE_BYTES)
+    return clipUtf8Buffer(Buffer.from(rawText, 'utf8'), MAX_GRAPH_READ_INLINE_BYTES).toString('utf8')
   }
 }
 

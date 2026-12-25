@@ -452,12 +452,16 @@ export function createWmInputLease(options: WmInputLeaseOptions): WmInputLeaseHa
     stopCornerPoll()
     if (dropCustomHook) teardownCustomHook()
     if (!preserveEscWatch) removeRawInputDevices()
-    const releasedModifiers = reason === 'wm_input' ? true : releaseModifiers()
+    const localReleaseStatus: 'released' | 'skipped' | 'failed' = reason === 'wm_input'
+      ? 'skipped'
+      : (releaseModifiers() ? 'released' : 'failed')
+    const releasedModifiers = localReleaseStatus === 'released'
     const event: WmInputInterruptEvent = {
       sessionId,
       reason,
       elapsedMs: Number((performance.now() - startedAt).toFixed(3)),
       releasedModifiers,
+      localReleaseStatus,
     }
     options.onInterrupt(event)
     options.onKillSwitch?.(killSwitchReason, event)
