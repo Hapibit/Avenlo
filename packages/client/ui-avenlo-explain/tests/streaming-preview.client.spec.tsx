@@ -631,4 +631,256 @@ describe('ui-avenlo-explain streaming preview pure helpers & live component life
 
     expect(prepareStreamingPreviewHtml('<svg><![CDATA[unclosed>')).toBe('<svg>')
   })
+
+  it('does not re-execute already-run streaming <script> when preceding sibling shifts DOM index, and clears on full document reset', () => {
+    const syncRoot = document.createElement('div')
+    syncRoot.id = 'avenlo-explain-stream-root'
+    document.body.appendChild(syncRoot)
+    const listeners: Array<(ev: { source: unknown; data: unknown }) => void> = []
+    const parentWin = {}
+    const sandboxWindow = { __runs: 0 }
+    const executableScripts = new WeakSet<Node>()
+    let createdExecutableScripts = 0
+
+    const runAttachedExecutableScripts = (node: Node): void => {
+      if (executableScripts.has(node)) {
+        executableScripts.delete(node)
+        runInNewContext(node.textContent ?? '', { window: sandboxWindow })
+        return
+      }
+      if (node instanceof Element) {
+        for (const script of Array.from(node.querySelectorAll('script'))) {
+          if (executableScripts.has(script)) {
+            executableScripts.delete(script)
+            runInNewContext(script.textContent ?? '', { window: sandboxWindow })
+          }
+        }
+      }
+    }
+
+    const origAppend = syncRoot.appendChild.bind(syncRoot)
+    const origReplace = syncRoot.replaceChild.bind(syncRoot)
+    syncRoot.appendChild = <T extends Node>(child: T): T => {
+      const result = origAppend(child)
+      runAttachedExecutableScripts(child)
+      return result
+    }
+    syncRoot.replaceChild = <T extends Node>(nextChild: Node, oldChild: T): T => {
+      const result = origReplace(nextChild, oldChild)
+      runAttachedExecutableScripts(nextChild)
+      return result
+    }
+
+    try {
+      runInNewContext(buildExplainStreamingSyncScript(), {
+        document: {
+          getElementById: (id: string) => (id === 'avenlo-explain-stream-root' ? syncRoot : null),
+          createElement: (tag: string) => {
+            const el = document.createElement(tag)
+            if (tag.toLowerCase() === 'script') {
+              createdExecutableScripts += 1
+              executableScripts.add(el)
+            }
+            return el
+          },
+        },
+        window: {
+          parent: parentWin,
+          addEventListener: (type: string, cb: (ev: { source: unknown; data: unknown }) => void) => {
+            if (type === 'message') listeners.push(cb)
+          },
+        },
+      })
+      const onMsg = listeners[0]
+      expect(onMsg).toBeDefined()
+
+      // Tick 1: initial script at child index 1 executes once
+      onMsg?.({
+        source: parentWin,
+        data: {
+          type: EXPLAIN_STREAM_UPDATE_WIRE_KIND,
+          html: '<div>A</div><script data-id="init">window.__runs += 1;</script>',
+        },
+      })
+      expect(sandboxWindow.__runs).toBe(1)
+      expect(createdExecutableScripts).toBe(1)
+
+      // Tick 2: preceding sibling inserted before <script>, shifting its child index from 1 to 2 -> must NOT re-execute!
+      onMsg?.({
+        source: parentWin,
+        data: {
+          type: EXPLAIN_STREAM_UPDATE_WIRE_KIND,
+          html: '<div>A</div><p>Inserted</p><script data-id="init">window.__runs += 1;</script>',
+        },
+      })
+      expect(sandboxWindow.__runs).toBe(1)
+      expect(createdExecutableScripts).toBe(1)
+      expect(syncRoot.querySelector('p')?.textContent).toBe('Inserted')
+
+      // Tick 3: preceding siblings removed so <script> shifts to index 0 (replaceChild path) -> must NOT re-execute!
+      onMsg?.({
+        source: parentWin,
+        data: {
+          type: EXPLAIN_STREAM_UPDATE_WIRE_KIND,
+          html: '<script data-id="init">window.__runs += 1;</script><p>Inserted</p>',
+        },
+      })
+      expect(sandboxWindow.__runs).toBe(1)
+      expect(createdExecutableScripts).toBe(1)
+
+      // Tick 4: a legitimately distinct second occurrence runs once; shifting both keeps total at 2
+      onMsg?.({
+        source: parentWin,
+        data: {
+          type: EXPLAIN_STREAM_UPDATE_WIRE_KIND,
+          html: '<script data-id="init">window.__runs += 1;</script><p>Inserted</p><script data-id="init">window.__runs += 1;</script>',
+        },
+      })
+      expect(sandboxWindow.__runs).toBe(2)
+      expect(createdExecutableScripts).toBe(2)
+
+      onMsg?.({
+        source: parentWin,
+        data: {
+          type: EXPLAIN_STREAM_UPDATE_WIRE_KIND,
+          html: '<span>Lead</span><script data-id="init">window.__runs += 1;</script><p>Inserted</p><script data-id="init">window.__runs += 1;</script>',
+        },
+      })
+      expect(sandboxWindow.__runs).toBe(2)
+      expect(createdExecutableScripts).toBe(2)
+
+      // Tick 5-6: explicit full document reset clears tracked fingerprints so fresh document executes cleanly
+      onMsg?.({
+        source: parentWin,
+        data: { type: EXPLAIN_STREAM_UPDATE_WIRE_KIND, html: '', reset: true },
+      })
+      expect(syncRoot.childNodes).toHaveLength(0)
+
+      onMsg?.({
+        source: parentWin,
+        data: {
+          type: EXPLAIN_STREAM_UPDATE_WIRE_KIND,
+          html: '<div>Fresh</div><script data-id="init">window.__runs += 1;</script>',
+        },
+      })
+      expect(sandboxWindow.__runs).toBe(3)
+      expect(createdExecutableScripts).toBe(3)
+    } finally {
+      syncRoot.remove()
+    }
+  })
+
+  it('D1 L4: preserves script identity across prepend/reorder, snapshots children against sync DOM mutations, and keeps executedScripts across transient empty frames', () => {
+    const syncRoot = document.createElement('div')
+    syncRoot.id = 'avenlo-explain-stream-root'
+    document.body.appendChild(syncRoot)
+    const listeners: Array<(ev: { source: unknown; data: unknown }) => void> = []
+    const parentWin = {}
+
+    try {
+      runInNewContext(buildExplainStreamingSyncScript(), {
+        document,
+        window: {
+          parent: parentWin,
+          addEventListener: (type: string, cb: (ev: { source: unknown; data: unknown }) => void) => {
+            if (type === 'message') listeners.push(cb)
+          },
+        },
+      })
+      const send = (html: string, reset?: boolean): void => {
+        listeners[0]?.({
+          source: parentWin,
+          data: {
+            type: EXPLAIN_STREAM_UPDATE_WIRE_KIND,
+            html,
+            ...(reset === true ? { reset: true } : {}),
+          },
+        })
+      }
+      const readLog = (): string[] => (syncRoot.dataset.d1Log ? syncRoot.dataset.d1Log.split(',') : [])
+      const readRuns = (): number => Number(syncRoot.dataset.d1Runs ?? '0')
+
+      // (i) Prepending identical <script>S</script> before already-executed <div id="a"><script>S</script></div>
+      const body =
+        'var r=document.getElementById("avenlo-explain-stream-root");'
+        + 'r.dataset.d1Log=(r.dataset.d1Log?r.dataset.d1Log+",":"")+document.currentScript.parentElement.id;'
+      send(`<div id="a"><script>${body}</script></div>`)
+      expect(readLog()).toEqual(['a'])
+
+      send(`<script>${body}</script><div id="a"><script>${body}</script></div>`)
+      expect(readLog()).toEqual(['a', 'avenlo-explain-stream-root'])
+
+      // In-place reconciliation of div#a + sibling shift inside div#a must not re-run either script
+      send(`<script>${body}</script><div id="a" data-v="2"><p>Keep</p><script>${body}</script></div>`)
+      expect(readLog()).toEqual(['a', 'avenlo-explain-stream-root'])
+
+      // Prepending a distinct container <div id="b"> with identical script executes ONLY div#b's script
+      send(
+        `<script>${body}</script>`
+        + `<div id="b"><script>${body}</script></div>`
+        + `<div id="a" data-v="2"><p>Keep</p><script>${body}</script></div>`,
+      )
+      expect(readLog()).toEqual(['a', 'avenlo-explain-stream-root', 'b'])
+
+      // (iii) Transient empty frame without reset:true must NOT clear executedScripts
+      const countBody =
+        'var r=document.getElementById("avenlo-explain-stream-root");'
+        + 'r.dataset.d1Runs=String(Number(r.dataset.d1Runs||"0")+1);'
+      send('', true)
+      send(`<div id="x"><script>${countBody}</script></div>`)
+      expect(readRuns()).toBe(1)
+
+      send('')
+      expect(syncRoot.childNodes).toHaveLength(0)
+
+      send(`<div id="x"><script>${countBody}</script></div><p id="cont">Continued</p>`)
+      expect(readRuns()).toBe(1)
+      expect(syncRoot.querySelector('#cont')?.textContent).toBe('Continued')
+
+      // Explicit reset:true DOES clear executedScripts
+      send('', true)
+      send(`<div id="x"><script>${countBody}</script></div>`)
+      expect(readRuns()).toBe(2)
+
+      // (ii-a) Synchronous appendChild by earlier script during initial insert must not clobber dynamic node or drop trailing sibling
+      send('', true)
+      send(
+        '<script>var b = document.createElement("b"); b.id = "dyn"; document.getElementById("avenlo-explain-stream-root").appendChild(b);</script>'
+        + '<span id="tail">After</span>',
+      )
+      expect(syncRoot.querySelector('#dyn')).not.toBeNull()
+      expect(syncRoot.querySelector('#tail')?.textContent).toBe('After')
+
+      // (ii-b) Synchronous insertBefore by earlier script during replace must not shift have[i] indices or overwrite script
+      send('', true)
+      send('<div id="k0">0</div><div id="k1">1</div>')
+      const k1Node = syncRoot.querySelector('#k1')
+      expect(k1Node).not.toBeNull()
+      send(
+        '<script>var r = document.getElementById("avenlo-explain-stream-root"); var m = document.createElement("mark"); m.id = "lead"; r.insertBefore(m, r.firstChild);</script>'
+        + '<div id="k1">1-updated</div>',
+      )
+      expect(syncRoot.querySelector('#lead')).not.toBeNull()
+      expect(syncRoot.querySelector('script')).not.toBeNull()
+      expect(syncRoot.querySelector('#k1')).toBe(k1Node)
+      expect(k1Node?.textContent).toBe('1-updated')
+
+      // (ii-c) Synchronous removal of a subsequent sibling by earlier script must not throw NotFoundError
+      send('', true)
+      send('<div id="r0">0</div><div id="r1">1</div><div id="r2">2</div>')
+      expect(() => {
+        send(
+          '<script>var target = document.getElementById("r1"); if (target && target.parentNode) target.parentNode.removeChild(target);</script>'
+          + '<p id="n1">N1</p><div id="r2">2-updated</div>',
+        )
+      }).not.toThrow()
+      expect(syncRoot.querySelector('#n1')?.textContent).toBe('N1')
+      expect(syncRoot.querySelector('#r2')?.textContent).toBe('2-updated')
+      const n1 = syncRoot.querySelector('#n1')
+      const r2 = syncRoot.querySelector('#r2')
+      expect(n1 !== null && r2 !== null && Boolean(n1.compareDocumentPosition(r2) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true)
+    } finally {
+      syncRoot.remove()
+    }
+  })
 })

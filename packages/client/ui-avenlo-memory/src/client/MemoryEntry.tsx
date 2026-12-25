@@ -6,9 +6,9 @@ import type React from 'react'
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  ActionMenu, Button, IconRefreshOutlineRegular, IconSearchOutlineRegular, Input, Tooltip,
-  IconCloseOutlineRegular, IconListPenOutlineRegular, IconPlusOutlineRegular, IconRightUpOutlineRegular,
-  IconSlidersTwoOutlineRegular, IconWorkspaceTreeOutlineRegular,
+  ActionMenu, Button, IconClockOutlineRegular, IconRefreshOutlineRegular, IconSearchOutlineRegular, Input, Tooltip,
+  IconCloseOutlineRegular, IconPlusOutlineRegular, IconRightUpOutlineRegular,
+  IconSlidersTwoOutlineRegular, IconWorkspaceTreeOutlineRegular, SegmentedControl,
   isDarwinDesktop, isImeComposing, SelectMenu,
   Tag, useAbortableResource, useAnchoredPosition, useDismissOnOutsidePointer,
 } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -54,6 +54,7 @@ import {
 import { PersonalTodos } from './PersonalTodos.tsx'
 import { CompanionLifestyle } from './CompanionLifestyle.tsx'
 import { HomeTabs } from './HomeCard.tsx'
+import { CompanionNavigation, OWNER_TAB_ORDER, SESSION_TAB_ORDER, type BookTab } from './CompanionNavigation.tsx'
 import { AnimatedDisclosure } from './AnimatedDisclosure.tsx'
 import { PendingMemoryUpdates } from './PendingMemoryUpdates.tsx'
 import { MemoryHealthPanel } from './MemoryHealthPanel.tsx'
@@ -104,7 +105,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const page = presentation === 'page'
   const open = (page || requestedOpen) && !questionHidden
   const [pendingPage, setPendingPage] = useState(0)
-  const [pendingUpdatesExpanded, setPendingUpdatesExpanded] = useState(true)
+  const [pendingUpdatesExpanded, setPendingUpdatesExpanded] = useState<boolean>()
   const [approvedPage, setApprovedPage] = useState(0)
   const [recentPage, setRecentPage] = useState(0)
   const [historyPage, setHistoryPage] = useState(0)
@@ -134,11 +135,11 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const tRef = useRef(t)
   tRef.current = t
   const [confirmingObsolete, setConfirmingObsolete] = useState<{ id: MemoryId; key: string } | null>(null)
-  const [requestedTab, setTab] = useState<'current' | 'history' | 'companion' | 'lifestyle' | 'todo'>(page ? 'companion' : 'current')
+  const [requestedTab, setTab] = useState<BookTab>(page ? 'companion' : 'current')
   const [tabNavDir, setTabNavDir] = useState<'none' | 'forward' | 'backward'>('none')
-  const tabOrder = ['current', 'history', 'companion', 'lifestyle', 'todo'] as const
-  const prevTabIndexRef = useRef<number>(tabOrder.indexOf(page ? 'companion' : 'current'))
-  const selectTab = (next: 'current' | 'history' | 'companion' | 'lifestyle' | 'todo'): void => {
+  const tabOrder = page && owner ? OWNER_TAB_ORDER : SESSION_TAB_ORDER
+  const prevTabIndexRef = useRef(tabOrder.indexOf(page ? 'companion' : 'current'))
+  const selectTab = (next: BookTab): void => {
     const nextIdx = tabOrder.indexOf(next)
     const prevIdx = prevTabIndexRef.current
     if (nextIdx >= 0 && nextIdx !== prevIdx) {
@@ -150,6 +151,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     setTab(next)
   }
   const [lifestyleRequest, setLifestyleRequest] = useState<CompanionLifestyleTabRequest | undefined>(undefined)
+  const [settingsOpen, setSettingsOpen] = useState(false)
   const [companionSectionRequest, setCompanionSectionRequest] = useState<CompanionSettingsSectionRequest | undefined>(undefined)
   const tabId = useId()
   const [newText, setNewText] = useState('')
@@ -867,9 +869,10 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     <span className={css.recallStatus} data-tone={recallBadge.warning ? 'warning' : undefined}>{recallBadge.label}</span>
   )
   const subtitleFiltered = (tab === 'current' && memoryFiltered) || (tab === 'history' && historyFiltered)
-  const pageSubtitle = tab === 'todo' ? t('heroTodoDescription')
-    : tab === 'companion' || tab === 'lifestyle' || data === undefined ? t('companionDescription')
-      : t(subtitleFiltered ? 'summaryLineFiltered' : 'summaryLine', { approved: data.approvedTotal, history: data.historyTotal, evolution: data.evolutionTotal })
+  const pageSubtitle = data !== undefined && (tab === 'history' || tab === 'current')
+    && (subtitleFiltered || data.historyTotal > 0 || data.evolutionTotal > 0)
+    ? t(subtitleFiltered ? 'summaryLineFiltered' : 'summaryLine', { approved: data.approvedTotal, history: data.historyTotal, evolution: data.evolutionTotal })
+    : null
   const escalationStrip = escalations.length === 0 ? null : (
     <div
       className={page ? css.escalationStripPage : css.escalationStrip}
@@ -907,10 +910,13 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
       })}
     </div>
   )
-  const navigateWithScrollTop = (nextTab: 'companion' | 'lifestyle'): void => {
-    selectTab(nextTab); setActionFailed(null); setFeedback(null); setImportReceipt(null)
+  const scrollToTop = (): void => {
     const host = panelRef.current?.closest<HTMLElement>(`.${css.pageHost}`)
     if (host) host.scrollTop = 0
+  }
+  const navigateWithScrollTop = (nextTab: BookTab): void => {
+    selectTab(nextTab); setActionFailed(null); setFeedback(null); setImportReceipt(null)
+    scrollToTop()
   }
   const openLifestyleTab = (targetTab: CompanionLifestyleTab): void => {
     navigateWithScrollTop('lifestyle')
@@ -919,6 +925,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const openDiary = (): void => { openLifestyleTab('life') }
   const openCompanionGrowth = (): void => {
     navigateWithScrollTop('companion')
+    setSettingsOpen(true)
     setCompanionSectionRequest(previous => ({ section: 'growth', token: (previous?.token ?? 0) + 1 }))
   }
   const refreshControl = (
@@ -930,58 +937,21 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     </Tooltip>
   )
   const activeFilterCount = [sourceFilter, domainFilter, categoryFilter, scopeFilter, sceneFilter].filter(item => item !== 'all').length
+  const showPending = pendingUpdatesExpanded ?? (page && data?.pendingTotal === 1)
   const panelBody = open ? (
     <>
-      {page ? <>
-        <header className={css.homeMasthead}>
-          <div className={css.homeIdentity}>
-            <div className={css.homeTitleBar}>
-              <div className={css.homeTitleRow}>
-                <h1>{tab === 'current' && data !== undefined ? t('title') : heading}</h1>
-                {!owner && <Tag tone="info">{t('global')}</Tag>}
-                {(recallBadge?.warning || tab !== 'current' || emptyLibrary) && recallStatus}
-              </div>
-              <div className={css.homeHeaderActions}>
-                {owner && hasCompanion && (
-                  <Button size="sm" variant="outline" className={css.diaryShortcut} onClick={openDiary}>
-                    <IconListPenOutlineRegular size={16} />{t('viewDiary')}
-                  </Button>
-                )}
-                {refreshControl}
-              </div>
-            </div>
-            {(tab !== 'current' || memoryFiltered || (data !== undefined && (data.historyTotal > 0 || data.evolutionTotal > 0))) && <small>{pageSubtitle}</small>}
-          </div>
-        </header>
-        <div className={css.homeNavBar}>
-          <div className={css.homeNavInner}>
-            <HomeTabs
-              className={css.studioTabs}
-              label={t('title')}
-              value={tab}
-              onChange={(value) => {
-                selectTab(value); setFeedback(null); setImportReceipt(null); setActionFailed(null)
-              }}
-              items={[
-                { value: 'current', label: t('currentTab'), id: `${tabId}-current`, panelId: `${tabId}-current-panel` },
-                { value: 'history', label: t('historyTab'), id: `${tabId}-history`, panelId: `${tabId}-history-panel` },
-                ...hasCompanion
-                  ? [{ value: 'companion' as const, label: t('companionTab'), id: `${tabId}-companion`, panelId: `${tabId}-companion-panel` }]
-                  : [],
-                ...owner && hasCompanion
-                  ? [{
-                    value: 'lifestyle' as const,
-                    label: t('lifeLifestyleTab'),
-                    id: `${tabId}-lifestyle`,
-                    panelId: `${tabId}-lifestyle-panel`,
-                  }]
-                  : [],
-                ...owner ? [{ value: 'todo' as const, label: t('todoTab'), id: `${tabId}-todo`, panelId: `${tabId}-todo-panel` }] : [],
-              ]}
-            />
-          </div>
-        </div>
-      </> : <header className={css.header}>
+      {page ? (
+        <CompanionNavigation
+          t={t} title={tab === 'current' && data !== undefined ? t('title') : heading}
+          owner={owner} tab={tab} tabId={tabId} hasCompanion={hasCompanion} settingsOpen={settingsOpen}
+          dirty={companionDrafts.identity !== null || companionDrafts.style !== null
+            || companionDrafts.trait !== '' || companionDrafts.traitEdit !== null}
+          onSettings={() => { setSettingsOpen(!settingsOpen); setCompanionSectionRequest(undefined); scrollToTop() }}
+          onDiary={openDiary} onSelect={navigateWithScrollTop}
+        >
+          {refreshControl}
+        </CompanionNavigation>
+      ) : <header className={css.header}>
         <div className={css.headerTop}>
           <div className={css.headerTitleGroup}>
             <strong>{t('title')}</strong>
@@ -1014,6 +984,13 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
         />
       </header>}
       <div className={page ? css.homeContent : css.popoverContent}>
+        {page && (!owner || pageSubtitle !== null || recallBadge?.warning || (emptyLibrary && recallStatus)) && (
+          <div className={css.pageMeta}>
+            {!owner && <Tag tone="info">{t('global')}</Tag>}
+            {pageSubtitle}
+            {(recallBadge?.warning || emptyLibrary) && recallStatus}
+          </div>
+        )}
         {page && escalationStrip}
         {actionFailed && (
           <div className={css.alert} role="alert">
@@ -1369,8 +1346,8 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
             }
             return <>
               {data.pending.length > 0 && <PendingMemoryUpdates
-                data={data} t={t} ready={ready} expanded={pendingUpdatesExpanded}
-                onToggle={() => { setPendingUpdatesExpanded(value => !value) }}
+                data={data} t={t} ready={ready} expanded={showPending}
+                onToggle={() => { setPendingUpdatesExpanded(!showPending) }}
                 onApprove={approveDraftItem} onReject={canRejectDraft ? rejectDraftItem : undefined}
                 onPage={setPendingPage}
               />}
@@ -1467,12 +1444,12 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
               <p className={management.emptyHint}>{t('emptyHistoryHint')}</p>
             </div>
             : <div className={css.historyGroups}>
-              <HomeTabs label={t('historyTab')} value={historySection} onChange={(value) => {
+              <SegmentedControl id={tabId} label={t('historyTab')} value={historySection} onChange={(value) => {
                 setHistorySection(value)
                 if (value === 'evolutions' && historyStatusFilter !== 'all') { setHistoryStatusFilter('all'); resetListPages() }
-              }} items={[
-                { value: 'changes', label: `${t('changesTab')} ${data.historyTotal}`, id: `${tabId}-changes`, panelId: `${tabId}-changes-panel` },
-                { value: 'evolutions', label: `${t('evolutionTab')} ${data.evolutionTotal}`, id: `${tabId}-evolutions`, panelId: `${tabId}-evolutions-panel` },
+              }} options={[
+                { value: 'changes', label: `${t('changesTab')} ${data.historyTotal}` },
+                { value: 'evolutions', label: t('evolutionTab') },
               ]} />
               {owner && <div className={`${css.memoryTools} ${page ? css.toolsSurface : ''}`}>
                 <div className={css.homeSearch}>
@@ -1590,6 +1567,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
                   {data.history.length === 0 ? (historyFiltered
                     ? <FilteredEmpty t={t} onClear={clearFilters} />
                     : <div className={css.historyEmpty}>
+                      <IconClockOutlineRegular size={26} />
                       <p className={management.emptyTitle}>{t('historyEmpty')}</p>
                       <p className={management.emptyHint}>{t('emptyHistoryHint')}</p>
                     </div>) : <ul className={`${css.list} ${management.timeline}`}>
@@ -1637,7 +1615,8 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
                 : <MemoryEvolutionsTabPanel
                   panelId={`${tabId}-evolutions-panel`} tabLabelId={`${tabId}-evolutions`} page={page}
                   {...(data.persona === undefined ? {} : { persona: data.persona })}
-                  evolutions={data.evolutions} evolutionPage={data.evolutionPage} evolutionPages={data.evolutionPages}
+                  evolutions={data.evolutions} evolutionTotal={data.evolutionTotal}
+                  evolutionPage={data.evolutionPage} evolutionPages={data.evolutionPages}
                   evolutionRecordById={evolutionRecordById} historyFiltered={historyFiltered} ready={ready}
                   confirmContextKey={confirmContextKey} t={t} onClearFilters={clearFilters} onEvolutionPage={setEvolutionPage}
                   onUndo={(id) => { void perform(signal => undo(id, signal), 'undone') }}
@@ -1651,7 +1630,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
                 />}
             </div>)}
           {tab === 'companion' && data.persona !== undefined && data.current !== undefined && <>
-            {page && (
+            {page && !settingsOpen && (
               <CompanionLifeHero
                 t={t}
                 persona={data.persona}
@@ -1667,18 +1646,18 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
                 {...(subscribeChanges === undefined ? {} : { subscribeChanges })}
                 refreshToken={revision}
                 onDataMutated={() => { setRevision(value => value + 1) }}
-                onOpenMemory={() => { selectTab('current') }}
+                onOpenMemory={() => { navigateWithScrollTop('current') }}
                 {...(data.current.moodEnabled !== false && data.current.mood.reason.trim() !== ''
                   ? { moodReason: data.current.mood.reason }
                   : {})}
                 {...(owner ? {
                   onOpenLifestyle: openDiary,
                   onOpenLifestyleTab: openLifestyleTab,
-                  onOpenTodos: () => { selectTab('todo') },
+                  onOpenTodos: () => { navigateWithScrollTop('todo') },
                 } : {})}
               />
             )}
-            <CompanionSettings persona={data.persona} current={data.current} t={t} ready={ready}
+            {(!page || !owner || settingsOpen) && <CompanionSettings persona={data.persona} current={data.current} t={t} ready={ready}
               trialSessionId={props.view === 'owner' ? props.actionSessionId : props.sessionId}
               evolutionSessionId={props.view === 'owner' ? props.actionSessionId : props.sessionId}
               {...(companionSectionRequest === undefined ? {} : { requestedSection: companionSectionRequest })}
@@ -1688,7 +1667,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
               onCommitted={() => { setRevision(value => value + 1) }}
               {...setGrowthEnabled === undefined ? {} : { onGrowthEnabled: (enabled: boolean) => {
                 void perform(signal => setGrowthEnabled(enabled, signal), enabled ? 'growthOn' : 'growthOff')
-              } }} />
+              } }} />}
           </>}
         </div>}
         {page && owner && (

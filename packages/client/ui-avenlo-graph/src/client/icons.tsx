@@ -142,6 +142,44 @@ export function ChevronDownIcon(props: IconProps): React.JSX.Element {
   )
 }
 
+/** Compact upward chevron icon for search and reader navigation triggers. */
+export function ChevronUpIcon(props: IconProps): React.JSX.Element {
+  return (
+    <Svg {...props}>
+      <path d="m18 15-6-6-6 6" />
+    </Svg>
+  )
+}
+
+/** Close / dismiss cross icon for overlays and search bars. */
+export function CloseIcon(props: IconProps): React.JSX.Element {
+  return (
+    <Svg {...props}>
+      <path d="M18 6 6 18" />
+      <path d="m6 6 12 12" />
+    </Svg>
+  )
+}
+
+/** Sparkle icon for AI subgraph expansion actions. */
+export function SparkleIcon(props: IconProps): React.JSX.Element {
+  return (
+    <Svg {...props}>
+      <path d="m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9Z" />
+      <path d="M19 17v4M17 19h4" />
+    </Svg>
+  )
+}
+
+/** Bolt icon for interactive explain actions. */
+export function BoltIcon(props: IconProps): React.JSX.Element {
+  return (
+    <Svg {...props}>
+      <path d="M13 2 4 14h7l-1 8 9-12h-7z" />
+    </Svg>
+  )
+}
+
 /** Top-to-bottom layout direction icon. */
 export function LayoutVerticalIcon(props: IconProps): React.JSX.Element {
   return (

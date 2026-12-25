@@ -243,6 +243,8 @@ export interface QqTranslator {
   readonly phaseSaved: string
   readonly reloadBaselineButton: string
   readonly navAria: string
+  readonly expandList: (remaining: number) => string
+  readonly collapseList: string
   readonly tabGateway: string
   readonly unavailableCardTitle: string
   readonly unavailableCardSubtitle: string
@@ -491,6 +493,8 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
       phaseSaved: 'Saved',
       reloadBaselineButton: 'Refresh Latest',
       navAria: 'QQ Companion sections',
+      expandList: remaining => `Show ${remaining} more`,
+      collapseList: 'Show less',
       tabGateway: 'Connection & Settings',
       unavailableCardTitle: 'QQ Companion Not Ready',
       unavailableCardSubtitle: 'The QQ companion service is currently offline.',
@@ -756,6 +760,8 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
     phaseSaved: '已保存',
     reloadBaselineButton: '刷新最新设置',
     navAria: 'QQ 分身功能导航',
+    expandList: remaining => `展开其余 ${remaining} 条`,
+    collapseList: '收起列表',
     tabGateway: '连接与设置',
     unavailableCardTitle: 'QQ 分身暂未就绪',
     unavailableCardSubtitle: '请等待本地服务启动完成后再试。',

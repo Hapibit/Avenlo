@@ -1,6 +1,6 @@
 /* Companion Studio: Quiet Switch, Asymmetric 2-Col Studio Grid, Zero-Nesting Controls & Scoped Diff Modal. */
 .settings { min-width: 0; container-type: inline-size; }
-.sectionNavBar { display: flex; min-width: 0; }
+.sectionNavBar { display: flex; min-width: 0; padding-top: 8px; }
 
 .sectionPanel,
 .studioMain,
@@ -106,14 +106,26 @@
 }
 
 .settings section.editorCard > div:first-child { padding: 16px 24px 13px; border-bottom: 0.5px solid var(--dsw-alias-border-l1); }
-.settings section.editorCard > div:first-child h2 { font-size: 15px; font-weight: 500; letter-spacing: -0.01em; }
+.settings section.editorCard > div:first-child h2 { font-size: 16px; font-weight: 500; letter-spacing: -0.01em; }
 .cardHint { color: var(--dsw-alias-label-tertiary); font-size: 12px; font-weight: 400; line-height: 1.5; }
 .cardBody { padding: 20px 24px 24px; }
 .identityFields { gap: 16px; }
 .identityNameRow { max-width: 380px; }
+@container (min-width: 700px) {
+  .identityFields > label,
+  .identityNameRow > label {
+    display: grid;
+    grid-template-columns: 112px minmax(0, 1fr);
+    align-items: baseline;
+    gap: 16px;
+  }
+  .identityFields > label > span { padding-top: 9px; }
+  .identityNameRow { max-width: 480px; }
+  .identityFields > label { align-items: start; }
+}
 
 .settings .identityFields textarea {
-  min-height: 176px;
+  min-height: 136px;
   max-height: 400px;
   field-sizing: content;
   resize: none;

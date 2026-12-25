@@ -10,6 +10,7 @@ import { Button, IconUserOutlineRegular, Modal } from '@deepseek-ai/dsh-client-u
 import type { MemoryId, MemoryOwnerCommand, MemoryOwnerPlan, MemoryRecord, MemoryScope } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { CompanionRootSessionOption, MemoryOwnerInjected, EntryActionResult } from './types.ts'
 import { MemoryEntry } from './MemoryEntry.tsx'
+import { withOccurrenceKeys } from './ui-helpers.ts'
 import type { NS, MemoryKey } from './locales.ts'
 import css from './MemoryEntry.module.css'
 
@@ -241,8 +242,11 @@ export function CompanionPage({
         </li>)}</ul></section>}
         {preview.after.length > 0 && <section>
           <h3>{t(rejectingDrafts ? 'rejectSelected' : 'afterChange')}</h3>
-          <ul className={css.list}>{preview.after.map(record => (
-            <li key={`${record.category}-${record.scope?.kind ?? 'global'}-${record.text}-${record.source.detail}`}>
+          <ul className={css.list}>{withOccurrenceKeys(
+            preview.after,
+            record => JSON.stringify([record.category, record.scope?.kind ?? 'global', record.text, record.source.detail]),
+          ).map(({ item: record, key }) => (
+            <li key={key}>
               <small>
                 {t(record.category)} ·{' '}
                 {t(record.scope?.kind === 'workspace'

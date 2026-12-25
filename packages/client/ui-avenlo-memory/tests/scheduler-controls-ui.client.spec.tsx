@@ -256,11 +256,13 @@ describe('companion auto-schedule UI controls and RPC wiring', () => {
     // 日记 · 复盘页签既有控件
     fireEvent.click(screen.getByRole('tab', { name: zh.lifeDiaryReview }))
     expect(screen.getByText('已有模拟日记记录')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: zh.lifeOpenWriter }))
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: zh.lifeGenerateDiary }))
     })
     expect(f.generate).toHaveBeenCalledWith(rootId, 'diary', '2026-11-13', expect.any(AbortSignal))
 
+    fireEvent.click(screen.getByRole('button', { name: zh.lifePromiseAdd }))
     fireEvent.change(screen.getByRole('textbox', { name: zh.lifePromiseText }), { target: { value: '周末整理书架' } })
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: zh.lifePromiseAdd }))

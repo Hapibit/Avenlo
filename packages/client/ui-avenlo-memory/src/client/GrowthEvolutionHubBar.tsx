@@ -161,6 +161,9 @@ export function GrowthEvolutionHubBar({
             {lastRunAt !== null ? t('growthHubLastRun', { at: lastRunAt }) : t('growthHubLastRunNever')}
           </span>
         </div>
+        {persona.growthEnabled && autoState.enabled && (
+          <progress className={evo.turnProgress} value={autoState.turnsSince} max={autoState.everyTurns} aria-label={autoStatusLine} />
+        )}
         {autoState.lastSummary !== undefined && (
           <p className={evo.lastSummaryLine}>{autoState.lastSummary}</p>
         )}
@@ -211,6 +214,7 @@ export interface MemoryEvolutionsTabPanelProps {
   readonly page: boolean
   readonly persona?: PersonaRecordWithGrowthMeta | undefined
   readonly evolutions: readonly MemoryEvolutionEntry[]
+  readonly evolutionTotal: number
   readonly evolutionPage: number
   readonly evolutionPages: number
   readonly evolutionRecordById: ReadonlyMap<MemoryId, MemoryRecord>
@@ -243,6 +247,7 @@ export function MemoryEvolutionsTabPanel({
   page,
   persona,
   evolutions,
+  evolutionTotal,
   evolutionPage,
   evolutionPages,
   evolutionRecordById,
@@ -283,7 +288,8 @@ export function MemoryEvolutionsTabPanel({
         aria-label={t('growthHubLogDividerHeading')}
       >
         <div className={management.sectionHeading}>
-          <h3 className={management.sectionTitle}>{t('evolutions')}</h3>
+          <h3 className={management.sectionTitle}>{t('growthHubLogDividerHeading')}</h3>
+          <span className={css.count}>{evolutionTotal}</span>
           <small className={management.emptyHint}>{t('growthHubLogDividerHint')}</small>
         </div>
         {evolutions.length === 0 ? (

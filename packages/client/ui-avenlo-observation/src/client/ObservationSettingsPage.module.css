@@ -161,8 +161,6 @@
   color: var(--dsw-alias-label-primary);
 }
 
-.badgeInner { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; line-height: 1.35; }
-
 .statusMeta {
   display: inline-flex;
   align-items: center;
@@ -278,11 +276,7 @@
 
 .fieldLabel { font-size: 12px; font-weight: 500; color: var(--dsw-alias-label-secondary); }
 
-.fieldActions,
-.r2Actions { display: flex; align-items: center; flex-wrap: wrap; }
-
-.fieldActions { gap: 10px; margin-top: 10px; }
-.r2Actions { justify-content: flex-end; gap: 8px; }
+.fieldActions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
 
 .r2PreviewImg {
   display: block;

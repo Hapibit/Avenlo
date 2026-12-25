@@ -2345,6 +2345,9 @@ it('queries document-relative voice settings for PTT, blocks missing key when no
     addEventListener: vi.fn(),
     removeEventListener: vi.fn(),
   })
+  vi.stubGlobal('document', {
+    baseURI: 'http://127.0.0.1:4173/subpath/',
+  })
   vi.stubGlobal('fetch', fetchMock)
 
   try {
@@ -2356,7 +2359,7 @@ it('queries document-relative voice settings for PTT, blocks missing key when no
     f.emit({ type: 'bubble-action', petId: 'avenlo-pet', generation: 2, actionId: 'voice-reply' })
     await vi.waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
-        'plugins/avenlo-voice/settings',
+        'http://127.0.0.1:4173/subpath/plugins/avenlo-voice/settings',
         expect.objectContaining({ credentials: 'same-origin' }),
       )
       expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({

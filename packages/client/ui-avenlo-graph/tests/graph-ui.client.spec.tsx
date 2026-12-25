@@ -215,6 +215,79 @@ describe('GraphReader, GraphTab, and GraphPanel UI behavior', () => {
     }
   })
 
+  it('D4 L4: bails out of GraphReader clipboard copy resolution and timeout when unmounted before writeText settles', async () => {
+    vi.useFakeTimers()
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+    const pendingCopy = Promise.withResolvers<undefined>()
+    const writeText = vi.fn(() => pendingCopy.promise)
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    try {
+      act(() => {
+        root?.render(
+          <GraphReader
+            material={{ id: 'm-copy', label: 'Ref Link', material: 'link', href: 'https://example.com/spec' }}
+            index={0}
+            total={1}
+            labels={readerLabels}
+            onClose={() => {}}
+            onPrevious={() => {}}
+            onNext={() => {}}
+            onSave={() => {}}
+          />,
+        )
+      })
+      const copyButton = Array.from(container.querySelectorAll('button'))
+        .find(button => button.textContent === readerLabels.copy)
+      expect(copyButton).toBeDefined()
+
+      // Click copy, then unmount BEFORE clipboard.writeText resolves
+      act(() => { copyButton?.click() })
+      expect(writeText).toHaveBeenCalledWith('https://example.com/spec')
+      act(() => { root?.unmount(); root = undefined })
+
+      const setTimeoutSpy = vi.spyOn(window, 'setTimeout')
+      await act(async () => {
+        pendingCopy.resolve(undefined)
+        await Promise.resolve()
+      })
+      expect(setTimeoutSpy).not.toHaveBeenCalled()
+      expect(vi.getTimerCount()).toBe(0)
+
+      // Mounted path still updates to copied and resets after 1500ms
+      writeText.mockResolvedValueOnce(undefined)
+      root = createRoot(container)
+      act(() => {
+        root?.render(
+          <GraphReader
+            material={{ id: 'm-copy-live', label: 'Ref Link', material: 'link', href: 'https://example.com/live' }}
+            index={0}
+            total={1}
+            labels={readerLabels}
+            onClose={() => {}}
+            onPrevious={() => {}}
+            onNext={() => {}}
+            onSave={() => {}}
+          />,
+        )
+      })
+      const liveCopyButton = Array.from(container.querySelectorAll('button'))
+        .find(button => button.textContent === readerLabels.copy)
+      await act(async () => {
+        liveCopyButton?.click()
+        await Promise.resolve()
+      })
+      expect(liveCopyButton?.textContent).toBe(readerLabels.copied)
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500) })
+      expect(liveCopyButton?.textContent).toBe(readerLabels.copy)
+    } finally {
+      if (originalClipboard !== undefined) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard)
+      } else {
+        Reflect.deleteProperty(navigator, 'clipboard')
+      }
+    }
+  })
+
   it('scopes window paste listener to a visible GraphCanvas whose focus is not outside root', () => {
     const sessionId = 'session-paste-test'
     act(() => {
@@ -1591,5 +1664,56 @@ describe('GraphReader, GraphTab, and GraphPanel UI behavior', () => {
     expect(chipSignal?.aborted).toBe(true)
     updateDeferred.reject(new DOMException('Aborted', 'AbortError'))
     await act(async () => { await Promise.resolve() })
+  })
+
+  it('renders the editor textarea and saves typed content when editing an empty downloadable file', () => {
+    const onSave = vi.fn()
+    const onDownload = vi.fn()
+    act(() => {
+      root?.render(
+        <GraphReader
+          material={{
+            id: 'file-empty-downloadable',
+            label: 'Empty Attachment',
+            material: 'file',
+            content: '',
+            fileName: 'spec.pdf',
+            mime: 'application/pdf',
+          }}
+          index={0}
+          total={1}
+          labels={{ ...readerLabels, download: zh.downloadAttachment }}
+          onClose={() => {}}
+          onPrevious={() => {}}
+          onNext={() => {}}
+          onSave={onSave}
+          onDownload={onDownload}
+        />,
+      )
+    })
+
+    // At rest, downloadable empty file shows download button without empty placeholder or textarea.
+    const downloadButton = Array.from(container.querySelectorAll('button'))
+      .find(button => button.textContent === zh.downloadAttachment)
+    expect(downloadButton).toBeDefined()
+    expect(container.querySelector('textarea')).toBeNull()
+    expect(container.textContent).not.toContain(readerLabels.empty)
+
+    // Clicking Edit reveals the textarea, accepts input, and saves typed content.
+    const editButton = Array.from(container.querySelectorAll('button'))
+      .find(button => button.textContent === readerLabels.edit)
+    expect(editButton).toBeDefined()
+    act(() => { editButton?.click() })
+
+    const textarea = container.querySelector<HTMLTextAreaElement>('textarea')
+    expect(textarea).not.toBeNull()
+    act(() => {
+      if (textarea !== null) textarea.value = 'Added notes for empty file'
+    })
+    const saveButton = Array.from(container.querySelectorAll('button'))
+      .find(button => button.textContent === readerLabels.save)
+    expect(saveButton).toBeDefined()
+    act(() => { saveButton?.click() })
+    expect(onSave).toHaveBeenCalledWith('Added notes for empty file')
   })
 })

@@ -324,7 +324,6 @@ export const MemoryRecordRow = memo(function MemoryRecordRow({
           </div>}
           {owner ? <div className={management.scopeRow}>
             <span>{t('scope')}</span>
-            {/* biome-ignore lint/a11y/useSemanticElements: role="group" preserves inline flex layout without fieldset box quirks. */}
             <div className={management.scopeGroup} role="group" aria-label={t('scope')}>
               {(['global', 'workspace', 'session'] as const).map((kind) => {
                 const workspaceUnavailable = kind === 'workspace' && actionWorkspaceId === undefined

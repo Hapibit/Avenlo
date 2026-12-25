@@ -125,16 +125,6 @@
   min-width: 0;
 }
 
-.reviewItemMeta > span:not(:last-child)::after {
-  content: '';
-  flex: none;
-  width: 3px;
-  height: 3px;
-  margin-inline-start: 7px;
-  border-radius: 50%;
-  corner-shape: round;
-  background: var(--dsw-alias-border-l3);
-}
 
 .layerTag {
   color: var(--dsw-alias-label-secondary);
@@ -386,15 +376,11 @@ button.dangerSolidBtn {
 
 .interactionStatsItems {
   display: inline-flex;
-  align-items: center;
+  align-items: baseline;
   flex-wrap: wrap;
-  gap: 4px 8px;
+  gap: 6px 18px;
   color: var(--dsw-alias-label-primary);
   font-variant-numeric: tabular-nums;
-}
-
-.interactionStatDot {
-  color: var(--dsw-alias-label-tertiary);
 }
 
 .cycleEmptyNotice {
@@ -483,32 +469,6 @@ button.dangerSolidBtn {
 }
 
 /* Summary Mood Reason & Posture Card */
-.pageMoodReasonStrip {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 4px 10px;
-  margin: 0;
-  padding: 9px 14px;
-  border: 0.5px solid var(--dsw-alias-border-l1);
-  border-radius: var(--dsw-radius-md);
-  background: var(--dsw-alias-bg-layer-1);
-  font-size: 13px;
-  line-height: 1.55;
-}
-
-.pageMoodReasonLabel {
-  flex: none;
-  color: var(--dsw-alias-label-secondary);
-  font-size: 12px;
-  font-weight: 500;
-}
-
-.pageMoodReasonText {
-  min-width: 0;
-  color: var(--dsw-alias-label-secondary);
-  overflow-wrap: anywhere;
-}
 
 .statusNoteCard {
   display: flex;
@@ -584,16 +544,6 @@ button.dangerSolidBtn {
   line-height: 18px;
 }
 
-.postureConstraintItem:not(:last-child)::after {
-  content: '';
-  flex: none;
-  width: 3px;
-  height: 3px;
-  margin-inline-start: 7px;
-  border-radius: 50%;
-  corner-shape: round;
-  background: var(--dsw-alias-border-l3);
-}
 
 .reviewItemActions > button:focus-visible,
 .inlineConfirmActions > button:focus-visible,

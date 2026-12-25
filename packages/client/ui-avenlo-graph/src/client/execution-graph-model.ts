@@ -50,7 +50,6 @@ export interface KvCacheMetrics {
   readonly outputTokens: number
 }
 
-export type ExecutionNodeKind = 'turn' | 'assistant' | 'tool' | 'fold_capsule'
 export type ExecutionToolStatus = 'running' | 'done' | 'error'
 export type ExecutionToolCategory = 'standard' | 'subagent' | 'workflow'
 

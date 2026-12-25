@@ -2,6 +2,7 @@
  * (2412–2460). Copyright (c) 2026 xingzhu, MIT. Runtime IO is not copied.
  */
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
+import { IconChevronDownOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import css from './MemoryEntry.module.css'
 
 interface IndicatorRect {
@@ -31,7 +32,6 @@ function useSlidingRect(
     }
   }, [])
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: dependencyKey triggers layout re-measurement on active item change.
   useLayoutEffect(() => {
     const container = containerRef.current
     if (container === null) return
@@ -148,13 +148,32 @@ export function HomeCard({ title, subtitle, extra, children, className }: {
   </section>
 }
 
+/** Keep form controls mounted across disclosure toggles, including unfinished edits and validation. */
+export function SettingsSection({ title, status, unsaved, children }: {
+  title: string
+  status?: ReactNode
+  unsaved?: string | undefined
+  children: ReactNode
+}) {
+  return <section className={css.settingsSection} aria-label={title}>
+    <details>
+      <summary>
+        <h2>{title}</h2>
+        {unsaved && <span className={css.unsavedMark} role="img" aria-label={unsaved} />}
+        {status}
+        <IconChevronDownOutlineRegular size={16} />
+      </summary>
+      <div className={css.settingsFields}>{children}</div>
+    </details>
+  </section>
+}
+
 /**
  * Keep the reference Field's label, input and muted hint together.
  * @param props - Label, optional help text and the original controlled input.
  * @returns The same vertical field grouping without a second value owner.
  */
 export function HomeField({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
-  // biome-ignore lint/a11y/noLabelWithoutControl: HomeField wraps caller's input/select/textarea and preserves .closest('label') semantics.
   return <label className={css.homeField}><span>{label}</span>{children}{hint && <small>{hint}</small>}</label>
 }
 
@@ -246,7 +265,7 @@ export function HomeTabs<Value extends string>({ label, value, items, onChange, 
       data-dirty={item.dirty === true ? 'true' : undefined}
       tabIndex={value === item.value ? 0 : -1} onClick={() => { onChange(item.value) }} onKeyDown={(event) => { keyDown(event, index) }}>
       {item.label}
-      {item.dirty === true && <span className={css.tabDirtyDot} data-tab-dirty="true" aria-hidden="true" />}
+      {item.dirty === true && <span className={css.unsavedMark} data-tab-dirty="true" aria-hidden="true" />}
     </button>)}
   </div>
 }

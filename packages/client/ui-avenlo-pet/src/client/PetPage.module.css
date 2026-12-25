@@ -27,8 +27,6 @@
 .organizerRuleGroup,
 .organizerRuleList,
 .organizerPreviewBox,
-.organizerPreviewList,
-.organizerPreviewItem,
 .organizerLedgerPanel {
   display: flex;
   flex-direction: column;
@@ -353,7 +351,6 @@ button.petTabActive:active,
 }
 
 .inlineLinkBtn:disabled { background: transparent; color: var(--dsw-alias-label-tertiary); opacity: 0.72; cursor: default; }
-.menuAnchorWrap { display: flex; width: 100%; }
 
 .menuSelectTrigger {
   box-sizing: border-box;
@@ -378,9 +375,6 @@ button.petTabActive:active,
 }
 
 .menuSelectTrigger:disabled { color: var(--dsw-alias-label-tertiary); cursor: default; opacity: 0.65; }
-.menuSelectValue { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.menuSelectChevron { flex: none; color: var(--dsw-alias-label-secondary); transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1); }
-.menuSelectTrigger[aria-expanded="true"] .menuSelectChevron { transform: rotate(180deg); }
 
 .greetingInput {
   box-sizing: border-box;
@@ -548,7 +542,6 @@ button.petTabActive:active,
 
 .stages,
 .organizerRuleList,
-.organizerPreviewList,
 .organizerLedgerList { margin: 0; padding: 0; list-style: none; }
 
 .stages li {
@@ -597,38 +590,6 @@ button.petTabActive:active,
 
 .organizerRuleText { min-width: 0; font-size: 12.5px; line-height: 1.5; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
 .organizerPreviewBox { gap: 8px; }
-.organizerPreviewList { gap: 8px; }
-.organizerPreviewItem { gap: 4px; box-sizing: border-box; min-height: 44px; padding: 8px 0; border-bottom: 0.5px solid var(--dsw-alias-border-l1); }
-.organizerPreviewHead { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
-
-.organizerBadgeMove,
-.organizerBadgeSkip,
-.organizerBadgeCustom {
-  display: inline-flex;
-  align-items: center;
-  height: 20px;
-  padding: 0 7px;
-  border-radius: 999px;
-  corner-shape: round;
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 16px;
-  white-space: nowrap;
-}
-
-.organizerBadgeMove { color: var(--dsw-alias-state-success-primary); background: var(--dsw-alias-state-success-tertiary); }
-.organizerBadgeSkip { color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-layer-1); border: 0.5px solid var(--dsw-alias-border-l2); }
-.organizerBadgeCustom { color: var(--dsw-alias-link); background: var(--dsw-alias-state-business-tertiary); }
-
-.organizerPath {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--dsw-alias-label-primary);
-  overflow-wrap: anywhere;
-}
-
-.organizerPreviewMeta { font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
 .organizerLedgerPanel { gap: 10px; }
 .organizerLedgerHeader { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px 14px; }
 
@@ -739,7 +700,6 @@ button.petTabActive:active,
   button.petTabActive:active,
   .tabAdd:active:not(:disabled),
   .dangerButton:active:not(:disabled) { transform: none; }
-  .menuSelectChevron,
   .detailsCard > summary::before,
   .stageConfirm details > summary::before { transition: none; }
 }

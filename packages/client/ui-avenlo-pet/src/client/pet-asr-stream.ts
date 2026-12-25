@@ -12,6 +12,9 @@ import {
 /** Document-relative WebSocket endpoint for streaming Pet PTT speech recognition. */
 export const PET_ASR_STREAM_ROUTE = 'plugins/avenlo-voice/asr-stream'
 
+/** Document-relative HTTP endpoint for cached voice settings readiness checks. */
+export const PET_VOICE_SETTINGS_ROUTE = 'plugins/avenlo-voice/settings'
+
 const TARGET_SAMPLE_RATE = 16_000
 const FRAME_SAMPLES = 640
 const MAX_QUEUED_FRAMES = 250
@@ -40,17 +43,70 @@ export interface VoiceSettingsReadinessCache {
   dispose(): void
 }
 
-function canFetchVoiceSettings(): boolean {
-  const winLoc = typeof window !== 'undefined'
-    ? (Reflect.get(window, 'location') as { origin?: unknown } | undefined)
+/**
+ * Resolve the voice settings readiness URL against `document.baseURI`, returning `undefined`
+ * outside HTTP(S) or packaged Electron (`dsh-app://app/`) document environments so
+ * non-document/jsdom harnesses never trigger `ERR_INVALID_URL`.
+ * @param route - Document-relative settings path (defaults to `plugins/avenlo-voice/settings`).
+ * @returns Resolved `http://`, `https://`, or `dsh-app://app/` URL string, or `undefined` when unavailable.
+ */
+export function resolveVoiceSettingsUrl(route: string = PET_VOICE_SETTINGS_ROUTE): string | undefined {
+  if (typeof globalThis.fetch !== 'function') return undefined
+  const base = typeof document !== 'undefined' && typeof document.baseURI === 'string' && document.baseURI.length > 0
+    ? document.baseURI
     : undefined
-  return typeof globalThis.fetch === 'function'
-    && typeof winLoc?.origin === 'string'
-    && /^https?:/iu.test(winLoc.origin)
+  if (base === undefined) return undefined
+  let url: URL
+  try {
+    url = new URL(route, base)
+  } catch {
+    return undefined
+  }
+  const allowedOrigin = url.protocol === 'http:'
+    || url.protocol === 'https:'
+    || (url.protocol === 'dsh-app:' && url.hostname === 'app')
+  if (!allowedOrigin) return undefined
+  return url.toString()
 }
 
 function isSignalAborted(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true
+}
+
+function createVoiceSettingsCancelError(signal: AbortSignal | undefined): Error {
+  return signal?.reason instanceof Error ? signal.reason : new Error('Voice settings check cancelled')
+}
+
+async function awaitWithCallerSignal<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  disposeSignal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted === true) throw createVoiceSettingsCancelError(signal)
+  if (disposeSignal?.aborted === true) throw createVoiceSettingsCancelError(signal)
+  if (signal === undefined && disposeSignal === undefined) return await promise
+  let onCallerAbort: (() => void) | undefined
+  let onDisposeAbort: (() => void) | undefined
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    if (signal !== undefined) {
+      onCallerAbort = () => { reject(createVoiceSettingsCancelError(signal)) }
+      signal.addEventListener('abort', onCallerAbort, { once: true })
+    }
+    if (disposeSignal !== undefined) {
+      onDisposeAbort = () => { reject(createVoiceSettingsCancelError(signal)) }
+      disposeSignal.addEventListener('abort', onDisposeAbort, { once: true })
+    }
+  })
+  try {
+    return await Promise.race([promise, abortPromise])
+  } finally {
+    if (signal !== undefined && onCallerAbort !== undefined) {
+      signal.removeEventListener('abort', onCallerAbort)
+    }
+    if (disposeSignal !== undefined && onDisposeAbort !== undefined) {
+      disposeSignal.removeEventListener('abort', onDisposeAbort)
+    }
+  }
 }
 
 /**
@@ -62,6 +118,7 @@ function isSignalAborted(signal: AbortSignal | undefined): boolean {
 export function createVoiceSettingsReadinessCache(
   missingKeyMessage: () => string,
 ): VoiceSettingsReadinessCache {
+  const disposeAbort = new AbortController()
   const cache = {
     status: 'unknown' as VoiceSettingsReadiness,
     lastCheckedAt: 0,
@@ -72,20 +129,27 @@ export function createVoiceSettingsReadinessCache(
   }
   const isDisposed = (): boolean => cache.disposed
 
-  const refresh = (externalSignal?: AbortSignal): Promise<VoiceSettingsReadiness> => {
-    if (isDisposed() || !canFetchVoiceSettings()) return Promise.resolve(cache.status)
-    if (cache.inFlight !== undefined) return cache.inFlight
+  const refresh = (
+    externalSignal?: AbortSignal,
+    disposeSignal?: AbortSignal,
+  ): Promise<VoiceSettingsReadiness> => {
+    const settingsUrl = resolveVoiceSettingsUrl()
+    if (isDisposed() || settingsUrl === undefined) {
+      return isSignalAborted(externalSignal) || disposeSignal?.aborted === true
+        ? Promise.reject(createVoiceSettingsCancelError(externalSignal))
+        : Promise.resolve(cache.status)
+    }
+    if (cache.inFlight !== undefined) {
+      return awaitWithCallerSignal(cache.inFlight, externalSignal, disposeSignal)
+    }
     const checkAbort = new AbortController()
     cache.activeAbort = checkAbort
     const timer = setTimeout(() => { checkAbort.abort() }, SETTINGS_FETCH_TIMEOUT_MS)
     const runFetch = async (): Promise<VoiceSettingsReadiness> => {
       try {
-        const signal = externalSignal !== undefined
-          ? AbortSignal.any([externalSignal, checkAbort.signal])
-          : checkAbort.signal
-        const res = await fetch('plugins/avenlo-voice/settings', {
+        const res = await fetch(settingsUrl, {
           credentials: 'same-origin',
-          signal,
+          signal: checkAbort.signal,
         })
         if (isDisposed()) return cache.status
         if (res.ok) {
@@ -104,7 +168,11 @@ export function createVoiceSettingsReadinessCache(
           cache.lastCheckedAt = Date.now()
         }
       } catch (error) {
-        reportOptionalBridgeFailure('voice settings readiness refresh skipped', error, externalSignal)
+        reportOptionalBridgeFailure(
+          'voice settings readiness refresh skipped',
+          error,
+          checkAbort.signal.aborted ? checkAbort.signal : undefined,
+        )
       } finally {
         clearTimeout(timer)
         if (cache.activeAbort === checkAbort) cache.activeAbort = undefined
@@ -114,7 +182,7 @@ export function createVoiceSettingsReadinessCache(
     }
     const task = runFetch()
     cache.inFlight = task
-    return task
+    return awaitWithCallerSignal(task, externalSignal, disposeSignal)
   }
 
   return {
@@ -122,17 +190,17 @@ export function createVoiceSettingsReadinessCache(
       void refresh()
     },
     async ensureReady(signal?: AbortSignal): Promise<void> {
-      if (signal?.aborted === true) {
-        throw signal.reason instanceof Error ? signal.reason : new Error('Voice settings check cancelled')
+      if (isSignalAborted(signal) || isDisposed()) {
+        throw createVoiceSettingsCancelError(signal)
       }
       if (cache.status === 'missing-key') {
         if (!cache.reportedMissingSinceLastCheck) {
           cache.reportedMissingSinceLastCheck = true
           throw new Error(missingKeyMessage())
         }
-        const nextStatus = await refresh(signal)
-        if (isSignalAborted(signal)) {
-          throw signal?.reason instanceof Error ? signal.reason : new Error('Voice settings check cancelled')
+        const nextStatus = await refresh(signal, disposeAbort.signal)
+        if (isSignalAborted(signal) || isDisposed()) {
+          throw createVoiceSettingsCancelError(signal)
         }
         if (nextStatus === 'missing-key') {
           throw new Error(missingKeyMessage())
@@ -144,7 +212,9 @@ export function createVoiceSettingsReadinessCache(
       }
     },
     dispose() {
+      if (cache.disposed) return
       cache.disposed = true
+      disposeAbort.abort()
       cache.activeAbort?.abort()
       cache.activeAbort = undefined
       cache.inFlight = undefined

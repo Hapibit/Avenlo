@@ -53,6 +53,8 @@ export interface QqMemoriesCopy {
   readonly emptyFilteredBody: string
   readonly clearFilterButton: string
   readonly ownerDefaultName: string
+  readonly assistantLabel: string
+  readonly voiceLabel: string
   readonly deleteSuccessStatus: string
   readonly deleteNotFoundError: string
   countReadout(total: number, visible: number, filtered: boolean): string
@@ -317,6 +319,8 @@ export function createQqMemoriesTranslator(locale: QqLocale): QqMemoriesCopy {
       emptyFilteredBody: 'No saved memories match the current filter.',
       clearFilterButton: 'Clear filter',
       ownerDefaultName: 'Me (Owner)',
+      assistantLabel: 'Companion',
+      voiceLabel: 'Voice',
       deleteSuccessStatus: 'Deleted QQ memory.',
       deleteNotFoundError: 'Memory was not found or already deleted.',
       countReadout: (total, visible, filtered) => (filtered ? `${visible} of ${total} shown` : `${total} saved`),
@@ -325,13 +329,13 @@ export function createQqMemoriesTranslator(locale: QqLocale): QqMemoriesCopy {
       scopeTargetMeta: (displayName, scopeType) => {
         const typeText = scopeTypeLabel(scopeType)
         const trimmed = displayName.trim()
-        if (!trimmed || trimmed === typeText || trimmed === 'Me (Owner)') return trimmed || typeText
+        if (!trimmed || trimmed === typeText || trimmed.endsWith(`(${typeText})`)) return trimmed || typeText
         return `${trimmed} (${typeText})`
       },
       extractOptionLabel: (displayName, scopeType) => {
         const typeText = scopeTypeLabel(scopeType)
         const trimmed = displayName.trim()
-        if (!trimmed || trimmed === typeText || trimmed === 'Me (Owner)') return trimmed || typeText
+        if (!trimmed || trimmed === typeText || trimmed.endsWith(`(${typeText})`)) return trimmed || typeText
         return `${trimmed} (${typeText})`
       },
       extractSuccessStatus: count => `Extracted ${count} ${count === 1 ? 'memory' : 'memories'}.`,
@@ -362,6 +366,8 @@ export function createQqMemoriesTranslator(locale: QqLocale): QqMemoriesCopy {
     emptyFilteredBody: '当前筛选条件下没有匹配的 QQ 记忆。',
     clearFilterButton: '清空筛选',
     ownerDefaultName: '我（主人）',
+    assistantLabel: '搭子',
+    voiceLabel: '语音',
     deleteSuccessStatus: '已删除这条 QQ 记忆。',
     deleteNotFoundError: '未找到对应记忆，可能已被删除。',
     countReadout: (total, visible, filtered) => (filtered ? `显示 ${visible} / 共 ${total} 条` : `共 ${total} 条`),
@@ -370,13 +376,13 @@ export function createQqMemoriesTranslator(locale: QqLocale): QqMemoriesCopy {
     scopeTargetMeta: (displayName, scopeType) => {
       const typeText = scopeTypeLabel(scopeType)
       const trimmed = displayName.trim()
-      if (!trimmed || trimmed === typeText || trimmed === '我（主人）') return trimmed || typeText
+      if (!trimmed || trimmed === typeText || trimmed.endsWith(`（${typeText}）`)) return trimmed || typeText
       return `${trimmed}（${typeText}）`
     },
     extractOptionLabel: (displayName, scopeType) => {
       const typeText = scopeTypeLabel(scopeType)
       const trimmed = displayName.trim()
-      if (!trimmed || trimmed === typeText || trimmed === '我（主人）') return trimmed || typeText
+      if (!trimmed || trimmed === typeText || trimmed.endsWith(`（${typeText}）`)) return trimmed || typeText
       return `${trimmed}（${typeText}）`
     },
     extractSuccessStatus: count => `提炼了 ${count} 条记忆`,

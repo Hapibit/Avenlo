@@ -22,6 +22,7 @@ import type {
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { createMemoryEmbeddingSettings, type MemoryProfileConfig } from './embedding-settings.ts'
 import { MemoryEntry } from './MemoryEntry.tsx'
+import { firstPetFrame, readCompanionClip } from './companion-appearance.ts'
 import { MemorySettingsPage } from './MemorySettingsPage.tsx'
 import { MemoryToolChip } from './MemoryToolChip.tsx'
 import { createPanicController, handlePanicToggleEvent, PANIC_TOGGLE_EVENT } from './PanicSwitch.tsx'
@@ -339,7 +340,10 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
     inject: (): MemoryOwnerInjected => ({
       ...(optionalCompanion(ctx) === undefined
         ? {}
-        : { companionActions: humanCompanionActions(ctx, liveExpression, undefined, qqAssembly) }),
+        : { companionActions: {
+          ...humanCompanionActions(ctx, liveExpression, undefined, qqAssembly),
+          readCompanionClip: signal => readCompanionClip(optionalService(ctx, 'remote.avenloPet'), signal),
+        } }),
       todoActions: personalTodoActions(ctx),
       ...sharedCompanionBriefingActions(ctx, liveExpression),
       subscribeChanges,
@@ -643,33 +647,16 @@ async function readInitialPetSnapshot(
   signal: AbortSignal,
   logger?: DebugLogger,
 ): Promise<Partial<CompanionProactiveBudget>> {
-  const watchFn = getOptionalMethod(pet, 'watch')
-  if (watchFn === undefined) return {}
-  const firstFrameAbort = new AbortController()
-  const combined = AbortSignal.any([signal, firstFrameAbort.signal])
   try {
-    const iterable = watchFn.call(pet, combined)
-    if (!isRecordObject(iterable) || typeof Reflect.get(iterable, Symbol.asyncIterator) !== 'function') return {}
-    const iteratorFactory = Reflect.get(iterable, Symbol.asyncIterator) as () => AsyncIterator<unknown>
-    const iterator = iteratorFactory.call(iterable)
-    try {
-      const step = await iterator.next()
-      if (step.done || !isPlainRecord(step.value)) return {}
-      const profile = isPlainRecord(step.value.profile) ? step.value.profile : undefined
-      if (profile === undefined) return {}
-      const chatRecord = isPlainRecord(profile.proactiveChat) ? profile.proactiveChat : undefined
-      return pickDefined({
-        ...parseProactiveReply(chatRecord),
-        ambientSightEnabled: typeof profile.ambientSightEnabled === 'boolean' ? profile.ambientSightEnabled : undefined,
-        dailyTurnsUsed: undefined,
-        dailyTokensUsed: undefined,
-      })
-    } finally {
-      firstFrameAbort.abort()
-      void iterator.return?.().catch((error: unknown) => {
-        logOptionalError(logger, 'avenloPet.watch.return', error, firstFrameAbort.signal)
-      })
-    }
+    const frame = await firstPetFrame(pet, signal)
+    if (!isPlainRecord(frame?.profile)) return {}
+    const profile = frame.profile
+    return pickDefined({
+      ...parseProactiveReply(isPlainRecord(profile.proactiveChat) ? profile.proactiveChat : undefined),
+      ambientSightEnabled: typeof profile.ambientSightEnabled === 'boolean' ? profile.ambientSightEnabled : undefined,
+      dailyTurnsUsed: undefined,
+      dailyTokensUsed: undefined,
+    })
   } catch (error: unknown) {
     logOptionalError(logger, 'avenloPet.readInitialSnapshot', error, signal)
     return {}
@@ -1784,7 +1771,7 @@ function parseLifeHeroSnapshot(raw: Record<string, unknown>): CompanionLifeHeroS
     ambientNow: parseAmbientSnapshot(raw.ambientNow),
     recentPetMoment,
     relationship: parseRelationshipSnapshot(raw.relationship),
-    autoScheduleEnabled: raw.autoScheduleEnabled === true,
+    autoScheduleEnabled: raw.autoScheduleEnabled !== false,
     diaryHour: finiteNum(raw.diaryHour) ?? 23,
     vibePreset: isVibePreset(raw.vibePreset) ? raw.vibePreset : 'normal-buddy',
     teachingStyle,

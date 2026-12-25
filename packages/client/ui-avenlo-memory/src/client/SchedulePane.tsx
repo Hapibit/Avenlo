@@ -1,8 +1,8 @@
 /** 搭子日程面板：展示今日/明日日程、作息与时段编辑、最近七天历史日程及手动日程编辑。 */
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { Button, Checkbox, Input, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { DayPlan, DayPlanItem, LifeOverview, LifeSettings } from '@deepseek-ai/dsh-avenlo-companion/types'
-import { HomeCard } from './HomeCard.tsx'
+import { HomeCard, SettingsSection } from './HomeCard.tsx'
 import {
   emotionTone,
   formatScheduleHour,
@@ -21,8 +21,10 @@ import homeCss from './MemoryEntry.module.css'
 
 type PlanItemDraft = { id: string; item: DayPlanItem }
 type PlanDraft = { expected: DayPlan | null; date: string; title: string; mood: string; items: PlanItemDraft[] }
+const PLAN_PREVIEW_SIZE = 4
 
-function PlanCard({ minute, title, day, date, kind, t, disabled, canGenerate, run, onGenerate }: {
+function PlanCard({ minute, title, day, date, kind, t, disabled, canGenerate, run, onGenerate, hint }: {
+  hint: string
   minute?: number | undefined
   title: string
   day: DayPlan | null
@@ -34,12 +36,29 @@ function PlanCard({ minute, title, day, date, kind, t, disabled, canGenerate, ru
   run: Run
   onGenerate: LifestylePanelsProps['onGenerate']
 }) {
-  const currentIndex = minute === undefined ? -1 : day?.items.findIndex((item) => {
+  const timelineId = useId()
+  const [expanded, setExpanded] = useState(false)
+  const items = day?.items ?? []
+  const firstLocation = items[0]?.location.trim()
+  const sharedLocation = items.length > 1 && firstLocation && items.every(item => item.location.trim() === firstLocation)
+    ? firstLocation
+    : ''
+  const currentIndex = minute === undefined ? -1 : items.findIndex((item) => {
     const start = planMinute(item.start, false)
     const end = planMinute(item.end, true)
     return start !== null && end !== null && start <= minute && minute < end
   })
-  const current = currentIndex === undefined ? undefined : day?.items[currentIndex]
+  // Keep the current activity and adjacent plans on screen, including late at night.
+  const canExpand = items.length > PLAN_PREVIEW_SIZE
+  const anchor = currentIndex >= 0 || minute === undefined
+    ? currentIndex
+    : items.findIndex(item => (planMinute(item.start, false) ?? -1) > minute)
+  const start = expanded || !canExpand ? 0 : Math.max(0, Math.min(
+    anchor < 0 && minute !== undefined ? items.length : anchor - 1,
+    items.length - PLAN_PREVIEW_SIZE,
+  ))
+  const visibleItems = expanded ? items : items.slice(start, start + PLAN_PREVIEW_SIZE)
+  const showDetails = expanded || !canExpand
   const badge = day
     ? (day.dayType ? <Tag className={css.dayType} tone="info">{day.dayType}</Tag> : undefined)
     : <Tag tone="neutral">{t('lifeNotSet')}</Tag>
@@ -51,29 +70,33 @@ function PlanCard({ minute, title, day, date, kind, t, disabled, canGenerate, ru
           {day.mood && <span className={`${css.planMood} ${css[emotionTone(day.mood).mood]}`}>（{day.mood}）</span>}
         </p>
         <p className={css.planMeta}>
-          {day.date} · {day.items.length} {t('lifeSegments')}
-          {current && <span className={css.currentLabel}>{t('lifeNowAt').replace('{activity}', () => current.activity)}</span>}
+          {day.date}　{day.items.length} {t('lifeSegments')}
+          {sharedLocation && <>　{t('lifeNowLocation').replace('{location}', () => sharedLocation)}</>}
         </p>
-        {day.hint.trim().length > 0 && <p className={css.planHint}>{day.hint.trim()}</p>}
+        {hint && <p className={css.planHint}>{hint}</p>}
       </div>
-      <ol className={css.planTimeline}>{day.items.map((item, index) => (
-        // biome-ignore lint/suspicious/noArrayIndexKey: read-only timeline segments are ordered positionally.
-        <li key={`${item.start}-${item.end}-${index}`} className={css.planItem} aria-current={currentIndex === index ? 'time' : undefined}>
-          <time className={css.planTime}>{item.start.padStart(5, '0')}–{item.end.padStart(5, '0')}</time>
-          <span className={css.planActivity}>
-            <strong>{item.activity}</strong>
-            {currentIndex === index && <span className={css.currentLabel}>{t('lifeNowMarker')}</span>}
-            {(item.location || item.detail || item.with) && (
-              <span className={css.planDetail}>{[item.location, item.detail, item.with].filter(Boolean).join(' · ')}</span>
-            )}
-          </span>
-        </li>
-      ))}</ol>
+      <ol id={timelineId} className={css.planTimeline}>{visibleItems.map((item, index) => {
+        const current = currentIndex === start + index
+        const detail = [!sharedLocation && item.location, showDetails && item.detail, item.with].filter(Boolean).join('　')
+        return (
+          <li key={`${item.start}-${item.end}-${start + index}`} className={css.planItem} aria-current={current ? 'time' : undefined}>
+            <time className={css.planTime}>{item.start.padStart(5, '0')}–{item.end.padStart(5, '0')}</time>
+            <span className={css.planActivity}>
+              <strong>{item.activity}</strong>
+              {current && <span className={css.currentLabel}>{t('lifeNowMarker')}</span>}
+              {detail && <span className={css.planDetail}>{detail}</span>}
+            </span>
+          </li>
+        )
+      })}</ol>
     </> : <div className={css.planEmpty}><p className={css.emptyTitle}>{t('lifeDayplanEmpty')}</p></div>}
-    {onGenerate && <div className={css.planFooter}>
-      <Button variant={day ? 'outline' : 'primary'} disabled={disabled || !canGenerate || !date} onClick={() => { run(signal => onGenerate(kind, date, signal), true) }}>
+    {(canExpand || onGenerate) && <div className={css.planFooter}>
+      {canExpand && <Button variant="ghost" className={css.jumpLink} aria-controls={timelineId} aria-expanded={expanded} onClick={() => { setExpanded(!expanded) }}>
+        {expanded ? t('lifeCollapsePlan') : t('lifeExpandPlan').replace('{count}', String(items.length))}
+      </Button>}
+      {onGenerate && <Button variant={day ? 'outline' : 'primary'} disabled={disabled || !canGenerate || !date} onClick={() => { run(signal => onGenerate(kind, date, signal), true) }}>
         {t(day ? (kind === 'tomorrow' ? 'lifeReplanTomorrow' : 'lifeReplanToday') : kind === 'tomorrow' ? 'lifeGenerateTomorrow' : 'lifeGenerateToday')}
-      </Button>
+      </Button>}
     </div>}
   </HomeCard>
 }
@@ -107,7 +130,7 @@ function nextFreeScheduleSlot(
  * @returns 日程子页面容器；当 `life` 尚未就绪时返回 `null`。
  */
 export function SchedulePane({
-  active, life, t, disabled, canGenerate, hasScheduler = false, run, onLife, onGenerate, readDayPlan, currentDay,
+  active, life, t, disabled, canGenerate, hasScheduler = false, run, onLife, onGenerate, onRefresh, readDayPlan, currentDay,
 }: {
   active: boolean
   readDayPlan: LifestylePanelsProps['readDayPlan']
@@ -120,6 +143,7 @@ export function SchedulePane({
   run: Run
   onLife: LifestylePanelsProps['onLife']
   onGenerate: LifestylePanelsProps['onGenerate']
+  onRefresh?: (() => void) | undefined
 }) {
   const [date, setDate] = useState(() => currentDay ?? localDay())
   const [scheduleDraft, setScheduleDraft] = useState<Partial<Pick<LifeOverview['schedule'], 'wakeHour' | 'sleepHour' | 'note'>>>({})
@@ -131,6 +155,8 @@ export function SchedulePane({
     return `${prefix}-${nextDraftIdRef.current}`
   }
   const [blockDraft, setBlockDraft] = useState<{ previous: Blocks; rows: BlockRowDraft[] } | null>(null)
+  const [showAllBlocks, setShowAllBlocks] = useState(false)
+  const blocksId = useId()
   const [settingsDraft, setSettingsDraft] = useState<Partial<LifeSettings>>({})
   const [plan, setPlan] = useState<PlanDraft | null>(null)
   const [now, setNow] = useState(() => new Date())
@@ -160,6 +186,11 @@ export function SchedulePane({
   }, [currentDay])
   if (!life) return null
   const today = currentDay ?? life.today?.date ?? localDay(), tomorrow = shiftDay(today, 1)
+  const todayPlan = life.today?.date === today ? life.today : null
+  const tomorrowPlan = life.tomorrow?.date === tomorrow ? life.tomorrow : null
+  const todayHint = todayPlan?.hint.trim() ?? ''
+  const tomorrowHint = tomorrowPlan?.hint.trim() ?? ''
+  const commonHint = todayHint === tomorrowHint ? todayHint : ''
   const schedule = { ...life.schedule, ...scheduleDraft }, settings = { ...life.settings, ...settingsDraft }
   const toSavedBlockRows = (list: Blocks): BlockRowDraft[] => {
     const counts = new Map<string, number>()
@@ -198,16 +229,23 @@ export function SchedulePane({
     .map(item => ({ start: item.start, end: item.end, text: item.row.text }))
   const sortedTimeEntries = [...validTimeEntries].sort((a, b) => a.start - b.start || a.end - b.end)
   const overlappingRows = new Set<number>()
+  let maxEndEntry = sortedTimeEntries[0]
   for (let i = 1; i < sortedTimeEntries.length; i += 1) {
-    const prev = sortedTimeEntries[i - 1], curr = sortedTimeEntries[i]
-    if (prev !== undefined && curr !== undefined && prev.end > curr.start) {
-      overlappingRows.add(prev.index)
+    const curr = sortedTimeEntries[i]
+    if (maxEndEntry === undefined || curr === undefined) continue
+    if (maxEndEntry.end > curr.start) {
+      overlappingRows.add(maxEndEntry.index)
       overlappingRows.add(curr.index)
+    }
+    if (curr.end > maxEndEntry.end) {
+      maxEndEntry = curr
     }
   }
   const hasOverlap = overlappingRows.size > 0
   const invalidTimeBlocks = parsedRows.some(item => !item.validTimeRange) || hasOverlap
   const hasIncompleteText = parsedRows.some(item => !item.validText)
+  const canFoldBlocks = parsedRows.length > PLAN_PREVIEW_SIZE && !invalidTimeBlocks && !hasIncompleteText
+  const displayedRows = canFoldBlocks && !showAllBlocks ? parsedRows.slice(0, PLAN_PREVIEW_SIZE) : parsedRows
   const editBlockRows = (edit: (list: BlockRowDraft[]) => BlockRowDraft[]) => {
     setBlockDraft(draft => ({
       previous: draft?.previous ?? schedule.blocks,
@@ -238,12 +276,14 @@ export function SchedulePane({
   return <div className={css.pane}>
     {onGenerate && !canGenerate && <p className={css.inlineHint}>{t('lifeChooseSession')}</p>}
     <div className={css.planOverview}>
-      <PlanCard minute={today === localDay(now) ? now.getHours() * 60 + now.getMinutes() : undefined} title={t('lifeToday')} day={life.today?.date === today ? life.today : null} date={today} kind="dayplan" t={t} disabled={disabled} canGenerate={canGenerate && settings.dayplanEnabled} run={run} onGenerate={onGenerate} />
-      <PlanCard title={t('lifeTomorrow')} day={life.tomorrow?.date === tomorrow ? life.tomorrow : null} date={tomorrow} kind="tomorrow" t={t} disabled={disabled} canGenerate={canGenerate && settings.dayplanEnabled} run={run} onGenerate={onGenerate} />
+      <PlanCard minute={today === localDay(now) ? now.getHours() * 60 + now.getMinutes() : undefined} title={t('lifeToday')} day={todayPlan} hint={commonHint ? '' : todayHint} date={today} kind="dayplan" t={t} disabled={disabled} canGenerate={canGenerate && settings.dayplanEnabled} run={run} onGenerate={onGenerate} />
+      <PlanCard title={t('lifeTomorrow')} day={tomorrowPlan} hint={commonHint ? '' : tomorrowHint} date={tomorrow} kind="tomorrow" t={t} disabled={disabled} canGenerate={canGenerate && settings.dayplanEnabled} run={run} onGenerate={onGenerate} />
     </div>
-    <HomeCard
+    {commonHint && <p className={css.planHint}>{commonHint}</p>}
+    <SettingsSection
       title={t('lifeRoutine')}
-      extra={<Tag tone={autoActive ? 'success' : 'neutral'}>{t(autoActive ? 'lifeAutoScheduleActiveBadge' : 'lifeManualOnly')}</Tag>}
+      unsaved={anyRoutineDirty ? t('lifeUnsavedChanges') : undefined}
+      status={<Tag tone={autoActive ? 'success' : 'neutral'}>{t(autoActive ? 'lifeAutoScheduleActiveBadge' : 'lifeManualOnly')}</Tag>}
     >
       <div className={css.toggleRow}>
         <Checkbox label={t('lifeScheduleEnabled')} checked={settings.scheduleEnabled} disabled={disabled} onChange={(value) => { setSetting('scheduleEnabled', value) }} />
@@ -266,17 +306,10 @@ export function SchedulePane({
           disabled={disabled}
           onChange={(value) => { setSetting('dayplanHour', value) }}
         />
-      </div>
-      {!autoActive && (
-        <p className={css.inlineHint}>
-          {t(hasScheduler ? 'lifeAutoSchedulePausedHint' : 'lifeNoSchedulerHint')}
-        </p>
-      )}
-      <div className={css.groupDivider} aria-hidden="true" />
-      <div className={css.fieldGrid}>
         <NumberField label={t('lifeWakeHour')} min={0} max={23} value={schedule.wakeHour} disabled={disabled} onChange={(value) => { setScheduleDraft(previous => ({ ...previous, wakeHour: value })) }} />
         <NumberField label={t('lifeSleepHour')} min={0} max={23} value={schedule.sleepHour} disabled={disabled} onChange={(value) => { setScheduleDraft(previous => ({ ...previous, sleepHour: value })) }} />
       </div>
+      {!autoActive && <p className={css.inlineHint}>{t(hasScheduler ? 'lifeAutoSchedulePausedHint' : 'lifeNoSchedulerHint')}</p>}
       <TextArea label={t('lifeScheduleNote')} value={schedule.note} disabled={disabled} maxLength={200} rows={2} onChange={(value) => { setScheduleDraft(previous => ({ ...previous, note: value })) }} />
       <div className={css.groupDivider} aria-hidden="true" />
       <div className={css.subSection}>
@@ -289,6 +322,7 @@ export function SchedulePane({
             disabled={disabled}
             onClick={() => {
               const nextSlot = nextFreeScheduleSlot(scheduledRanges, schedule.wakeHour)
+              setShowAllBlocks(true)
               editBlockRows(list => [...list, {
                 id: nextDraftId('block'),
                 startText: formatScheduleHour(nextSlot.start),
@@ -302,14 +336,14 @@ export function SchedulePane({
         </div>
         <p className={css.paneHint}>{t('lifePlanTimeHint')}</p>
         {blockRows.length > 0 && (
-          <div className={css.blockTable}>
+          <div className={css.blockTable} id={blocksId}>
             <div className={css.blockTableHead} aria-hidden="true">
               <span>{t('lifePlanStart')}</span>
               <span>{t('lifePlanEnd')}</span>
               <span>{t('lifePlanActivity')}</span>
               <span />
             </div>
-            {parsedRows.map(({ row, validTimeRange, validText }, index) => {
+            {displayedRows.map(({ index, row, validTimeRange, validText }) => {
               const rowInvalid = !validTimeRange || overlappingRows.has(index)
               return (
                 <div className={css.blockRow} key={row.id} data-invalid={rowInvalid ? 'true' : undefined}>
@@ -362,6 +396,9 @@ export function SchedulePane({
             })}
           </div>
         )}
+        {canFoldBlocks && <Button variant="ghost" className={css.jumpLink} aria-controls={blocksId} aria-expanded={showAllBlocks} onClick={() => { setShowAllBlocks(!showAllBlocks) }}>
+          {showAllBlocks ? t('lifeCollapsePlan') : t('lifeExpandPlan').replace('{count}', String(parsedRows.length))}
+        </Button>}
         {invalidTimeBlocks && <p role="alert" className={css.alertText}>{t('lifeInvalidScheduleBlock')}</p>}
       </div>
       <div className={css.footerRow}>
@@ -400,16 +437,23 @@ export function SchedulePane({
               }
               : null
             run(async (signal) => {
-              if (pendingSettings !== null) {
-                await onLife({ kind: 'settings', settings: pendingSettings }, signal)
-                if (!signal.aborted) setSettingsDraft({})
-              }
-              if (pendingSchedule !== null) {
-                await onLife({ kind: 'schedule', ...pendingSchedule }, signal)
-                if (!signal.aborted) {
-                  setScheduleDraft({})
-                  setBlockDraft(null)
+              let settingsSaved = false
+              try {
+                if (pendingSettings !== null) {
+                  await onLife({ kind: 'settings', settings: pendingSettings }, signal)
+                  settingsSaved = true
+                  if (!signal.aborted) setSettingsDraft({})
                 }
+                if (pendingSchedule !== null) {
+                  await onLife({ kind: 'schedule', ...pendingSchedule }, signal)
+                  if (!signal.aborted) {
+                    setScheduleDraft({})
+                    setBlockDraft(null)
+                  }
+                }
+              } catch (cause) {
+                if (settingsSaved && !signal.aborted) onRefresh?.()
+                throw cause
               }
             })
           }}
@@ -418,7 +462,7 @@ export function SchedulePane({
         </Button>
         {onGenerate && <Button variant="outline" disabled={disabled || !canGenerate || !settings.scheduleEnabled} onClick={() => { run(signal => onGenerate('schedule', today, signal), true) }}>{t('lifeThink')}</Button>}
       </div>
-    </HomeCard>
+    </SettingsSection>
     <HomeCard title={t('lifeRecentDays')}>
       {life.history.length === 0
         ? <p className={css.emptyLine}>{t('lifeHistoryEmpty')}</p>

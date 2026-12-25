@@ -284,7 +284,7 @@ describe('MemorySettingsPage remote embedding and MemoryEntry FSRS-6 / causal ro
     expect(scanLocalCardEdits).toHaveBeenCalledTimes(1)
     expect(screen.getByText(zh.scanBulkDeleteWarning)).toBeTruthy()
 
-    fireEvent.click(screen.getByRole('tab', { name: `${zh.evolutionTab} 1` }))
+    fireEvent.click(screen.getByRole('tab', { name: zh.evolutionTab }))
     const causalBtn = screen.getByRole('button', { name: zh.causalRollbackAction })
     expect((causalBtn as HTMLButtonElement).disabled).toBe(false)
     // Causal rollback requires explicit 2-step confirmation

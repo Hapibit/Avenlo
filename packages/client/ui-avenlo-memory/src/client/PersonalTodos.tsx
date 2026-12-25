@@ -1,6 +1,6 @@
 /** 个人待办界面，记录和写入均由桌宠 Host 持有。 */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Button, isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, IconChecklistOutlineRegular, isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
 import { TODO_TEXT_MAX } from '@deepseek-ai/dsh-avenlo-pet/todo-constraints'
 import { detectDiaryLocale, translateDiary } from './companion-diary-locales.ts'
 import type { MemoryKey } from './locales.ts'
@@ -334,7 +334,9 @@ export function PersonalTodos({ active, t, actions, refreshKey, subscribeChanges
     </form>
     {tooLong && <p className={css.status} role="alert">{t('todoTooLong').replace('{count}', String(TODO_TEXT_MAX))}</p>}
     {state === 'loading' && <p role="status" className={css.status}>{t('loading')}</p>}
-    {state === 'ready' && items.length === 0 && <div className={css.empty}><p>{t('todoEmpty')}</p></div>}
+    {state === 'ready' && items.length === 0 && <div className={css.empty}>
+      <span aria-hidden="true"><IconChecklistOutlineRegular size={26} /></span>
+      <p>{t('todoEmpty')}</p></div>}
     {pending.length > 0 && <section className={css.group} aria-label={t('lifePending')}>
       <div className={css.groupHeader}>
         <span className={css.groupTitleMeta}>

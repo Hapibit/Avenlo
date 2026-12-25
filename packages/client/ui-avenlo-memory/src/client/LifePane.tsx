@@ -1,8 +1,12 @@
 /** 搭子生活面板：管理日记/复盘、承诺、共同里程碑与生活/自动安排设置。 */
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
-import { ActionMenu, Button, Checkbox, Input, Modal, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
+import {
+  ActionMenu, Button, Checkbox, IconDownloadOutlineRegular, IconEditOutlineRegular,
+  IconEllipsisOutlineMedium, IconListPenOutlineRegular, IconPlusOutlineRegular, IconSearchOutlineRegular,
+  IconTrashOutlineRegular, Input, Modal, Tag, Tooltip,
+} from '@deepseek-ai/dsh-client-ui-primitives'
 import type { BodyOverview, LifeCommand, LifeOverview, LifeSettings } from '@deepseek-ai/dsh-avenlo-companion/types'
-import { HomeCard, HomeField } from './HomeCard.tsx'
+import { HomeCard, HomeField, SettingsSection } from './HomeCard.tsx'
 import { detectDiaryLocale, translateDiary } from './companion-diary-locales.ts'
 import {
   deriveLifeMilestones,
@@ -35,6 +39,40 @@ type DiaryDraft = {
   original?: { id: string; text: string; date: string; moodLabel: string }
 }
 type ReviewDraft = { period: 'daily' | 'weekly' | 'monthly'; date: string; text: string }
+const DIARIES_PER_PAGE = 5
+
+function focusSearch(input: HTMLInputElement | null) {
+  input?.focus()
+}
+
+function focusEditor(editor: HTMLDivElement | null) {
+  editor?.querySelector('textarea')?.focus()
+}
+
+function JournalActions({ label, editLabel, removeLabel, onEdit, onRemove, disabled }: {
+  label: string
+  editLabel: string
+  removeLabel: string
+  onEdit: () => void
+  onRemove: (() => void) | undefined
+  disabled: boolean
+}) {
+  return <ActionMenu
+    size="sm"
+    compact
+    chevron={false}
+    disabled={disabled}
+    triggerClassName={css.journalIcon}
+    ariaLabel={label}
+    label={<Tooltip label={label} side="top" portal>
+      <span className={css.moreGlyph}><IconEllipsisOutlineMedium size={16} /></span>
+    </Tooltip>}
+    actions={[
+      { id: 'edit', label: editLabel, icon: <IconEditOutlineRegular />, run: onEdit },
+      ...onRemove ? [{ id: 'remove', label: removeLabel, icon: <IconTrashOutlineRegular />, danger: true, run: onRemove }] : [],
+    ]}
+  />
+}
 
 /**
  * 渲染搭子日记与复盘、承诺管理、共同里程碑和生活及自动安排设置卡片。
@@ -53,6 +91,7 @@ export function LifePane({
   onLife,
   onConfigureAutoSchedule,
   onGenerate,
+  onRefresh,
   currentDay,
   removeLifeHistory,
   actionSessionId,
@@ -72,6 +111,7 @@ export function LifePane({
   onLife: LifestylePanelsProps['onLife']
   onConfigureAutoSchedule: LifestylePanelsProps['onConfigureAutoSchedule']
   onGenerate: LifestylePanelsProps['onGenerate']
+  onRefresh?: (() => void) | undefined
   removeLifeHistory: LifestylePanelsProps['removeLifeHistory']
 }) {
   const [settingsDraft, setSettingsDraft] = useState<Partial<LifeSettings>>({})
@@ -80,12 +120,22 @@ export function LifePane({
   const [date, setDate] = useState(() => currentDay ?? localDay())
   const [diary, setDiary] = useState<DiaryDraft | null>(null)
   const [review, setReview] = useState<ReviewDraft | null>(null)
+  const [addingPromise, setAddingPromise] = useState(false)
   const [promiseText, setPromiseText] = useState(''), [promiseDue, setPromiseDue] = useState('')
   const [remove, setRemove] = useState<{ id: string; text: string } | null>(null)
   const [removeHistory, setRemoveHistory] = useState<Parameters<NonNullable<LifestylePanelsProps['removeLifeHistory']>>[0] | null>(null)
   const [exportNotice, setExportNotice] = useState<{ kind: 'done' | 'error'; text: string } | null>(null)
   const [diaryFilter, setDiaryFilter] = useState('')
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [writerOpen, setWriterOpen] = useState(false)
+  const [diaryLimit, setDiaryLimit] = useState(DIARIES_PER_PAGE)
   const diaryLocale = detectDiaryLocale(t('lifeCancel'))
+  const dateFormat = useMemo(() => new Intl.DateTimeFormat(diaryLocale, { dateStyle: 'long', timeZone: 'UTC' }), [diaryLocale])
+  const readableDate = (value: string) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/u.test(value)) return value
+    const parsed = Date.parse(value)
+    return Number.isFinite(parsed) ? dateFormat.format(parsed) : value
+  }
   // Backdated entries belong to their diary date. Keep the owner's snapshot and export order intact.
   const diaryEntries = useMemo(() => life?.diary.slice().sort((a, b) =>
     b.date.localeCompare(a.date) || b.createdAt - a.createdAt,
@@ -99,6 +149,11 @@ export function LifePane({
       || entry.moodLabel.toLowerCase().includes(normalizedDiaryFilter)
     ))
   }, [diaryEntries, normalizedDiaryFilter])
+  const shownDiaries = visibleDiaryEntries.slice(0, diaryLimit)
+  const filterDiary = (value: string) => {
+    setDiaryFilter(value)
+    setDiaryLimit(DIARIES_PER_PAGE)
+  }
   const previousDay = useRef(currentDay ?? localDay())
   useEffect(() => {
     if (currentDay && previousDay.current !== currentDay) {
@@ -113,7 +168,9 @@ export function LifePane({
     setSettingsDraft(previous => ({ ...previous, [key]: value }))
   }
   const generationDisabled = disabled || !canGenerate || !date
-  const generate = (kind: Generation) => { const request = onGenerate; if (request) run(signal => request(kind, date, signal), true) }
+  const generate = (kind: Generation) => {
+    if (onGenerate) run(signal => onGenerate(kind, date, signal), true, () => { setWriterOpen(false) })
+  }
   const hasScheduler = onConfigureAutoSchedule !== undefined
   const committedAutoEnabled = hasScheduler
     ? life.settings.autoScheduleEnabled !== false
@@ -200,27 +257,42 @@ export function LifePane({
       ? { id: item.id, label: `${item.label} · #${shortSessionTag(item.id)}` }
       : item
   ))
+  const editing = Boolean(diary || review)
+  const filterLabel = translateDiary(diaryLocale, 'diaryFilterLabel')
+  const searchVisible = searchOpen && diaryEntries.length > 0
+  const diaryCount = diaryEntries.length
+  const reviewCount = life.reviews.length
+  const count = diaryCount && reviewCount
+    ? t('lifeDiaryReviewCount').replace('{diary}', String(diaryCount)).replace('{reviews}', String(reviewCount))
+    : t(diaryCount ? 'lifeDiaryCount' : 'lifeReviewCount').replace('{count}', String(diaryCount || reviewCount))
+  const inlineTools = diaryCount === 1 && !reviewCount && !editing && !writerOpen && !searchVisible
+  const journalTools = <div className={css.journalTools}>
+    {diaryCount > 0 && <Tooltip label={filterLabel} side="top" portal>
+      <Button size="sm" className={css.journalIcon} aria-label={filterLabel} aria-expanded={searchVisible}
+        disabled={disabled} onClick={() => {
+          if (searchOpen) filterDiary('')
+          setSearchOpen(!searchOpen)
+        }}>
+        <IconSearchOutlineRegular size={16} />
+      </Button>
+    </Tooltip>}
+    <Tooltip label={t('lifeExportJournalHint')} side="top" portal>
+      <Button size="sm" className={css.journalIcon} aria-label={t('lifeExportJournal')}
+        disabled={!hasExportableJournal} onClick={exportJournal}>
+        <IconDownloadOutlineRegular size={16} />
+      </Button>
+    </Tooltip>
+    {!editing && <Button size="sm" variant="outline" icon={<IconListPenOutlineRegular size={16} />}
+      disabled={disabled} aria-expanded={writerOpen} onClick={() => { setWriterOpen(!writerOpen) }}>
+      {t('lifeOpenWriter')}
+    </Button>}
+  </div>
   return <div className={css.pane}>
-    <HomeCard
-      title={t('lifeDiaryReview')}
-      extra={<>
-        <small className={css.diaryCount}>
-          {t('lifeDiaryReviewCount')
-            .replace('{diary}', () => String(life.diary.length))
-            .replace('{reviews}', () => String(life.reviews.length))}
-        </small>
-        <Button
-          size="sm"
-          variant="outline"
-          className={css.compactAction}
-          title={t('lifeExportJournalHint')}
-          disabled={!hasExportableJournal}
-          onClick={exportJournal}
-        >
-          {t('lifeExportJournal')}
-        </Button>
-      </>}
-    >
+    <section className={`${homeCss.homeCard} ${css.journalSheet}`} aria-label={t('lifeDiaryReview')}>
+      {!inlineTools && <div className={css.journalBar}>
+        {(diaryCount > 1 || reviewCount > 0) && <small className={css.diaryCount}>{count}</small>}
+        {journalTools}
+      </div>}
       {exportNotice !== null && (
         <p
           className={exportNotice.kind === 'error' ? css.alertText : css.feedback}
@@ -229,29 +301,65 @@ export function LifePane({
           {exportNotice.text}
         </p>
       )}
-      <div className={css.diaryToolbar}>
-        <div className={css.diaryDate}><TextField label={t('lifeDate')} type="date" value={date} disabled={disabled} onChange={setDate} /></div>
-        <div className={css.toolbarActions}>
-          {onGenerate && <Button variant="outline" className={css.writeDiary} disabled={generationDisabled || !settings.diaryEnabled} onClick={() => { generate('diary') }}>{t('lifeGenerateDiary')}</Button>}
-          <Button variant="outline" disabled={disabled || !date} onClick={() => { setDiary({ date, text: '', moodLabel: '' }) }}>{t('lifeManualDiary')}</Button>
-          <ActionMenu
-            label={t('lifeMore')}
-            disabled={disabled || !date}
-            triggerClassName={homeCss.menuTrigger}
-            actions={[
-              { id: 'manual', label: t('lifeManualReview'), run: () => { setReview({ period: 'daily', date, text: '' }) } },
-              ...onGenerate ? (['daily', 'weekly', 'monthly'] as const).map(kind => ({
-                id: kind,
-                label: t(reviewKeys[kind]),
-                disabled: generationDisabled || !settings.reviewEnabled,
-                run: () => { generate(kind) },
-              })) : [],
-            ]}
+      {searchVisible && <div className={css.diaryFilterRow}>
+        <div className={css.diaryFilterInput}>
+          <Input
+            ref={focusSearch}
+            className={homeCss.homeInput ?? ''}
+            type="search"
+            aria-label={filterLabel}
+            placeholder={translateDiary(diaryLocale, 'diaryFilterPlaceholder')}
+            value={diaryFilter}
+            disabled={disabled}
+            onChange={(event) => { filterDiary(event.currentTarget.value) }}
           />
         </div>
-      </div>
-      {onGenerate && !canGenerate && <p className={css.inlineHint}>{t('lifeChooseSession')}</p>}
-      {diary && <div className={css.editor}>
+        {normalizedDiaryFilter.length > 0 && <>
+          <span className={css.diaryCount}>
+            {translateDiary(diaryLocale, 'diaryFilterCount', { shown: shownDiaries.length, total: diaryEntries.length })}
+          </span>
+          <Button size="sm" variant="ghost" disabled={disabled} onClick={() => { filterDiary('') }}>
+            {translateDiary(diaryLocale, 'diaryFilterClear')}
+          </Button>
+        </>}
+      </div>}
+      {writerOpen && !editing && <>
+        <div className={css.diaryToolbar}>
+          <div className={css.diaryDate}><TextField label={t('lifeDate')} type="date" value={date} disabled={disabled} onChange={setDate} /></div>
+          <div className={css.writerActions}>
+            {onGenerate && <Button variant="primary" disabled={generationDisabled || !settings.diaryEnabled} onClick={() => { generate('diary') }}>{t('lifeGenerateDiary')}</Button>}
+            <Button variant="outline" disabled={disabled || !date} onClick={() => { setDiary({ date, text: '', moodLabel: '' }); setWriterOpen(false) }}>{t('lifeManualDiary')}</Button>
+            <ActionMenu
+              label={t('lifeMore')}
+              disabled={disabled || !date}
+              actions={[
+                { id: 'manual', label: t('lifeManualReview'), run: () => { setReview({ period: 'daily', date, text: '' }); setWriterOpen(false) } },
+                ...onGenerate ? (['daily', 'weekly', 'monthly'] as const).map(kind => ({
+                  id: kind,
+                  label: t(reviewKeys[kind]),
+                  disabled: generationDisabled || !settings.reviewEnabled,
+                  run: () => { generate(kind) },
+                })) : [],
+              ]}
+            />
+          </div>
+        </div>
+        {onGenerate && !canGenerate && <p className={css.inlineHint}>{t('lifeChooseSession')}</p>}
+      </>}
+      {review && <div className={css.editor} ref={focusEditor}>
+        <div className={css.editorGrid}>
+          <HomeField label={t('lifeReviewKind')}><select className={homeCss.selectInput} aria-label={t('lifeReviewKind')} value={review.period} disabled={disabled}
+            onChange={(event) => { setReview({ ...review, period: event.currentTarget.value as ReviewDraft['period'] }) }}>
+            {(Object.keys(reviewKeys) as ReviewDraft['period'][]).map(period => <option key={period} value={period}>{t(reviewKeys[period])}</option>)}</select></HomeField>
+          <TextField label={t('lifeReviewDate')} type="date" value={review.date} disabled={disabled} onChange={(value) => { setReview({ ...review, date: value }) }} />
+        </div>
+        <TextArea label={t('lifeReviewText')} value={review.text} disabled={disabled} onChange={(value) => { setReview({ ...review, text: value }) }} />
+        <div className={css.editorActions}>
+          <Button variant="primary" disabled={disabled || !review.date || !review.text.trim()} onClick={() => { run(signal => onLife({ kind: 'review', period: review.period, date: review.date, text: review.text.trim() }, signal), false, () => { setReview(null) }) }}>{t('lifeSaveReview')}</Button>
+          <Button variant="outline" disabled={disabled} onClick={() => { setReview(null) }}>{t('lifeCancel')}</Button>
+        </div>
+      </div>}
+      {diary && <div className={css.editor} ref={focusEditor}>
         <div className={css.editorGrid}>
           <TextField label={t('lifeDiaryDate')} type="date" value={diary.date} disabled={disabled} onChange={(value) => { setDiary({ ...diary, date: value }) }} />
           <TextField label={t('lifeDiaryMood')} value={diary.moodLabel} disabled={disabled} onChange={(value) => { setDiary({ ...diary, moodLabel: value }) }} />
@@ -267,98 +375,55 @@ export function LifePane({
           <Button variant="outline" disabled={disabled} onClick={() => { setDiary(null) }}>{t('lifeCancel')}</Button>
         </div>
       </div>}
-      {diaryEntries.length === 0
-        ? <p className={css.emptyLine}>{t('lifeDiaryEmpty')}</p>
-        : <>
-          <div className={css.diaryFilterRow}>
-            <div className={css.diaryFilterInput}>
-              <Input
-                className={homeCss.homeInput ?? ''}
-                type="search"
-                aria-label={translateDiary(diaryLocale, 'diaryFilterLabel')}
-                placeholder={translateDiary(diaryLocale, 'diaryFilterPlaceholder')}
-                value={diaryFilter}
-                disabled={disabled}
-                onChange={(event) => { setDiaryFilter(event.currentTarget.value) }}
-              />
-            </div>
-            {normalizedDiaryFilter.length > 0 && (
-              <>
-                <span className={css.diaryCount}>
-                  {translateDiary(diaryLocale, 'diaryFilterCount', {
-                    shown: visibleDiaryEntries.length,
-                    total: diaryEntries.length,
-                  })}
-                </span>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className={css.compactAction}
-                  disabled={disabled}
-                  onClick={() => { setDiaryFilter('') }}
-                >
-                  {translateDiary(diaryLocale, 'diaryFilterClear')}
-                </Button>
-              </>
-            )}
-          </div>
-          {visibleDiaryEntries.length === 0
-            ? <p className={css.emptyLine}>{translateDiary(diaryLocale, 'diaryFilterEmpty')}</p>
-            : <ol className={`${css.timeline} ${css.diaryList}`} aria-label={t('lifeJournalDiariesSection')}>
-              {visibleDiaryEntries.map(entry => <li key={entry.id} className={css.timelineItem}>
-                <article>
-                  <header className={css.timelineMeta}>
-                    <small>
-                      {entry.date}{entry.moodLabel && ` · ${entry.moodLabel}`}
-                      {(entry.source === 'manual' || entry.source === 'owner-ui') && ` · ${t('lifeManual')}`}
-                    </small>
-                    <div className={css.reviewActions}>
-                      <Button size="sm" variant="ghost" disabled={disabled} onClick={() => {
-                        const { id, date, text, moodLabel } = entry
-                        setDiary({ date, text, moodLabel, original: { id, date, text, moodLabel } })
-                      }}>{t('lifeEditDiary')}</Button>
-                      {removeLifeHistory !== undefined && <Button size="sm" variant="ghost" disabled={disabled} onClick={() => {
-                        const { id, date, text, moodLabel, createdAt } = entry
-                        setRemoveHistory({ kind: 'diary', entry: { id, date, text, moodLabel, createdAt } })
-                      }}>{t('lifeRemoveDiary')}</Button>}
-                    </div>
-                  </header>
-                  <p className={css.diaryText}>{entry.text}</p>
-                </article>
-              </li>)}
-            </ol>}
-        </>}
-      <div className={css.sectionHead}><h3>{t('lifeRecentReviews')}</h3></div>
-      {review && <div className={css.editor}>
-        <div className={css.editorGrid}>
-          <HomeField label={t('lifeReviewKind')}><select className={homeCss.selectInput} aria-label={t('lifeReviewKind')} value={review.period} disabled={disabled}
-            onChange={(event) => { setReview({ ...review, period: event.currentTarget.value as ReviewDraft['period'] }) }}>
-            {(Object.keys(reviewKeys) as ReviewDraft['period'][]).map(period => <option key={period} value={period}>{t(reviewKeys[period])}</option>)}</select></HomeField>
-          <TextField label={t('lifeReviewDate')} type="date" value={review.date} disabled={disabled} onChange={(value) => { setReview({ ...review, date: value }) }} />
-        </div>
-        <TextArea label={t('lifeReviewText')} value={review.text} disabled={disabled} onChange={(value) => { setReview({ ...review, text: value }) }} />
-        <div className={css.editorActions}>
-          <Button variant="primary" disabled={disabled || !review.date || !review.text.trim()} onClick={() => { run(signal => onLife({ kind: 'review', period: review.period, date: review.date, text: review.text.trim() }, signal), false, () => { setReview(null) }) }}>{t('lifeSaveReview')}</Button>
-          <Button variant="outline" disabled={disabled} onClick={() => { setReview(null) }}>{t('lifeCancel')}</Button>
-        </div>
-      </div>}
-      {life.reviews.length === 0
-        ? <p className={css.emptyLine}>{t('lifeReviewEmpty')}</p>
-        : <ol className={css.reviewList}>{life.reviews.map(item => <li key={`${item.kind}-${item.key}`}>
+      {diaryCount === 0 && reviewCount === 0 && !editing && <p className={css.emptyLine}>{t('lifeDiaryEmpty')}</p>}
+      {diaryCount > 0 && visibleDiaryEntries.length === 0 && <p className={css.emptyLine}>{translateDiary(diaryLocale, 'diaryFilterEmpty')}</p>}
+      {shownDiaries.length > 0 && <ol className={css.journalList} aria-label={t('lifeJournalDiariesSection')}>
+        {shownDiaries.map(({ id, date, text, moodLabel, source, createdAt }) => <li key={id}>
           <article>
-            <div className={css.reviewMeta} data-period={item.kind}>
-              <Tag tone="neutral">{t(reviewKeys[item.kind])}</Tag><small className={css.reviewKey}>{item.key}</small>
-              <div className={css.reviewActions}>
-                <Button size="sm" variant="outline" className={css.compactAction} disabled={disabled} onClick={() => { setReview({ period: item.kind, date: reviewDay(item.kind, item.key, date), text: item.text }) }}>{t('lifeEditReview')}</Button>
-                {removeLifeHistory !== undefined && <Button size="sm" variant="ghost" disabled={disabled} onClick={() => {
-                  const { kind, key, text, createdAt } = item
-                  setRemoveHistory({ kind: 'review', entry: { kind, key, text, createdAt } })
-                }}>{t('lifeRemoveReview')}</Button>}
+            <header className={css.journalHead}>
+              <div className={css.entryTitle}>
+                <time dateTime={date}>{readableDate(date)}</time>
+                {moodLabel && <h3>{moodLabel}</h3>}
+                {(source === 'manual' || source === 'owner-ui') && <small>{t('lifeManual')}</small>}
               </div>
-            </div>
-            <p className={css.entryText}>{item.text}</p>
+              {inlineTools && journalTools}
+              <JournalActions disabled={disabled || editing} label={t('lifeEntryActions')}
+                editLabel={t('lifeEditDiary')} removeLabel={t('lifeRemoveDiary')}
+                onEdit={() => {
+                  setWriterOpen(false)
+                  setDiary({ date, text, moodLabel, original: { id, date, text, moodLabel } })
+                }}
+                onRemove={removeLifeHistory && (() => { setRemoveHistory({ kind: 'diary', entry: { id, date, text, moodLabel, createdAt } }) })}
+              />
+            </header>
+            <p className={css.diaryText}>{text}</p>
           </article>
-        </li>)}</ol>}
+        </li>)}
+      </ol>}
+      {visibleDiaryEntries.length > diaryLimit && <Button variant="ghost" className={css.jumpLink} onClick={() => { setDiaryLimit(limit => limit + DIARIES_PER_PAGE) }}>
+        {t('lifeMoreDiaries').replace('{count}', String(visibleDiaryEntries.length - diaryLimit))}
+      </Button>}
+      {reviewCount > 0 && <ol className={css.journalList} aria-label={t('lifeJournalReviewsSection')}>
+        {life.reviews.map(({ kind, key, text, createdAt }) => <li key={`${kind}-${key}`}>
+          <article>
+            <header className={css.journalHead}>
+              <div className={css.entryTitle}>
+                <span>{readableDate(key)}</span>
+                <h3>{t(reviewKeys[kind])}</h3>
+              </div>
+              <JournalActions disabled={disabled || editing} label={t('lifeReviewActions')}
+                editLabel={t('lifeEditReview')} removeLabel={t('lifeRemoveReview')}
+                onEdit={() => {
+                  setWriterOpen(false)
+                  setReview({ period: kind, date: reviewDay(kind, key, date), text })
+                }}
+                onRemove={removeLifeHistory && (() => { setRemoveHistory({ kind: 'review', entry: { kind, key, text, createdAt } }) })}
+              />
+            </header>
+            <p className={css.diaryText}>{text}</p>
+          </article>
+        </li>)}
+      </ol>}
       <Modal open={removeHistory !== null && active} title={t(removeHistory?.kind === 'diary' ? 'lifeRemoveDiary' : 'lifeRemoveReview')}
         closeLabel={t('lifeClose')} onClose={() => { if (!disabled) setRemoveHistory(null) }}
         footer={<><Button disabled={disabled} onClick={() => { setRemoveHistory(null) }}>{t('lifeCancel')}</Button>
@@ -370,48 +435,75 @@ export function LifePane({
           }}>{t('lifeConfirmRemove')}</Button></>}>
         <p>{removeHistory?.entry.text}</p>
       </Modal>
-    </HomeCard>
-    <HomeCard title={t('lifePromises')} extra={<Tag tone="neutral">{life.promises.filter(item => item.status === 'pending').length} {t('lifePending')}</Tag>}>
-      <div className={css.composeRow}>
+    </section>
+    <HomeCard title={t('lifePromises')} extra={(
+      <Button size="sm" variant="ghost" aria-expanded={addingPromise} disabled={disabled}
+        icon={addingPromise ? undefined : <IconPlusOutlineRegular size={16} />}
+        onClick={() => { setAddingPromise(!addingPromise) }}>
+        {t(addingPromise ? 'lifeClose' : 'lifePromiseAdd')}
+      </Button>
+    )}>
+      {addingPromise && <div className={css.composeRow}>
         <div className={css.composeText}><TextField label={t('lifePromiseText')} placeholder={t('lifePromisePlaceholder')} value={promiseText} disabled={disabled} onChange={setPromiseText} /></div>
         <div className={css.composeDue}><TextField label={t('lifePromiseDue')} type="datetime-local" value={promiseDue} disabled={disabled} onChange={setPromiseDue} /></div>
         <Button variant="outline" disabled={disabled || !promiseText.trim() || (promiseDue !== '' && !Number.isFinite(new Date(promiseDue).getTime()))}
           title={!promiseText.trim() ? t('lifePromiseInputRequiredHint') : undefined}
           onClick={() => { const dueAt = promiseDue ? new Date(promiseDue).getTime() : undefined
-            run(signal => onLife({ kind: 'promise', text: promiseText.trim(), ...(dueAt === undefined ? {} : { dueAt }) }, signal), false, () => { setPromiseText(''); setPromiseDue('') }) }}>{t('lifePromiseAdd')}</Button>
-      </div>
-      {life.promises.length === 0
-        ? <p className={css.emptyLine}>{t('lifePromiseEmpty')}</p>
-        : <ol className={css.promiseList}>{life.promises.map(item => <li key={item.id} className={css.promiseRow} data-status={item.status}>
-          <div className={css.promiseMain}><Tag tone={item.status === 'done' ? 'success' : item.status === 'missed' ? 'warning' : 'neutral'}>{t(item.status === 'pending' ? 'lifePending' : item.status === 'done' ? 'lifeDone' : 'lifeMissed')}</Tag><span>{item.text}</span>
-            {item.dueAt > 0 && <span className={css.note}>{t('lifePromiseDueAt').replace('{time}', () => new Date(item.dueAt).toLocaleString())}</span>}
-          </div>
-          <div className={css.rowActions}>{item.status === 'pending' && <><Button size="sm" variant="outline" className={css.compactAction} disabled={disabled} onClick={() => { run(signal => onLife({ kind: 'promise-status', id: item.id, status: 'done' }, signal)) }}>{t('lifeMarkDone')}</Button>
-            <Button size="sm" variant="outline" className={css.compactAction} disabled={disabled} onClick={() => { run(signal => onLife({ kind: 'promise-status', id: item.id, status: 'missed' }, signal)) }}>{t('lifeMarkMissed')}</Button></>}
-          <Button size="sm" variant="ghost" className={`${css.compactAction} ${css.dangerAction}`} disabled={disabled} onClick={() => { setRemove({ id: item.id, text: item.text }) }}>{t('lifeRemove')}</Button></div>
-        </li>)}</ol>}
+            run(signal => onLife({ kind: 'promise', text: promiseText.trim(), ...(dueAt === undefined ? {} : { dueAt }) }, signal),
+              false, () => { setPromiseText(''); setPromiseDue(''); setAddingPromise(false) })
+          }}>{t('lifePromiseAdd')}</Button>
+      </div>}
+      {life.promises.length > 0 && (
+        <ol className={css.promiseList}>
+          {life.promises.map(item => (
+            <li key={item.id} className={css.promiseRow} data-status={item.status}>
+              <div className={css.promiseMain}>
+                <Tag tone={item.status === 'done' ? 'success' : item.status === 'missed' ? 'warning' : 'neutral'}>
+                  {t(item.status === 'pending' ? 'lifePending' : item.status === 'done' ? 'lifeDone' : 'lifeMissed')}
+                </Tag>
+                <span>{item.text}</span>
+                {item.dueAt > 0 && (
+                  <span className={css.note}>{t('lifePromiseDueAt').replace('{time}', () => new Date(item.dueAt).toLocaleString())}</span>
+                )}
+              </div>
+              <div className={css.rowActions}>
+                {item.status === 'pending' && (['done', 'missed'] as const).map(status => (
+                  <Button key={status} size="sm" variant="outline" className={css.compactAction} disabled={disabled}
+                    onClick={() => { run(signal => onLife({ kind: 'promise-status', id: item.id, status }, signal)) }}>
+                    {t(status === 'done' ? 'lifeMarkDone' : 'lifeMarkMissed')}
+                  </Button>
+                ))}
+                <Button size="sm" variant="ghost" className={`${css.compactAction} ${css.dangerAction}`} disabled={disabled}
+                  onClick={() => { setRemove({ id: item.id, text: item.text }) }}>
+                  {t('lifeRemove')}
+                </Button>
+              </div>
+            </li>
+          ))}
+        </ol>
+      )}
       <Modal open={remove !== null && active} title={t('lifeRemovePromise')} closeLabel={t('lifeClose')} onClose={() => { if (!disabled) setRemove(null) }}
         footer={<><Button disabled={disabled} onClick={() => { setRemove(null) }}>{t('lifeCancel')}</Button><Button variant="outline" className={css.dangerConfirmBtn} disabled={disabled}
           onClick={() => { if (remove) run(signal => onLife({ kind: 'promise-remove', id: remove.id }, signal), false, () => { setRemove(null) }) }}>{t('lifeConfirmRemove')}</Button></>}>
         <p>{remove?.text}</p></Modal>
     </HomeCard>
-    <HomeCard
+    {resolvedMilestones.length > 0 && <HomeCard
       title={t('lifeMilestonesTitle')}
       extra={<Tag tone="neutral">{achievedMilestoneCount} / {resolvedMilestones.length}</Tag>}
     >
-      <ol className={css.timeline}>
+      <ol className={css.milestoneGrid}>
         {resolvedMilestones.map(milestone => (
           <li
             key={milestone.id}
-            className={css.timelineItem}
+            className={css.milestoneItem}
             data-achieved={milestone.achieved ? 'true' : 'false'}
           >
             <article>
               <div className={css.timelineMeta}>
                 <div className={css.milestoneTitle}>
-                  <Tag tone={milestone.achieved ? 'success' : 'neutral'}>
+                  <small>
                     {t(milestone.achieved ? 'lifeMilestoneAchieved' : 'lifeMilestonePending')}
-                  </Tag>
+                  </small>
                   <strong>{milestone.title}</strong>
                 </div>
                 {milestone.achievedAt !== undefined && Number.isFinite(milestone.achievedAt) && milestone.achievedAt > 0 && (
@@ -425,10 +517,11 @@ export function LifePane({
           </li>
         ))}
       </ol>
-    </HomeCard>
-    <HomeCard
+    </HomeCard>}
+    <SettingsSection
       title={t('lifeSettingsTitle')}
-      extra={
+      unsaved={anySettingsDirty ? t('lifeUnsavedChanges') : undefined}
+      status={
         <Tag tone={committedAutoEnabled ? 'success' : 'neutral'}>
           {t(committedAutoEnabled ? 'lifeAutoScheduleActiveBadge' : 'lifeManualOnly')}
         </Tag>
@@ -495,7 +588,7 @@ export function LifePane({
           <Checkbox
             label={t('lifeAutoScheduleEnabled')}
             checked={autoEnabled}
-            disabled={disabled}
+            disabled={disabled || !hasScheduler}
             onChange={(nextEnabled) => {
               setAutoDraft((previous) => {
                 const currentSession = previous.sessionId ?? committedSessionId
@@ -514,7 +607,7 @@ export function LifePane({
               id={selectId}
               className={homeCss.selectInput}
               value={selectedSessionId}
-              disabled={disabled || !autoEnabled}
+              disabled={disabled || !hasScheduler || !autoEnabled}
               onChange={(event) => {
                 const nextSession = event.currentTarget.value
                 setAutoDraft(previous => ({ ...previous, sessionId: nextSession }))
@@ -553,16 +646,23 @@ export function LifePane({
             const pendingSettings = lifeSettingsDirty ? { ...settingsDraft } : null
             const pendingAuto = autoDirty
             run(async (signal) => {
-              if (pendingSettings !== null) {
-                await onLife({ kind: 'settings', settings: pendingSettings }, signal)
-                if (!signal.aborted) setSettingsDraft({})
-              }
-              if (pendingAuto) {
-                if (onConfigureAutoSchedule === undefined) {
-                  throw new Error(t('lifeActionFailed'))
+              let settingsSaved = false
+              try {
+                if (pendingSettings !== null) {
+                  await onLife({ kind: 'settings', settings: pendingSettings }, signal)
+                  settingsSaved = true
+                  if (!signal.aborted) setSettingsDraft({})
                 }
-                await onConfigureAutoSchedule(autoEnabled, targetSession, signal)
-                if (!signal.aborted) setAutoDraft({})
+                if (pendingAuto) {
+                  if (onConfigureAutoSchedule === undefined) {
+                    throw new Error(t('lifeActionFailed'))
+                  }
+                  await onConfigureAutoSchedule(autoEnabled, targetSession, signal)
+                  if (!signal.aborted) setAutoDraft({})
+                }
+              } catch (cause) {
+                if (settingsSaved && !signal.aborted) onRefresh?.()
+                throw cause
               }
             })
           }}
@@ -570,6 +670,6 @@ export function LifePane({
           {t('lifeSaveSettings')}
         </Button>
       </div>
-    </HomeCard>
+    </SettingsSection>
   </div>
 }

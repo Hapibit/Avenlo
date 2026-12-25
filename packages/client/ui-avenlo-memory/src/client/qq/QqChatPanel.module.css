@@ -156,8 +156,8 @@
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 10px 14px;
+  gap: 4px;
+  padding: 8px 14px;
   border-bottom: 0.5px solid var(--dsw-alias-border-l1);
   min-width: 0;
   transition: background-color 140ms ease;
@@ -481,19 +481,20 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-width: min(86%, 460px);
-  padding: 9px 12px;
-  border: 0.5px solid var(--dsw-alias-border-l1);
-  border-radius: var(--dsw-radius-md);
+  max-width: min(88%, 520px);
+  padding: 10px 14px;
+  border-radius: var(--dsw-radius-lg);
+  border-start-start-radius: var(--dsw-radius-xs);
   background: var(--dsw-alias-bg-layer-2);
   color: var(--dsw-alias-label-primary);
-  font-size: 13.5px;
-  line-height: 1.6;
+  font-size: 14px;
+  line-height: 1.65;
   min-width: 0;
 }
 
 .messageItem[data-direction="out"] .messageBubble {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 26%, var(--dsw-alias-border-l1));
+  border-start-start-radius: var(--dsw-radius-lg);
+  border-start-end-radius: var(--dsw-radius-xs);
   background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 10%, var(--dsw-alias-bg-layer-1));
 }
 

@@ -723,3 +723,53 @@ it('wires assembled QQ remote bridge and pane component into companionActions an
     await fiber.dispose()
   } finally { await f.ctx.fiber.dispose() }
 })
+
+it('treats omitted autoScheduleEnabled in getLifeHeroSnapshot as true and preserves explicit false', async () => {
+  const f = await fixture()
+  try {
+    const getLifeHeroSnapshot = vi.fn()
+      .mockResolvedValueOnce({
+        ok: true as const,
+        value: {
+          name: '大肥鱼',
+          silent: false,
+          moodLabel: '平静',
+          vitals: { hunger: 0.2, thirst: 0.2, sleepiness: 0.2, label: '不错' },
+          ambientNow: { simulated: true, activity: '编码', location: '书桌', start: '09:00', end: '10:00', resting: 'awake', duePromises: [], timeline: [], summary: '编码' },
+          relationship: { stageId: 'partner', stageLabel: '并肩搭子', progressPercent: 40, companionDays: 5, promisesKept: 1, milestones: [], toneHint: '自然', score: 0.5 },
+          diaryHour: 23,
+          vibePreset: 'normal-buddy',
+        },
+      })
+      .mockResolvedValueOnce({
+        ok: true as const,
+        value: {
+          name: '大肥鱼',
+          silent: false,
+          moodLabel: '平静',
+          vitals: { hunger: 0.2, thirst: 0.2, sleepiness: 0.2, label: '不错' },
+          ambientNow: { simulated: true, activity: '编码', location: '书桌', start: '09:00', end: '10:00', resting: 'awake', duePromises: [], timeline: [], summary: '编码' },
+          relationship: { stageId: 'partner', stageLabel: '并肩搭子', progressPercent: 40, companionDays: 5, promisesKept: 1, milestones: [], toneHint: '自然', score: 0.5 },
+          autoScheduleEnabled: false,
+          diaryHour: 23,
+          vibePreset: 'normal-buddy',
+        },
+      })
+    Object.assign(f.ctx.get('remote.avenloCompanion') as object, { getLifeHeroSnapshot })
+
+    const fiber = f.ctx.plugin({ inject: [...inject], apply: ctx => mountMemoryUi(ctx, contributions) })
+    await fiber
+
+    const page = f.ctx.slots.entriesOfSlot('main').find(entry => entry.options.key === 'avenlo-companion')!
+    const injected = Reflect.apply(page.inject!, undefined, []) as Pick<MemoryOwnerInjected, 'companionActions'>
+    const sig = new AbortController().signal
+
+    const omittedSnap = await injected.companionActions!.getLifeHeroSnapshot!(sig)
+    expect(omittedSnap.autoScheduleEnabled).toBe(true)
+
+    const disabledSnap = await injected.companionActions!.getLifeHeroSnapshot!(sig)
+    expect(disabledSnap.autoScheduleEnabled).toBe(false)
+
+    await fiber.dispose()
+  } finally { await f.ctx.fiber.dispose() }
+})

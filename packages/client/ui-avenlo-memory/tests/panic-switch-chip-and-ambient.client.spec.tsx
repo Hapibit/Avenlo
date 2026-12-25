@@ -399,7 +399,7 @@ describe('CompanionPage session selection, PanicSwitch, MemoryToolChip undo, and
     expect(screen.getByText(zh.memoryChipDuplicate)).toBeTruthy()
   })
 
-  it('renders ambient Now Strip, ● 此刻 marker, and late-night prompt inside CompanionLifestyle', async () => {
+  it('renders the current activity and late-night prompt inside CompanionLifestyle', async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date(2026, 10, 13, 22, 15))
     const lifeData = lifestyleFixture()

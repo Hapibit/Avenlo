@@ -51,8 +51,7 @@ export interface IConversation {
    * Send a prompt into the caller scope's session.
    * @param text - prompt text, sent verbatim as one text block.
    * @param mode - Queue a new turn by default, or steer the current one.
-   * @param signal - Optional cancellation for prompt admission.
-   * @param requestId - Optional caller-owned identity for tracking this prompt.
+   * @param admission - Optional prompt admission options (e.g. abort signal and caller-owned request ID).
    * @returns completion; business failures reject (and land in promptError).
    */
   send(text: string, mode?: InputSubmitMode, ...admission: PromptAdmission): Promise<void>

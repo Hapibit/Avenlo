@@ -473,7 +473,6 @@ export function CompanionCapsuleDeck({
   const controlId = useId()
   const [budget, setBudget] = useState<CompanionProactiveBudget>(() => ({
     ...DEFAULT_BUDGET,
-    ...(silent === true ? { vibePreset: 'focus-silent' as const } : {}),
   }))
   const [teachingStyle, setTeachingStyle] = useState<CompanionTeachingStyle>(initialTeachingStyle)
   const [teachingStyleBusy, setTeachingStyleBusy] = useState(false)
@@ -526,9 +525,6 @@ export function CompanionCapsuleDeck({
             setBudget(prev => ({
               ...prev,
               ...snapshot.proactive,
-              ...(silent === true
-                ? { vibePreset: 'focus-silent' as const }
-                : {}),
             }))
           }
           if (
@@ -557,7 +553,7 @@ export function CompanionCapsuleDeck({
     return () => {
       fetchController.abort()
     }
-  }, [runtime, sessionId, silent])
+  }, [runtime, sessionId])
 
   const runDeckOperation = async (work: (signal: AbortSignal) => Promise<void>, isConsolidate = false): Promise<void> => {
     const opController = unmountControllerRef.current

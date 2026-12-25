@@ -2962,6 +2962,9 @@ describe('QQ UX P1/P2 fixes: local NapCat import, sticker inline edit, Bilibili 
       await waitFor(() => {
         expect(screen.getByText(zhAgent.sectionTitle)).toBeTruthy()
       })
+      // Directly visible/expanded by default (no closed <details> fold hiding remote task modes)
+      expect(screen.getByText(zhAgent.sectionTitle).closest('details')).toBeNull()
+      expect(screen.getByText(zhAgent.sectionSubtitle)).toBeTruthy()
       for (const mode of ['off', 'explicit', 'auto'] as const) {
         expect(screen.getByRole('radio', { name: zhAgent.modeChoice(mode) })).toBeTruthy()
       }
@@ -3011,6 +3014,8 @@ describe('QQ UX P1/P2 fixes: local NapCat import, sticker inline edit, Bilibili 
     await waitFor(() => {
       expect(screen.getByText(enAgent.sectionTitle)).toBeTruthy()
     })
+    expect(screen.getByText(enAgent.sectionTitle).closest('details')).toBeNull()
+    expect(screen.getByText(enAgent.sectionSubtitle)).toBeTruthy()
     for (const mode of ['off', 'explicit', 'auto'] as const) {
       expect(screen.getByRole('radio', { name: enAgent.modeChoice(mode) })).toBeTruthy()
     }

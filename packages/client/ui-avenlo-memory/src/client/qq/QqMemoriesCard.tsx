@@ -3,7 +3,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import { HomeCard } from '../HomeCard.tsx'
 import lifeCss from '../LifestylePanels.module.css'
-import { translateQqErrorCode, type QqLocale } from './locales.ts'
+import { createQqTranslator, translateQqErrorCode, type QqLocale } from './locales.ts'
 import {
   createQqMemoriesTranslator,
   translateExtractMemoryReason,
@@ -17,6 +17,15 @@ import type {
 } from './qq-contract.ts'
 import qqCss from './QqCompanionPane.module.css'
 import proCss from './QqProactiveAndMemories.module.css'
+
+/** Preserve the saved text and separate known transport markers only for display. */
+function memoryDisplay(content: string) {
+  const assistant = /^\[assistant\]\s*/iu.test(content)
+  const body = assistant ? content.replace(/^\[assistant\]\s*/iu, '') : content
+  const voice = /^\[(?:voice|语音转文字)[:：]\s*([\s\S]*)\]$/iu.exec(body)
+  const text = voice?.[1] ?? (assistant ? body.replace(/<(voice|spoken)>([\s\S]*?)<\/\1>/giu, '$2') : body)
+  return { assistant, voice: voice !== null || text !== body, text: text.trim() || content }
+}
 
 const SCOPE_FILTERS: readonly QqMemoryScopeFilter[] = ['all', 'owner_main', 'social_dm', 'social_group']
 
@@ -65,6 +74,8 @@ export interface QqMemoriesCardProps {
 export function QqMemoriesCard(props: QqMemoriesCardProps): React.JSX.Element {
   const { remote, locale } = props
   const copy = createQqMemoriesTranslator(locale)
+  const t = createQqTranslator(locale)
+  const [showAll, setShowAll] = useState(false)
   const extractSelectId = useId()
 
   const [loading, setLoading] = useState(Boolean(remote))
@@ -263,7 +274,7 @@ export function QqMemoriesCard(props: QqMemoriesCardProps): React.JSX.Element {
             aria-label={copy.searchLabel}
             placeholder={copy.searchPlaceholder}
             value={searchQuery}
-            onChange={(event) => { setSearchQuery(event.currentTarget.value) }}
+            onChange={(event) => { setSearchQuery(event.currentTarget.value); setShowAll(false) }}
           />
           <div className={proCss.scopeFilterGroup} role="group" aria-label={copy.scopeFilterAria}>
             {SCOPE_FILTERS.map(filter => (
@@ -272,7 +283,7 @@ export function QqMemoriesCard(props: QqMemoriesCardProps): React.JSX.Element {
                 type="button"
                 className={proCss.scopeFilterBtn}
                 aria-pressed={scopeFilter === filter}
-                onClick={() => { setScopeFilter(filter) }}
+                onClick={() => { setScopeFilter(filter); setShowAll(false) }}
               >
                 {copy.scopeFilterLabel(filter, counts[filter])}
               </button>
@@ -353,14 +364,17 @@ export function QqMemoriesCard(props: QqMemoriesCardProps): React.JSX.Element {
         </div>
       ) : (
         <ul className={proCss.memoryList} aria-label={copy.listAria}>
-          {filteredMemories.map((item) => {
+          {(showAll ? filteredMemories : filteredMemories.slice(0, 6)).map((item) => {
+            const display = memoryDisplay(item.content)
             const busy = deletingIds.has(item.id)
             const createdText = formatSurfWatchTime(item.createdAtMs)
             return (
               <li key={item.id} className={proCss.memoryRow}>
                 <div className={proCss.memoryBody}>
-                  <p className={proCss.memoryContent}>{item.content}</p>
+                  <p className={proCss.memoryContent}>{display.text}</p>
                   <div className={proCss.memoryDotMeta}>
+                    {display.assistant && <span>{copy.assistantLabel}</span>}
+                    {display.voice && <span>{copy.voiceLabel}</span>}
                     <span>{copy.scopeTargetMeta(item.displayName, item.scopeType)}</span>
                     {createdText && <span>{createdText}</span>}
                     {item.bridgedToCore && (
@@ -382,6 +396,13 @@ export function QqMemoriesCard(props: QqMemoriesCardProps): React.JSX.Element {
             )
           })}
         </ul>
+      )}
+      {filteredMemories.length > 6 && (
+        <div className={qqCss.moreRow}>
+          <Button variant="ghost" size="sm" aria-expanded={showAll} onClick={() => { setShowAll(!showAll) }}>
+            {showAll ? t.collapseList : t.expandList(filteredMemories.length - 6)}
+          </Button>
+        </div>
       )}
     </HomeCard>
   )

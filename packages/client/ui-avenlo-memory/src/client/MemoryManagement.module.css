@@ -314,10 +314,10 @@
 
 .pendingUpdatesCard {
   min-width: 0;
-  padding: 14px 20px;
+  padding: 10px 20px;
   border-radius: var(--dsw-radius-lg);
-  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary) 26%, var(--dsw-alias-border-l1));
-  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 4%, var(--dsw-alias-bg-layer-1));
+  border: 0.5px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-1);
 }
 
 .pendingUpdatesHeader,
@@ -333,6 +333,12 @@
 .pendingUpdatesHeader,
 .pendingDraftFooter { justify-content: space-between; }
 .pendingUpdatesTitleGroup { min-width: 0; gap: 8px; }
+.pendingUpdatesTitleGroup > span {
+  padding: 1px 7px;
+  border-radius: var(--dsw-radius-sm);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 10%, transparent);
+  color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 50%, var(--dsw-alias-label-primary));
+}
 .pendingUpdatesTitleGroup > svg { color: var(--dsw-alias-state-warn-primary); }
 .pendingUpdatesTitleGroup .sectionTitle { margin: 0; font-size: 14px; line-height: 1.45; font-weight: 500; }
 .pendingUpdatesToggle,

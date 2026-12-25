@@ -294,9 +294,11 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
       expect(within(hero).getAllByText(/并肩搭子/u).length).toBeGreaterThan(0)
     })
 
-    // 名字、克制阶段/天数小标、无 [模拟] 前缀与无重复进度条的简洁头
+    // The overview keeps the name, mood and daily activity together. Relationship details live in Growth.
     expect(within(hero).getByRole('heading', { name: '大肥鱼', level: 2 })).toBeTruthy()
-    expect(within(hero).getByText('并肩搭子 · 相伴 19 天 · 兑现 4 项约定')).toBeTruthy()
+    const profile = within(hero).getByRole('heading', { name: '大肥鱼', level: 2 }).closest('header')!
+    expect(profile.textContent).not.toContain('相伴 19 天')
+    expect(profile.textContent).not.toContain('兑现 4 项约定')
     expect(hero.textContent).not.toContain('[模拟]')
     expect(hero.querySelectorAll('details')).toHaveLength(0)
     expect(within(hero).queryByRole('meter')).toBeNull()
@@ -308,17 +310,21 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     expect(growthTrigger.getAttribute('aria-expanded')).toBe('false')
     fireEvent.click(growthTrigger)
     expect(growthTrigger.getAttribute('aria-expanded')).toBe('true')
+    expect(within(growthDetails!).getByText('并肩搭子 相伴 19 天 兑现 4 项约定')).toBeTruthy()
     expect(within(growthDetails!).getByRole('progressbar', { name: zh.heroRelationshipProgressAria }).getAttribute('value')).toBe('64')
     expect(within(growthDetails!).getByText('摸头哄消气达成和解')).toBeTruthy()
 
     // 平静单行状态与心情 + 3 项单色微生理状态条（饱腹 80% / 解渴 65% / 精力 85%）
-    expect(within(hero).getByText('正捧着热茶陪你写代码，偶尔晃晃尾巴 · 刚才连续被戳毛，一尾巴甩脸后正气呼呼背过身 · 元气满满')).toBeTruthy()
+    expect(within(profile).getByText('正捧着热茶陪你写代码，偶尔晃晃尾巴')).toBeTruthy()
+    expect(within(profile).getByText('刚才连续被戳毛，一尾巴甩脸后正气呼呼背过身')).toBeTruthy()
+    expect(within(profile).getByText('元气满满')).toBeTruthy()
     expect(within(hero).getByRole('meter', { name: zh.heroVitalSatiety }).getAttribute('aria-valuenow')).toBe('80')
     expect(within(hero).getByRole('meter', { name: zh.heroVitalHydration }).getAttribute('aria-valuenow')).toBe('65')
     expect(within(hero).getByRole('meter', { name: zh.heroVitalEnergy }).getAttribute('aria-valuenow')).toBe('85')
 
     // 此刻心里挂念的 3 件事 + 线索徽章 + 一键立刻整理记住
     fireEvent.click(screen.getByRole('button', { name: zh.heroUpdates }))
+    expect(growthTrigger.getAttribute('aria-expanded')).toBe('false')
     expect(within(hero).getByRole('heading', { name: zh.heroMindHeading, level: 3 })).toBeTruthy()
     expect(within(hero).getByText('5 条线索待整理')).toBeTruthy()
     expect(within(hero).getByText('熬夜写码时爱喝冰乌龙')).toBeTruthy()
@@ -333,14 +339,17 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     expect(within(hero).getByText('已记住 1 条，1 条留待确认')).toBeTruthy()
 
     // 原有人设编辑卡片依然完整保留，且完整搭子页不再重复渲染旧 silentCard、重复心情彩虹条与重复身体感受卡片
-    expect(screen.getByRole('textbox', { name: zh.personaName })).toHaveProperty('value', '大肥鱼')
+    expect(screen.queryByRole('textbox', { name: zh.personaName })).toBeNull()
     expect(screen.queryByRole('checkbox', { name: zh.silentTitle })).toBeNull()
     expect(screen.queryByRole('meter', { name: zh.energy })).toBeNull()
     expect(screen.queryByRole('meter', { name: zh.warmth })).toBeNull()
     expect(screen.queryByRole('meter', { name: zh.calm })).toBeNull()
+    fireEvent.click(growthTrigger)
     expect(screen.getAllByRole('meter', { name: zh.hunger })).toHaveLength(1)
     expect(screen.getAllByRole('meter', { name: zh.thirst })).toHaveLength(1)
     expect(screen.getAllByRole('meter', { name: zh.sleepiness })).toHaveLength(1)
+    fireEvent.click(screen.getByRole('button', { name: zh.openCompanionSettings }))
+    expect(screen.getByRole('textbox', { name: zh.personaName })).toHaveProperty('value', '大肥鱼')
   })
 
   it('renders compact empty-mind hint, drives 4-tier vibe + proactive + voiceEnabled + hotkey + nightly silent dream switches without ambientSight', async () => {
@@ -406,13 +415,13 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
 
     expect(screen.queryByText('早该过期的互动余韵')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: zh.heroUpdates }))
-    fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
     expect(screen.queryByText(zh.heroAmbientToggle)).toBeNull()
     expect(screen.getByText(zh.heroMindEmpty)).toBeTruthy()
     expect(screen.getByRole('button', { name: zh.heroConsolidateCompactBtn })).toBeTruthy()
     expect(screen.queryByRole('heading', { name: zh.heroMindHeading, level: 3 })).toBeNull()
 
     // 4 档氛围必须为 <fieldset> 且支持左右方向键切换焦点
+    fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
     const vibeGroup = screen.getByRole('group', { name: zh.capsuleVibeGroup })
     expect(vibeGroup.tagName).toBe('FIELDSET')
     const focusSilentBtn = within(vibeGroup).getByRole('button', { name: zh.capsuleVibeFocusSilent })
@@ -799,7 +808,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     )
 
     expect(screen.queryByText(/决定主动搭话、语音与打扰节奏/)).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: zh.heroUpdates }))
     fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
     const subTexts = Array.from(view.container.querySelectorAll('[class*="settingSub"]')).map(el => el.textContent?.trim() ?? '')
     expect(subTexts).toHaveLength(4)
@@ -827,6 +835,7 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
 
     // 2. Promise item in mindList exposes one-click 做到 -> calls applyLife with exact promise id and updates count
     const mindSection = view.container.querySelector('[data-avenlo-mind-list]')!
+    fireEvent.click(screen.getByRole('button', { name: zh.heroUpdates }))
     const doneBtn = within(mindSection as HTMLElement).getByRole('button', { name: zh.lifeMarkDone })
     await act(async () => { fireEvent.click(doneBtn) })
     expect(applyLife).toHaveBeenCalledWith({ kind: 'promise-status', id: 'p-due-1', status: 'done' }, expect.any(AbortSignal))
@@ -1022,6 +1031,41 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     }
   })
 
+  it('refreshes the current activity and schedule together at a slot boundary without refreshing other panels', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date(2026, 11, 25, 17, 59, 59))
+      const { ambientNow } = buildHeroSnapshot()
+      const getLifeHeroSnapshot = vi.fn(async () => {
+        const evening = new Date().getHours() >= 18
+        const timeline = [
+          { title: '在公园散步', start: '16:00', end: '18:00', active: !evening, kind: 'plan' as const },
+          { title: '在家做饭', start: '18:00', end: '19:00', active: evening, kind: 'plan' as const },
+        ]
+        const current = timeline.find(item => item.active)!
+        return buildHeroSnapshot({
+          ambientNow: { ...ambientNow, ...current, activity: current.title, summary: current.title, timeline },
+        })
+      })
+      const getPetDigest = vi.fn(async () => [])
+      const view = render(<CompanionLifeHero t={t} actions={{ getLifeHeroSnapshot, getPetDigest }} />)
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      fireEvent.click(screen.getByRole('button', { name: zh.heroRhythmHeading }))
+      const current = () => screen.getByText(zh.heroRhythmNow).closest('li')?.textContent
+      expect(current()).toContain('在公园散步')
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+      expect(current()).toContain('在家做饭')
+      const header = screen.getByRole('heading', { level: 2, name: '大肥鱼' }).closest('header')!
+      expect(header.textContent).toContain('在家做饭')
+      expect(getLifeHeroSnapshot).toHaveBeenCalledTimes(2)
+      expect(getPetDigest).toHaveBeenCalledTimes(1)
+      view.unmount()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('triggers quick diary and dayplan silent generation and opens lifestyle view from the companion hero', async () => {
     const generateSilently = vi.fn(async () => {})
     const onOpenLifestyle = vi.fn()
@@ -1037,13 +1081,15 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
       />,
     )
 
-    const diaryBtn = await screen.findByRole('button', { name: zh.heroWriteDiaryBtn })
+    fireEvent.click(screen.getByRole('button', { name: zh.heroDiaryLabel }))
+    const diaryBtn = await screen.findByRole('button', { name: '写下第一篇日记' })
     await act(async () => {
       fireEvent.click(diaryBtn)
     })
     expect(generateSilently).toHaveBeenCalledWith('diary', expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/u), expect.any(AbortSignal))
     expect(screen.getByRole('status').textContent).toContain(zh.heroWriteDiaryDone)
 
+    fireEvent.click(screen.getByRole('button', { name: zh.heroRhythmHeading }))
     const planBtn = screen.getByRole('button', { name: zh.heroPlanTodayBtn })
     await act(async () => {
       fireEvent.click(planBtn)
@@ -1078,33 +1124,34 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     )
 
     // 1. Trigger a slow hero op (vibe switch), then synchronously click quick diary before re-render
-    fireEvent.click(screen.getByRole('button', { name: zh.heroUpdates }))
     fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
     const quietBtn = within(screen.getByRole('group', { name: zh.capsuleVibeGroup }))
       .getByRole('button', { name: zh.capsuleVibeQuietCompanion })
-    const diaryBtn = screen.getByRole('button', { name: zh.heroWriteDiaryBtn })
     fireEvent.click(quietBtn)
+    fireEvent.click(screen.getByRole('button', { name: zh.heroDiaryLabel }))
+    const diaryBtn = screen.getByRole('button', { name: '写下第一篇日记' })
     fireEvent.click(diaryBtn)
 
     // Quick diary must NOT start and must NOT wedge quickTaskBusyKind to heroWriteDiaryBusy
     expect(generateSilently).not.toHaveBeenCalled()
     expect(screen.queryByRole('button', { name: zh.heroWriteDiaryBusy })).toBeNull()
-    expect(screen.getByRole('button', { name: zh.heroWriteDiaryBtn })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '写下第一篇日记' })).toBeTruthy()
 
     await act(async () => {
       resolveVibe()
     })
-    expect(screen.getByRole('button', { name: zh.heroWriteDiaryBtn }).hasAttribute('disabled')).toBe(false)
+    expect(screen.getByRole('button', { name: '写下第一篇日记' }).hasAttribute('disabled')).toBe(false)
 
-    // 2. Completing quick diary renders notice ONLY in .heroQuickTasks, never duplicated in Mind Digest
+    // 2. Completing quick diary renders notice ONLY on the overview, never duplicated in Mind Digest
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: zh.heroWriteDiaryBtn }))
+      fireEvent.click(screen.getByRole('button', { name: '写下第一篇日记' }))
     })
     expect(screen.getAllByText(zh.heroWriteDiaryDone)).toHaveLength(1)
     const mindSection = view.container.querySelector<HTMLElement>('[data-avenlo-mind-list]')!
     expect(within(mindSection).queryByText(zh.heroWriteDiaryDone)).toBeNull()
 
     // 3. Completing consolidateNow renders notice ONLY in Mind Digest, without overwriting quickTaskNotice
+    fireEvent.click(screen.getByRole('button', { name: zh.heroUpdates }))
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: zh.heroConsolidateNowBtn }))
     })
@@ -1146,21 +1193,23 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
 
     // 1. Semantic vital levels
     fireEvent.click(screen.getByRole('button', { name: zh.heroGrowthProgressSummary }))
-    fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
     expect(view.container.querySelector('[data-vital="satiety"]')?.getAttribute('data-level')).toBe('low')
     expect(view.container.querySelector('[data-vital="hydration"]')?.getAttribute('data-level')).toBe('mid')
     expect(view.container.querySelector('[data-vital="energy"]')?.getAttribute('data-level')).toBe('high')
     expect(view.container.querySelector('[class*="statusLine"]')?.getAttribute('data-has-moment')).toBe('true')
 
-    // 2. Live rhythm strip with active slot badge and lifestyle jump button
+    expect(view.container.querySelector('[data-avenlo-rhythm-strip]')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: zh.heroRhythmHeading }))
     const rhythm = view.container.querySelector<HTMLElement>('[data-avenlo-rhythm-strip]')!
     expect(rhythm).toBeTruthy()
     expect(within(rhythm).getByText('窝在书桌旁听雨')).toBeTruthy()
-    expect(within(rhythm).getByText(zh.heroRhythmNow)).toBeTruthy()
+    expect(within(rhythm).getByText(zh.heroRhythmNow).closest('li')?.getAttribute('aria-current')).toBe('time')
+    expect(rhythm.querySelectorAll('li[aria-current="time"]')).toHaveLength(1)
     fireEvent.click(within(rhythm).getByRole('button', { name: zh.heroRhythmOpenSchedule }))
     expect(onOpenLifestyle).toHaveBeenCalledTimes(1)
 
     // 3. Dynamic vibe preset description updates when switching vibe preset
+    fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
     expect(view.container.querySelector('[data-avenlo-vibe-desc]')?.textContent).toBe(zh.capsuleVibeDescNormalBuddy)
     const chattyBtn = within(screen.getByRole('group', { name: zh.capsuleVibeGroup }))
       .getByRole('button', { name: zh.capsuleVibeChattyClingy })
@@ -1182,40 +1231,113 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     expect(deckView.container.querySelector('[data-avenlo-vibe-desc]')?.textContent).toBe(zh.capsuleVibeDescFocusSilent)
   })
 
-  it('clears active body-action highlight when actBody fails and filters empty rhythm timeline slots', async () => {
-    const actBody = vi.fn(async () => { throw new Error('service busy') })
-    const baseSnapshot = buildHeroSnapshot()
-    const snapshot = buildHeroSnapshot({
-      ambientNow: {
-        ...baseSnapshot.ambientNow,
-        timeline: [
-          { title: '   ', start: '08:00', end: '09:00', kind: 'routine', active: false },
-          { title: '[模拟] 午间发呆', start: '12:00', end: '13:00', kind: 'rest', active: true },
-          { title: '[模拟] 午间发呆', start: '12:00', end: '13:00', kind: 'rest', active: false },
+  it('keeps only the confirmed interaction mood visible across a refresh and releases the action', async () => {
+    vi.useFakeTimers()
+    try {
+      let resolve!: (result: {
+        action: 'annoy'
+        moodLabelBefore: string
+        moodLabelAfter: string
+        deltas: readonly { readonly key: string; readonly label: string; readonly delta: number }[]
+        intimacyDelta: number
+        saturated: boolean
+        reactionLine: string
+      }) => void
+      const actBody = vi.fn(() => new Promise<{
+        action: 'annoy'
+        moodLabelBefore: string
+        moodLabelAfter: string
+        deltas: readonly { readonly key: string; readonly label: string; readonly delta: number }[]
+        intimacyDelta: number
+        saturated: boolean
+        reactionLine: string
+      }>((done) => { resolve = done }))
+      const snapshot = buildHeroSnapshot({ moodLabel: '平静' })
+      const props = { t, initialSnapshot: snapshot, actions: { actBody } }
+      const view = render(<CompanionLifeHero {...props} refreshToken={0} />)
+      const button = screen.getByRole('button', { name: zh.lifeAnnoy })
+      const header = within(button.closest('header')!)
+      expect(header.getByText('平静')).toBeTruthy()
+      fireEvent.click(button)
+      expect(button.getAttribute('aria-busy')).toBe('true')
+      await act(async () => {
+        resolve({
+          action: 'annoy',
+          moodLabelBefore: '',
+          moodLabelAfter: '不服气',
+          deltas: [],
+          intimacyDelta: 0,
+          saturated: false,
+          reactionLine: '我记住了',
+        })
+      })
+      view.rerender(<CompanionLifeHero {...props} refreshToken={1} />)
+      expect(button.hasAttribute('aria-busy')).toBe(false)
+      expect(button).toHaveProperty('disabled', false)
+      expect(header.getByText('不服气')).toBeTruthy()
+      expect(header.queryByText('平静')).toBeNull()
+      view.rerender(<CompanionLifeHero {...props} initialSnapshot={buildHeroSnapshot({ moodLabel: '安心' })} refreshToken={2} />)
+      await act(async () => { await vi.advanceTimersByTimeAsync(7000) })
+      expect(header.getByText('安心')).toBeTruthy()
+      expect(header.queryByText('我记住了')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('clears active body-action highlight when actBody fails and filters empty rhythm timeline slots without duplicate-key warnings', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const actBody = vi.fn(async () => { throw new Error('service busy') })
+      const baseSnapshot = buildHeroSnapshot()
+      const duplicateAt = Date.now()
+      const snapshot = buildHeroSnapshot({
+        ambientNow: {
+          ...baseSnapshot.ambientNow,
+          timeline: [
+            { title: '   ', start: '08:00', end: '09:00', kind: 'routine', active: false },
+            { title: '[模拟] 午间发呆', start: '12:00', end: '13:00', kind: 'rest', active: true },
+            { title: '[模拟] 午间发呆', start: '12:00', end: '13:00', kind: 'rest', active: false },
+          ],
+        },
+        recentLearningHighlights: [
+          { kind: 'aha', topic: '双指针', at: duplicateAt },
+          { kind: 'explored', topic: '双指针', at: duplicateAt },
         ],
-      },
-    })
-    const view = render(
-      <CompanionLifeHero
-        t={t}
-        initialSnapshot={snapshot}
-        actions={{ actBody }}
-      />,
-    )
+      })
+      const view = render(
+        <CompanionLifeHero
+          t={t}
+          initialSnapshot={snapshot}
+          actions={{ actBody }}
+        />,
+      )
 
-    // Blank timeline slot is filtered out; remaining 2 render cleanly with stripped prefix
-    fireEvent.click(screen.getByRole('button', { name: zh.heroGrowthProgressSummary }))
-    const rhythmSlots = view.container.querySelectorAll('[data-avenlo-rhythm-strip] li')
-    expect(rhythmSlots).toHaveLength(2)
+      // Blank timeline slot is filtered out; remaining 2 render cleanly with stripped prefix and unique keys
+      fireEvent.click(screen.getByRole('button', { name: zh.heroRhythmHeading }))
+      const rhythmSlots = view.container.querySelectorAll('[data-avenlo-rhythm-strip] li')
+      expect(rhythmSlots).toHaveLength(2)
 
-    // Failed body action must NOT stay stuck with data-active="true"
-    const comfortBtn = within(screen.getByRole('group', { name: zh.lifeBodyActions }))
-      .getByRole('button', { name: zh.lifeComfort })
-    await act(async () => {
-      fireEvent.click(comfortBtn)
-    })
-    expect(comfortBtn.getAttribute('data-active')).toBeNull()
-    expect(screen.getByRole('alert').textContent).toContain('service busy')
+      // Duplicate learning highlights (same topic + timestamp) also render cleanly with unique keys
+      fireEvent.click(screen.getByRole('button', { name: zh.heroUpdates }))
+      expect(view.container.querySelectorAll('[data-avenlo-learning-highlights] li')).toHaveLength(2)
+
+      const duplicateKeyWarnings = errorSpy.mock.calls.filter(args =>
+        args.some(arg => typeof arg === 'string' && arg.includes('same key')),
+      )
+      expect(duplicateKeyWarnings).toHaveLength(0)
+
+      // A failed action must clear the pending state.
+      const comfortBtn = within(screen.getByRole('group', { name: zh.lifeBodyActions }))
+        .getByRole('button', { name: zh.lifeComfort })
+      await act(async () => {
+        fireEvent.click(comfortBtn)
+      })
+      expect(comfortBtn.getAttribute('aria-busy')).toBeNull()
+      expect(screen.getByRole('alert').textContent).toContain('service busy')
+    } finally {
+      errorSpy.mockRestore()
+    }
   })
 
   it('renders co-learning highlight chips as clickable resume buttons and delegates teachingStyle switching', async () => {
@@ -1238,7 +1360,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     )
 
     fireEvent.click(screen.getByRole('button', { name: zh.heroUpdates }))
-    fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
     const highlightSection = view.container.querySelector('[data-avenlo-learning-highlights]')
     expect(highlightSection).toBeTruthy()
     const highlightButtons = Array.from(highlightSection!.querySelectorAll('button'))
@@ -1265,6 +1386,7 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
       zh.heroLearningDraftAha.replace('{topic}', '红黑树旋转'),
     )
 
+    fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
     const teachingGroup = view.container.querySelector('[data-avenlo-teaching-style-group]')
     expect(teachingGroup).toBeTruthy()
     const styleButtons = Array.from(teachingGroup!.querySelectorAll('button'))
@@ -1603,7 +1725,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     )
 
     fireEvent.click(screen.getByRole('button', { name: zh.heroUpdates }))
-    fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
     await waitFor(() => {
       expect(within(view.container).getByText('记忆里的约定（非 companion duePromise）')).toBeTruthy()
       expect(within(view.container).getByText('周末一起复盘重构')).toBeTruthy()
@@ -1644,6 +1765,7 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     expect(within(view.container).getByText(/兑现 5 项约定/)).toBeTruthy()
     expect(within(view.container).queryByText(/兑现 6 项约定/)).toBeNull()
 
+    fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
     await act(async () => {
       fireEvent.click(within(view.container).getByRole('button', { name: new RegExp(zh.capsuleVibeFocusSilent) }))
     })
@@ -1956,5 +2078,77 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     expect(alert.textContent).not.toContain('Failed to fetch')
     fireEvent.click(within(alert).getByRole('button', { name: zh.close }))
     expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('derives external silent mode at render time without latching budget.vibePreset to focus-silent in Hero and CapsuleDeck', async () => {
+    // 1. CompanionLifeHero: starting with external silent=true and budget omitting vibePreset must NOT latch focus-silent
+    const overview = buildPageOverview()
+    const getProactiveBudget = vi.fn(async () => ({
+      enabled: true,
+      voiceEnabled: true,
+    }))
+    const heroView = render(
+      <CompanionLifeHero
+        t={t}
+        persona={{ ...overview.persona, silent: true }}
+        current={{ ...overview.current, silent: true }}
+        actions={{ getProactiveBudget }}
+      />,
+    )
+    await waitFor(() => { expect(getProactiveBudget).toHaveBeenCalledTimes(1) })
+    fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
+    expect(within(heroView.container).getByRole('button', { name: zh.capsuleVibeFocusSilent }).getAttribute('aria-pressed')).toBe('true')
+    expect(within(heroView.container).getByRole('switch', { name: zh.capsuleProactiveToggle }).getAttribute('aria-checked')).toBe('false')
+
+    // Turning external silent back to false immediately restores the user's real vibePreset without needing a refetch
+    heroView.rerender(
+      <CompanionLifeHero
+        t={t}
+        persona={{ ...overview.persona, silent: false }}
+        current={{ ...overview.current, silent: false }}
+        actions={{ getProactiveBudget }}
+      />,
+    )
+    expect(heroView.container.querySelector('[data-state="alive"]')).toBeTruthy()
+    expect(within(heroView.container).getByRole('button', { name: zh.capsuleVibeNormalBuddy }).getAttribute('aria-pressed')).toBe('true')
+    expect(within(heroView.container).getByRole('switch', { name: zh.capsuleProactiveToggle }).getAttribute('aria-checked')).toBe('true')
+    expect(within(heroView.container).getByRole('switch', { name: zh.capsuleVoiceToggle }).getAttribute('aria-checked')).toBe('true')
+    heroView.unmount()
+
+    // 2. CompanionCapsuleDeck: silent=true -> false immediately restores persisted chatty-clingy preset
+    const readCapsuleStatus = vi.fn(async () => ({
+      proactive: {
+        enabled: true,
+        vibePreset: 'chatty-clingy' as const,
+        voiceEnabled: true,
+      },
+    }))
+    const stableRuntime = { readCapsuleStatus }
+    const deckView = render(
+      <CompanionCapsuleDeck
+        t={t}
+        companionName="大肥鱼"
+        moodValue="平静"
+        silent={true}
+        runtime={stableRuntime}
+      />,
+    )
+    await waitFor(() => { expect(readCapsuleStatus).toHaveBeenCalledTimes(1) })
+    expect(within(deckView.container).getByRole('button', { name: zh.capsuleVibeFocusSilent }).getAttribute('aria-pressed')).toBe('true')
+    expect(within(deckView.container).getByRole('switch', { name: zh.capsuleProactiveToggle }).getAttribute('aria-checked')).toBe('false')
+
+    deckView.rerender(
+      <CompanionCapsuleDeck
+        t={t}
+        companionName="大肥鱼"
+        moodValue="平静"
+        silent={false}
+        runtime={stableRuntime}
+      />,
+    )
+    expect(within(deckView.container).getByRole('button', { name: zh.capsuleVibeChattyClingy }).getAttribute('aria-pressed')).toBe('true')
+    expect(within(deckView.container).getByRole('switch', { name: zh.capsuleProactiveToggle }).getAttribute('aria-checked')).toBe('true')
+    expect(within(deckView.container).getByRole('switch', { name: zh.capsuleVoiceToggle }).getAttribute('aria-checked')).toBe('true')
+    expect(readCapsuleStatus).toHaveBeenCalledTimes(1)
   })
 })

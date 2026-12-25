@@ -4,8 +4,9 @@ import { afterEach, expect, it, vi } from 'vitest'
 import type { BodyAction, BodyOverview, BodyUpdate, CompanionAmbientNow, LifeCommand, LifeOverview } from '@deepseek-ai/dsh-avenlo-companion/types'
 import { CompanionLifestyle } from '../src/client/CompanionLifestyle.tsx'
 import { LifestylePanels, type LifestylePanelsProps } from '../src/client/LifestylePanels.tsx'
-import { physicalVitalTone, stressTone } from '../src/client/lifestyle-helpers.ts'
+import { localDay, physicalVitalTone, stressTone } from '../src/client/lifestyle-helpers.ts'
 import { lifeEn, lifeZh } from '../src/client/lifestyle-locales.ts'
+import { companionDiaryZh } from '../src/client/companion-diary-locales.ts'
 import { zh, type MemoryKey } from '../src/client/locales.ts'
 import type { CompanionBodyActionOutcome } from '../src/client/types.ts'
 
@@ -43,7 +44,10 @@ it('shows core body state immediately and collapses neurotransmitters and prompt
   expect(screen.getByRole('meter', { name: lifeZh.lifeEnergy }).getAttribute('aria-valuenow')).toBe('65')
   expect(screen.getByRole('meter', { name: lifeZh.lifeHunger }).getAttribute('aria-valuenow')).toBe('25')
   expect(screen.getByRole('meter', { name: lifeZh.lifeSleepiness }).getAttribute('aria-valuenow')).toBe('80')
-  expect(view.container.querySelectorAll('details')).toHaveLength(0)
+  const settings = view.container.querySelector('details')!
+  expect(settings.open).toBe(false)
+  fireEvent.click(settings.querySelector('summary')!)
+  expect(settings.open).toBe(true)
 
   const metricsTrigger = screen.getByRole('button', { name: new RegExp(lifeZh.lifeViewMetrics) })
   const notesTrigger = screen.getByRole('button', { name: new RegExp(lifeZh.lifeMoreNotes) })
@@ -75,7 +79,10 @@ it('offers animated optional cycle setup without inventing a cycle or requiring 
   const noCycle: BodyOverview = { ...body, config: { ...body.config, cycleStart: '' }, phase: null,
     forecast: null, hormones: null, calendar: body.calendar.map(cell => ({ ...cell, day: null, phase: null, predicted: false })) }
   const view = render(<LifestylePanels {...props} body={noCycle} />)
-  expect(view.container.querySelectorAll('details')).toHaveLength(0)
+  const settings = view.container.querySelector('details')!
+  expect(settings.open).toBe(false)
+  fireEvent.click(settings.querySelector('summary')!)
+  expect(settings.open).toBe(true)
   const trigger = screen.getByRole('button', { name: /生理周期设定/ })
   expect(trigger.getAttribute('aria-expanded')).toBe('false')
   expect(screen.getByRole('button', { name: '哄一哄' })).toHaveProperty('disabled', false)
@@ -209,12 +216,51 @@ it('renders inline CompanionBodyActionOutcome feedback below BodyPane actions an
   expect(voidBar?.textContent).toContain(lifeZh.lifeSaved)
 })
 
+it('shows a single diary without empty review headings, date pickers or persistent search', () => {
+  render(<LifestylePanels {...fixture('life')} life={{ ...life, reviews: [] }} />)
+  const journal = within(screen.getByRole('region', { name: lifeZh.lifeDiaryReview }))
+  expect(journal.getByText('2026年11月12日').closest('header')?.textContent).toContain('轻松')
+  expect(journal.getByText('今天一起画图')).toBeTruthy()
+  expect(journal.queryByText(lifeZh.lifeReviewEmpty)).toBeNull()
+  expect(journal.queryByText(lifeZh.lifeRecentReviews)).toBeNull()
+  expect(journal.queryByLabelText(lifeZh.lifeDate)).toBeNull()
+  expect(journal.queryByRole('searchbox')).toBeNull()
+  const toggleSearch = () => fireEvent.click(journal.getByRole('button', { name: companionDiaryZh.diaryFilterLabel }))
+  toggleSearch()
+  expect(journal.getByRole('searchbox')).toBe(document.activeElement)
+  fireEvent.change(journal.getByRole('searchbox'), { target: { value: '无结果' } })
+  expect(journal.getByText(companionDiaryZh.diaryFilterEmpty)).toBeTruthy()
+  toggleSearch()
+  expect(journal.getByText('今天一起画图')).toBeTruthy()
+  fireEvent.click(journal.getByRole('button', { name: lifeZh.lifeOpenWriter }))
+  expect(journal.getByLabelText(lifeZh.lifeDate)).toBeTruthy()
+  fireEvent.click(journal.getByRole('button', { name: lifeZh.lifeManualDiary }))
+  expect(journal.getByRole('textbox', { name: lifeZh.lifeDiaryText })).toBe(document.activeElement)
+  expect(journal.getByRole('button', { name: lifeZh.lifeEntryActions })).toHaveProperty('disabled', true)
+})
+
+it.each([
+  ['diary', lifeZh.lifeEntryActions, lifeZh.lifeRemoveDiary, '今天一起画图'],
+  ['review', lifeZh.lifeReviewActions, lifeZh.lifeRemoveReview, '慢慢来'],
+] as const)('requires explicit confirmation to remove a %s from its entry menu', async (kind, label, remove, text) => {
+  const removeLifeHistory = vi.fn(async () => {})
+  render(<LifestylePanels {...fixture('life')} removeLifeHistory={removeLifeHistory} />)
+  fireEvent.click(screen.getByRole('button', { name: label }))
+  fireEvent.click(screen.getByRole('menuitem', { name: remove }))
+  const dialog = within(screen.getByRole('dialog', { name: remove }))
+  expect(dialog.getByText(text)).toBeTruthy()
+  expect(removeLifeHistory).not.toHaveBeenCalled()
+  await act(async () => { fireEvent.click(dialog.getByRole('button', { name: lifeZh.lifeConfirmRemove })) })
+  expect(removeLifeHistory.mock.calls).toMatchObject([[{ kind, entry: { text } }, expect.any(AbortSignal)]])
+})
+
 it('edits a dated diary and review, manages a promise with confirmation, and preserves failed drafts', async () => {
   const props = fixture('life')
   render(<LifestylePanels {...props} />)
   expect(screen.getByText('今天一起画图')).toBeTruthy()
   expect(screen.getByText('慢慢来')).toBeTruthy()
-  fireEvent.click(within(screen.getByRole('region', { name: '日记 · 复盘' })).getByRole('button', { name: '编辑日记' }))
+  fireEvent.click(within(screen.getByRole('region', { name: '日记 · 复盘' })).getByRole('button', { name: lifeZh.lifeEntryActions }))
+  fireEvent.click(screen.getByRole('menuitem', { name: '编辑日记' }))
   fireEvent.change(screen.getByRole('textbox', { name: '日记内容' }), { target: { value: '改过的日记' } })
   props.onLife.mockRejectedValueOnce(new Error('磁盘不可写'))
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存日记' })) })
@@ -222,7 +268,8 @@ it('edits a dated diary and review, manages a promise with confirmation, and pre
   expect(screen.getByRole('textbox', { name: '日记内容' })).toHaveProperty('value', '改过的日记')
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存日记' })) })
   expect(props.onLife).toHaveBeenLastCalledWith({ kind: 'diary-edit', id: 'diary-1', expectedText: '今天一起画图', expectedDate: '2026-11-12', expectedMoodLabel: '轻松', date: '2026-11-12', text: '改过的日记', moodLabel: '轻松' }, expect.any(AbortSignal))
-  fireEvent.click(screen.getByRole('button', { name: '编辑复盘' }))
+  fireEvent.click(screen.getByRole('button', { name: lifeZh.lifeReviewActions }))
+  fireEvent.click(screen.getByRole('menuitem', { name: '编辑复盘' }))
   fireEvent.change(screen.getByRole('textbox', { name: '复盘内容' }), { target: { value: '整理得更清楚了' } })
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存复盘' })) })
   expect(props.onLife).toHaveBeenLastCalledWith({ kind: 'review', period: 'daily', date: '2026-11-12', text: '整理得更清楚了' }, expect.any(AbortSignal))
@@ -236,24 +283,29 @@ it('edits a dated diary and review, manages a promise with confirmation, and pre
   expect(props.onLife).toHaveBeenLastCalledWith({ kind: 'promise-remove', id: 'p-1' }, expect.any(AbortSignal))
 })
 
-it('keeps manual review available from More when generation is unavailable', () => {
+it('keeps manual review available in the writer when generation is unavailable', () => {
   const { onGenerate: _onGenerate, ...props } = fixture('life')
   render(<LifestylePanels {...props} />)
+  fireEvent.click(screen.getByRole('button', { name: lifeZh.lifeOpenWriter }))
   fireEvent.click(screen.getByRole('button', { name: lifeZh.lifeMore }))
   expect(screen.queryByRole('menuitem', { name: lifeZh.lifeDaily })).toBeNull()
   fireEvent.click(screen.getByRole('menuitem', { name: lifeZh.lifeManualReview }))
   expect(screen.getByRole('textbox', { name: lifeZh.lifeReviewText })).toBeTruthy()
-  expect(screen.getByRole('button', { name: lifeZh.lifeMore }).getAttribute('aria-expanded')).toBe('false')
+  expect(screen.queryByRole('menu')).toBeNull()
+  expect(screen.queryByRole('button', { name: lifeZh.lifeOpenWriter })).toBeNull()
 })
 
 it('requires generation readiness and reports quiet background completion rather than claiming queued chat prompts', async () => {
   const props = { ...fixture('life'), canGenerate: false }
   const view = render(<LifestylePanels {...props} />)
+  fireEvent.click(screen.getByRole('button', { name: lifeZh.lifeOpenWriter }))
   expect(within(screen.getByRole('region', { name: '日记 · 复盘' })).getByText('请先选择一个主会话，再发起生成。')).toBeTruthy()
   expect(screen.getByRole('button', { name: '现在写一篇' })).toHaveProperty('disabled', true)
   view.rerender(<LifestylePanels {...props} canGenerate />)
   fireEvent.change(screen.getByLabelText('日记和复盘日期'), { target: { value: '2026-11-10' } })
   expect(screen.queryByRole('button', { name: '周复盘' })).toBeNull()
+  expect(screen.queryByPlaceholderText(lifeZh.lifePromisePlaceholder)).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: lifeZh.lifePromiseAdd }))
   expect(screen.getByPlaceholderText(lifeZh.lifePromisePlaceholder)).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: lifeZh.lifeMore }))
   await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: '周复盘' })) })
@@ -265,7 +317,7 @@ it('shows today, tomorrow and recent plans, and saves routine settings without f
   const props = fixture('schedule')
   render(<LifestylePanels {...props} />)
   const segment = screen.getByText('整理草图').closest('li')!
-  expect(within(segment).getByText('书桌 · 选出一张')).toBeTruthy()
+  expect(within(segment).getByText('书桌 选出一张')).toBeTruthy()
   expect(within(segment).getByText('09:00–10:00')).toBeTruthy()
   expect(screen.getByText('昨天的计划')).toBeTruthy()
   fireEvent.change(screen.getByRole('spinbutton', { name: '几点醒' }), { target: { value: '8' } })
@@ -282,7 +334,8 @@ it('keeps an unsaved draft when switching tabs and aborts pending work on unmoun
   let signal: AbortSignal | undefined
   props.onLife.mockImplementationOnce((_command, current) => { signal = current; return new Promise<void>(() => {}) })
   const view = render(<LifestylePanels {...props} />)
-  fireEvent.click(screen.getByRole('button', { name: '编辑日记' }))
+  fireEvent.click(screen.getByRole('button', { name: lifeZh.lifeEntryActions }))
+  fireEvent.click(screen.getByRole('menuitem', { name: '编辑日记' }))
   fireEvent.change(screen.getByRole('textbox', { name: '日记内容' }), { target: { value: '未完成的内容' } })
   view.rerender(<LifestylePanels {...props} tab="body" />)
   view.rerender(<LifestylePanels {...props} tab="life" />)
@@ -312,7 +365,10 @@ it('labels diary, review and plan times as manual-only without redundant per-fie
 it('uses a Sunday-Saturday select for weekly review day and marks owner-written diaries', async () => {
   const props = { ...fixture('life'), life: { ...life, diary: [{ ...life.diary[0]!, source: 'owner-ui' }] } }
   render(<LifestylePanels {...props} />)
-  expect(screen.getByText('2026-11-12 · 轻松 · 手动')).toBeTruthy()
+  const diary = within(screen.getByRole('list', { name: lifeZh.lifeJournalDiariesSection }))
+  expect(diary.getByText('2026年11月12日').getAttribute('datetime')).toBe('2026-11-12')
+  expect(diary.getByRole('heading', { name: '轻松' })).toBeTruthy()
+  expect(diary.getByText(lifeZh.lifeManual)).toBeTruthy()
   expect(screen.queryByText(/0 是周日/)).toBeNull()
   expect(screen.queryByRole('spinbutton', { name: '周复盘（周几）' })).toBeNull()
 
@@ -395,14 +451,33 @@ it('shows the newest diary date and latest writing first without reordering the 
   expect(diary.map(item => item.id)).toEqual([first.id, 'same-day', 'backdated'])
 })
 
+it('searches the complete journal even before earlier diary entries have been revealed', () => {
+  const diary = Array.from({ length: 7 }, (_, index) => ({
+    ...life.diary[0]!, id: String(index), createdAt: index, text: `日记第${index}篇`,
+  }))
+  render(<LifestylePanels {...fixture('life')} life={{ ...life, diary }} />)
+  const list = within(screen.getByRole('list', { name: lifeZh.lifeJournalDiariesSection }))
+  expect(list.getAllByRole('article')).toHaveLength(5)
+  expect(list.queryByText('日记第0篇')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: companionDiaryZh.diaryFilterLabel }))
+  const filter = screen.getByRole('searchbox')
+  fireEvent.change(filter, { target: { value: '第0篇' } })
+  expect(list.getByText('日记第0篇')).toBeTruthy()
+  fireEvent.change(filter, { target: { value: '' } })
+  fireEvent.click(screen.getByRole('button', { name: lifeZh.lifeMoreDiaries.replace('{count}', '2') }))
+  expect(list.getAllByRole('article')).toHaveLength(7)
+})
+
 it('creates a new diary separately from editing the selected entry', async () => {
   const props = { ...fixture('life'), life: { ...life, diary: [life.diary[0]!, { ...life.diary[0]!, id: 'diary-2', text: '同日另一篇' }] } }
   render(<LifestylePanels {...props} />)
   const second = screen.getByText('同日另一篇').closest('article')!
-  fireEvent.click(within(second).getByRole('button', { name: '编辑日记' }))
+  fireEvent.click(within(second).getByRole('button', { name: lifeZh.lifeEntryActions }))
+  fireEvent.click(screen.getByRole('menuitem', { name: '编辑日记' }))
   fireEvent.change(screen.getByRole('textbox', { name: '日记内容' }), { target: { value: '保留第二条身份' } })
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存日记' })) })
   expect(props.onLife).toHaveBeenLastCalledWith({ kind: 'diary-edit', id: 'diary-2', expectedText: '同日另一篇', expectedDate: '2026-11-12', expectedMoodLabel: '轻松', date: '2026-11-12', text: '保留第二条身份', moodLabel: '轻松' }, expect.any(AbortSignal))
+  fireEvent.click(screen.getByRole('button', { name: lifeZh.lifeOpenWriter }))
   fireEvent.change(screen.getByLabelText('日记和复盘日期'), { target: { value: '2026-11-14' } })
   fireEvent.click(screen.getByRole('button', { name: '手动写日记' }))
   fireEvent.change(screen.getByRole('textbox', { name: '日记内容' }), { target: { value: '新日记' } })
@@ -467,13 +542,66 @@ it('marks only today’s active segment, switches at the minute boundary and sto
   }
 })
 
-it('renders schedule blocks unfolded in SchedulePane without native details elements', () => {
+it('previews the current part of a long plan and preserves the complete routine when folding', async () => {
+  const today = life.today!
+  const items = Array.from({ length: 7 }, (_, i) => ({
+    ...today.items[0]!, start: `${10 + i}:00`, end: `${11 + i}:00`, activity: `日程 ${i}`,
+  }))
+  const blocks = items.map((_, i) => ({ start: 10 + i, end: 11 + i, text: `作息 ${i}` }))
+  const props = fixture('schedule')
+  vi.useFakeTimers()
+  try {
+    vi.setSystemTime(new Date(2026, 10, 13, 16, 30))
+    render(<LifestylePanels {...props} life={{ ...life, today: { ...today, items }, schedule: { ...life.schedule, blocks } }} />)
+    const plan = within(screen.getByRole('region', { name: lifeZh.lifeToday }))
+    expect(plan.getByText('日程 6').closest('li')?.getAttribute('aria-current')).toBe('time')
+    expect(plan.getAllByRole('listitem')).toHaveLength(4)
+    expect(plan.getAllByText(/书桌/u)).toHaveLength(1)
+    expect(plan.queryByText('选出一张')).toBeNull()
+    const expand = lifeZh.lifeExpandPlan.replace('{count}', '7')
+    fireEvent.click(plan.getByRole('button', { name: expand }))
+    expect(plan.getAllByRole('listitem')).toHaveLength(7)
+    expect(plan.getAllByText(/书桌/u)).toHaveLength(1)
+    expect(plan.getAllByText('选出一张')).toHaveLength(7)
+    const routine = within(screen.getByRole('region', { name: lifeZh.lifeRoutine }))
+    expect(routine.queryByLabelText('活动 7')).toBeNull()
+    fireEvent.click(routine.getByRole('button', { name: expand }))
+    fireEvent.change(routine.getByLabelText('活动 7'), { target: { value: '阅读' } })
+    fireEvent.click(routine.getByRole('button', { name: lifeZh.lifeCollapsePlan }))
+    await act(async () => { fireEvent.click(routine.getByRole('button', { name: lifeZh.lifeSaveSchedule })) })
+    expect(props.onLife).toHaveBeenCalledWith(expect.objectContaining({
+      blocks: [...blocks.slice(0, 6), { ...blocks[6], text: '阅读' }], expectedBlocks: blocks,
+    }), expect.any(AbortSignal))
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('shows a shared plan note once but keeps distinct locations and the two dates separate', () => {
+  const hint = '这两天在附近走走。'
+  const first = life.today!.items[0]!
+  const today = { ...life.today!, hint, items: [
+    first, { ...first, start: '10:00', end: '11:00', activity: '看展', location: '美术馆', detail: '' },
+  ] }
+  const tomorrow = { ...life.today!, date: '2026-11-14', hint }
+  render(<LifestylePanels {...fixture('schedule')} life={{ ...life, today, tomorrow }} />)
+  expect(screen.getAllByText(hint)).toHaveLength(1)
+  const plan = within(screen.getByRole('region', { name: lifeZh.lifeToday }))
+  expect(plan.getByText('书桌 选出一张')).toBeTruthy()
+  expect(plan.getByText('美术馆')).toBeTruthy()
+  expect(within(screen.getByRole('region', { name: lifeZh.lifeTomorrow })).queryByText('看展')).toBeNull()
+})
+
+it('shows saved schedule blocks after opening routine settings', () => {
   const props = {
     ...fixture('schedule'),
     life: { ...life, schedule: { ...life.schedule, blocks: [{ start: 9, end: 11, text: '专注写代码' }] } },
   }
   const view = render(<LifestylePanels {...props} />)
-  expect(view.container.querySelectorAll('details')).toHaveLength(0)
+  const settings = view.container.querySelector('details')!
+  expect(settings.open).toBe(false)
+  fireEvent.click(settings.querySelector('summary')!)
+  expect(settings.open).toBe(true)
   expect(screen.getByText(lifeZh.lifeScheduleBlocks)).toBeTruthy()
   expect(screen.getByRole('textbox', { name: '活动 1' })).toHaveProperty('value', '专注写代码')
 })
@@ -628,6 +756,9 @@ it('applies unified 3-family semantic meter tones, honest 0-value empty track, a
   expect(meterToneOf('饱腹度')).toBe('green')
   expect(meterToneOf('水分')).toBe('amber')
   expect(meterToneOf('精力')).toBe('rose')
+  expect(meterRowOf('饱腹度').dataset.vital).toBe('satiety')
+  expect(meterRowOf('水分').dataset.vital).toBe('hydration')
+  expect(meterRowOf('精力').dataset.vital).toBe('energy')
 
   const energyMeter = screen.getByRole('meter', { name: '活力' })
   const energyTrack = energyMeter.parentElement!
@@ -687,21 +818,24 @@ it('collapses 今日节律 by default inside .nowStrip and expands on demand wit
     return text
   }) as Parameters<typeof CompanionLifestyle>[0]['t']
 
+  const today = { ...life.today!, date: localDay(), items: [
+    { ...life.today!.items[0]!, start: ambient.start, end: ambient.end, activity: ambient.activity, location: ambient.location },
+  ] }
   const view = render(
     <CompanionLifestyle
       active
       t={t}
-      useResource={(() => ({ status: 'live', value: { life, body }, failure: undefined })) as never}
+      useResource={(() => ({ status: 'live', value: { life: { ...life, today }, body }, failure: undefined })) as never}
       companionActions={{
         ambientOverview: vi.fn(async () => ambient),
       }}
     />,
   )
 
-  await waitFor(() => { expect(screen.getByText('此刻 · 夜间睡眠')).toBeTruthy() })
+  await waitFor(() => { expect(screen.getByText('此刻 夜间睡眠')).toBeTruthy() })
   const nowSection = screen.getByRole('region', { name: lifeZh.lifeNowTitle })
   expect(within(nowSection).getByText('00:00–08:00')).toBeTruthy()
-  expect(within(nowSection).getByText('睡着了 · 地点：虚拟小屋')).toBeTruthy()
+  expect(within(nowSection).getByText('睡着了 地点：虚拟小屋')).toBeTruthy()
   expect(nowSection.textContent).not.toMatch(/[•●]/u)
   expect(nowSection.querySelector('[data-tone="info"]')).toBeNull()
 
@@ -721,10 +855,16 @@ it('collapses 今日节律 by default inside .nowStrip and expands on demand wit
   expect(within(nowSection).getByText('早餐与整理')).toBeTruthy()
   expect(view.container.querySelectorAll('[data-active="true"]')).toHaveLength(1)
 
-  // Clicking again collapses back cleanly
-  fireEvent.click(toggle)
-  expect(toggle.getAttribute('aria-expanded')).toBe('false')
-  expect(within(nowSection).queryByText(lifeZh.lifeNowRhythmHeading)).toBeNull()
+  // The schedule already has a full list. Don't repeat it above the two dates.
+  fireEvent.click(screen.getByRole('tab', { name: lifeZh.lifeRoutine }))
+  expect(screen.queryByText('此刻 夜间睡眠')).toBeNull()
+  expect(screen.queryByText(lifeZh.lifeNowRhythmHeading)).toBeNull()
+  expect(within(screen.getByRole('region', { name: lifeZh.lifeToday })).getByText('夜间睡眠')).toBeTruthy()
+  fireEvent.click(screen.getByRole('tab', { name: lifeZh.lifeDiaryReview }))
+  const restoredToggle = screen.getByRole('button', { name: new RegExp(lifeZh.lifeNowRhythmHide) })
+  fireEvent.click(restoredToggle)
+  expect(restoredToggle.getAttribute('aria-expanded')).toBe('false')
+  expect(screen.queryByText(lifeZh.lifeNowRhythmHeading)).toBeNull()
 })
 
 it('renders Day-8 schedule forecast rationale hint inside PlanCard when present and omits empty hint', () => {
@@ -764,4 +904,101 @@ it('clears stale auto-generated or model-authored forecast hint when owner manua
   // Adding a blank schedule block must disable save until activity text is non-empty.
   fireEvent.click(screen.getByRole('button', { name: lifeZh.lifeAddScheduleBlock }))
   expect(screen.getByRole('button', { name: lifeZh.lifeSaveSchedule }).hasAttribute('disabled')).toBe(true)
+})
+
+it('refreshes Host state when step 1 of multi-step save succeeds and step 2 throws in LifePane and SchedulePane', async () => {
+  // 1. LifePane: settings save succeeds, then onConfigureAutoSchedule throws -> must call onRefresh
+  const lifeProps = fixture('life')
+  const onConfigureAutoSchedule = vi.fn(async () => {
+    throw new Error('scheduler busy')
+  })
+  const lifeView = render(
+    <LifestylePanels
+      {...lifeProps}
+      onConfigureAutoSchedule={onConfigureAutoSchedule}
+      life={{
+        ...life,
+        settings: { ...life.settings, autoScheduleEnabled: true, autoScheduleSessionId: null },
+      }}
+    />,
+  )
+  const lifeSettings = screen.getByRole('region', { name: lifeZh.lifeSettingsTitle })
+  fireEvent.change(within(lifeSettings).getByRole('spinbutton', { name: lifeZh.lifeDiaryHour }), { target: { value: '21' } })
+  fireEvent.click(within(lifeSettings).getByLabelText(lifeZh.lifeAutoScheduleEnabled))
+
+  await act(async () => {
+    fireEvent.click(within(lifeSettings).getByRole('button', { name: lifeZh.lifeSaveSettings }))
+  })
+  expect(lifeProps.onLife).toHaveBeenCalledWith({ kind: 'settings', settings: { diaryHour: 21 } }, expect.any(AbortSignal))
+  expect(onConfigureAutoSchedule).toHaveBeenCalledTimes(1)
+  expect(lifeProps.onRefresh).toHaveBeenCalledTimes(1)
+  expect(screen.getByRole('alert').textContent).toContain('scheduler busy')
+  // Unsaved autoSchedule toggle draft stays preserved so user can retry step 2
+  expect(within(lifeSettings).getByLabelText(lifeZh.lifeAutoScheduleEnabled)).toHaveProperty('checked', false)
+  lifeView.unmount()
+
+  // 2. SchedulePane: settings save succeeds, then schedule save throws -> must call onRefresh
+  const schedProps = fixture('schedule')
+  schedProps.onLife.mockImplementation(async (command) => {
+    if (command.kind === 'schedule') throw new Error('schedule conflict')
+  })
+  render(<LifestylePanels {...schedProps} />)
+  const routine = screen.getByRole('region', { name: lifeZh.lifeRoutine })
+  fireEvent.change(within(routine).getByRole('spinbutton', { name: lifeZh.lifeDayplanHour }), { target: { value: '20' } })
+  fireEvent.change(within(routine).getByRole('spinbutton', { name: lifeZh.lifeWakeHour }), { target: { value: '7' } })
+
+  await act(async () => {
+    fireEvent.click(within(routine).getByRole('button', { name: lifeZh.lifeSaveSchedule }))
+  })
+  expect(schedProps.onLife).toHaveBeenNthCalledWith(1, { kind: 'settings', settings: { dayplanHour: 20 } }, expect.any(AbortSignal))
+  expect(schedProps.onLife).toHaveBeenNthCalledWith(2, expect.objectContaining({ kind: 'schedule', wakeHour: 7 }), expect.any(AbortSignal))
+  expect(schedProps.onRefresh).toHaveBeenCalledTimes(1)
+  expect(screen.getByRole('alert').textContent).toContain('schedule conflict')
+  expect(within(routine).getByRole<HTMLInputElement>('spinbutton', { name: lifeZh.lifeWakeHour }).value).toBe('7')
+})
+
+it('disables auto-schedule controls when onConfigureAutoSchedule is unmounted and avoids lifeActionFailed', async () => {
+  const props = {
+    ...fixture('life'),
+    sessionOptions: [{ id: 'session-live-1', label: '主会话 A', live: true }],
+    actionSessionId: 'session-live-1',
+    life: {
+      ...life,
+      settings: {
+        ...life.settings,
+        autoScheduleEnabled: true,
+        autoScheduleSessionId: 'session-live-1',
+      },
+    },
+  }
+  const view = render(<LifestylePanels {...props} />)
+  const settingsRegion = screen.getByRole('region', { name: lifeZh.lifeSettingsTitle })
+  const autoSection = screen.getByRole('region', { name: lifeZh.lifeAutoScheduleTitle })
+  const checkbox = within(autoSection).getByLabelText(lifeZh.lifeAutoScheduleEnabled)
+  const select = within(autoSection).getByLabelText(lifeZh.lifeAutoScheduleSession)
+  const saveBtn = within(settingsRegion).getByRole('button', { name: lifeZh.lifeSaveSettings })
+
+  // Without onConfigureAutoSchedule, both checkbox and session select must stay disabled
+  // even when committed autoScheduleEnabled is true.
+  expect(checkbox).toHaveProperty('disabled', true)
+  expect(select).toHaveProperty('disabled', true)
+  expect(saveBtn).toHaveProperty('disabled', true)
+
+  // Editing an ordinary life setting still saves cleanly without throwing lifeActionFailed.
+  fireEvent.change(within(settingsRegion).getByRole('spinbutton', { name: lifeZh.lifeDiaryHour }), { target: { value: '21' } })
+  expect(saveBtn).toHaveProperty('disabled', false)
+  await act(async () => {
+    fireEvent.click(saveBtn)
+  })
+  expect(props.onLife).toHaveBeenCalledWith({ kind: 'settings', settings: { diaryHour: 21 } }, expect.any(AbortSignal))
+  expect(screen.queryByRole('alert')).toBeNull()
+
+  // Once onConfigureAutoSchedule is mounted, checkbox enables and select tracks autoEnabled.
+  const onConfigureAutoSchedule = vi.fn(async (_enabled: boolean, _sessionId: string | null, _signal: AbortSignal) => {})
+  view.rerender(<LifestylePanels {...props} onConfigureAutoSchedule={onConfigureAutoSchedule} />)
+  expect(checkbox).toHaveProperty('disabled', false)
+  expect(select).toHaveProperty('disabled', false)
+  fireEvent.click(checkbox)
+  expect(checkbox).toHaveProperty('checked', false)
+  expect(select).toHaveProperty('disabled', true)
 })

@@ -450,8 +450,8 @@ describe('Phase 2: Companion Prop Handoff & Memory/History P0/P1/P2 Fixes', () =
     expect(screen.getAllByText('刚刚一起修好了一个棘手 Bug，很有成就感').length).toBeGreaterThanOrEqual(1)
     expect(screen.queryByRole('meter', { name: zh.energy })).toBeNull()
 
-    // Open full schedule via Hero onOpenLifestyleTab('schedule') -> switches directly to Schedule sub-tab
-    fireEvent.click(screen.getByRole('button', { name: zh.heroGrowthProgressSummary }))
+    // Opening the schedule preview must not navigate away until the full plan is requested.
+    fireEvent.click(screen.getByRole('button', { name: zh.heroRhythmHeading }))
     await waitFor(() => {
       expect(screen.getByRole('button', { name: zh.heroRhythmOpenSchedule })).toBeTruthy()
     })

@@ -12,32 +12,10 @@ import settings from './CompanionSettings.module.css'
 import insights from './CompanionPersonaInsights.module.css'
 import { HomeCard } from './HomeCard.tsx'
 import { detectLocaleFromCopy, tp } from './companion-persona-locales.ts'
-import { energyTone, physicalVitalTone, vitalReservePercent, type MeterTone } from './lifestyle-helpers.ts'
+import { energyTone, vitalReservePercent } from './lifestyle-helpers.ts'
+import { Meter } from './LifestyleFields.tsx'
 
 type Translate = PropsLocale<typeof NS>['t']
-
-function StateBar({ label, value, metric, tone }: { label: string; value: number; metric: string; tone?: MeterTone }): React.JSX.Element {
-  const percent = Math.round(Math.max(0, Math.min(100, value * 100)))
-  return <div className={css.stateRow} data-metric={metric} data-tone={metric === 'energy' ? energyTone(percent) : tone}>
-    <span>{label}</span>
-    <span className={css.stateTrack}>
-      <meter
-        className={css.srMeter}
-        min={0}
-        max={100}
-        value={percent}
-        aria-label={label}
-        aria-valuenow={percent}
-      />
-      <span
-        className={css.stateFill}
-        style={{ transform: `scaleX(${percent / 100})` }}
-        aria-hidden="true"
-      />
-    </span>
-    <span className={css.stateNumber}>{percent}%</span>
-  </div>
-}
 
 /**
  * Render the same settled global state in the page and conversation entry.
@@ -80,7 +58,11 @@ export function CompanionSummary({
       {!hideMood && <HomeCard title={t('mood')} className={settings.summaryCard ?? ''} extra={<Tag tone="neutral">{current.moodEnabled === false ? t('off') : current.mood.label}</Tag>}>
         {current.moodEnabled !== false && <>
           {moodReason.length > 0 && <p className={settings.summaryText} data-mood-reason="true">{moodReason}</p>}
-          {(['energy', 'warmth', 'calm'] as const).map(key => <StateBar key={key} label={t(key)} value={current.mood.current[key]} metric={key} />)}
+          {(['energy', 'warmth', 'calm'] as const).map((key) => {
+            const value = Math.round(current.mood.current[key] * 100)
+            const tone = key === 'energy' ? energyTone(value) : key === 'warmth' ? 'pink' : 'blue'
+            return <Meter key={key} label={t(key)} metricKey={key} value={value} tone={tone} alert={tone === 'rose'} percent />
+          })}
         </>}
       </HomeCard>}
       {!hideVitals && <HomeCard title={t('vitals')} className={settings.summaryCard ?? ''}>
@@ -89,10 +71,10 @@ export function CompanionSummary({
           {([
             ['hunger', 'satiety'],
             ['thirst', 'hydration'],
-            ['sleepiness', 'vitalEnergy'],
+            ['sleepiness', 'energy'],
           ] as const).map(([key, metric]) => {
             const reserve = vitalReservePercent(vitals.current[key])
-            return <StateBar key={key} label={t(key)} value={reserve / 100} metric={metric} tone={physicalVitalTone(reserve)} />
+            return <Meter key={key} label={t(key)} value={reserve} vital={metric} percent />
           })}
         </>}
       </HomeCard>}

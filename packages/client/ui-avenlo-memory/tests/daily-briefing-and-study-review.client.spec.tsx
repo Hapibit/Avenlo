@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
@@ -9,6 +9,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { CompanionCapsuleDeck } from '../src/client/CompanionCapsule.tsx'
 import { CompanionLifeHero } from '../src/client/CompanionLifeHero.tsx'
 import { MemoryEntry } from '../src/client/MemoryEntry.tsx'
+import { StudyReviewModal } from '../src/client/StudyReviewModal.tsx'
 import { en, type NS, zh } from '../src/client/locales.ts'
 import {
   readDailyBriefingFromRemotes,
@@ -437,5 +438,61 @@ describe('Daily briefing, active-recall study review, memory suggestions, and pe
     expect(items[1]).toMatchObject({ rawId: 'future-far', triggerCue: 'idle-gentle', priority: 43 })
     expect(items[2]).toMatchObject({ triggerCue: 'idle-gentle', priority: 33 })
     await ctx.fiber.dispose()
+  })
+
+  it('guards StudyReviewModal setSubmitting(false) against aborted/stale rating promises across close/reopen and unmount', async () => {
+    const dueItem: MemoryDueStudyReviewItem = {
+      record: makeStudyRecord('study-abort-1', '二分查找', '二分查找边界：左闭右开区间的循环条件是 left < right'),
+      urgency: 0.85,
+    }
+    const calls: { signal: AbortSignal; resolve: (res: { promotedToMastered?: boolean }) => void }[] = []
+    const onRate = vi.fn((_id: MemoryId, _rating: 1 | 2 | 3 | 4, signal: AbortSignal) => (
+      new Promise<{ promotedToMastered?: boolean }>((resolve) => {
+        calls.push({ signal, resolve })
+      })
+    ))
+    const onCompleted = vi.fn()
+    const onClose = vi.fn()
+
+    const view = render(
+      <StudyReviewModal
+        open
+        t={t}
+        items={[dueItem]}
+        onRate={onRate}
+        onClose={onClose}
+        onCompleted={onCompleted}
+      />,
+    )
+
+    // 1. Start rating #1, close & reopen modal, then start rating #2 before #1 settles.
+    fireEvent.click(screen.getByRole('button', { name: zh.studyReviewRevealBtn }))
+    fireEvent.click(screen.getByRole('button', { name: zh.studyReviewRateGood }))
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.signal.aborted).toBe(false)
+
+    view.rerender(
+      <StudyReviewModal open={false} t={t} items={[dueItem]} onRate={onRate} onClose={onClose} onCompleted={onCompleted} />,
+    )
+    expect(calls[0]!.signal.aborted).toBe(true)
+
+    view.rerender(
+      <StudyReviewModal open t={t} items={[dueItem]} onRate={onRate} onClose={onClose} onCompleted={onCompleted} />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: zh.studyReviewRevealBtn }))
+    fireEvent.click(screen.getByRole('button', { name: zh.studyReviewRateGood }))
+    expect(calls).toHaveLength(2)
+    expect(calls[1]!.signal.aborted).toBe(false)
+
+    // Settling aborted rating #1 must NOT prematurely clear submitting for active rating #2
+    await act(async () => { calls[0]!.resolve({ promotedToMastered: false }); await Promise.resolve() })
+    expect(screen.getByRole('button', { name: zh.studyReviewRateGood })).toHaveProperty('disabled', true)
+    expect(onCompleted).not.toHaveBeenCalled()
+
+    // 2. Unmounting while rating #2 is in flight aborts #2 and settles silently without calling onCompleted
+    view.unmount()
+    expect(calls[1]!.signal.aborted).toBe(true)
+    await act(async () => { calls[1]!.resolve({ promotedToMastered: true }); await Promise.resolve() })
+    expect(onCompleted).not.toHaveBeenCalled()
   })
 })

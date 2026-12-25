@@ -156,157 +156,153 @@ export function QqProactiveSection(props: QqProactiveSectionProps): React.JSX.El
 
   return (
     <div className={qqCss.sectionDivider} role="group" aria-labelledby={headingId}>
-      <div className={proCss.proactiveHeader}>
-        <h3 id={headingId} className={proCss.sectionHeading}>{copy.sectionTitle}</h3>
-        <div className={proCss.proactiveHeaderMeta}>
-          <span className={qqCss.statusReadout} data-tone={statusTone}>
-            {statusLabel}
+      <details className={qqCss.fold} open={fieldErrors.length > 0 || undefined}>
+        <summary className={proCss.proactiveHeader}>
+          <h3 id={headingId} className={proCss.sectionHeading}>{copy.sectionTitle}</h3>
+          <span className={proCss.proactiveHeaderMeta}>
+            <span className={qqCss.statusReadout} data-tone={statusTone}>{statusLabel}</span>
+            <span className={proCss.tensionNumbers}>{copy.tensionReadout(liveTension, effectiveThreshold)}</span>
           </span>
-          <span className={proCss.tensionNumbers}>{copy.tensionReadout(liveTension, effectiveThreshold)}</span>
-        </div>
-      </div>
-
-      <progress
-        className={proCss.tensionProgress}
-        value={clampedProgressValue}
-        max={effectiveThreshold}
-        data-quiet={inQuietHours ? 'true' : undefined}
-        aria-label={copy.tensionProgressAria}
-        aria-valuetext={copy.tensionProgressText(liveTension, effectiveThreshold)}
-      />
-
-      <Checkbox
-        label={copy.enableCheck}
-        checked={draft.proactiveReachoutEnabled}
-        disabled={disabled}
-        onChange={(proactiveReachoutEnabled) => { onPatch({ proactiveReachoutEnabled }) }}
-      />
-
-      <div className={proCss.proactiveGrid}>
-        <div className={proCss.sliderField}>
-          <div className={proCss.sliderLabelRow}>
-            <label htmlFor={thresholdId} className={proCss.sliderLabel}>{copy.thresholdLabel}</label>
-            <span className={proCss.sliderValue}>{draft.proactiveThreshold}</span>
-          </div>
-          <input
-            id={thresholdId}
-            type="range"
-            className={proCss.rangeInput}
-            min={PROACTIVE_THRESHOLD_MIN}
-            max={PROACTIVE_THRESHOLD_MAX}
-            step={1}
-            value={draft.proactiveThreshold}
-            aria-valuetext={String(draft.proactiveThreshold)}
-            disabled={disabled}
-            style={{ '--slider-progress': `${thresholdPct}%` } as React.CSSProperties}
-            onChange={(event) => {
-              const parsed = Number(event.currentTarget.value)
-              if (Number.isFinite(parsed)) onPatch({ proactiveThreshold: Math.round(parsed) })
-            }}
+        </summary>
+        <div className={qqCss.foldBody}>
+          <progress
+            className={proCss.tensionProgress}
+            value={clampedProgressValue}
+            max={effectiveThreshold}
+            data-quiet={inQuietHours ? 'true' : undefined}
+            aria-label={copy.tensionProgressAria}
+            aria-valuetext={copy.tensionProgressText(liveTension, effectiveThreshold)}
           />
-          <p className={proCss.fieldHint}>{copy.thresholdHint}</p>
-        </div>
 
-        <div className={proCss.sliderField}>
-          <div className={proCss.sliderLabelRow}>
-            <label htmlFor={rateId} className={proCss.sliderLabel}>{copy.rateLabel}</label>
-            <span className={proCss.sliderValue}>{copy.rateValueText(draft.proactiveRate)}</span>
-          </div>
-          <input
-            id={rateId}
-            type="range"
-            className={proCss.rangeInput}
-            min={PROACTIVE_RATE_MIN}
-            max={PROACTIVE_RATE_MAX}
-            step={0.05}
-            value={draft.proactiveRate}
-            aria-valuetext={copy.rateValueText(draft.proactiveRate)}
+          <Checkbox
+            label={copy.enableCheck}
+            checked={draft.proactiveReachoutEnabled}
             disabled={disabled}
-            style={{ '--slider-progress': `${ratePct}%` } as React.CSSProperties}
-            onChange={(event) => {
-              const parsed = Number(event.currentTarget.value)
-              if (Number.isFinite(parsed)) onPatch({ proactiveRate: Math.round(parsed * 100) / 100 })
-            }}
+            onChange={(proactiveReachoutEnabled) => { onPatch({ proactiveReachoutEnabled }) }}
           />
-          <p className={proCss.fieldHint}>{copy.rateHint}</p>
-        </div>
 
-        <div className={proCss.minIntervalField}>
-          <NumberField
-            label={copy.minIntervalLabel}
-            hint={copy.minIntervalHint}
-            min={PROACTIVE_MIN_INTERVAL_MIN}
-            max={PROACTIVE_MIN_INTERVAL_MAX}
-            step={1}
-            value={draft.proactiveMinIntervalMinutes}
-            disabled={disabled}
-            onChange={(proactiveMinIntervalMinutes) => {
-              onPatch({ proactiveMinIntervalMinutes: Math.round(proactiveMinIntervalMinutes) })
-            }}
-          />
-        </div>
-
-        <div className={proCss.quietField}>
-          <span className={proCss.sliderLabel}>{copy.quietHoursLabel}</span>
-          <div className={proCss.quietSelectRow}>
-            <span className={proCss.selectWrap}>
-              <select
-                id={quietStartId}
-                className={proCss.nativeSelect}
-                aria-label={copy.quietStartAria}
-                value={String(draft.proactiveQuietStartHour)}
+          <div className={proCss.proactiveGrid}>
+            <div className={proCss.sliderField}>
+              <div className={proCss.sliderLabelRow}>
+                <label htmlFor={thresholdId} className={proCss.sliderLabel}>{copy.thresholdLabel}</label>
+                <span className={proCss.sliderValue}>{draft.proactiveThreshold}</span>
+              </div>
+              <input
+                id={thresholdId}
+                type="range"
+                className={proCss.rangeInput}
+                min={PROACTIVE_THRESHOLD_MIN}
+                max={PROACTIVE_THRESHOLD_MAX}
+                step={1}
+                value={draft.proactiveThreshold}
+                aria-valuetext={String(draft.proactiveThreshold)}
                 disabled={disabled}
+                style={{ '--slider-progress': `${thresholdPct}%` } as React.CSSProperties}
                 onChange={(event) => {
                   const parsed = Number(event.currentTarget.value)
-                  if (Number.isInteger(parsed)) onPatch({ proactiveQuietStartHour: parsed })
+                  if (Number.isFinite(parsed)) onPatch({ proactiveThreshold: Math.round(parsed) })
                 }}
-              >
-                {HOURS_24.map(hour => (
-                  <option key={hour} value={String(hour)}>{copy.hourOptionLabel(hour)}</option>
-                ))}
-              </select>
-              <SelectChevron />
-            </span>
-            <span className={proCss.quietSep} aria-hidden="true">{copy.quietSeparator}</span>
-            <span className={proCss.selectWrap}>
-              <select
-                id={quietEndId}
-                className={proCss.nativeSelect}
-                aria-label={copy.quietEndAria}
-                value={String(draft.proactiveQuietEndHour)}
+              />
+              <p className={proCss.fieldHint}>{copy.thresholdHint}</p>
+            </div>
+
+            <div className={proCss.sliderField}>
+              <div className={proCss.sliderLabelRow}>
+                <label htmlFor={rateId} className={proCss.sliderLabel}>{copy.rateLabel}</label>
+                <span className={proCss.sliderValue}>{copy.rateValueText(draft.proactiveRate)}</span>
+              </div>
+              <input
+                id={rateId}
+                type="range"
+                className={proCss.rangeInput}
+                min={PROACTIVE_RATE_MIN}
+                max={PROACTIVE_RATE_MAX}
+                step={0.05}
+                value={draft.proactiveRate}
+                aria-valuetext={copy.rateValueText(draft.proactiveRate)}
                 disabled={disabled}
+                style={{ '--slider-progress': `${ratePct}%` } as React.CSSProperties}
                 onChange={(event) => {
                   const parsed = Number(event.currentTarget.value)
-                  if (Number.isInteger(parsed)) onPatch({ proactiveQuietEndHour: parsed })
+                  if (Number.isFinite(parsed)) onPatch({ proactiveRate: Math.round(parsed * 100) / 100 })
                 }}
-              >
-                {HOURS_24.map(hour => (
-                  <option key={hour} value={String(hour)}>{copy.hourOptionLabel(hour)}</option>
-                ))}
-              </select>
-              <SelectChevron />
-            </span>
+              />
+              <p className={proCss.fieldHint}>{copy.rateHint}</p>
+            </div>
+
+            <div className={proCss.minIntervalField}>
+              <NumberField
+                label={copy.minIntervalLabel}
+                hint={copy.minIntervalHint}
+                min={PROACTIVE_MIN_INTERVAL_MIN}
+                max={PROACTIVE_MIN_INTERVAL_MAX}
+                step={1}
+                value={draft.proactiveMinIntervalMinutes}
+                disabled={disabled}
+                onChange={(proactiveMinIntervalMinutes) => {
+                  onPatch({ proactiveMinIntervalMinutes: Math.round(proactiveMinIntervalMinutes) })
+                }}
+              />
+            </div>
+
+            <div className={proCss.quietField}>
+              <span className={proCss.sliderLabel}>{copy.quietHoursLabel}</span>
+              <div className={proCss.quietSelectRow}>
+                <span className={proCss.selectWrap}>
+                  <select
+                    id={quietStartId}
+                    className={proCss.nativeSelect}
+                    aria-label={copy.quietStartAria}
+                    value={String(draft.proactiveQuietStartHour)}
+                    disabled={disabled}
+                    onChange={(event) => {
+                      const parsed = Number(event.currentTarget.value)
+                      if (Number.isInteger(parsed)) onPatch({ proactiveQuietStartHour: parsed })
+                    }}
+                  >
+                    {HOURS_24.map(hour => (
+                      <option key={hour} value={String(hour)}>{copy.hourOptionLabel(hour)}</option>
+                    ))}
+                  </select>
+                  <SelectChevron />
+                </span>
+                <span className={proCss.quietSep} aria-hidden="true">{copy.quietSeparator}</span>
+                <span className={proCss.selectWrap}>
+                  <select
+                    id={quietEndId}
+                    className={proCss.nativeSelect}
+                    aria-label={copy.quietEndAria}
+                    value={String(draft.proactiveQuietEndHour)}
+                    disabled={disabled}
+                    onChange={(event) => {
+                      const parsed = Number(event.currentTarget.value)
+                      if (Number.isInteger(parsed)) onPatch({ proactiveQuietEndHour: parsed })
+                    }}
+                  >
+                    {HOURS_24.map(hour => (
+                      <option key={hour} value={String(hour)}>{copy.hourOptionLabel(hour)}</option>
+                    ))}
+                  </select>
+                  <SelectChevron />
+                </span>
+              </div>
+              <p className={proCss.fieldHint}>{quietEqual ? copy.quietEqualHint : copy.quietRangeHint}</p>
+            </div>
           </div>
-          <p className={proCss.fieldHint}>{quietEqual ? copy.quietEqualHint : copy.quietRangeHint}</p>
+          <p className={lifeCss.note}>{copy.ownerAddressSyncNote}</p>
+          {remote && (
+            <div className={proCss.proactiveActionRow}>
+              <Button size="sm" variant="outline" disabled={disabled || triggering} onClick={handleTriggerNow}>
+                {triggering ? copy.triggeringNowButton : copy.triggerNowButton}
+              </Button>
+            </div>
+          )}
         </div>
-      </div>
+      </details>
 
       {fieldErrors.map(([key, code]) => (
         <p key={key} className={qqCss.fieldError}>{translateQqErrorCode(code, locale)}</p>
       ))}
-
-      {remote && (
-        <div className={proCss.proactiveActionRow}>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={disabled || triggering}
-            onClick={handleTriggerNow}
-          >
-            {triggering ? copy.triggeringNowButton : copy.triggerNowButton}
-          </Button>
-        </div>
-      )}
 
       {receiptFeedback && (
         <p role="status" className={proCss.inlineReceipt} data-tone={receiptFeedback.tone}>
@@ -316,8 +312,6 @@ export function QqProactiveSection(props: QqProactiveSectionProps): React.JSX.El
       {triggerError && (
         <p role="alert" className={qqCss.errorCallout}>{triggerError}</p>
       )}
-
-      <p className={lifeCss.note}>{copy.ownerAddressSyncNote}</p>
     </div>
   )
 }

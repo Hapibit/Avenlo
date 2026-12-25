@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type * as React from 'react'
 import { isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { MaterialKind } from './graph.ts'
+import { ChevronDownIcon, ChevronUpIcon, CloseIcon } from './icons.tsx'
 import { MathInlineText } from './MathInlineText.tsx'
 import { reportOptionalGraphError } from './session-store-helpers.ts'
 import css from './GraphReader.module.css'
@@ -87,31 +88,6 @@ function LinkIcon(): React.JSX.Element {
   )
 }
 
-function ChevronUpIcon(): React.JSX.Element {
-  return (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-      <path d="m18 15-6-6-6 6" />
-    </svg>
-  )
-}
-
-function ChevronDownIcon(): React.JSX.Element {
-  return (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-      <path d="m6 9 6 6 6-6" />
-    </svg>
-  )
-}
-
-function CloseIcon(): React.JSX.Element {
-  return (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-      <path d="M18 6 6 18" />
-      <path d="m6 6 12 12" />
-    </svg>
-  )
-}
-
 function MaterialIcon({ kind }: { kind: MaterialKind }): React.JSX.Element {
   if (kind === 'note') return <StickyNoteIcon />
   if (kind === 'file') return <FileTextIcon />
@@ -138,6 +114,7 @@ export function GraphReader({
   const panelRef = useRef<HTMLElement>(null)
   const editorRef = useRef<HTMLTextAreaElement>(null)
   const copiedTimer = useRef<number | undefined>(undefined)
+  const mountedRef = useRef(true)
 
   const editing = editingId === material.id
   const copied = copiedFor === material.id
@@ -208,8 +185,15 @@ export function GraphReader({
     return () => { window.removeEventListener('keydown', onKeyDown) }
   }, [activeDiscard, editing, commitEdit, draftDirty, guardDraft, onClose])
 
-  useEffect(() => () => {
-    if (copiedTimer.current !== undefined) window.clearTimeout(copiedTimer.current)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (copiedTimer.current !== undefined) {
+        window.clearTimeout(copiedTimer.current)
+        copiedTimer.current = undefined
+      }
+    }
   }, [])
 
   const copyHref = (): void => {
@@ -217,10 +201,12 @@ export function GraphReader({
     const clipboard = navigator.clipboard as Clipboard | undefined
     if (clipboard === undefined) return
     void clipboard.writeText(href).then(() => {
+      if (!mountedRef.current) return
       setCopiedFor(material.id)
       if (copiedTimer.current !== undefined) window.clearTimeout(copiedTimer.current)
       copiedTimer.current = window.setTimeout(() => {
         copiedTimer.current = undefined
+        if (!mountedRef.current) return
         setCopiedFor(undefined)
       }, 1500)
     }).catch((error: unknown) => {
@@ -287,7 +273,7 @@ export function GraphReader({
             aria-label={labels.previous}
             onClick={() => { guardDraft(() => { setEditingId(undefined); onPrevious() }) }}
           >
-            <ChevronUpIcon />
+            <ChevronUpIcon size={14} />
           </button>
           <button
             type="button"
@@ -296,7 +282,7 @@ export function GraphReader({
             aria-label={labels.next}
             onClick={() => { guardDraft(() => { setEditingId(undefined); onNext() }) }}
           >
-            <ChevronDownIcon />
+            <ChevronDownIcon size={14} />
           </button>
           {editable && (editing ? (
             <>
@@ -307,7 +293,7 @@ export function GraphReader({
             <button type="button" className={css.textButton} title={labels.edit} onClick={() => { setPendingDiscard(undefined); setEditingId(material.id) }}>{labels.edit}</button>
           ))}
           <button type="button" className={css.iconButton} title={labels.close} aria-label={labels.close} onClick={() => { guardDraft(onClose) }}>
-            <CloseIcon />
+            <CloseIcon size={14} />
           </button>
         </div>
       </header>
@@ -342,7 +328,7 @@ export function GraphReader({
       )}
       <div key={material.id} className={css.body}>
         {onDownload !== undefined && labels.download !== undefined && <button type="button" className={css.pill} onClick={onDownload}>{labels.download}</button>}
-        {content !== '' || onDownload === undefined ? body : null}
+        {editing || content !== '' || onDownload === undefined ? body : null}
       </div>
     </aside>
   )

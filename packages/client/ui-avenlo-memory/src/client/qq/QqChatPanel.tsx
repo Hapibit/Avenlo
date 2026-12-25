@@ -93,6 +93,7 @@ export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
   const composingRef = useRef(false)
   const selectedScopeKeyRef = useRef<string | null>(null)
   selectedScopeKeyRef.current = selectedScopeKey
+  const prevScopeKeyRef = useRef<string | null>(null)
 
   useEffect(() => {
     mountedRef.current = true
@@ -100,6 +101,12 @@ export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
   }, [])
 
   const selectScopeKey = useCallback((nextScope: string | null): void => {
+    if (selectedScopeKeyRef.current !== nextScope) {
+      msgReqSeq.current += 1
+      setMessages([])
+      setTestPushReceipt(null)
+      setErrorText(null)
+    }
     selectedScopeKeyRef.current = nextScope
     setSelectedScopeKey(nextScope)
   }, [])
@@ -164,8 +171,17 @@ export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
   }, [loadConversations])
 
   useEffect(() => {
+    const scopeChanged = prevScopeKeyRef.current !== selectedScopeKey
+    prevScopeKeyRef.current = selectedScopeKey
+    if (scopeChanged) {
+      msgReqSeq.current += 1
+      setMessages([])
+      setTestPushReceipt(null)
+      setErrorText(null)
+    }
     if (!selectedScopeKey) {
       setMessages([])
+      setLoadingMessages(false)
       return
     }
     void loadMessages(selectedScopeKey)
@@ -282,6 +298,8 @@ export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
     if (!clean) return
 
     const targetConversation = selectedConversation
+    const sentScopeKey = targetConversation.scopeKey
+    const sentClean = clean
     sendingRef.current = true
     setSending(true)
     setErrorText(null)
@@ -289,18 +307,18 @@ export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
       const res = await remote.sendManualMessage({
         targetType: targetConversation.targetType,
         targetId: targetConversation.targetId,
-        text: clean,
+        text: sentClean,
       })
       if (!mountedRef.current) return
       if (res.ok) {
-        setComposerText('')
+        setComposerText(prev => (selectedScopeKeyRef.current === sentScopeKey && prev.trim() === sentClean ? '' : prev))
         const sentItem: QqChatMessageItem = {
           id: res.value.messageId,
           scopeKey: res.value.scopeKey,
           direction: 'out',
           senderId: 'self',
           senderName: copy.selfSenderFallback,
-          text: clean,
+          text: sentClean,
           createdAt: res.value.sentAt,
         }
         if (selectedScopeKeyRef.current === res.value.scopeKey) {
@@ -308,7 +326,7 @@ export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
         }
         setConversations(prev =>
           prev.map(row => (row.scopeKey === targetConversation.scopeKey
-            ? { ...row, lastMessage: clean, lastAt: res.value.sentAt, messageCount: row.messageCount + 1 }
+            ? { ...row, lastMessage: sentClean, lastAt: res.value.sentAt, messageCount: row.messageCount + 1 }
             : row)),
         )
         setStatusBanner(copy.sendSuccessStatus(targetConversation.displayName))

@@ -48,7 +48,6 @@ import {
 import { downloadTextFile, formatCompanionSaveError, readUploadedTextFile } from './ui-helpers.ts'
 import css from './MemoryEntry.module.css'
 import settings from './CompanionSettings.module.css'
-import insights from './CompanionPersonaInsights.module.css'
 
 const CARD_ERROR_KEYS: Readonly<Record<CompanionPersonaCardParseErrorReason, MemoryKey>> = {
   'too-large': 'personaCardErrorTooLarge',
@@ -315,7 +314,12 @@ export function CompanionSettings({
     setSelectedSection(requestedSection.section)
   }, [requestedSection])
   const pending = useRef<AbortController | null>(null)
-  useEffect(() => () => { pending.current?.abort() }, [])
+  const autoEvolutionControllerRef = useRef<AbortController | null>(null)
+  useEffect(() => () => {
+    pending.current?.abort()
+    autoEvolutionControllerRef.current?.abort()
+    autoEvolutionControllerRef.current = null
+  }, [])
   const { data: baseline, setData: setBaseline } = useAbortableResource<PersonaBaseline | null | undefined>(
     signal => (actions?.personaBaseline === undefined ? Promise.resolve(null) : actions.personaBaseline(signal)),
     [actions?.personaBaseline],
@@ -345,7 +349,7 @@ export function CompanionSettings({
   const run = <T,>(operation: (signal: AbortSignal) => Promise<T>, accepted?: (result: T) => MemoryKey | void,
     errorLabel: MemoryKey = 'settingsSaveFailed'): Promise<void> => submit(operation, (outcome) => {
     if ('message' in outcome) {
-      const detail = outcome.message ? formatCompanionSaveError(outcome.message) : t(errorLabel)
+      const detail = outcome.message ? formatCompanionSaveError(outcome.message, t) : t(errorLabel)
       setError({ title: t(errorLabel), detail })
       setConfirm(null)
       return
@@ -456,9 +460,17 @@ export function CompanionSettings({
   const saveGrowthAutoEvolution = async (enabled: boolean, everyTurns: number): Promise<boolean> => {
     const saveAuto = actions?.setGrowthAutoEvolution
     if (saveAuto === undefined) return false
+    autoEvolutionControllerRef.current?.abort()
     const controller = new AbortController()
-    await saveAuto(enabled, everyTurns, controller.signal)
-    if (!mountedRef.current) return false
+    autoEvolutionControllerRef.current = controller
+    try {
+      await saveAuto(enabled, everyTurns, controller.signal)
+    } finally {
+      if (autoEvolutionControllerRef.current === controller) {
+        autoEvolutionControllerRef.current = null
+      }
+    }
+    if (controller.signal.aborted || !mountedRef.current) return false
     setGrowthRefreshSignal(n => n + 1)
     onCommitted()
     return true
@@ -679,13 +691,10 @@ export function CompanionSettings({
   const showSilentCard = !hideSilentCard && setSilent !== undefined
   const summaryHidePersona = actions?.savePersona !== undefined || actions?.addGrowth === undefined
   const summaryHideGrowth = actions?.addGrowth !== undefined || actions?.savePersona === undefined
-  const moodReasonText = current.moodEnabled !== false ? current.mood.reason.trim() : ''
   const showSummaryTelemetry = !hideMood || !hideVitals
-  const showSummaryMoodReason = hideMood && moodReasonText.length > 0
   const showSummaryPosture = (current.posture?.label.trim().length ?? 0) > 0
   const showRightSummary = showSummaryTelemetry || showSummaryPosture || !summaryHidePersona || !summaryHideGrowth
   const hasRightRail = showSilentCard || showRightSummary
-  const showInlineMoodReason = !hasRightRail && showSummaryMoodReason
   const hasPersonaDraft = identityDraft !== null || styleDraft !== null
   const canEditPersona = actions?.savePersona !== undefined
   const canEditGrowth = actions?.addGrowth !== undefined
@@ -820,12 +829,6 @@ export function CompanionSettings({
 
     <div className={settings.studioGrid} data-single={hasRightRail ? undefined : 'true'}>
       <div className={settings.studioMain}>
-        {showInlineMoodReason && (
-          <p className={insights.pageMoodReasonStrip} data-mood-reason="true">
-            <span className={insights.pageMoodReasonLabel}>{tp(locale, 'summaryMoodReasonHeading')}</span>
-            <span className={insights.pageMoodReasonText}>{moodReasonText}</span>
-          </p>
-        )}
         {canEditPersona && (
           <div
             id={`${sectionNavId}-identity-panel`}
@@ -1304,6 +1307,7 @@ export function CompanionSettings({
         </section>}
         {showRightSummary && <CompanionSummary persona={persona} current={current} t={t} ready={available}
           {...changeGrowth === undefined ? {} : { onGrowthEnabled: changeGrowth }}
+          hideTelemetry={hideMood && hideVitals}
           hidePersona={summaryHidePersona}
           hideGrowth={summaryHideGrowth}
           hideMood={hideMood}

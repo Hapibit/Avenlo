@@ -272,7 +272,7 @@ describe('UI, polarity, layout and copy regressions', () => {
     expect(removeConfirm.className).toMatch(/dangerConfirmBtn/u)
   })
 
-  it('shows both diary and review counts in LifePane, strips raw UUIDs from session select, and uses red danger confirm modals', () => {
+  it('omits empty diary counts in LifePane, strips raw UUIDs from session select, and uses red danger confirm modals', () => {
     expect(
       formatFriendlySessionLabel(
         'session-15f025c2-4a8e-4c11-9d22-123456789abc',
@@ -309,7 +309,8 @@ describe('UI, polarity, layout and copy regressions', () => {
     )
 
     const diaryCard = screen.getByRole('region', { name: lifeZh.lifeDiaryReview })
-    expect(within(diaryCard).getByText('日记 0 · 复盘 1')).toBeTruthy()
+    expect(within(diaryCard).getByText('1 篇复盘')).toBeTruthy()
+    expect(within(diaryCard).queryByText(lifeZh.lifeDiaryEmpty)).toBeNull()
 
     const sessionSelect = screen.getByLabelText(lifeZh.lifeAutoScheduleSession) as HTMLSelectElement
     const optionTexts = Array.from(sessionSelect.options).map(opt => opt.textContent)
@@ -319,6 +320,7 @@ describe('UI, polarity, layout and copy regressions', () => {
 
     // Disabled save / add buttons expose explanatory title hints
     expect(screen.getByRole('button', { name: lifeZh.lifeSaveSettings }).getAttribute('title')).toBe(lifeZh.lifeModifyToSaveHint)
+    fireEvent.click(screen.getByRole('button', { name: lifeZh.lifePromiseAdd }))
     expect(screen.getByRole('button', { name: lifeZh.lifePromiseAdd }).getAttribute('title')).toBe(lifeZh.lifePromiseInputRequiredHint)
 
     // Danger confirm modals avoid primary brand variant
@@ -396,7 +398,9 @@ describe('UI, polarity, layout and copy regressions', () => {
         onMonthChange={vi.fn()}
       />,
     )
-    expect(bodyView.container.querySelectorAll('details')).toHaveLength(0)
+    const settings = bodyView.container.querySelector('details')!
+    expect(settings.open).toBe(false)
+    fireEvent.click(settings.querySelector('summary')!)
     const cycleBtn = screen.getByRole('button', { name: /生理周期设定/ })
     expect(cycleBtn.getAttribute('aria-expanded')).toBe('false')
     expect(screen.getByRole('button', { name: lifeZh.lifeSaveBody }).getAttribute('title')).toBe(lifeZh.lifeModifyToSaveHint)
@@ -418,7 +422,7 @@ describe('UI, polarity, layout and copy regressions', () => {
     expect(screen.getByRole('button', { name: zh.todoAdd }).getAttribute('title')).toBe(zh.todoInputRequiredHint)
     todoView.unmount()
 
-    const entrySrc = readFileSync(resolve(__dirname, '../src/client/MemoryEntry.tsx'), 'utf8')
+    const entrySrc = readFileSync(resolve(__dirname, '../src/client/CompanionNavigation.tsx'), 'utf8')
     const entryCss = readFileSync(resolve(__dirname, '../src/client/MemoryEntry.module.css'), 'utf8')
     expect(entrySrc).toContain('className={css.homeTitleBar}')
     expect(entryCss).toMatch(/\.homeTitleBar\s*\{[^}]*display:\s*flex;[^}]*justify-content:\s*space-between;/su)

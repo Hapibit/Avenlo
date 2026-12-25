@@ -564,6 +564,8 @@ describe('QqLedgerPanel transparent watched-video list, safe links & platform fi
     fireEvent.click(screen.getByRole('tab', { name: zhT.tabLedger(0) }))
 
     const list = screen.getByRole('list', { name: surfT.listAria })
+    expect(within(list).getAllByRole('listitem')).toHaveLength(3)
+    fireEvent.click(screen.getByRole('button', { name: zhT.expandList(1) }))
     const rows = within(list).getAllByRole('listitem')
     expect(rows).toHaveLength(4)
 
@@ -623,7 +625,8 @@ describe('QqLedgerPanel transparent watched-video list, safe links & platform fi
     expect(screen.queryByText('手工拉面师傅一小时还原老味道')).toBeNull()
 
     fireEvent.click(allBtn)
-    expect(within(screen.getByRole('list', { name: surfT.listAria })).getAllByRole('listitem')).toHaveLength(4)
+    expect(within(screen.getByRole('list', { name: surfT.listAria })).getAllByRole('listitem')).toHaveLength(3)
+    expect(screen.getByRole('button', { name: zhT.expandList(1) }).getAttribute('aria-expanded')).toBe('false')
     view.unmount()
 
     // English locale in light theme renders clean EN copy with zero CJK leaks in labels.

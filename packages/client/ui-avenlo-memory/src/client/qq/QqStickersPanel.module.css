@@ -38,6 +38,9 @@
 
 .filterBar {
   display: flex;
+  align-self: flex-start;
+  max-width: 100%;
+  box-sizing: border-box;
   align-items: center;
   flex-wrap: wrap;
   gap: 2px;
@@ -319,9 +322,6 @@
   transition: border-color 140ms ease;
 }
 
-.stickerCard[data-pinned="true"] {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 34%, var(--dsw-alias-border-l2));
-}
 
 .stickerCard[data-editing="true"] {
   border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 52%, var(--dsw-alias-border-l2));

@@ -561,6 +561,30 @@ describe('QqProactiveSection controls, progress bar, save/discard & triggerProac
 })
 
 describe('QqMemoriesCard listing, filtering, deletion & extraction', () => {
+  it('shows speaker and voice as metadata, keeps the source intact and searches beyond the preview', async () => {
+    const t = createQqTranslator('zh')
+    const mem = createQqMemoriesTranslator('zh')
+    const source = '[assistant] <voice>早上好</voice> 今天天晴。'
+    const memories = Array.from({ length: 8 }, (_, i) => ({
+      ...makeMemories()[0]!, id: 200 + i, displayName: '小满（主人）', content: i === 0 ? source : `第${i}项`,
+    }))
+    render(<QqCompanionPane remote={makeRemote({}, { memories })} active sampleTabLabel="QQ 分身" />)
+    await screen.findByText(t.phaseSaved)
+    fireEvent.click(screen.getByRole('tab', { name: t.tabLedger(0) }))
+    const rows = within(await screen.findByRole('list', { name: mem.listAria }))
+    expect(rows.getAllByRole('listitem')).toHaveLength(6)
+    expect(rows.getByText('早上好 今天天晴。')).toBeTruthy()
+    expect(rows.getByText(mem.assistantLabel)).toBeTruthy()
+    expect(rows.getByText(mem.voiceLabel)).toBeTruthy()
+    expect(rows.queryByText(/（主人）（主人）/u)).toBeNull()
+    expect(memories[0]!.content).toBe(source)
+    fireEvent.click(screen.getByRole('button', { name: t.expandList(2) }))
+    expect(rows.getAllByRole('listitem')).toHaveLength(8)
+    fireEvent.click(screen.getByRole('button', { name: t.collapseList }))
+    fireEvent.change(screen.getByRole('searchbox', { name: mem.searchLabel }), { target: { value: '第7项' } })
+    expect(rows.getByText('第7项')).toBeTruthy()
+  })
+
   it('lists QQ memories with bridgedToCore readout, filters by scope & search, deletes, and extracts with list refresh', async () => {
     const zhT = createQqTranslator('zh')
     const memT = createQqMemoriesTranslator('zh')

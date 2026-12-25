@@ -551,7 +551,7 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
             subtitle={t.gatewayCardSubtitle}
             extra={gatewayExtra}
           >
-            <div className={qqCss.sectionGroup} role="group" aria-labelledby={deliveryHeadingId}>
+            <div className={`${qqCss.sectionGroup} ${qqCss.deliveryGrid}`} role="group" aria-labelledby={deliveryHeadingId}>
               <span id={deliveryHeadingId} className={qqCss.srOnly}>{t.deliverySectionTitle}</span>
               <div className={qqCss.singleField}>
                 <TextField

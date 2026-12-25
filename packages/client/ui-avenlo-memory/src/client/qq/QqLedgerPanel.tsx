@@ -110,6 +110,7 @@ export function QqLedgerPanel(props: QqLedgerPanelProps): React.JSX.Element {
 
   const surfT = createQqSurfTranslator(locale)
   const frameSelectId = useId()
+  const [showAllActivity, setShowAllActivity] = useState(false)
   const [platformFilter, setPlatformFilter] = useState<QqSurfPlatformFilter>('all')
 
   const surfStatus = overview?.surfStatus
@@ -227,7 +228,7 @@ export function QqLedgerPanel(props: QqLedgerPanelProps): React.JSX.Element {
                   type="button"
                   className={ledgerCss.surfFilterBtn}
                   aria-pressed={platformFilter === filter}
-                  onClick={() => { setPlatformFilter(filter) }}
+                  onClick={() => { setPlatformFilter(filter); setShowAllActivity(false) }}
                 >
                   {surfT.filterOptionLabel(filter, filterCounts[filter])}
                 </button>
@@ -253,7 +254,7 @@ export function QqLedgerPanel(props: QqLedgerPanelProps): React.JSX.Element {
             </div>
           ) : (
             <ul className={ledgerCss.surfList} aria-label={surfT.listAria}>
-              {visibleSurfItems.map((item) => {
+              {(showAllActivity ? visibleSurfItems : visibleSurfItems.slice(0, 3)).map((item) => {
                 const safeUrl = toSafeHttpsUrl(item.url)
                 const author = item.author?.trim() ?? ''
                 const watchTime = formatSurfWatchTime(item.createdAtMs)
@@ -308,6 +309,13 @@ export function QqLedgerPanel(props: QqLedgerPanelProps): React.JSX.Element {
                 )
               })}
             </ul>
+          )}
+          {visibleSurfItems.length > 3 && (
+            <div className={qqCss.moreRow}>
+              <Button size="sm" variant="ghost" aria-expanded={showAllActivity} onClick={() => { setShowAllActivity(!showAllActivity) }}>
+                {showAllActivity ? t.collapseList : t.expandList(visibleSurfItems.length - 3)}
+              </Button>
+            </div>
           )}
         </div>
       </HomeCard>

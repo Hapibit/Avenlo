@@ -405,4 +405,45 @@ describe('SkydiveLauncher & SkydiveFloatingBar', () => {
       await ctx.fiber.dispose()
     }
   })
+
+  it('calls releaseControl at most once on chat-switch abort or open timeout', async () => {
+    // 1. Chat-switch abort during in-flight open (both resolve-after-abort and reject-after-abort)
+    const switchResolve = Promise.withResolvers<undefined>()
+    const switchReject = Promise.withResolvers<undefined>()
+    const timeoutHang = Promise.withResolvers<undefined>()
+    const prepareControl = vi.fn(async (_id: string, _signal: AbortSignal) => {})
+      .mockImplementationOnce(() => switchResolve.promise)
+      .mockImplementationOnce(() => switchReject.promise)
+      .mockImplementationOnce(() => timeoutHang.promise)
+
+    const f = await mountCall({ prepareControl })
+
+    await click('launcher')
+    await act(async () => { f.select(target('b')) })
+    expect(f.release).toHaveBeenCalledExactlyOnceWith('a')
+    await act(async () => { switchResolve.resolve(undefined) })
+    expect(f.release).toHaveBeenCalledExactlyOnceWith('a')
+
+    // Second attempt: reject-after-abort on chat switch
+    f.release.mockClear()
+    await click('launcher')
+    await act(async () => { f.select(target('a')) })
+    expect(f.release).toHaveBeenCalledExactlyOnceWith('b')
+    await act(async () => { switchReject.reject(new Error('aborted')) })
+    expect(f.release).toHaveBeenCalledExactlyOnceWith('b')
+
+    // 2. Open timeout (AbortSignal.timeout) followed by late settlement must still releaseControl once
+    f.release.mockClear()
+    const timeoutController = new AbortController()
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(timeoutController.signal)
+    try {
+      await click('launcher')
+      await act(async () => { timeoutController.abort(new DOMException('Timeout', 'TimeoutError')) })
+      expect(f.release).toHaveBeenCalledExactlyOnceWith('a')
+      await act(async () => { timeoutHang.resolve(undefined) })
+      expect(f.release).toHaveBeenCalledExactlyOnceWith('a')
+    } finally {
+      timeoutSpy.mockRestore()
+    }
+  })
 })

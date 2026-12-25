@@ -1,12 +1,5 @@
 /* Bottom-left sidebar rail Skydive cloud-pointer launcher matching sibling 34x34 rail geometry. */
 
-.dialActions {
-  display: flex;
-  justify-content: flex-end;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
 .notice {
   position: fixed;
   inset-inline-start: 50%;

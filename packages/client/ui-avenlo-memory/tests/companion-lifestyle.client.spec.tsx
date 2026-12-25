@@ -47,11 +47,12 @@ it('renders live body, diary and routine data from the same resource without gen
   expect(f.addresses[0]).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/0')
   expect(screen.getByRole('tab', { name: '日记 · 复盘' }).getAttribute('aria-selected')).toBe('true')
   expect(screen.getByText('合成日记内容')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: zh.lifeOpenWriter }))
   const diaryGeneration = screen.queryByRole('button', { name: '现在写一篇' })
   if (diaryGeneration) expect(diaryGeneration).toHaveProperty('disabled', true)
-  fireEvent.click(screen.getByRole('tab', { name: '当前身体状态' }))
+  fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
   expect(screen.getByRole('meter', { name: zh.lifeHunger }).getAttribute('aria-valuenow')).toBe('65')
-  expect(view.container.querySelectorAll('details')).toHaveLength(0)
+  expect(view.container.querySelector('details')?.open).toBe(false)
   const metricsTrigger = screen.getByRole('button', { name: new RegExp(zh.lifeViewMetrics) })
   expect(metricsTrigger.getAttribute('aria-expanded')).toBe('false')
   fireEvent.click(metricsTrigger)
@@ -71,6 +72,7 @@ it('refreshes today, the default month and generation targets when the page rega
   act(() => { window.dispatchEvent(new Event('focus')) })
   expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-12-01/2026-12/0')
   fireEvent.click(screen.getByRole('tab', { name: '日记 · 复盘' }))
+  fireEvent.click(screen.getByRole('button', { name: zh.lifeOpenWriter }))
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '现在写一篇' })) })
   expect(f.generate).toHaveBeenCalledWith(sessionId, 'diary', '2026-12-01', expect.any(AbortSignal))
 })
@@ -90,6 +92,7 @@ it('generates quietly in the background without requiring a session or claiming 
   const f = fixture(), sessionId = 'chosen-root' as SessionId
   render(<CompanionLifestyle {...f.props} actionSessionId={sessionId} />)
   fireEvent.click(screen.getByRole('tab', { name: '日记 · 复盘' }))
+  fireEvent.click(screen.getByRole('button', { name: zh.lifeOpenWriter }))
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '现在写一篇' })) })
   expect(f.generate).toHaveBeenCalledWith(sessionId, 'diary', '2026-11-13', expect.any(AbortSignal))
   expect(screen.getByRole('status').textContent).toContain('已在后台静默构思并保存')
@@ -101,6 +104,7 @@ it('disables generation without a selected root when only session-bound generate
   const f = fixture()
   const view = render(<CompanionLifestyle {...f.props} />)
   fireEvent.click(screen.getByRole('tab', { name: '日记 · 复盘' }))
+  fireEvent.click(screen.getByRole('button', { name: zh.lifeOpenWriter }))
   expect(screen.queryByRole('button', { name: '现在写一篇' })).toBeNull()
   view.rerender(<CompanionLifestyle {...f.props} companionActions={{}} actionSessionId={'chosen-root' as SessionId} />)
   expect(screen.queryByRole('button', { name: '现在写一篇' })).toBeNull()
@@ -139,6 +143,7 @@ it('forwards body edits, body actions and life commands with the original abort 
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '哄一哄' })) })
   expect(f.actBody).toHaveBeenCalledWith('comfort', '2026-11-13', expect.any(AbortSignal))
   fireEvent.click(screen.getByRole('tab', { name: '日记 · 复盘' }))
+  fireEvent.click(screen.getByRole('button', { name: zh.lifePromiseAdd }))
   fireEvent.change(screen.getByRole('textbox', { name: '承诺内容' }), { target: { value: '合成承诺' } })
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '添加承诺' })) })
   expect(f.applyLife).toHaveBeenCalledWith({ kind: 'promise', text: '合成承诺' }, expect.any(AbortSignal))
@@ -159,6 +164,7 @@ it.each(['body', 'action', 'life'] as const)('reports failure rather than saving
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '哄一哄' })) })
   } else {
     fireEvent.click(screen.getByRole('tab', { name: '日记 · 复盘' }))
+    fireEvent.click(screen.getByRole('button', { name: zh.lifePromiseAdd }))
     fireEvent.change(screen.getByRole('textbox', { name: '承诺内容' }), { target: { value: '未保存的承诺' } })
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '添加承诺' })) })
     expect(screen.getByRole('textbox', { name: '承诺内容' })).toHaveProperty('value', '未保存的承诺')
@@ -427,4 +433,75 @@ it('reports hasScheduler=false to LifePane and SchedulePane when configureAutoSc
   fireEvent.click(screen.getByRole('tab', { name: zh.lifeRoutine }))
   expect(screen.getAllByText(zh.lifeManualOnly)).toHaveLength(2)
   expect(screen.queryByText(zh.lifeAutoScheduleActiveBadge)).toBeNull()
+})
+
+it('flags all 3 overlapping schedule blocks in nested intervals and renders duplicate ambient timeline rows without key warnings', async () => {
+  const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+  try {
+    const f = fixture()
+    const nestedView = lifestyleFixture()
+    nestedView.life.schedule = {
+      ...nestedView.life.schedule,
+      blocks: [
+        { start: 9, end: 12, text: '上午大块工作' },
+        { start: 9.5, end: 10, text: '站会' },
+        { start: 10.5, end: 11, text: '代码评审' },
+      ],
+    }
+    const useResource = ((address: string) => {
+      const month = address.split('/')[4]!
+      return { status: 'live', value: { ...nestedView, body: { ...nestedView.body, month } }, failure: undefined }
+    }) as Props['useResource']
+    const ambientOverview = vi.fn(async () => ({
+      simulated: true as const,
+      activity: '写代码',
+      location: '书桌',
+      start: '09:00',
+      end: '12:00',
+      resting: 'awake' as const,
+      summary: '写代码 · 书桌',
+      duePromises: [],
+      timeline: [
+        { title: '专注编码', start: '09:00', end: '10:00', kind: 'plan' as const, active: true },
+        { title: '专注编码', start: '09:00', end: '10:00', kind: 'plan' as const, active: false },
+      ],
+    }))
+    const view = render(
+      <CompanionLifestyle
+        {...f.props}
+        useResource={useResource}
+        companionActions={{ ...f.props.companionActions, ambientOverview }}
+      />,
+    )
+
+    // 1. Expand duplicate ambient timeline rows -> zero React duplicate-key warnings
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: new RegExp(zh.lifeNowRhythmShow) })).toBeTruthy()
+    })
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(zh.lifeNowRhythmShow) }))
+    expect(screen.getAllByText('专注编码')).toHaveLength(2)
+    const duplicateKeyWarnings = errorSpy.mock.calls.filter(args =>
+      args.some(arg => typeof arg === 'string' && arg.includes('same key')),
+    )
+    expect(duplicateKeyWarnings).toHaveLength(0)
+
+    // 2. Switch to SchedulePane -> ALL 3 nested overlapping rows must be flagged invalid
+    fireEvent.click(screen.getByRole('tab', { name: zh.lifeRoutine }))
+    const invalidRows = view.container.querySelectorAll('[data-invalid="true"]')
+    expect(invalidRows).toHaveLength(3)
+    expect(screen.getByRole('textbox', { name: `${zh.lifePlanStart} 1` }).getAttribute('aria-invalid')).toBe('true')
+    expect(screen.getByRole('textbox', { name: `${zh.lifePlanStart} 2` }).getAttribute('aria-invalid')).toBe('true')
+    expect(screen.getByRole('textbox', { name: `${zh.lifePlanStart} 3` }).getAttribute('aria-invalid')).toBe('true')
+    expect(screen.getByRole('alert').textContent).toContain(zh.lifeInvalidScheduleBlock)
+    expect(screen.getByRole('button', { name: zh.lifeSaveSchedule })).toHaveProperty('disabled', true)
+
+    // 3. Fix outer block to 08:00-09:00 so none overlap -> all 3 rows clear invalid state
+    fireEvent.change(screen.getByRole('textbox', { name: `${zh.lifePlanStart} 1` }), { target: { value: '08:00' } })
+    fireEvent.change(screen.getByRole('textbox', { name: `${zh.lifePlanEnd} 1` }), { target: { value: '09:00' } })
+    expect(view.container.querySelectorAll('[data-invalid="true"]')).toHaveLength(0)
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.getByRole('button', { name: zh.lifeSaveSchedule })).toHaveProperty('disabled', false)
+  } finally {
+    errorSpy.mockRestore()
+  }
 })

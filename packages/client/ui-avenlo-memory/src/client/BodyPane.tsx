@@ -4,7 +4,7 @@ import { Button, Checkbox, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { BodyOverview, BodyUpdate, HomeBodyConfig } from '@deepseek-ai/dsh-avenlo-companion/types'
 import { parseBodyActionOutcome } from './body-action-outcome.ts'
 import { BodyActionFeedback, type BodyActionFeedbackState } from './BodyActionFeedback.tsx'
-import { HomeCard, HomeField } from './HomeCard.tsx'
+import { HomeCard, HomeField, SettingsSection } from './HomeCard.tsx'
 import { AnimatedDisclosure } from './AnimatedDisclosure.tsx'
 import { detectLocaleFromCopy, tp, type PersonaUiLocale } from './companion-persona-locales.ts'
 import {
@@ -12,7 +12,6 @@ import {
   energyTone,
   metricTones,
   phaseKeys,
-  physicalVitalTone,
   shiftMonth,
   stateLabels,
   stressTone,
@@ -24,6 +23,7 @@ import {
 } from './lifestyle-helpers.ts'
 import { Meter, NumberField, TextArea, TextField } from './LifestyleFields.tsx'
 import css from './LifestylePanels.module.css'
+import homeCss from './MemoryEntry.module.css'
 import insights from './CompanionPersonaInsights.module.css'
 
 function sanitizeLegacyBodyNote(note: string): string {
@@ -116,15 +116,14 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
       <strong>{body.month}</strong><Button size="sm" variant="outline" disabled={!onMonthChange} aria-label={t('lifeNextMonth')} onClick={() => { onMonthChange?.(shiftMonth(body.month, 1)) }}>{t('lifeNextMonth')}</Button></div>
     <div className={css.calendar}>
       {(['lifeSunday', 'lifeMonday', 'lifeTuesday', 'lifeWednesday', 'lifeThursday', 'lifeFriday', 'lifeSaturday'] as const).map(key => <span key={key} className={css.weekday}>{t(key)}</span>)}
-      {/* biome-ignore lint/suspicious/noArrayIndexKey: fixed leading weekday spacer cells have no domain ID. */}
       {Array.from({ length: calendarOffset }, (_, index) => <span key={`empty-${index}`} aria-hidden="true" />)}
       {body.calendar.map(cell => <span key={cell.date} className={css.calendarDay} data-phase={cell.phase ?? 'none'} data-predicted={cell.predicted} data-today={cell.date === body.day}
-        title={[cell.date, cell.day === null ? '' : `${t('lifeDay')} ${cell.day}`, cell.phase ? t(phaseKeys[cell.phase]) : '', cell.predicted ? t('lifePredicted') : ''].filter(Boolean).join(' · ')}>{Number(cell.date.slice(-2))}</span>)}
+        title={[cell.date, cell.day === null ? '' : `${t('lifeDay')} ${cell.day}`, cell.phase ? t(phaseKeys[cell.phase]) : '', cell.predicted ? t('lifePredicted') : ''].filter(Boolean).join('　')}>{Number(cell.date.slice(-2))}</span>)}
     </div>
     <div className={css.legend}>{(Object.keys(phaseKeys) as (keyof typeof phaseKeys)[]).map(phase => <span key={phase}><i data-phase={phase} />{t(phaseKeys[phase])}</span>)}<span><i data-predicted="true" />{t('lifePredicted')}</span></div>
     <p className={css.note}>{t('lifeTodayOutline')}{body.forecast && <> {t('lifeNextStart')} {body.forecast.nextStart}</>}</p>
     {cycleFields}
-    <div><h3>{t('lifeBodyFeelings')}</h3><p className={css.note}>{t('lifeFlow')}: {body.flow} · {t('lifePain')}: {body.pain}</p>
+    <div><h3>{t('lifeBodyFeelings')}</h3><p className={css.note}>{t('lifeFlow')}: {body.flow}　{t('lifePain')}: {body.pain}</p>
       <div className={css.chips}>{body.symptoms.length ? body.symptoms.map(symptom => <span key={symptom}>{symptom}</span>) : <span>{t('lifeSymptomsEmpty')}</span>}</div></div>
   </> : <>
     <div className={insights.cycleEmptyNotice} data-cycle-inactive="true">
@@ -149,7 +148,8 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
         })}</div>
         <div className={css.bodyMetaStrip}>
           <span className={css.statusPill} data-sleeping={body.physical.sleeping ? 'true' : 'false'}>
-            {body.day} · {t(body.physical.sleeping ? 'lifeSleeping' : 'lifeAwake')}
+            <time dateTime={body.day}>{body.day}</time>
+            {t(body.physical.sleeping ? 'lifeSleeping' : 'lifeAwake')}
           </span>
           <span className={css.tempPill}>
             <span>{t('lifeTemperature')}</span>
@@ -163,12 +163,7 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
         <div className={insights.interactionStatsStrip} data-body-interaction-stats="true">
           <span className={insights.interactionStatsTitle}>{tp(locale, 'bodyInteractionStatsLabel')}</span>
           <span className={insights.interactionStatsItems}>
-            {interactionStats.map((entry, idx) => (
-              <span key={entry}>
-                {idx > 0 && <span className={insights.interactionStatDot} aria-hidden="true"> · </span>}
-                {entry}
-              </span>
-            ))}
+            {interactionStats.map(entry => <span key={entry}>{entry}</span>)}
           </span>
         </div>
       )}
@@ -199,9 +194,9 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
         <div className={css.bodyRightCol}>
           <div className={css.vitalZone}>
             <h3>{t('lifePhysicalGroup')}</h3>
-            <Meter metricKey="satiety" label={t('lifeHunger')} value={satietyPercent} tone={physicalVitalTone(satietyPercent)} alert={satietyPercent < 30} />
-            <Meter metricKey="hydration" label={t('lifeThirst')} value={hydrationPercent} tone={physicalVitalTone(hydrationPercent)} alert={hydrationPercent < 30} />
-            <Meter metricKey="vitalEnergy" label={t('lifeSleepiness')} value={vitalEnergyPercent} tone={physicalVitalTone(vitalEnergyPercent)} alert={vitalEnergyPercent < 30} />
+            <Meter vital="satiety" label={t('lifeHunger')} value={satietyPercent} />
+            <Meter vital="hydration" label={t('lifeThirst')} value={hydrationPercent} />
+            <Meter vital="energy" label={t('lifeSleepiness')} value={vitalEnergyPercent} />
           </div>
           <div className={`${css.vitalZone} ${css.bodyActionsZone}`}>
             <h3>{t('lifeBodyActions')}</h3>
@@ -241,7 +236,7 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
       </div>
       <BodyActionFeedback feedback={bodyFeedback} t={t} className={css.bodyActionFeedback} />
     </HomeCard>}
-    <HomeCard title={t('lifeBodySettings')}>
+    <SettingsSection title={t('lifeBodySettings')} unsaved={isDirty ? t('lifeUnsavedChanges') : undefined}>
       <div className={css.intimacyField} data-dragging={intimacyDragging ? 'true' : undefined}>
         <HomeField label={t('lifeIntimacy')}><input className={css.intimacyRange} type="range" aria-label={t('lifeIntimacy')} min={0} max={400} step={1} value={config.intimacy} disabled={disabled}
           style={{ '--intimacy-fill': `${config.intimacy / 4}%` } as CSSProperties}
@@ -304,14 +299,14 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
           </Button>
         </div>
       </div>
-    </HomeCard>
-    {moodCardVisible && <HomeCard title={t('lifeStateDetails')}>
+    </SettingsSection>
+    {moodCardVisible && detailMetricCount > 0 && <section className={homeCss.settingsSection} aria-label={t('lifeStateDetails')}>
       <AnimatedDisclosure
         label={t('lifeViewMetrics')}
+        summaryClassName={css.detailToggle ?? ''}
         summaryExtra={String(detailMetricCount)}
         open={detailsOpen}
         onOpenChange={setDetailsOpen}
-        contentClassName={css.detailContent ?? ''}
       >
         <div className={css.metricGrid}>
           <div><h3>{t('lifeNeuroGroup')}</h3>{body.neurotransmitters.map(metric => <Meter key={metric.key} metricKey={metric.key} label={metric.label} value={metric.value} tone={metricTones[metric.key]} />)}</div>
@@ -326,6 +321,6 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
           </div>
         </div>
       </AnimatedDisclosure>
-    </HomeCard>}
+    </section>}
   </div>
 }

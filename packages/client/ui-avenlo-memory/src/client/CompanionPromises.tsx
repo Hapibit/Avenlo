@@ -48,17 +48,28 @@ export function CompanionPromises({
 }: CompanionPromisesProps) {
   const [busyId, setBusyId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [celebration, setCelebration] = useState<string | null>(null)
   const [revision, setRevision] = useState(0)
   const controllerRef = useRef<AbortController | null>(null)
+  const celebrationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const clearCelebrationTimer = () => {
+    if (celebrationTimerRef.current !== null) {
+      clearTimeout(celebrationTimerRef.current)
+      celebrationTimerRef.current = null
+    }
+  }
   useEffect(() => {
     if (!active) {
       controllerRef.current?.abort()
       controllerRef.current = null
+      clearCelebrationTimer()
       setBusyId(null)
+      setCelebration(null)
     }
     return () => {
       controllerRef.current?.abort()
       controllerRef.current = null
+      clearCelebrationTimer()
     }
   }, [active])
   useEffect(() => {
@@ -118,6 +129,17 @@ export function CompanionPromises({
     setError(null)
     void applyLife({ kind: 'promise-status', id, status }, controller.signal).then(() => {
       if (!controller.signal.aborted) {
+        if (status === 'done') {
+          clearCelebrationTimer()
+          setCelebration(translateDiary(diaryLocale, 'promiseKeptFeedback'))
+          celebrationTimerRef.current = setTimeout(() => {
+            celebrationTimerRef.current = null
+            setCelebration(null)
+          }, 4_500)
+        } else {
+          clearCelebrationTimer()
+          setCelebration(null)
+        }
         setRevision(value => value + 1)
         onPromisesChanged?.()
       }
@@ -152,6 +174,22 @@ export function CompanionPromises({
         )}
       </div>
     </header>
+    {celebration !== null && (
+      <div className={css.celebrationToast} role="status" aria-live="polite" data-avenlo-promise-celebration="">
+        <span>{celebration}</span>
+        <Button
+          size="sm"
+          variant="ghost"
+          className={css.compactAction}
+          onClick={() => {
+            clearCelebrationTimer()
+            setCelebration(null)
+          }}
+        >
+          {t('close')}
+        </Button>
+      </div>
+    )}
     {error !== null && (
       <div className={css.alert} role="alert">
         <div><strong>{t('lifeActionFailed')}</strong><p>{error}</p></div>

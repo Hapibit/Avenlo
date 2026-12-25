@@ -102,6 +102,9 @@ export interface CompanionLearningHighlight {
   readonly sourceDoc?: { readonly path: string; readonly page?: number | undefined } | undefined
 }
 
+/** Approved idle media returned by the owner's optional pet service. */
+export interface CompanionClip { readonly dataBase64: string; readonly padded: boolean }
+
 /** Consolidated companion hero status snapshot rendered across header capsule and life cards. */
 export interface CompanionLifeHeroSnapshot {
   readonly name: string
@@ -225,6 +228,8 @@ export interface CompanionBodyActionOutcome {
 
 /** Authenticated human settings actions; these are not model tools. */
 export interface CompanionHumanActions {
+  /** Read the enabled primary pet's approved idle clip for the owner overview only. */
+  readCompanionClip?: (signal: AbortSignal) => Promise<CompanionClip | undefined>
   readDayPlan?: (date: string, signal: AbortSignal) => Promise<DayPlan | null>
   applyLife?: (command: LifeCommand, signal: AbortSignal) => Promise<void>
   configureAutoSchedule?: (

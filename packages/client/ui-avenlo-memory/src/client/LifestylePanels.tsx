@@ -90,6 +90,7 @@ export function LifestylePanels({
         onLife={onLife}
         onConfigureAutoSchedule={onConfigureAutoSchedule}
         onGenerate={onGenerate}
+        onRefresh={onRefresh}
         currentDay={currentDay}
         removeLifeHistory={removeLifeHistory}
         actionSessionId={actionSessionId}
@@ -108,6 +109,7 @@ export function LifestylePanels({
         run={run}
         onLife={onLife}
         onGenerate={onGenerate}
+        onRefresh={onRefresh}
         currentDay={currentDay}
       />
     </div>

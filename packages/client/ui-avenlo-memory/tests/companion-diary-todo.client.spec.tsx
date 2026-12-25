@@ -111,7 +111,7 @@ afterEach(() => {
 })
 
 describe('P0 CompanionLatestDiaryCard, honest scheduler status, and moodReason', () => {
-  it('renders latest diary visibly by default on CompanionLifeHero with count, mood, scheduler status, moodReason, and exact cross-tab routing', async () => {
+  it('opens diary and schedule on demand, preserving counts, mood, scheduler status and exact routing', async () => {
     const onOpenLifestyleTab = vi.fn()
     const generateSilently = vi.fn(async () => {})
     const current: CompanionSnapshot = {
@@ -163,15 +163,19 @@ describe('P0 CompanionLatestDiaryCard, honest scheduler status, and moodReason',
       />,
     )
 
-    // Latest diary card is visible immediately without expanding any disclosure
+    expect(screen.queryByRole('region', { name: companionDiaryZh.latestDiaryHeading })).toBeNull()
+    expect(screen.queryByText(/今天把日记展示和待办同步一口气理顺了/)).toBeNull()
+    expect(screen.getByRole('button', { name: zh.heroRhythmHeading }).getAttribute('aria-expanded')).toBe('false')
+    fireEvent.click(screen.getByRole('button', { name: zh.heroDiaryLabel }))
     const diaryCard = screen.getByRole('region', { name: companionDiaryZh.latestDiaryHeading })
     expect(diaryCard.getAttribute('data-avenlo-latest-diary')).toBe('populated')
     expect(within(diaryCard).getByText('共 3 篇')).toBeTruthy()
     expect(within(diaryCard).getByText('2026-12-23')).toBeTruthy()
     expect(within(diaryCard).getByText('开心')).toBeTruthy()
     expect(within(diaryCard).getByText(/今天把日记展示和待办同步一口气理顺了/)).toBeTruthy()
-    expect(within(diaryCard).getByText(companionDiaryZh.schedulerReasonAlreadyRanToday)).toBeTruthy()
-    expect(within(diaryCard).getByText('上次日记 2026-12-23')).toBeTruthy()
+    expect(within(diaryCard).queryByText(companionDiaryZh.schedulerReasonAlreadyRanToday)).toBeNull()
+    expect(within(diaryCard).queryByText('上次日记 2026-12-23')).toBeNull()
+    expect(within(diaryCard).getAllByText(/2026-12-23/u)).toHaveLength(1)
     expect(within(diaryCard).getByText('下次计划 明日 23:00')).toBeTruthy()
 
     // moodReason is surfaced subtly under status line
@@ -186,18 +190,20 @@ describe('P0 CompanionLatestDiaryCard, honest scheduler status, and moodReason',
     fireEvent.click(screen.getByRole('button', { name: zh.viewDiary }))
     expect(onOpenLifestyleTab).toHaveBeenLastCalledWith('life')
 
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.heroPlanTodayBtn })) })
+    fireEvent.click(screen.getByRole('button', { name: zh.heroRhythmHeading }))
+    expect(screen.queryByRole('region', { name: companionDiaryZh.latestDiaryHeading })).toBeNull()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.lifeReplanToday })) })
     fireEvent.click(screen.getByRole('button', { name: zh.heroViewLifestyle }))
     expect(onOpenLifestyleTab).toHaveBeenLastCalledWith('schedule')
 
     // Rhythm strip "完整日程" routes directly to 'schedule'
-    fireEvent.click(screen.getByRole('button', { name: zh.heroGrowthProgressSummary }))
     fireEvent.click(screen.getByRole('button', { name: zh.heroRhythmOpenSchedule }))
     expect(onOpenLifestyleTab).toHaveBeenLastCalledWith('schedule')
 
     // Preferences disclosure also displays honest scheduler status next to auto-diary Switch
     fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
-    expect(view.container.querySelectorAll('[data-avenlo-scheduler-status]')).toHaveLength(2)
+    expect(view.container.querySelectorAll('[data-avenlo-scheduler-status]')).toHaveLength(1)
+    expect(screen.getByText(companionDiaryZh.schedulerReasonAlreadyRanToday)).toBeTruthy()
     expect(document.querySelectorAll('span[aria-label]')).toHaveLength(0)
   })
 
@@ -256,7 +262,7 @@ describe('P0 CompanionLatestDiaryCard, honest scheduler status, and moodReason',
     expect(autoSwitch.getAttribute('aria-checked')).toBe('true')
     expect(view.container.querySelector('[data-hydrating="true"]')).toBeNull()
 
-    // Warm empty diary card appears with quick trigger button and honest model_error readout
+    fireEvent.click(screen.getByRole('button', { name: zh.heroDiaryLabel }))
     const diaryCard = screen.getByRole('region', { name: companionDiaryZh.latestDiaryHeading })
     expect(diaryCard.getAttribute('data-avenlo-latest-diary')).toBe('empty')
     expect(within(diaryCard).getByText(companionDiaryZh.latestDiaryEmptyTitle)).toBeTruthy()
@@ -302,11 +308,13 @@ describe('P0 CompanionLatestDiaryCard, honest scheduler status, and moodReason',
       expect(switchA).toHaveProperty('disabled', false)
     })
     expect(viewA.container.querySelector('[data-hydrating="true"]')).toBeNull()
+    // Omitted autoScheduleEnabled defaults to true when scheduler is available, so clicking toggles it off.
+    expect(switchA.getAttribute('aria-checked')).toBe('true')
     await act(async () => { fireEvent.click(switchA) })
-    expect(configureAutoSchedule).toHaveBeenCalledWith(true, null, expect.any(AbortSignal))
+    expect(configureAutoSchedule).toHaveBeenCalledWith(false, null, expect.any(AbortSignal))
     viewA.unmount()
 
-    // Path A-2: older Host omits getLifeHeroSnapshot -> Switch is immediately interactive
+    // Path A-2: older Host omits getLifeHeroSnapshot -> Switch is immediately interactive and defaults on
     const viewAbsent = render(
       <CompanionLifeHero
         t={tZh}
@@ -314,9 +322,30 @@ describe('P0 CompanionLatestDiaryCard, honest scheduler status, and moodReason',
       />,
     )
     fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
-    expect(screen.getByRole('switch', { name: zh.heroAutoDreamToggle })).toHaveProperty('disabled', false)
+    const absentSwitch = screen.getByRole('switch', { name: zh.heroAutoDreamToggle })
+    expect(absentSwitch).toHaveProperty('disabled', false)
+    expect(absentSwitch.getAttribute('aria-checked')).toBe('true')
     expect(viewAbsent.container.querySelector('[data-hydrating="true"]')).toBeNull()
     viewAbsent.unmount()
+
+    // Path A-3: explicit autoScheduleEnabled=false stays false; unavailable scheduler stays disabled/false
+    const viewExplicitOff = render(
+      <CompanionLifeHero
+        t={tZh}
+        initialSnapshot={makeHeroSnapshot({ autoScheduleEnabled: false })}
+        actions={{ configureAutoSchedule }}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
+    expect(screen.getByRole('switch', { name: zh.heroAutoDreamToggle }).getAttribute('aria-checked')).toBe('false')
+    viewExplicitOff.unmount()
+
+    const viewUnavailable = render(<CompanionLifeHero t={tZh} />)
+    fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
+    const unavailableSwitch = screen.getByRole('switch', { name: zh.heroAutoDreamUnavailableTitle })
+    expect(unavailableSwitch).toHaveProperty('disabled', true)
+    expect(unavailableSwitch.getAttribute('aria-checked')).toBe('false')
+    viewUnavailable.unmount()
 
     // Path B: early quick action rejects while initial getLifeHeroSnapshot is still in flight
     let resolveRaceSnapshot!: (snap: CompanionHeroSnapshotWithDiary) => void
@@ -343,6 +372,7 @@ describe('P0 CompanionLatestDiaryCard, honest scheduler status, and moodReason',
       resolveRaceSnapshot(makeHeroSnapshot({ autoScheduleEnabled: true }))
       await Promise.resolve()
     })
+    fireEvent.click(screen.getByRole('button', { name: zh.heroDiaryLabel }))
     await waitFor(() => {
       expect(screen.getByRole('region', { name: companionDiaryZh.latestDiaryHeading })).toBeTruthy()
     })
@@ -364,6 +394,8 @@ describe('P0 CompanionLatestDiaryCard, honest scheduler status, and moodReason',
       expect(companionDiaryEn[key].length).toBeGreaterThan(0)
     }
     expect(Object.keys(companionDiaryZh).sort()).toEqual(Object.keys(companionDiaryEn).sort())
+    expect('latestDiaryEmptyHint' in companionDiaryZh).toBe(false)
+    expect('latestDiaryEmptyHint' in companionDiaryEn).toBe(false)
     expect(Object.keys(lifeZh).sort()).toEqual(Object.keys(lifeEn).sort())
     for (const text of [...Object.values(companionDiaryEn), ...Object.values(lifeEn)]) {
       expect(text).not.toContain('—')
@@ -394,7 +426,7 @@ describe('P0 CompanionLatestDiaryCard, honest scheduler status, and moodReason',
         diaryCount={1}
         latestDiary={{
           id: 'd-en',
-          date: '2026-12-20',
+          date: '2026-12-21',
           moodLabel: 'calm',
           snippet: 'Quiet evening debugging session.',
           createdAt: 1,
@@ -409,6 +441,7 @@ describe('P0 CompanionLatestDiaryCard, honest scheduler status, and moodReason',
     expect(screen.getByText('1 entry')).toBeTruthy()
     expect(screen.getByText(companionDiaryEn.latestDiaryReadAll)).toBeTruthy()
     expect(screen.getByText(companionDiaryEn.schedulerReasonDisabled)).toBeTruthy()
+    expect(screen.getByText('2026-12-21')).toBeTruthy()
     expect(screen.getByText('Last diary 2026-12-20')).toBeTruthy()
     expect(tEn('close')).toBe('Close')
   })
@@ -464,6 +497,7 @@ describe('P0/P1 CompanionLifestyle default Life tab, milestones forwarding, deco
     expect(generateSilently).toHaveBeenCalledWith('diary', '2026-12-23', expect.any(AbortSignal))
 
     // Quick diary date/keyword filter narrows and clears cleanly
+    fireEvent.click(screen.getByRole('button', { name: companionDiaryZh.diaryFilterLabel }))
     const filterInput = screen.getByRole('searchbox', { name: companionDiaryZh.diaryFilterLabel })
     fireEvent.change(filterInput, { target: { value: '2026-12-21' } })
     expect(within(screen.getByRole('list', { name: zh.lifeJournalDiariesSection })).getAllByRole('article')).toHaveLength(1)
@@ -710,12 +744,21 @@ describe('P1 PersonalTodos & CompanionPromises real-time sync and overdue priori
       expect(addresses.at(-1)?.endsWith('/1')).toBe(true)
       expect(within(card).getByText('语音通话刚约定的打卡')).toBeTruthy()
 
-      // Marking done calls applyLife and fires onPromisesChanged
+      // Marking done calls applyLife, fires onPromisesChanged, and shows warm celebratory toast (still zero data-tone pills)
       await act(async () => {
         fireEvent.click(within(card.querySelectorAll('li')[0]!).getByRole('button', { name: zh.lifeMarkDone }))
       })
       expect(applyLife).toHaveBeenCalledWith({ kind: 'promise-status', id: 'p-overdue', status: 'done' }, expect.any(AbortSignal))
       expect(onPromisesChanged).toHaveBeenCalledTimes(1)
+      const celebration = within(card).getByRole('status')
+      expect(celebration.textContent).toContain(companionDiaryZh.promiseKeptFeedback)
+      expect(card.querySelectorAll('[data-tone]')).toHaveLength(0)
+
+      // Toast auto-dismisses cleanly after timeout
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4_600)
+      })
+      expect(within(card).queryByRole('status')).toBeNull()
     } finally {
       vi.useRealTimers()
     }

@@ -1,5 +1,6 @@
-/** First-screen latest diary preview card and honest nightly scheduler status readout. */
+/** Inline diary preview and scheduler status, opened from the companion overview. */
 import type React from 'react'
+import { Button, IconListPenOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import type {
   CompanionHeroLatestDiary,
   CompanionLifeSchedulerStatus,
@@ -13,10 +14,8 @@ import {
   type DiaryLocale,
   type SchedulerStatusTone,
 } from './companion-diary-locales.ts'
-import { emotionTone } from './lifestyle-helpers.ts'
 import type { CompanionLifeHeroSnapshot } from './types.ts'
 import css from './CompanionLatestDiaryCard.module.css'
-import lifeCss from './LifestylePanels.module.css'
 
 /** Structural hero snapshot type compatible both before and after shared `types.ts` adds diary telemetry fields. */
 export type CompanionHeroSnapshotWithDiary = CompanionLifeHeroSnapshot & {
@@ -30,6 +29,7 @@ export interface SchedulerStatusReadoutProps {
   readonly status: CompanionLifeSchedulerStatus
   readonly locale: DiaryLocale
   readonly compact?: boolean | undefined
+  readonly displayedDate?: string | undefined
 }
 
 /**
@@ -42,8 +42,12 @@ export function SchedulerStatusReadout({
   status,
   locale,
   compact = false,
-}: SchedulerStatusReadoutProps): React.JSX.Element {
+  displayedDate,
+}: SchedulerStatusReadoutProps): React.JSX.Element | null {
   const reason = status.lastSkipReason
+  const showStatus = displayedDate === undefined || reason !== 'already_ran_today'
+  const lastDiary = status.lastDiaryDate?.trim()
+  const showDate = lastDiary && lastDiary !== displayedDate
   const statusLabel = reason !== null
     ? translateDiary(locale, SCHEDULER_REASON_KEYS[reason])
     : translateDiary(locale, status.autoEnabled ? 'schedulerReady' : 'schedulerReasonDisabled')
@@ -54,6 +58,7 @@ export function SchedulerStatusReadout({
   const errorText = status.lastError !== null && status.lastError.trim().length > 0
     ? truncateSurrogateSafe(status.lastError, 72)
     : null
+  if (!showStatus && !showDate && !nextRunText && !errorText) return null
 
   return (
     <div
@@ -62,12 +67,10 @@ export function SchedulerStatusReadout({
       data-reason={reason ?? (status.autoEnabled ? 'ready' : 'disabled')}
       data-compact={compact ? 'true' : undefined}
     >
-      <span className={css.schedulerStatus} data-tone={tone}>
-        {statusLabel}
-      </span>
-      {status.lastDiaryDate !== null && status.lastDiaryDate.trim().length > 0 && (
+      {showStatus && <span className={css.schedulerStatus} data-tone={tone}>{statusLabel}</span>}
+      {showDate && (
         <span className={css.schedulerMeta}>
-          {translateDiary(locale, 'schedulerLastDiary', { date: status.lastDiaryDate.trim() })}
+          {translateDiary(locale, 'schedulerLastDiary', { date: lastDiary })}
         </span>
       )}
       {nextRunText !== null && (
@@ -84,7 +87,7 @@ export function SchedulerStatusReadout({
   )
 }
 
-/** Props for the visible-by-default {@link CompanionLatestDiaryCard} in the Companion Hero. */
+/** The overview supplies its own localized quick-write label when available. */
 export interface CompanionLatestDiaryCardProps {
   readonly locale: DiaryLocale
   readonly snapshotLoaded: boolean
@@ -93,119 +96,58 @@ export interface CompanionLatestDiaryCardProps {
   readonly schedulerStatus?: CompanionLifeSchedulerStatus | undefined
   readonly canGenerate: boolean
   readonly generatingDiary: boolean
+  readonly writeLabel?: string | undefined
   readonly busy: boolean
   readonly onWriteDiary?: (() => void) | undefined
   readonly onOpenLife?: (() => void) | undefined
 }
 
-/**
- * Surface the companion's latest diary (or warm empty-state CTA) directly on Companion Home,
- * visible by default without requiring users to expand a disclosure or hunt inside tabs.
- * @param props - Loaded diary summary, scheduler telemetry, and navigation/write callbacks.
- * @returns Flush hairline section, or `null` before the initial hero snapshot has settled.
- */
+/** Keep reading and writing available while the snapshot loads, without claiming the diary is empty. */
 export function CompanionLatestDiaryCard({
-  locale,
-  snapshotLoaded,
-  diaryCount,
-  latestDiary,
-  schedulerStatus,
-  canGenerate,
-  generatingDiary,
-  busy,
-  onWriteDiary,
-  onOpenLife,
+  locale, snapshotLoaded, diaryCount, latestDiary, schedulerStatus,
+  canGenerate, generatingDiary, writeLabel, busy, onWriteDiary, onOpenLife,
 }: CompanionLatestDiaryCardProps): React.JSX.Element | null {
-  if (!snapshotLoaded) return null
-  const safeCount = Math.max(0, Math.trunc(diaryCount))
-  const heading = translateDiary(locale, 'latestDiaryHeading')
-
-  if (latestDiary !== undefined) {
-    const displayCount = Math.max(1, safeCount)
-    const moodText = latestDiary.moodLabel.trim()
-    const moodToneClass = moodText.length > 0 ? lifeCss[emotionTone(moodText).mood] : undefined
-    return (
-      <section className={css.card} aria-label={heading} data-avenlo-latest-diary="populated">
-        <div className={css.header}>
-          <div className={css.titleGroup}>
-            <h3 className={css.heading}>{heading}</h3>
-            <span className={css.countMeta}>
-              {translateDiary(locale, 'latestDiaryCount', { count: displayCount })}
-            </span>
-          </div>
-          {onOpenLife !== undefined && (
-            <button type="button" className={css.readAllBtn} onClick={onOpenLife}>
-              {translateDiary(locale, 'latestDiaryReadAll')}
-            </button>
-          )}
-        </div>
-        <div className={css.metaRow}>
-          <time className={css.date} dateTime={latestDiary.date}>{latestDiary.date}</time>
-          {moodText.length > 0 && (
-            <span className={`${css.moodReadout} ${moodToneClass ?? ''}`} data-avenlo-diary-mood="">
-              {moodText}
-            </span>
-          )}
-        </div>
-        <p className={css.snippet}>{latestDiary.snippet}</p>
-        {schedulerStatus !== undefined && (
-          <SchedulerStatusReadout status={schedulerStatus} locale={locale} compact />
-        )}
-      </section>
-    )
-  }
-
-  if (safeCount > 0) {
-    return (
-      <section className={css.card} aria-label={heading} data-avenlo-latest-diary="count-only">
-        <div className={css.header}>
-          <div className={css.titleGroup}>
-            <h3 className={css.heading}>{heading}</h3>
-            <span className={css.countMeta}>
-              {translateDiary(locale, 'latestDiaryCount', { count: safeCount })}
-            </span>
-          </div>
-          {onOpenLife !== undefined && (
-            <button type="button" className={css.readAllBtn} onClick={onOpenLife}>
-              {translateDiary(locale, 'latestDiaryReadAll')}
-            </button>
-          )}
-        </div>
-        <p className={css.emptyHint}>
-          {translateDiary(locale, 'latestDiaryStoredSummary', { count: safeCount })}
-        </p>
-        {schedulerStatus !== undefined && (
-          <SchedulerStatusReadout status={schedulerStatus} locale={locale} compact />
-        )}
-      </section>
-    )
-  }
-
+  const count = Math.max(latestDiary ? 1 : 0, Math.trunc(diaryCount))
+  const empty = snapshotLoaded && count === 0
+  const mood = latestDiary?.moodLabel.trim()
+  const title = translateDiary(locale, 'latestDiaryHeading')
+  const write = generatingDiary ? translateDiary(locale, 'latestDiaryWriting')
+    : empty ? translateDiary(locale, 'latestDiaryWriteFirst') : writeLabel
+  const canWrite = canGenerate && onWriteDiary && write
+  if (!snapshotLoaded && !canWrite && !onOpenLife) return null
   return (
-    <section className={css.card} aria-label={heading} data-avenlo-latest-diary="empty">
-      <div className={css.emptyRow}>
-        <div className={css.emptyCopy}>
-          <p className={css.emptyTitle}>{translateDiary(locale, 'latestDiaryEmptyTitle')}</p>
-          <p className={css.emptyHint}>{translateDiary(locale, 'latestDiaryEmptyHint')}</p>
-        </div>
-        {canGenerate && onWriteDiary !== undefined ? (
-          <button
-            type="button"
-            className={css.emptyActionBtn}
-            disabled={busy}
-            onClick={onWriteDiary}
-          >
-            {translateDiary(locale, generatingDiary ? 'latestDiaryWriting' : 'latestDiaryWriteFirst')}
-          </button>
-        ) : onOpenLife !== undefined ? (
-          <button type="button" className={css.emptyActionBtn} onClick={onOpenLife}>
-            {translateDiary(locale, 'latestDiaryOpenLife')}
-          </button>
-        ) : null}
-      </div>
-      {schedulerStatus !== undefined && (
-        <SchedulerStatusReadout status={schedulerStatus} locale={locale} compact />
+    <section className={css.card} aria-label={title}
+      data-avenlo-latest-diary={!snapshotLoaded ? 'loading' : latestDiary ? 'populated' : empty ? 'empty' : 'count-only'}>
+      {latestDiary && (
+        <>
+          <header className={css.header}>
+            <h3 className={css.heading}>{mood || title}</h3>
+            <time className={css.date} dateTime={latestDiary.date}>{latestDiary.date}</time>
+          </header>
+          <p className={css.snippet}>{latestDiary.snippet}</p>
+        </>
       )}
+      {snapshotLoaded && !latestDiary && (
+        <p className={css.emptyHint}>
+          {empty ? translateDiary(locale, 'latestDiaryEmptyTitle') : translateDiary(locale, 'latestDiaryStoredSummary', { count })}
+        </p>
+      )}
+      {schedulerStatus && <SchedulerStatusReadout
+        status={schedulerStatus} locale={locale} displayedDate={latestDiary?.date} compact
+      />}
+      <div className={css.actions}>
+        {canWrite && (
+          <Button size="sm" variant="outline" icon={<IconListPenOutlineRegular size={16} />} disabled={busy} onClick={onWriteDiary}>
+            {write}
+          </Button>
+        )}
+        {count > 0 && <span className={css.countMeta}>{translateDiary(locale, 'latestDiaryCount', { count })}</span>}
+        {onOpenLife && (
+          <Button size="sm" variant="ghost" onClick={onOpenLife}>
+            {translateDiary(locale, empty ? 'latestDiaryOpenLife' : 'latestDiaryReadAll')}
+          </Button>
+        )}
+      </div>
     </section>
   )
 }

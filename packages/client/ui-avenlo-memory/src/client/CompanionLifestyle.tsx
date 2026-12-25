@@ -1,10 +1,10 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import type { CompanionAmbientNow, CompanionGenerationKind } from '@deepseek-ai/dsh-avenlo-companion/types'
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, SegmentedControl } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { MemoryEntryProps } from './MemoryEntry.tsx'
-import { HomeTabs } from './HomeCard.tsx'
 import { LifestylePanels } from './LifestylePanels.tsx'
 import { lifestyleAddress } from './resource.ts'
+import { withOccurrenceKeys } from './ui-helpers.ts'
 import type {
   CompanionBodyActionOutcome,
   CompanionLifestyleTab,
@@ -58,7 +58,7 @@ function formatNowSummary(
   if (locationText !== undefined && locationText.trim().length > 0 && !seen.has(locationText.trim())) {
     parts.push(locationText.trim())
   }
-  return parts.length > 0 ? parts.join(' · ') : ambient.summary
+  return parts.join('　')
 }
 
 /**
@@ -191,6 +191,15 @@ export function CompanionLifestyle({
   }, [day, active])
 
   const life = resource.value?.life
+  const nowSummary = ambient && formatNowSummary(
+    ambient,
+    ambient.location ? t('lifeNowLocation', { location: ambient.location }) : undefined,
+  )
+  const displayedItems = ready && tab === 'schedule' && life?.today?.date === day ? life.today.items : []
+  const currentInPlan = ambient && displayedItems.some(item =>
+    item.start === ambient.start && item.end === ambient.end && item.activity === ambient.activity,
+  )
+  const showRhythm = displayedItems.length === 0 && (ambient?.timeline.length ?? 0) > 0
   const nowHour = new Date().getHours()
   const missingTodayDiary = life !== undefined && life.settings.diaryEnabled && !life.diary.some(item => item.date === day)
   const tomorrow = nextDayOf(day)
@@ -217,54 +226,54 @@ export function CompanionLifestyle({
   </> : null
 
   return <>
-    {ambient !== undefined ? <section className={css.nowStrip} aria-label={t('lifeNowTitle')}>
-      <div className={css.nowHeader}>
-        <strong>{t('lifeNowAt', { activity: ambient.activity })}</strong>
-        <div className={css.nowHeaderMeta}>
-          <span className={css.nowTimePill}>{ambient.start}–{ambient.end}</span>
-          {ambient.timeline.length > 0 && (
-            <button
-              type="button"
-              className={css.nowRhythmToggle}
-              aria-expanded={timelineOpen}
-              onClick={() => { setTimelineOpen(open => !open) }}
-            >
-              <span>{t(timelineOpen ? 'lifeNowRhythmHide' : 'lifeNowRhythmShow')}</span>
-              <span className={css.nowRhythmChevron} aria-hidden="true">{timelineOpen ? '▴' : '▾'}</span>
-            </button>
-          )}
-        </div>
-      </div>
-      <p className={css.nowSummary}>
-        {formatNowSummary(
-          ambient,
-          ambient.location ? t('lifeNowLocation', { location: ambient.location }) : undefined,
-        )}
-      </p>
-      {timelineOpen && ambient.timeline.length > 0 && <div className={css.nowTimeline}>
-        <div className={css.nowTimelineHeading}>{t('lifeNowRhythmHeading')}</div>
-        {ambient.timeline.map(item => (
-          <div
-            key={`${item.start}-${item.end}-${item.kind}-${item.title}`}
-            className={css.timelineRow}
-            data-active={item.active ? 'true' : 'false'}
-          >
-            <span className={css.timelineTime}>{item.start}–{item.end}</span>
-            <span className={css.timelineTitle}>{item.title}</span>
-            {item.active && <span className={css.nowBadge}>{t('lifeNowMarker')}</span>}
-          </div>
-        ))}
-      </div>}
-      {latePromptSection}
-    </section> : latePromptSection !== null ? <section className={css.nowStrip} aria-label={t('lifeNowTitle')}>
-      {latePromptSection}
-    </section> : null}
-    <HomeTabs label={t('companionNavigation')} value={tab} onChange={setTab} items={[
-      { value: 'life', label: t('lifeDiaryReview'), id: `${tabId}-life`, panelId: `${tabId}-life-panel` },
-      { value: 'schedule', label: t('lifeRoutine'), id: `${tabId}-schedule`, panelId: `${tabId}-schedule-panel` },
-      { value: 'body', label: t('lifeBodyNow'), id: `${tabId}-body`, panelId: `${tabId}-body-panel` },
-      { value: 'qq', label: t('lifeQqCompanion'), id: `${tabId}-qq`, panelId: `${tabId}-qq-panel` },
+    <SegmentedControl id={tabId} label={t('companionNavigation')} className={css.lifeTabs} value={tab} onChange={setTab} options={[
+      { value: 'life', label: t('lifeDiaryReview') },
+      { value: 'schedule', label: t('lifeRoutine') },
+      { value: 'body', label: t('lifeBodyNow') },
+      { value: 'qq', label: t('lifeQqCompanion') },
     ]} />
+    {tab !== 'qq' && <>
+      {ambient !== undefined && !currentInPlan ? <section className={css.nowStrip} aria-label={t('lifeNowTitle')}>
+        <div className={css.nowHeader}>
+          <strong>{t('lifeNowAt', { activity: ambient.activity })}</strong>
+          <div className={css.nowHeaderMeta}>
+            <span className={css.nowTimePill}>{ambient.start}–{ambient.end}</span>
+            {showRhythm && (
+              <button
+                type="button"
+                className={css.nowRhythmToggle}
+                aria-expanded={timelineOpen}
+                onClick={() => { setTimelineOpen(open => !open) }}
+              >
+                <span>{t(timelineOpen ? 'lifeNowRhythmHide' : 'lifeNowRhythmShow')}</span>
+                <span className={css.nowRhythmChevron} aria-hidden="true">{timelineOpen ? '▴' : '▾'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+        {nowSummary && <p className={css.nowSummary}>{nowSummary}</p>}
+        {timelineOpen && showRhythm && <div className={css.nowTimeline}>
+          <div className={css.nowTimelineHeading}>{t('lifeNowRhythmHeading')}</div>
+          {withOccurrenceKeys(
+            ambient.timeline,
+            item => JSON.stringify([item.start, item.end, item.kind, item.title]),
+          ).map(({ item, key }) => (
+            <div
+              key={key}
+              className={css.timelineRow}
+              data-active={item.active ? 'true' : 'false'}
+            >
+              <span className={css.timelineTime}>{item.start}–{item.end}</span>
+              <span className={css.timelineTitle}>{item.title}</span>
+              {item.active && <span className={css.nowBadge}>{t('lifeNowMarker')}</span>}
+            </div>
+          ))}
+        </div>}
+        {latePromptSection}
+      </section> : latePromptSection !== null ? <section className={css.nowStrip} aria-label={t('lifeNowTitle')}>
+        {latePromptSection}
+      </section> : null}
+    </>}
     <div role="tabpanel" id={`${tabId}-${tab}-panel`} aria-labelledby={`${tabId}-${tab}`}>
       <LifestylePanels
         active={active}

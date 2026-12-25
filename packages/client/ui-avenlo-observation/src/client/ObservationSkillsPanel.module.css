@@ -143,13 +143,6 @@
   overflow-wrap: anywhere;
 }
 
-.recipeId {
-  font-size: 12px;
-  line-height: 1.4;
-  color: var(--dsw-alias-label-tertiary);
-  overflow-wrap: anywhere;
-}
-
 .recipeDesc {
   margin: 0;
   font-size: 12.5px;

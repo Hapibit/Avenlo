@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import type * as React from 'react'
 import type { R2ConfirmationPreview } from '@deepseek-ai/dsh-avenlo-observation/types'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import { Button, Modal, StateDot, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -12,13 +13,6 @@ import type { ObservationCapsuleInjected } from './remote.ts'
 
 /** Decision choices emitted by the live session R2 confirmation modal. */
 export type ObservationR2Decision = 'allow-once' | 'allow-session' | 'deny'
-
-declare module '@deepseek-ai/dsh-client-ui-slots' {
-  interface SlotMap {
-    /** Optional frame-wide outlet supplied by ui-layout. */
-    'shell.overlay': { kind: 'list'; scope: 'root' }
-  }
-}
 
 export type SkydiveApproval = { readonly sessionId: SessionId; readonly token: string }
 

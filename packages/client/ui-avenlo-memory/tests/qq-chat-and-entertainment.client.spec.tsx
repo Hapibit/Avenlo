@@ -704,6 +704,56 @@ describe('QqChatPanel interactions & UX guards', () => {
       resolveConnect({ ok: true, value: makeLoginState(true) })
     })
   })
+
+  it('preserves conversation B draft when conversation A send settles after switching threads', async () => {
+    const chatT = createQqChatTranslator('zh')
+    type SendResult = Awaited<ReturnType<QqCompanionUiRemote['sendManualMessage']>>
+    let resolveSend!: (val: SendResult) => void
+    const sendManualMessage = vi.fn(() => new Promise<SendResult>((resolve) => {
+      resolveSend = resolve
+    }))
+    const remote = makeRemote({ sendManualMessage })
+
+    render(<QqCompanionPane remote={remote} active sampleTabLabel="QQ 分身" />)
+    await waitFor(() => { expect(screen.getByRole('tab', { name: chatT.tabChat })).toBeTruthy() })
+    fireEvent.click(screen.getByRole('tab', { name: chatT.tabChat }))
+    await waitFor(() => { expect(screen.getByRole('button', { name: /摸鱼小分队/ })).toBeTruthy() })
+
+    // Type and send a message in conversation A (owner_main), leaving send in flight.
+    const input = screen.getByRole('textbox', { name: chatT.composerLabel })
+    fireEvent.change(input, { target: { value: '发给主人的消息' } })
+    fireEvent.click(screen.getByRole('button', { name: chatT.sendButton }))
+    expect(sendManualMessage).toHaveBeenCalledTimes(1)
+
+    // Switch to conversation B (social_group:qq:880011) and compose a new draft while A's send is still in flight.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /摸鱼小分队/ }))
+    })
+    fireEvent.change(input, { target: { value: '群里的新草稿' } })
+    expect(input).toHaveProperty('value', '群里的新草稿')
+
+    // When conversation A's send settles, conversation B's draft must not be wiped.
+    await act(async () => {
+      resolveSend({
+        ok: true,
+        value: { sent: true, scopeKey: 'owner_main', messageId: 'msg-race-1', sentAt: SAMPLE_NOW + 4000 },
+      })
+    })
+    expect(input).toHaveProperty('value', '群里的新草稿')
+    const groupMsgList = screen.getByRole('list', { name: chatT.messagesListAria })
+    expect(within(groupMsgList).queryByText('发给主人的消息')).toBeNull()
+
+    // Normal send while staying on conversation B clears the composer once settled.
+    sendManualMessage.mockResolvedValueOnce({
+      ok: true,
+      value: { sent: true, scopeKey: 'social_group:qq:880011', messageId: 'msg-race-2', sentAt: SAMPLE_NOW + 5000 },
+    })
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: chatT.sendButton }))
+    })
+    expect(input).toHaveProperty('value', '')
+    expect(within(screen.getByRole('list', { name: chatT.messagesListAria })).getByText('群里的新草稿')).toBeTruthy()
+  })
 })
 
 describe('QqBehaviorSection auto-reply, group mode & entertainment settings', () => {
@@ -810,5 +860,68 @@ describe('QqBehaviorSection auto-reply, group mode & entertainment settings', ()
     for (const val of allValues) {
       if (typeof val === 'string') expect(val).not.toContain('—')
     }
+  })
+
+  it('clears stale messages, test push receipt, and errors when switching threads or when listMessages fails', async () => {
+    const chatT = createQqChatTranslator('zh')
+    type ListMessagesResult = Awaited<ReturnType<QqCompanionUiRemote['listMessages']>>
+    let settleGroupMessages!: (res: ListMessagesResult) => void
+    const listMessages = vi.fn((input: { scopeKey: string; limit?: number }) => {
+      if (input.scopeKey === 'owner_main') {
+        return Promise.resolve<ListMessagesResult>({
+          ok: true,
+          value: [
+            {
+              id: 'msg-a-secret',
+              scopeKey: 'owner_main',
+              direction: 'in',
+              senderId: '10001',
+              senderName: '主人小明',
+              text: '线程A专属私密消息',
+              createdAt: SAMPLE_NOW - 10_000,
+            },
+          ],
+        })
+      }
+      return new Promise<ListMessagesResult>((resolve) => {
+        settleGroupMessages = resolve
+      })
+    })
+    const pushTestNudge = vi.fn(async () => ({
+      ok: true as const,
+      value: { delivered: true, reason: 'sent', targetQq: '10****01', sentAt: SAMPLE_NOW },
+    }))
+    const remote = makeRemote({ listMessages, pushTestNudge })
+
+    render(<QqCompanionPane remote={remote} active sampleTabLabel="QQ 分身" />)
+    await waitFor(() => { expect(screen.getByRole('tab', { name: chatT.tabChat })).toBeTruthy() })
+    fireEvent.click(screen.getByRole('tab', { name: chatT.tabChat }))
+    await waitFor(() => { expect(screen.getByText('线程A专属私密消息')).toBeTruthy() })
+
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: chatT.testPushButton })) })
+    expect(screen.getByText(/10\*\*\*\*01/)).toBeTruthy()
+
+    // Switch to thread B while listMessages is still in flight: thread A messages and receipt must vanish immediately.
+    fireEvent.click(screen.getByRole('button', { name: /摸鱼小分队/ }))
+    expect(screen.queryByText('线程A专属私密消息')).toBeNull()
+    expect(screen.queryByText(/10\*\*\*\*01/)).toBeNull()
+    expect(screen.getByText(chatT.loadingMessages)).toBeTruthy()
+
+    // Failing thread B load must show error without leaking thread A messages back.
+    await act(async () => {
+      settleGroupMessages({
+        ok: false,
+        code: 'UNAVAILABLE',
+        message: 'qq.err.chat_messages_failed',
+      })
+    })
+    expect(screen.getByRole('alert')).toBeTruthy()
+    expect(screen.queryByText('线程A专属私密消息')).toBeNull()
+    expect(screen.getByText(chatT.emptyMessagesNote)).toBeTruthy()
+
+    // Switching back to thread A clears thread B's error immediately and loads thread A's messages.
+    fireEvent.click(screen.getByRole('button', { name: /主人小明/ }))
+    await waitFor(() => { expect(screen.getByText('线程A专属私密消息')).toBeTruthy() })
+    expect(screen.queryByRole('alert')).toBeNull()
   })
 })

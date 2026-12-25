@@ -311,6 +311,9 @@ export function GrowthEvolutionControlBar({
         </div>
       </div>
 
+      {persona.growthEnabled && optimisticEnabled && (
+        <progress className={evo.turnProgress} value={autoState.turnsSince} max={optimisticEvery} aria-label={t('growthAutoSectionAria')} />
+      )}
       {!canConfigureAuto && (
         <p className={evo.feedbackLine}>{t('growthAutoUnavailableHint')}</p>
       )}

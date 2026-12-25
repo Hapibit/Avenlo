@@ -274,9 +274,9 @@
 }
 
 .behaviorCheckGroup {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 228px), 1fr));
+  gap: 10px 16px;
   min-width: 0;
 }
 
@@ -296,8 +296,46 @@
   min-width: 0;
 }
 
-.agentWorkSelect {
-  min-width: min(100%, 260px);
+.agentWorkField > span { width: min(100%, 380px); }
+.agentWorkField .agentWorkSelect { width: 100%; }
+
+.fold { min-width: 0; }
+.fold > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+  min-height: 36px;
+  cursor: pointer;
+  list-style: none;
+  border-radius: var(--dsw-radius-sm);
+}
+.fold > summary::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  margin: 0 3px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+}
+.fold[open] > summary::before { transform: rotate(45deg); }
+.fold > summary h3 { margin: 0; font-size: 14px; font-weight: 500; }
+.fold > summary > span { margin-inline-start: auto; font-size: 13px; color: var(--dsw-alias-label-secondary); }
+.fold > summary:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 2px; }
+.fold > .foldBody { display: grid; gap: 12px; margin-top: 10px; min-width: 0; }
+@media (hover: hover) {
+  .fold > summary:hover { color: var(--dsw-alias-link); }
+}
+.moreRow { display: flex; justify-content: center; margin-top: 6px; }
+@container (min-width: 770px) {
+  .deliveryGrid {
+    display: grid;
+    grid-template-columns: minmax(200px, 1fr) minmax(0, 1.6fr);
+    gap: 16px 24px;
+    align-items: end;
+  }
+  .deliveryGrid > :nth-child(n+4) { grid-column: 1 / -1; }
 }
 
 .agentWorkStatusRow {

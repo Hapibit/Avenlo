@@ -639,7 +639,7 @@ describe('P1: BodyPane decoupling, interaction stats, optional cycle, daily prom
 })
 
 describe('P1: CompanionSummary mood.reason & posture visibility + CompanionSettings trial dirty tooltip', () => {
-  it('renders mood.reason and current posture clearly in page mode (hideMood & hideVitals) as well as standard mode', () => {
+  it('shows the mood once in the summary and keeps posture visible when the hero owns the mood', () => {
     const persona = makePersona()
     const current = makeSnapshot(persona, {
       posture: { label: '轻声陪学', constraints: ['先给直觉', '不打断节奏'] },
@@ -684,11 +684,11 @@ describe('P1: CompanionSummary mood.reason & posture visibility + CompanionSetti
         }}
       />,
     )
-    expect(screen.getByText(current.mood.reason)).toBeTruthy()
+    expect(screen.queryByText(current.mood.reason)).toBeNull()
     expect(screen.getByText('轻声陪学')).toBeTruthy()
     withPosture.unmount()
 
-    // Single-column page mode without posture still surfaces mood.reason inline without creating a right aside rail
+    // The hero already shows this reason, including in the single-column layout.
     const noPostureView = render(
       <CompanionSettings
         persona={persona}
@@ -709,7 +709,7 @@ describe('P1: CompanionSummary mood.reason & posture visibility + CompanionSetti
     )
     expect(noPostureView.container.querySelector('[class*="studioGrid"]')?.getAttribute('data-single')).toBe('true')
     expect(noPostureView.container.querySelector('aside')).toBeNull()
-    expect(screen.getByText(current.mood.reason)).toBeTruthy()
+    expect(screen.queryByText(current.mood.reason)).toBeNull()
   })
 
   it('adds an explicit tooltip and hint on disabled tryStyle button when persona or style draft is dirty (zh & en)', () => {

@@ -332,7 +332,7 @@ describe('MemoryEvolutionCard & MemoryEntry transparent evolution visibility', (
 
     render(<MemoryEntry {...props} />)
     fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
-    fireEvent.click(screen.getByRole('tab', { name: `${zh.evolutionTab} 2` }))
+    fireEvent.click(screen.getByRole('tab', { name: zh.evolutionTab }))
 
     // Fallback lookup from data.approved surfaces evolved output directly in Evolution tab
     expect(screen.getByText(activeAfter.text)).toBeTruthy()
@@ -558,7 +558,7 @@ describe('History & Evolution -> Evolution Hub Bar (cross-device evolution witho
 
     render(<MemoryEntry {...props} />)
     fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
-    fireEvent.click(screen.getByRole('tab', { name: `${zh.evolutionTab} 0` }))
+    fireEvent.click(screen.getByRole('tab', { name: zh.evolutionTab }))
 
     const hub = screen.getByRole('region', { name: growthEvoZh.growthHubRegionAria })
     // Excludes legacy ungrounded preset -> shows 2 real impressions, never renders legacy text
@@ -622,7 +622,7 @@ describe('History & Evolution -> Evolution Hub Bar (cross-device evolution witho
 
     fireEvent.click(screen.getByRole('button', { name: new RegExp(en.trigger) }))
     fireEvent.click(screen.getByRole('tab', { name: en.historyTab }))
-    fireEvent.click(screen.getByRole('tab', { name: `${en.evolutionTab} 0` }))
+    fireEvent.click(screen.getByRole('tab', { name: en.evolutionTab }))
 
     const hub = screen.getByRole('region', { name: growthEvoEn.growthHubRegionAria })
     expect(hub.getAttribute('data-compact')).toBe('true')
@@ -821,7 +821,11 @@ describe('CSS token purity & locale copy hygiene gates', () => {
       expect(source, file).not.toMatch(/\btransition\s*:\s*all\b/iu)
       expect(source, file).not.toMatch(/(?:evolutionMeta|evolutionRecordMeta|reviewItemMeta|metaLine)[^\n{]*::before/u)
       const roundBlocks = [...source.matchAll(/\{[^{}]*border-radius\s*:\s*(?:50%|999px)[^{}]*\}/gu)]
-      expect(roundBlocks.length, file).toBeGreaterThan(0)
+      if (file.endsWith('CompanionPersonaInsights.module.css')) {
+        expect(source).not.toMatch(/\.(?:reviewItemMeta|postureConstraintItem)[^\n{]*::after/u)
+      } else {
+        expect(roundBlocks.length, file).toBeGreaterThan(0)
+      }
       for (const [block] of roundBlocks) {
         expect(block, file).toMatch(/corner-shape\s*:\s*round\s*;/u)
       }
@@ -859,5 +863,81 @@ describe('CSS token purity & locale copy hygiene gates', () => {
       expect(en[key].length).toBeGreaterThan(0)
       expect(en[key]).not.toContain('—')
     }
+  })
+
+  it('aborts prior in-flight saveGrowthAutoEvolution on re-entry and on unmount without calling onCommitted', async () => {
+    const persona = makePersonaWithMeta([], {
+      growthAutoEvolveEnabled: true,
+      growthAutoEvolveEvery: 30,
+      growthTurnsSinceLastEvolve: 5,
+    })
+    const calls: { signal: AbortSignal; resolve: () => void }[] = []
+    const setGrowthAutoEvolution = vi.fn((_enabled: boolean, _every: number, signal: AbortSignal) => (
+      new Promise<void>((resolve) => {
+        calls.push({ signal, resolve })
+      })
+    ))
+    const onCommitted = vi.fn()
+
+    const savePersona = vi.fn(async () => persona)
+    const addGrowth = vi.fn(async () => ({ id: 'g-new' as GrowthId, retained: true, evicted: [] }))
+
+    function Harness({ canAddGrowth }: { readonly canAddGrowth: boolean }) {
+      const [drafts, setDrafts] = useState<CompanionEditDrafts>({ identity: null, style: null, trait: '', traitEdit: null })
+      return (
+        <CompanionSettings
+          persona={persona}
+          current={makeSnapshot(persona)}
+          t={zhT}
+          ready
+          requestedSection={{ section: 'growth', token: 1 }}
+          drafts={drafts}
+          setDrafts={setDrafts}
+          onCommitted={onCommitted}
+          actions={{
+            savePersona,
+            ...(canAddGrowth ? { addGrowth } : {}),
+            setGrowthAutoEvolution,
+          }}
+        />
+      )
+    }
+
+    const view = render(<Harness canAddGrowth />)
+    const triggerToggle = (): void => {
+      const growthCard = screen.getByRole('region', { name: zh.growth })
+      fireEvent.click(within(growthCard).getByRole('switch', { name: growthEvoZh.growthAutoToggleLabel }))
+    }
+
+    // 1. Start first save, remount control bar while CompanionSettings stays mounted, and re-enter -> aborts #1
+    triggerToggle()
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.signal.aborted).toBe(false)
+
+    view.rerender(<Harness canAddGrowth={false} />)
+    view.rerender(<Harness canAddGrowth />)
+    fireEvent.click(screen.getByRole('tab', { name: zh.companionSectionGrowth }))
+    triggerToggle()
+    expect(calls).toHaveLength(2)
+    expect(calls[0]!.signal.aborted).toBe(true)
+    expect(calls[1]!.signal.aborted).toBe(false)
+
+    // Settling the aborted first call must NOT invoke onCommitted
+    await act(async () => { calls[0]!.resolve(); await Promise.resolve() })
+    expect(onCommitted).not.toHaveBeenCalled()
+
+    // Settling the active second call invokes onCommitted once
+    await act(async () => { calls[1]!.resolve(); await Promise.resolve() })
+    expect(onCommitted).toHaveBeenCalledTimes(1)
+
+    // 2. Unmounting while a save is in flight aborts its signal and blocks onCommitted when settled
+    triggerToggle()
+    expect(calls).toHaveLength(3)
+    expect(calls[2]!.signal.aborted).toBe(false)
+    view.unmount()
+    expect(calls[2]!.signal.aborted).toBe(true)
+
+    await act(async () => { calls[2]!.resolve(); await Promise.resolve() })
+    expect(onCommitted).toHaveBeenCalledTimes(1)
   })
 })

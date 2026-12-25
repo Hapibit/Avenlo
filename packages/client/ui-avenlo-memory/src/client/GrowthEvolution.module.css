@@ -92,6 +92,21 @@
   min-width: 0;
 }
 
+.turnProgress {
+  display: block;
+  width: 100%;
+  height: 5px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  overflow: hidden;
+  appearance: none;
+  background: var(--dsw-alias-settings-well-fill);
+  accent-color: var(--dsw-alias-state-business-primary);
+}
+.turnProgress::-webkit-progress-bar { background: var(--dsw-alias-settings-well-fill); }
+.turnProgress::-webkit-progress-value { background: var(--dsw-alias-state-business-primary); }
+.turnProgress::-moz-progress-bar { background: var(--dsw-alias-state-business-primary); }
+
 .hubTelemetryRow {
   display: flex;
   align-items: center;
@@ -290,10 +305,8 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 14px 16px;
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-lg);
-  background: var(--dsw-alias-settings-well-fill);
+  padding-bottom: 16px;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l1);
   min-width: 0;
 }
 

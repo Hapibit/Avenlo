@@ -12,8 +12,7 @@ export const companionDiaryZh = {
   latestDiaryHeading: '最新日记',
   latestDiaryCount: '共 {count} 篇',
   latestDiaryReadAll: '阅读全部日记',
-  latestDiaryEmptyTitle: '还没有日记 · 写下今天的第一篇吧',
-  latestDiaryEmptyHint: '日常对话与每晚定时安排，都会把有温度的片段留在这里。',
+  latestDiaryEmptyTitle: '还没有日记',
   latestDiaryWriteFirst: '写下第一篇日记',
   latestDiaryWriting: '正在写日记…',
   latestDiaryOpenLife: '前往生活页',
@@ -41,6 +40,7 @@ export const companionDiaryZh = {
   todoOverdueCount: '{count} 项已逾期',
   promiseOverdueBadge: '已逾期',
   promiseManageInLife: '在生活中管理',
+  promiseKeptFeedback: '太棒了！约定已兑现，搭子心里也暖暖的。',
 } as const
 
 /** Strictly typed locale key union for companion diary/todo UI copy. */
@@ -51,8 +51,7 @@ export const companionDiaryEn: Record<CompanionDiaryLocaleKey, string> = {
   latestDiaryHeading: 'Latest diary',
   latestDiaryCount: '{count} entries',
   latestDiaryReadAll: 'Read all diaries',
-  latestDiaryEmptyTitle: 'No diaries yet · Write today’s first entry',
-  latestDiaryEmptyHint: 'Daily chats and nightly auto-writing keep warm moments here.',
+  latestDiaryEmptyTitle: 'No diary entries yet',
   latestDiaryWriteFirst: 'Write first diary',
   latestDiaryWriting: 'Writing diary…',
   latestDiaryOpenLife: 'Open Life',
@@ -80,6 +79,7 @@ export const companionDiaryEn: Record<CompanionDiaryLocaleKey, string> = {
   todoOverdueCount: '{count} overdue',
   promiseOverdueBadge: 'Overdue',
   promiseManageInLife: 'Manage in Life',
+  promiseKeptFeedback: 'Promise kept! Your companion feels a little warmer inside.',
 }
 
 /** Map each backend scheduler skip reason to its localized human-friendly label key. */
