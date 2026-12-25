@@ -570,7 +570,7 @@ export function QqLoginCard(props: QqLoginCardProps): React.JSX.Element {
                 aria-valuenow={installPercent}
                 className={qqCss.progressTrack}
               >
-                <span className={qqCss.progressFill} style={{ width: `${installPercent}%` }} />
+                <span className={qqCss.progressFill} style={{ transform: `scaleX(${installPercent / 100})` }} />
               </div>
               {snapshot.installJob.log.trim().length > 0 && (
                 <details className={qqCss.disclosure}>

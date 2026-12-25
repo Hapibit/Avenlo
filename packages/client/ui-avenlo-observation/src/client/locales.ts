@@ -5,17 +5,7 @@ export const NS = 'avenloObservation'
 
 /** Chinese UI copy for the observation privacy indicator, settings section, and stop controls. */
 export const zh = {
-  screenTarget: '主屏幕',
-  allScreensTarget: '全部屏幕',
-  numberedScreenTarget: '屏幕 {number}',
-  observingStatus: '正在观察：{target}',
-  liveVisionStatus: '实时看屏：{target}',
-  controlStatus: '已开启控制授权：{target}',
-  operatingStatus: '正在操作：{target} · 可随时转向',
-  capsuleAriaLabel: '屏幕查看与电脑操作提示',
   stopButton: '停止',
-  stoppingButton: '停止中…',
-  stopTitle: '立即收回本对话的查看屏幕与操作电脑权限',
   revokeFailed: '撤销授权失败，请重试。',
   statusUnavailable: '屏幕权限状态暂时无法确认。',
   skydiveLauncherEnable: '开启实时语音控屏并共享当前屏幕',
@@ -201,7 +191,6 @@ export const zh = {
   skillsNoDescription: '暂无配方说明。',
   skillsStepCount: '{count} 步',
   skillsParametersLabel: '可配置参数',
-  skillsParameterPreviewLabel: '参数输入预览',
   skillsParameterInputPlaceholder: '输入 {name} 预览值…',
   skillsParameterInputAria: '预览参数 {name}',
   skillsStepTimelineTitle: '步骤时间线',
@@ -245,17 +234,7 @@ export type ObservationUiKey = keyof typeof zh
 
 /** English UI copy for the observation privacy indicator, settings section, and stop controls. */
 export const en: Record<ObservationUiKey, string> = {
-  screenTarget: 'Primary display',
-  allScreensTarget: 'All displays',
-  numberedScreenTarget: 'Display {number}',
-  observingStatus: 'Observing: {target}',
-  liveVisionStatus: 'Live screen: {target}',
-  controlStatus: 'Control enabled: {target}',
-  operatingStatus: 'Operating: {target} · Interruptible',
-  capsuleAriaLabel: 'Screen observation and desktop control status',
   stopButton: 'Stop',
-  stoppingButton: 'Stopping…',
-  stopTitle: 'Immediately revoke screen observation and desktop control permissions for this chat',
   revokeFailed: 'Could not revoke access. Try again.',
   statusUnavailable: 'Status unavailable',
   skydiveLauncherEnable: 'Start live voice control and share current screen',
@@ -441,7 +420,6 @@ export const en: Record<ObservationUiKey, string> = {
   skillsNoDescription: 'No description provided.',
   skillsStepCount: '{count} step(s)',
   skillsParametersLabel: 'Parameters',
-  skillsParameterPreviewLabel: 'Parameter input preview',
   skillsParameterInputPlaceholder: 'Preview value for {name}…',
   skillsParameterInputAria: 'Preview parameter {name}',
   skillsStepTimelineTitle: 'Step timeline',

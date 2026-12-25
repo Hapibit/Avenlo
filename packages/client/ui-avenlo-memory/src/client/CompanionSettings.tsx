@@ -45,7 +45,7 @@ import {
   utf8ByteLength,
   type CompanionPersonaCardParseErrorReason,
 } from './companion-card.ts'
-import { downloadTextFile, formatCompanionSaveError, readUploadedTextFile } from './ui-helpers.ts'
+import { downloadTextFile, formatCompanionSaveError, formatFriendlyMemoryError, readUploadedTextFile } from './ui-helpers.ts'
 import css from './MemoryEntry.module.css'
 import settings from './CompanionSettings.module.css'
 
@@ -340,7 +340,10 @@ export function CompanionSettings({
       const value = await operation(request.signal)
       if (!request.signal.aborted) settled({ value })
     } catch (cause) {
-      if (!request.signal.aborted) settled({ message: cause instanceof Error ? cause.message : '' })
+      if (!request.signal.aborted) {
+        const detail = formatFriendlyMemoryError(cause, t('settingsSaveFailed'))
+        settled({ message: detail === t('settingsSaveFailed') ? '' : detail })
+      }
     } finally {
       if (!request.signal.aborted) setBusy(false)
       if (pending.current === request) pending.current = null

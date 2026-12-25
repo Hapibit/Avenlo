@@ -128,7 +128,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-.healthPanel[data-compact="true"] .ringCenter { font-size: 11px; }
+.healthPanel[data-compact="true"] .ringCenter { font-size: 12px; }
 .scoreMeta { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 12px; min-width: 0; }
 .title { margin: 0; color: var(--health-ink-1); font-size: 14px; line-height: 1.4; font-weight: 500; overflow-wrap: anywhere; }
 .warning { color: var(--health-warn-ink); font-size: 12px; font-weight: 500; }
@@ -309,11 +309,10 @@
 .itemRow:first-child { padding-top: 4px; border-top: 0; }
 .itemRow:last-child { padding-bottom: 0; }
 .itemHeader { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; }
-.itemMeta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; font-size: 12.5px; line-height: 1.45; }
+.itemMeta { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; min-width: 0; font-size: 12.5px; line-height: 1.45; }
 .metaTone { font-weight: 500; color: var(--health-ink-1); }
 .metaTone[data-tone="warn"] { color: var(--health-warn-ink); }
 .metaTone[data-tone="error"] { color: var(--health-error-ink); }
-.metaDivider { color: var(--health-ink-3); }
 
 .metaSignal {
   padding: 1px 7px;
@@ -329,7 +328,7 @@
 .previewList { gap: 3px; margin: 0; padding: 0 0 0 15px; color: var(--health-ink-2); font-size: 13px; line-height: 1.55; }
 .previewRow { overflow-wrap: anywhere; }
 .mergedPreview { gap: 3px; padding: 10px 14px; border-top: 0.5px solid var(--dsw-alias-border-l1); }
-.mergedPreviewLabel { color: var(--health-ink-3); font-size: 11.5px; line-height: 1.35; font-weight: 500; }
+.mergedPreviewLabel { color: var(--health-ink-3); font-size: 12px; line-height: 1.35; font-weight: 500; }
 .mergedPreviewText { margin: 0; color: var(--health-ink-1); font-size: 13.5px; line-height: 1.55; font-weight: 500; overflow-wrap: anywhere; }
 
 .compareGrid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; border-top: 0.5px solid var(--dsw-alias-border-l1); overflow: clip; }
@@ -338,7 +337,7 @@
 .compareCellOlder .compareText { color: var(--health-ink-2); font-weight: 450; }
 .compareCellNewer .compareLabel { color: var(--health-success-ink); }
 .compareCellNewer .compareText { color: var(--health-ink-1); font-weight: 500; }
-.compareLabel { color: var(--health-ink-3); font-size: 11.5px; line-height: 1.35; font-weight: 500; }
+.compareLabel { color: var(--health-ink-3); font-size: 12px; line-height: 1.35; font-weight: 500; }
 .compareText,
 .itemText { margin: 0; color: var(--health-ink-1); font-size: 13.5px; line-height: 1.58; overflow-wrap: anywhere; }
 .advisoryNote { margin: 2px 0 4px; padding: 0; color: var(--health-ink-3); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }

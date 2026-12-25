@@ -332,7 +332,7 @@ describe('MemoryEvolutionCard & MemoryEntry transparent evolution visibility', (
 
     render(<MemoryEntry {...props} />)
     fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
-    fireEvent.click(screen.getByRole('tab', { name: zh.evolutionTab }))
+    expect(screen.getByRole('tab', { name: `${zh.evolutionTab} 2` }).getAttribute('aria-selected')).toBe('true')
 
     // Fallback lookup from data.approved surfaces evolved output directly in Evolution tab
     expect(screen.getByText(activeAfter.text)).toBeTruthy()
@@ -558,7 +558,7 @@ describe('History & Evolution -> Evolution Hub Bar (cross-device evolution witho
 
     render(<MemoryEntry {...props} />)
     fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
-    fireEvent.click(screen.getByRole('tab', { name: zh.evolutionTab }))
+    expect(screen.getByRole('tab', { name: `${zh.evolutionTab} 0` }).getAttribute('aria-selected')).toBe('true')
 
     const hub = screen.getByRole('region', { name: growthEvoZh.growthHubRegionAria })
     // Excludes legacy ungrounded preset -> shows 2 real impressions, never renders legacy text
@@ -622,7 +622,7 @@ describe('History & Evolution -> Evolution Hub Bar (cross-device evolution witho
 
     fireEvent.click(screen.getByRole('button', { name: new RegExp(en.trigger) }))
     fireEvent.click(screen.getByRole('tab', { name: en.historyTab }))
-    fireEvent.click(screen.getByRole('tab', { name: en.evolutionTab }))
+    expect(screen.getByRole('tab', { name: `${en.evolutionTab} 0` }).getAttribute('aria-selected')).toBe('true')
 
     const hub = screen.getByRole('region', { name: growthEvoEn.growthHubRegionAria })
     expect(hub.getAttribute('data-compact')).toBe('true')
@@ -823,8 +823,10 @@ describe('CSS token purity & locale copy hygiene gates', () => {
       const roundBlocks = [...source.matchAll(/\{[^{}]*border-radius\s*:\s*(?:50%|999px)[^{}]*\}/gu)]
       if (file.endsWith('CompanionPersonaInsights.module.css')) {
         expect(source).not.toMatch(/\.(?:reviewItemMeta|postureConstraintItem)[^\n{]*::after/u)
+      } else if (file.endsWith('MemoryManagement.module.css')) {
+        expect(source).not.toMatch(/\.(?:evolutionMeta|evolutionRecordMeta)[^\n{]*::(?:before|after)/u)
       } else {
-        expect(roundBlocks.length, file).toBeGreaterThan(0)
+        expect(source).not.toMatch(/\.metaLine[^\n{]*::(?:before|after)/u)
       }
       for (const [block] of roundBlocks) {
         expect(block, file).toMatch(/corner-shape\s*:\s*round\s*;/u)

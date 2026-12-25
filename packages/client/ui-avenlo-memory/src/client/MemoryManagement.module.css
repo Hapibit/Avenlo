@@ -4,13 +4,12 @@
 .sectionDisclosureTrigger { color: var(--dsw-alias-label-primary); font-size: 14.5px; line-height: 1.5; font-weight: 500; }
 
 .inlineManualWrap {
-  padding: 14px 16px;
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-lg);
-  background: color-mix(in srgb, var(--dsw-alias-label-primary) 2.5%, var(--dsw-alias-bg-layer-1));
+  padding: 14px 0;
+  margin-bottom: 14px;
+  border-block: 0.5px solid var(--dsw-alias-border-l1);
+  background: transparent;
+  animation: inlineReveal 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
-
-.inlineManualWrap { margin-bottom: 14px; animation: inlineReveal 220ms cubic-bezier(0.22, 1, 0.36, 1); }
 
 @keyframes inlineReveal {
   from { opacity: 0; transform: translateY(-6px) scale(0.99); }
@@ -65,8 +64,6 @@
 }
 
 .formActions > label { flex: 1 1 auto; min-width: min(180px, 100%); }
-
-.badges { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
 
 .studyReviewRow { grid-column: 1 / -1; margin-top: 4px; }
 .recordEditor,
@@ -156,7 +153,6 @@
 .timeline .timelineItem { position: relative; padding: 12px 0; overflow-wrap: anywhere; }
 .timeline .timelineItem + .timelineItem { border-top: 0.5px solid var(--dsw-alias-border-l1); }
 .timeline .timelineText { margin: 0; color: var(--dsw-alias-label-primary); font-size: 14px; line-height: 1.68; }
-.timeline .timelineMeta { display: block; margin-top: 2px; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1.5; font-variant-numeric: tabular-nums; }
 
 .historyMeta {
   display: flex;
@@ -180,7 +176,7 @@
   align-items: center;
   flex-wrap: wrap;
   row-gap: 3px;
-  column-gap: 7px;
+  column-gap: 10px;
   color: var(--dsw-alias-label-secondary);
   font-size: 12px;
   line-height: 18px;
@@ -194,18 +190,6 @@
   display: inline-flex;
   align-items: center;
   min-width: 0;
-}
-
-.evolutionMeta > span:not(:last-child)::after,
-.evolutionRecordMeta > span:not(:last-child)::after {
-  content: '';
-  flex: none;
-  width: 3px;
-  height: 3px;
-  margin-inline-start: 7px;
-  border-radius: 50%;
-  corner-shape: round;
-  background: var(--dsw-alias-border-l3);
 }
 
 .evolutionAfterBlock,
@@ -409,7 +393,7 @@
 .skillCard { gap: 6px; padding-inline-start: 12px; border-inline-start: 0.5px solid var(--dsw-alias-border-l3); }
 .skillGoal { margin: 0; color: var(--dsw-alias-label-primary); font-size: 12.5px; font-weight: 500; line-height: 1.45; overflow-wrap: anywhere; }
 .skillSection { gap: 3px; }
-.skillSectionLabel { color: var(--avenlo-ink-3, var(--dsw-alias-label-tertiary)); font-size: 11.5px; font-weight: 500; line-height: 1.4; }
+.skillSectionLabel { color: var(--avenlo-ink-3, var(--dsw-alias-label-tertiary)); font-size: 12px; font-weight: 500; line-height: 1.4; }
 .skillStepList,
 .skillPitfallList { margin: 0; padding-left: 18px; color: var(--dsw-alias-label-secondary); font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; }
 .skillPitfallList { color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 82%, var(--dsw-alias-label-primary)); }

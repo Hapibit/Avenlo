@@ -1181,6 +1181,101 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
     )
   })
 
+  it('allows reportReaction inside async callbacks within 5s of a trusted gesture while blocking unsolicited or expired calls', () => {
+    vi.useFakeTimers()
+    try {
+      const innerDoc = buildExplainFrameDoc({
+        html: '<div>Async Lab</div>',
+        theme: { vars: {}, colorScheme: 'light' },
+      })
+      const bridgeCode = innerDoc.match(/<script>([\s\S]*?)<\/script>/)?.[1]
+      if (bridgeCode === undefined) throw new Error('Expected bridge script')
+
+      const docListeners = new Map<string, Array<{ cb: (ev: { isTrusted: boolean }) => void; opts: unknown }>>()
+      const fakeParent = { postMessage: vi.fn() }
+      const fakeActivation = { isActive: false }
+      const fakeWin: {
+        parent: typeof fakeParent
+        addEventListener: () => void
+        avenloExplain?: {
+          fillPrompt(text: string): boolean
+          reportReaction(payload: unknown): boolean
+        }
+      } = {
+        parent: fakeParent,
+        addEventListener: () => {},
+      }
+      const fakeDoc = {
+        documentElement: document.createElement('html'),
+        body: document.createElement('body'),
+        addEventListener: (type: string, cb: (ev: { isTrusted: boolean }) => void, opts: unknown) => {
+          const list = docListeners.get(type) ?? []
+          list.push({ cb, opts })
+          docListeners.set(type, list)
+        },
+        currentScript: { parentNode: { removeChild: vi.fn() } },
+      }
+      const execBridge = (
+        win: typeof fakeWin,
+        par: typeof fakeParent,
+        doc: typeof fakeDoc,
+        nav: { userActivation?: typeof fakeActivation },
+      ): void => {
+        runInNewContext(bridgeCode, { window: win, parent: par, document: doc, navigator: nav, Date })
+      }
+      execBridge(fakeWin, fakeParent, fakeDoc, { userActivation: fakeActivation })
+
+      // Passive capture listeners installed for all 5 gesture events.
+      for (const evt of ['pointerdown', 'keydown', 'click', 'input', 'change']) {
+        const entry = docListeners.get(evt)?.[0]
+        expect(entry, evt).toBeDefined()
+        expect(entry?.opts).toEqual({ capture: true, passive: true })
+      }
+
+      // 1. Blocked on load with zero interaction.
+      expect(fakeWin.avenloExplain?.reportReaction({ kind: 'explored', topic: 'load' })).toBe(false)
+      // 2. Untrusted synthetic event must NOT unlock reactions.
+      docListeners.get('click')?.[0]?.cb({ isTrusted: false })
+      expect(fakeWin.avenloExplain?.reportReaction({ kind: 'explored', topic: 'synthetic' })).toBe(false)
+      expect(fakeParent.postMessage).not.toHaveBeenCalled()
+
+      // 3. Trusted gesture unlocks async reportReaction within 5000ms even when userActivation.isActive is false.
+      docListeners.get('pointerdown')?.[0]?.cb({ isTrusted: true })
+      vi.advanceTimersByTime(1_200)
+      expect(fakeWin.avenloExplain?.reportReaction({ kind: 'aha', topic: 'async-step' })).toBe(true)
+      expect(fakeParent.postMessage).toHaveBeenCalledTimes(1)
+      // Prompt relay stays strictly gated on synchronous userActivation.isActive.
+      expect(fakeWin.avenloExplain?.fillPrompt('should remain blocked')).toBe(false)
+
+      // 4. Expires after 5000ms since last trusted gesture.
+      vi.advanceTimersByTime(3_801)
+      expect(fakeWin.avenloExplain?.reportReaction({ kind: 'aha', topic: 'expired' })).toBe(false)
+      expect(fakeParent.postMessage).toHaveBeenCalledTimes(1)
+
+      // 5. Same behavior when navigator.userActivation is absent.
+      const noUaParent = { postMessage: vi.fn() }
+      const noUaListeners = new Map<string, Array<(ev: { isTrusted: boolean }) => void>>()
+      const noUaWin: typeof fakeWin = { parent: noUaParent, addEventListener: () => {} }
+      const noUaDoc = {
+        documentElement: document.createElement('html'),
+        body: document.createElement('body'),
+        addEventListener: (type: string, cb: (ev: { isTrusted: boolean }) => void) => {
+          const list = noUaListeners.get(type) ?? []
+          list.push(cb)
+          noUaListeners.set(type, list)
+        },
+        currentScript: { parentNode: { removeChild: vi.fn() } },
+      }
+      execBridge(noUaWin, noUaParent, noUaDoc, {})
+      expect(noUaWin.avenloExplain?.reportReaction({ kind: 'explored', topic: 'no-ua-load' })).toBe(false)
+      noUaListeners.get('keydown')?.[0]?.({ isTrusted: true })
+      expect(noUaWin.avenloExplain?.reportReaction({ kind: 'explored', topic: 'no-ua-async' })).toBe(true)
+      expect(noUaParent.postMessage).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('gates reportReaction on userActivation & <=32 char topic, enforces ReactionRateGate, and emits decoupled reactions', async () => {
     const innerDoc = buildExplainFrameDoc({
       html: '<div>Lab</div>',

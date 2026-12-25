@@ -549,7 +549,13 @@ describe('ui-avenlo-graph Cordis mount and remote.avenloGraph injection', () => 
 
       await practiceFiber.dispose()
       const afterDispose = await tabInjected.selection.protectPractice?.('sess-p1', ['src/core/**'], ['tests/**'])
-      expect(afterDispose).toBeUndefined()
+      expect(afterDispose).toEqual({
+        ok: false,
+        error: {
+          code: 'PRACTICE_UNAVAILABLE',
+          message: 'Practice protection service is unavailable',
+        },
+      })
       expect(protect).toHaveBeenCalledTimes(1)
 
       await fiber.dispose()

@@ -907,7 +907,7 @@ function WorkspaceKnowledgeEntry({
           <path d="M5.5 7h5M5.5 9.8h5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
         </svg>
         <span className={css.capsuleText}>{capsuleLabel}</span>
-        {ocrFiles.length > 0 && <span className={css.ocrDot} data-ocr-indicator="" />}
+        {ocrFiles.length > 0 && <span data-ocr-indicator="" aria-hidden="true" />}
       </button>
 
       {open && typeof document !== 'undefined' && createPortal(panel, document.body)}

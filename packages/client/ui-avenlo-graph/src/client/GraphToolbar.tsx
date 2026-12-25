@@ -435,8 +435,6 @@ export interface GraphToolbarOverlaysProps {
   readonly onOpenFile: () => void
   readonly onPromptWorkspaceSave: () => void
   readonly onSaveAs: () => void
-  readonly onExportSvg?: (() => void) | undefined
-  readonly onExportPng: () => void
   readonly onImportClipboard: () => void
   readonly onCopyForAi: () => void
   readonly onAddFrame: () => void
@@ -465,7 +463,7 @@ export function GraphToolbarOverlays(props: GraphToolbarOverlaysProps): React.JS
     onWorkspacePathChange, onWorkspaceSaveSubmit, onWorkspaceSaveCancel,
     onConfirmPendingReplace, onCancelPendingReplace, onLoadExternal, onAcceptNonConflicting, onKeepLocal,
     onCloseGraphMenu, onCloseLayoutMenu, onCloseExportMenu, onCloseMoreMenu, onRunExportAction, onSwitchGraph, onOpenRenameDialog,
-    onCreateBlankGraph, onOpenFile, onPromptWorkspaceSave, onSaveAs, onExportPng, onImportClipboard,
+    onCreateBlankGraph, onOpenFile, onPromptWorkspaceSave, onSaveAs, onImportClipboard,
     onCopyForAi, onAddFrame, onAutoLayout, onApplyQuickTemplate, onOpenShortcuts, onToggleRoutingMode,
     onDuplicateSelected, onDeleteSelected, onChangeRenameTarget, onSubmitRename,
   } = props
@@ -763,6 +761,7 @@ export function GraphToolbarOverlays(props: GraphToolbarOverlaysProps): React.JS
             { action: { kind: 'download', format: 'markdown' }, labelKey: 'exportDownloadMarkdown', icon: <DownloadIcon size={14} />, sepAfter: true },
             { action: { kind: 'copy', format: 'mermaid' }, labelKey: 'exportCopyMermaid', icon: <CopyIcon size={14} /> },
             { action: { kind: 'download', format: 'svg' }, labelKey: 'exportDownloadSvg', icon: <DownloadIcon size={14} /> },
+            { action: { kind: 'download', format: 'png' }, labelKey: 'exportPng', icon: <DownloadIcon size={14} /> },
           ] as readonly {
             readonly action: GraphExportAction
             readonly labelKey: GraphKey
@@ -824,15 +823,6 @@ export function GraphToolbarOverlays(props: GraphToolbarOverlaysProps): React.JS
           >
             <span className={css.moreItemIcon}><SaveAsIcon size={14} /></span>
             <span className={css.moreItemLabel}>{t('saveAs')}</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className={css.moreItem}
-            onClick={runMoreAction(onExportPng)}
-          >
-            <span className={css.moreItemIcon}><SaveAsIcon size={14} /></span>
-            <span className={css.moreItemLabel}>{t('exportPng')}</span>
           </button>
           <button
             type="button"

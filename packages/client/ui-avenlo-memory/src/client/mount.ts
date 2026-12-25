@@ -311,11 +311,15 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
 
   const subscribeChanges: MemoryChangeSubscription = (refresh, signal) => {
     let attempt: AbortController | undefined
-    const watch = async (stream: (attemptSignal: AbortSignal) => AsyncIterable<number>, attemptSignal: AbortSignal): Promise<void> => {
+    const watch = async (
+      stream: (attemptSignal: AbortSignal) => AsyncIterable<number>,
+      attemptSignal: AbortSignal,
+      scope: 'memory' | 'companion',
+    ): Promise<void> => {
       try {
         for await (const _revision of stream(attemptSignal)) {
           if (attemptSignal.aborted) return
-          refresh()
+          refresh(scope)
         }
       } catch {
         if (!attemptSignal.aborted) ctx.logger.warn('Avenlo memory or companion live updates were interrupted')
@@ -326,9 +330,9 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
       if (signal.aborted) return
       attempt = new AbortController()
       const attemptSignal = AbortSignal.any([signal, attempt.signal])
-      void watch(current => ctx.remote.avenloMemory.watchChanges(current), attemptSignal)
+      void watch(current => ctx.remote.avenloMemory.watchChanges(current), attemptSignal, 'memory')
       const companion = optionalCompanion(ctx)
-      if (companion !== undefined) void watch(current => companion.watchSettingsChanges(current), attemptSignal)
+      if (companion !== undefined) void watch(current => companion.watchSettingsChanges(current), attemptSignal, 'companion')
     }
     const unsubscribe = ctx.on('connection/reset', connect)
     if (signal.aborted) { unsubscribe(); return }

@@ -481,7 +481,7 @@ describe('UI, polarity, layout and copy regressions', () => {
     expect(allLocaleValues).not.toContain('外部污点待审')
     expect(allLocaleValues).not.toContain('账本校验')
     expect(allLocaleValues).not.toContain('到期时间（ISO UTC')
-    expect(zh.scanLocalCardsHint).not.toContain('files/cards/*.md')
+    expect(allLocaleValues).not.toContain('files/cards/*.md')
 
     // 100% zh / en key parity
     expect(Object.keys(zh).sort()).toEqual(Object.keys(en).sort())

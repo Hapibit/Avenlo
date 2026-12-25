@@ -1,5 +1,6 @@
 /** Inline `tool.call.toolview` card summarizing memory writes with one-click undo and search recall attribution. */
 import { useEffect, useRef, useState } from 'react'
+import { isPlainRecord } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { MemoryKey } from './locales.ts'
 import css from './MemoryToolChip.module.css'
@@ -36,10 +37,6 @@ function readArgText(block: ToolBlockLike): string {
   const args = block.args
   if (args === undefined || typeof args.text !== 'function') return ''
   return args.text('text')?.trim() ?? ''
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function readNonEmptyId(value: unknown): string | undefined {

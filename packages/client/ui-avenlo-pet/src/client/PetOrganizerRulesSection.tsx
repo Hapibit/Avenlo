@@ -8,6 +8,7 @@ import type {
 } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { NS, PetKey } from './locales.ts'
 import { usePetDraft } from './PetAppearanceSection.tsx'
+import { formatPetFailureDetail } from './pet-error.ts'
 import { PetOrganizerPreviewCard, previewItemsToR1Plan } from './PetOrganizerPreviewCard.tsx'
 import type { PetPageInjected } from './types.ts'
 import css from './PetPage.module.css'
@@ -410,7 +411,7 @@ export function PetOrganizerRulesSection({
       setPreviewSnapshot(null)
       setPreviewPlan(null)
       setPreviewEmpty(false)
-      setPreviewError(error instanceof Error ? error.message : String(error))
+      setPreviewError(formatPetFailureDetail(error, t('organizerPreviewFailed')) ?? t('organizerPreviewFailed'))
     } finally {
       if (previewAbortRef.current === controller) {
         previewAbortRef.current = null
@@ -451,6 +452,10 @@ export function PetOrganizerRulesSection({
       if (undoAbortRef.current === controller) undoAbortRef.current = null
     }
   }
+
+  const sanitizedFailureDetail = failureDetail !== undefined && failureDetail !== null
+    ? formatPetFailureDetail(failureDetail, t('organizerRulesSaveFailed'))
+    : null
 
   return (
     <div className={css.organizerRulesPanel} data-pet-organizer-rules="">
@@ -646,8 +651,8 @@ export function PetOrganizerRulesSection({
       {saveStatus === 'error' && (
         <p role="alert" className={css.feedback}>
           {t('organizerRulesSaveFailed')}
-          {failureDetail !== undefined && failureDetail !== null && (
-            <span data-pet-organizer-failure-detail=""> {failureDetail}</span>
+          {sanitizedFailureDetail !== null && (
+            <span data-pet-organizer-failure-detail=""> {sanitizedFailureDetail}</span>
           )}
         </p>
       )}
@@ -701,7 +706,9 @@ export function PetOrganizerRulesSection({
           <p role="alert" className={css.feedback}>{t(previewValidationError)}</p>
         )}
         {previewError !== null && (
-          <p role="alert" className={css.feedback}>{t('organizerPreviewFailed')} {previewError}</p>
+          <p role="alert" className={css.feedback}>
+            {t('organizerPreviewFailed')}{previewError !== t('organizerPreviewFailed') ? ` ${previewError}` : ''}
+          </p>
         )}
         {previewEmpty && (
           <p role="status" className={css.hint}>{t('organizerPreviewEmpty')}</p>

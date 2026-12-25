@@ -705,9 +705,11 @@ select.input {
   cursor: pointer;
 }
 
-.input:focus {
-  outline: none;
-  border-color: var(--dsw-alias-state-business-primary);
+.input:focus { border-color: var(--dsw-alias-state-business-primary); }
+.input:focus:not(:focus-visible) { outline: none; }
+.input:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -1px;
 }
 
 .input::placeholder {

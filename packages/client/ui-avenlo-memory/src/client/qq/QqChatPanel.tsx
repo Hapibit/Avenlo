@@ -1,6 +1,6 @@
 import type React from 'react'
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
-import { Button, isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Input, isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
 import { HomeCard } from '../HomeCard.tsx'
 import { translateQqErrorCode, type QqLocale } from './locales.ts'
 import {
@@ -423,10 +423,10 @@ export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
 
               <div role="search" className={chatCss.searchForm}>
                 <label htmlFor={searchInputId} className={qqCss.srOnly}>{copy.searchLabel}</label>
-                <input
+                <Input
                   id={searchInputId}
                   type="search"
-                  className={chatCss.searchInput}
+                  className={chatCss.searchInput ?? ''}
                   placeholder={copy.searchPlaceholder}
                   autoCorrect="off"
                   autoCapitalize="none"
@@ -632,10 +632,10 @@ export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
               <form className={chatCss.composerForm} onSubmit={submitManualMessage}>
                 <label htmlFor={composerInputId} className={qqCss.srOnly}>{copy.composerLabel}</label>
                 <div className={chatCss.composerField}>
-                  <input
+                  <Input
                     id={composerInputId}
                     type="text"
-                    className={chatCss.composerInput}
+                    className={chatCss.composerInput ?? ''}
                     placeholder={copy.composerPlaceholder}
                     enterKeyHint="send"
                     value={composerText}

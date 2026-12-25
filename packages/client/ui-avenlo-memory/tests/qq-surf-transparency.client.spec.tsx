@@ -607,20 +607,20 @@ describe('QqLedgerPanel transparent watched-video list, safe links & platform fi
     expect(within(row4).queryByRole('link')).toBeNull()
     expect(row4.textContent).toContain('仅标题简介（0 帧）')
 
-    // Platform filter (全部 / B 站 / 抖音) switches visible items accurately without nested parens.
-    const filterGroup = screen.getByRole('group', { name: surfT.filterGroupAria })
-    const allBtn = within(filterGroup).getByRole('button', { name: '全部 4' })
-    const biliBtn = within(filterGroup).getByRole('button', { name: 'B 站 2' })
-    const douyinBtn = within(filterGroup).getByRole('button', { name: '抖音 2' })
-    expect(allBtn.getAttribute('aria-pressed')).toBe('true')
+    // Platform filter uses SegmentedControl (tablist/tab) switching visible items accurately.
+    const filterGroup = screen.getByRole('tablist', { name: surfT.filterGroupAria })
+    const allBtn = within(filterGroup).getByRole('tab', { name: '全部 4' })
+    const biliBtn = within(filterGroup).getByRole('tab', { name: 'B 站 2' })
+    const douyinBtn = within(filterGroup).getByRole('tab', { name: '抖音 2' })
+    expect(allBtn.getAttribute('aria-selected')).toBe('true')
 
     fireEvent.click(biliBtn)
-    expect(biliBtn.getAttribute('aria-pressed')).toBe('true')
+    expect(biliBtn.getAttribute('aria-selected')).toBe('true')
     expect(within(screen.getByRole('list', { name: surfT.listAria })).getAllByRole('listitem')).toHaveLength(2)
     expect(screen.queryByText('夜市铁板豆腐滋滋作响')).toBeNull()
 
     fireEvent.click(douyinBtn)
-    expect(douyinBtn.getAttribute('aria-pressed')).toBe('true')
+    expect(douyinBtn.getAttribute('aria-selected')).toBe('true')
     expect(within(screen.getByRole('list', { name: surfT.listAria })).getAllByRole('listitem')).toHaveLength(2)
     expect(screen.queryByText('手工拉面师傅一小时还原老味道')).toBeNull()
 
@@ -887,9 +887,51 @@ describe('Surf contract parity, bridge arity, CSS token purity & EN em-dash hygi
 
     // English Refresh button renders cleanly
     const enSurf = createQqSurfTranslator('en')
-    render(<QqCompanionPane remote={makeRemote()} active sampleTabLabel="QQ Companion" />)
+    const viewEn = render(<QqCompanionPane remote={makeRemote()} active sampleTabLabel="QQ Companion" />)
     await waitFor(() => { expect(screen.getByText(enT.phaseSaved)).toBeTruthy() })
     fireEvent.click(screen.getByRole('tab', { name: enT.tabLedger(0) }))
     await waitFor(() => { expect(screen.getByRole('button', { name: enSurf.refreshButton })).toBeTruthy() })
+    viewEn.unmount()
+  })
+
+  it('surfaces douyinPausedUntilMs cooldown readout and disables only Douyin trigger while keeping Bilibili active', async () => {
+    const zhT = createQqTranslator('zh')
+    const surfT = createQqSurfTranslator('zh')
+    const futureMs = Date.now() + 2 * 3_600_000
+    const surfStatusWithDouyin = {
+      enabled: true,
+      pausedUntilMs: null,
+      douyinPausedUntilMs: futureMs,
+      lastSurfAt: null,
+      lastReason: null,
+      running: false,
+    }
+    const ovDesc = QQ_TYPERT_REMOTE.descriptors.find(d => d.method === 'getOverview')
+    if (ovDesc?.result.mode === 'strict') {
+      const ov = makeOverview({ surfStatus: surfStatusWithDouyin })
+      expect(ovDesc.result.create().parse({ ok: true, value: ov })).toMatchObject({ ok: true })
+    }
+    const controls = resolveSurfControlsView({
+      surfStatus: surfStatusWithDouyin,
+      silentLatchActive: false,
+      triggering: false,
+      saving: false,
+      locale: 'zh',
+      t: zhT,
+    })
+    expect(controls.biliDisabled).toBe(false)
+    expect(controls.douyinDisabled).toBe(true)
+    expect(controls.douyinCooldownLabel).toContain('抖音：冷却至')
+
+    const remote = makeRemote({}, {
+      overview: makeOverview({ surfStatus: surfStatusWithDouyin }),
+      surfItems: [],
+    })
+    render(<QqCompanionPane remote={remote} active sampleTabLabel="QQ 分身" />)
+    await waitFor(() => { expect(screen.getByText(zhT.phaseSaved)).toBeTruthy() })
+    fireEvent.click(screen.getByRole('tab', { name: zhT.tabLedger(0) }))
+    expect(screen.getByText(controls.douyinCooldownLabel!)).toBeTruthy()
+    expect(screen.getByRole('button', { name: surfT.bilibiliTriggerButton })).toHaveProperty('disabled', false)
+    expect(screen.getByRole('button', { name: surfT.douyinTriggerButton })).toHaveProperty('disabled', true)
   })
 })

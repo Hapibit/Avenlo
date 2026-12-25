@@ -126,7 +126,7 @@ fieldset.actions { margin: 0; padding: 0; border: 0; min-inline-size: 0; }
   outline-offset: 2px;
 }
 
-.nowRhythmChevron { font-size: 11px; line-height: 1; }
+.nowRhythmChevron { font-size: 12px; line-height: 1; }
 
 .nowTimePill,
 .nowBadge {
@@ -159,7 +159,7 @@ fieldset.actions { margin: 0; padding: 0; border: 0; min-inline-size: 0; }
 }
 
 .timelineRow[data-active="true"] { color: var(--dsw-alias-label-primary); font-weight: 500; }
-.timelineTime { font-family: 'Cascadia Mono', Consolas, 'SFMono-Regular', ui-monospace, monospace; font-variant-numeric: tabular-nums; font-feature-settings: 'tnum' 1; font-weight: 500; white-space: nowrap; }
+.timelineTime { font-family: var(--dsw-font-markdown-code-font-family); font-variant-numeric: tabular-nums; font-feature-settings: 'tnum' 1; font-weight: 500; white-space: nowrap; }
 .timelineRow[data-active="true"] .timelineTime { color: color-mix(in srgb, var(--avenlo-hue-mint) 60%, var(--dsw-alias-label-primary)); }
 .timelineTitle { min-width: 0; overflow-wrap: anywhere; }
 

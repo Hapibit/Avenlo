@@ -4,7 +4,7 @@ import { Button, SegmentedControl } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { MemoryEntryProps } from './MemoryEntry.tsx'
 import { LifestylePanels } from './LifestylePanels.tsx'
 import { lifestyleAddress } from './resource.ts'
-import { withOccurrenceKeys } from './ui-helpers.ts'
+import { formatFriendlyMemoryError, withOccurrenceKeys } from './ui-helpers.ts'
 import type {
   CompanionBodyActionOutcome,
   CompanionLifestyleTab,
@@ -95,7 +95,7 @@ export function CompanionLifestyle({
     active ? lifestyleAddress(day, month, revision + refreshKey) : '',
   )
   const ready = active && resource.status === 'live' && resource.value !== undefined
-  const error = resource.status === 'failed' ? resource.failure?.message || t('lifeActionFailed') : undefined
+  const error = resource.status === 'failed' ? formatFriendlyMemoryError(resource.failure, t('lifeActionFailed')) : undefined
   const generate = companionActions?.generate
   const generateSilently = companionActions?.generateSilently
   const hasGenerate = generateSilently !== undefined || (actionSessionId !== undefined && generate !== undefined)
@@ -125,7 +125,7 @@ export function CompanionLifestyle({
         setLateBusy(false)
         setLateNotice({
           kind: 'error',
-          text: cause instanceof Error && cause.message.trim().length > 0 ? cause.message : t('lifeActionFailed'),
+          text: formatFriendlyMemoryError(cause, t('lifeActionFailed')),
         })
       },
     )

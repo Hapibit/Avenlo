@@ -1,9 +1,10 @@
 import type React from 'react'
-import { useCallback, useEffect, useId, useReducer, useRef, useState, type KeyboardEvent } from 'react'
-import { Button, Checkbox } from '@deepseek-ai/dsh-client-ui-primitives'
-import { HomeCard, HomeChoices } from '../HomeCard.tsx'
+import { useCallback, useEffect, useId, useReducer, useRef, useState } from 'react'
+import { Button, Checkbox, Input } from '@deepseek-ai/dsh-client-ui-primitives'
+import { HomeCard, HomeChoices, HomeField } from '../HomeCard.tsx'
 import { TextField } from '../LifestyleFields.tsx'
 import lifeCss from '../LifestylePanels.module.css'
+import homeCss from '../MemoryEntry.module.css'
 import { PANIC_HIDE_PET_EVENT, PANIC_TOGGLE_EVENT, PANIC_TOGGLE_RESULT_SYMBOL } from '../PanicSwitch.tsx'
 import {
   createQqTranslator,
@@ -11,6 +12,7 @@ import {
   resolveQqLocale,
   translateQqErrorCode,
 } from './locales.ts'
+import { createQqGatewayTranslator } from './locales/gateway.ts'
 import { createQqChatTranslator } from './qq-chat-locales.ts'
 import type { QqCompanionPaneProps, QqDeliveryTarget } from './qq-contract.ts'
 export type { QqCompanionPaneProps } from './qq-contract.ts'
@@ -26,12 +28,12 @@ import {
   loadQqWorkspaceSnapshot,
   reduceQqUiState,
   type QqSettingsDraft,
-  type QqSubTab,
 } from './qq-ui-controller.ts'
 import { QqAgentWorkSection } from './QqAgentWorkSection.tsx'
 import { QqBehaviorSection } from './QqBehaviorSection.tsx'
 import { QqChatPanel } from './QqChatPanel.tsx'
 import qqCss from './QqCompanionPane.module.css'
+import { OwnerQqCallout, QqSubTabs } from './QqGatewayParts.tsx'
 import { QqLedgerPanel } from './QqLedgerPanel.tsx'
 import { NapcatAdvancedControls, QqLoginCard } from './QqLoginCard.tsx'
 import { QqProactiveSection } from './QqProactiveSection.tsx'
@@ -59,61 +61,7 @@ const AGENT_WORK_ERROR_KEYS: ReadonlySet<string> = new Set([
   'ownerAgentSessionId',
 ])
 const PANIC_RECONCILE_DELAY_MS = 180
-
-interface QqSubTabItem {
-  readonly value: QqSubTab
-  readonly label: string
-  readonly id: string
-  readonly panelId: string
-  readonly dirty?: boolean | undefined
-}
-
-function QqSubTabs(props: {
-  readonly label: string
-  readonly value: QqSubTab
-  readonly items: readonly QqSubTabItem[]
-  readonly onChange: (value: QqSubTab) => void
-}): React.JSX.Element {
-  const { label, value, items, onChange } = props
-  const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number): void => {
-    const next = event.key === 'ArrowRight'
-      ? (index + 1) % items.length
-      : event.key === 'ArrowLeft'
-        ? (index + items.length - 1) % items.length
-        : event.key === 'Home'
-          ? 0
-          : event.key === 'End'
-            ? items.length - 1
-            : undefined
-    const item = next === undefined ? undefined : items[next]
-    if (next === undefined || item === undefined) return
-    event.preventDefault()
-    event.stopPropagation()
-    onChange(item.value)
-    event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus()
-  }
-  return (
-    <div className={qqCss.subTabBar} role="tablist" aria-label={label}>
-      {items.map((item, index) => (
-        <button
-          key={item.value}
-          type="button"
-          role="tab"
-          id={item.id}
-          className={qqCss.subTabButton}
-          aria-controls={item.panelId}
-          aria-selected={value === item.value}
-          data-dirty={item.dirty === true ? 'true' : undefined}
-          tabIndex={value === item.value ? 0 : -1}
-          onClick={() => { onChange(item.value) }}
-          onKeyDown={(event) => { onKeyDown(event, index) }}
-        >
-          <span>{item.label}</span>
-        </button>
-      ))}
-    </div>
-  )
-}
+const OWNER_AGENT_POLL_MS = 3000
 
 /**
  * Render the Companion Lifestyle QQ sub-tab managing QQ QR login, preferences, voice, stickers, and activity ledger.
@@ -124,6 +72,7 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
   const { remote, active = true, sampleTabLabel } = props
   const locale = resolveQqLocale(sampleTabLabel)
   const t = createQqTranslator(locale)
+  const gatewayCopy = createQqGatewayTranslator(locale)
   const chatT = createQqChatTranslator(locale)
   const [state, dispatch] = useReducer(reduceQqUiState, undefined, createInitialQqUiState)
   const [advancedOpen, setAdvancedOpen] = useState(false)
@@ -142,6 +91,7 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
   const ledgerRefreshSeq = useRef(0)
   const activePanicToggleRef = useRef<number | null>(null)
   const savingRef = useRef(false)
+  const pollingOverviewRef = useRef(false)
   const auditionInflightRef = useRef(false)
   const triggeringSurfRef = useRef(false)
   const refreshingLedgerRef = useRef(false)
@@ -151,6 +101,7 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
   const prevHasAdvancedErrorsRef = useRef(false)
   const mountedRef = useRef(true)
   const audioRef = useRef<HTMLAudioElement | null>(null)
+  const ownerQqInputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     mountedRef.current = true
@@ -295,6 +246,34 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
       })
   }, [remote, dispatchRpcError, dispatchCatchError])
 
+  const pollOverview = useCallback((): void => {
+    if (!remote || savingRef.current || pollingOverviewRef.current || activePanicToggleRef.current !== null) return
+    pollingOverviewRef.current = true
+    const seq = ++overviewSyncSeq.current
+    void remote.getOverview()
+      .then((res) => {
+        if (!mountedRef.current || seq !== overviewSyncSeq.current) return
+        if (res.ok) dispatch({ type: 'SYNC_HOST_OVERVIEW', overview: res.value })
+        else console.warn('[ui-avenlo-memory] qq overview poll failed:', res.message || res.code)
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err)
+        console.warn('[ui-avenlo-memory] qq overview poll error:', msg)
+      })
+      .finally(() => {
+        pollingOverviewRef.current = false
+      })
+  }, [remote])
+
+  const focusOwnerQqInput = useCallback((): void => {
+    const input = ownerQqInputRef.current
+    if (!input) return
+    if (typeof input.scrollIntoView === 'function') {
+      input.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    }
+    input.focus()
+  }, [])
+
   const refreshLedger = useCallback((): void => {
     if (!remote || refreshingLedgerRef.current) return
     refreshingLedgerRef.current = true
@@ -335,6 +314,17 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
   const phaseLabel = phase === 'unavailable' ? t.phaseUnavailable : phase === 'draft' ? t.phaseDraft : t.phaseSaved
   const draft = state.draft
   const ov = state.overview
+  const ownerAgentRunning = ov?.ownerAgentTask?.status === 'running'
+
+  useEffect(() => {
+    if (!active || !remote || !ownerAgentRunning || typeof window === 'undefined') return
+    const timerId = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      if (savingRef.current || pollingOverviewRef.current || activePanicToggleRef.current !== null) return
+      pollOverview()
+    }, OWNER_AGENT_POLL_MS)
+    return () => { window.clearInterval(timerId) }
+  }, [active, remote, ownerAgentRunning, pollOverview])
   const allErrorEntries = Object.entries(state.fieldErrors)
   const hasErrors = allErrorEntries.length > 0
   const advancedErrorEntries = allErrorEntries.filter(([k]) => ADVANCED_GATEWAY_ERROR_KEYS.has(k))
@@ -359,6 +349,7 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
   const noticeOut = formatQqNotice(state.notice, locale)
   const patchDraft = (patch: Partial<QqSettingsDraft>): void => { dispatch({ type: 'PATCH_DRAFT', patch }) }
 
+  const saveDisabled = state.saving || phase !== 'draft' || hasErrors
   const saveDraft = (): void => {
     if (!remote || !ov || !state.baseline || !draft || hasErrors || phase !== 'draft' || state.saving || savingRef.current) {
       return
@@ -522,17 +513,19 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
         </div>
       )}
 
-      <QqSubTabs
-        label={t.navAria}
-        value={state.subTab}
-        onChange={(subTab) => { dispatch({ type: 'SET_SUBTAB', subTab }) }}
-        items={[
-          { value: 'gateway', label: t.tabGateway, id: `${navId}-gw`, panelId: `${navId}-gw-p`, dirty: phase === 'draft' },
-          { value: 'chat', label: chatT.tabChat, id: `${navId}-ch`, panelId: `${navId}-ch-p` },
-          { value: 'stickers', label: t.tabStickers(state.stickers.length), id: `${navId}-st`, panelId: `${navId}-st-p` },
-          { value: 'ledger', label: t.tabLedger(state.peerProfiles.length), id: `${navId}-lg`, panelId: `${navId}-lg-p` },
-        ]}
-      />
+      {phase !== 'unavailable' && (
+        <QqSubTabs
+          label={t.navAria}
+          value={state.subTab}
+          onChange={(subTab) => { dispatch({ type: 'SET_SUBTAB', subTab }) }}
+          items={[
+            { value: 'gateway', label: t.tabGateway, id: `${navId}-gw`, panelId: `${navId}-gw-p`, dirty: phase === 'draft' },
+            { value: 'chat', label: chatT.tabChat, id: `${navId}-ch`, panelId: `${navId}-ch-p` },
+            { value: 'stickers', label: t.tabStickers(state.stickers.length), id: `${navId}-st`, panelId: `${navId}-st-p` },
+            { value: 'ledger', label: t.tabLedger(state.peerProfiles.length), id: `${navId}-lg`, panelId: `${navId}-lg-p` },
+          ]}
+        />
+      )}
 
       {phase === 'unavailable' && (
         <HomeCard title={t.unavailableCardTitle} subtitle={t.unavailableCardSubtitle}>
@@ -545,6 +538,9 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
       {phase !== 'unavailable' && draft && state.subTab === 'gateway' && (
         <div id={`${navId}-gw-p`} role="tabpanel" aria-labelledby={`${navId}-gw`} className={lifeCss.stack}>
           {remote && <QqLoginCard session={loginSession} locale={locale} t={t} />}
+          {isQqConnected && !draft.ownerQq.trim() && (
+            <OwnerQqCallout copy={gatewayCopy} onFocusOwnerQq={focusOwnerQqInput} />
+          )}
 
           <HomeCard
             title={t.gatewayCardTitle}
@@ -554,13 +550,18 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
             <div className={`${qqCss.sectionGroup} ${qqCss.deliveryGrid}`} role="group" aria-labelledby={deliveryHeadingId}>
               <span id={deliveryHeadingId} className={qqCss.srOnly}>{t.deliverySectionTitle}</span>
               <div className={qqCss.singleField}>
-                <TextField
-                  label={t.ownerQqField}
-                  placeholder={t.ownerQqPlaceholder}
-                  value={draft.ownerQq}
-                  disabled={state.saving}
-                  onChange={(ownerQq) => { patchDraft({ ownerQq }) }}
-                />
+                <HomeField label={t.ownerQqField}>
+                  <Input
+                    ref={ownerQqInputRef}
+                    className={homeCss.homeInput ?? ''}
+                    type="text"
+                    placeholder={t.ownerQqPlaceholder}
+                    aria-label={t.ownerQqField}
+                    value={draft.ownerQq}
+                    disabled={state.saving}
+                    onChange={(event) => { patchDraft({ ownerQq: event.currentTarget.value }) }}
+                  />
+                </HomeField>
               </div>
               <HomeChoices<QqDeliveryTarget>
                 label={t.deliveryGroupTitle}
@@ -570,12 +571,7 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
                 onChange={(activeDeliveryTarget) => { patchDraft({ activeDeliveryTarget }) }}
               />
               <div className={qqCss.surfToggleRow}>
-                <Checkbox
-                  label={t.surfEnableCheck}
-                  checked={draft.surfEnabled}
-                  disabled={state.saving}
-                  onChange={(surfEnabled) => { patchDraft({ surfEnabled }) }}
-                />
+                <span className={lifeCss.note}>{gatewayCopy.surfGatewayManagedNote}</span>
                 {remote && (
                   <div className={qqCss.inlineMetaRow}>
                     <span className={qqCss.statusReadout} data-tone={surfControls.pillMeta.tone}>
@@ -636,11 +632,14 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
               t={t}
               draft={draft}
               disabled={state.saving}
+              auditioning={auditioning}
+              auditionDisabled={state.saving || auditioning || hasErrors}
               nativeSilkAvailable={ov?.ttsConfig.nativeSilkAvailable}
               hasSavedApiKey={ov?.ttsConfig.hasApiKey === true}
               voiceErrorEntries={voiceErrorEntries}
               auditionAudioBase64={state.auditionAudioBase64}
               audioRef={audioRef}
+              onAudition={runAudition}
               onPatch={patchDraft}
             />
 
@@ -649,9 +648,6 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
                 {phaseLabel}
               </span>
               <div className={lifeCss.actions}>
-                <Button variant="outline" disabled={state.saving || auditioning || hasErrors} onClick={runAudition}>
-                  {auditioning ? t.auditioningButton : t.auditionButton}
-                </Button>
                 <Button
                   variant="outline"
                   disabled={state.saving || phase !== 'draft'}
@@ -659,7 +655,7 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
                 >
                   {t.discardDraftButton}
                 </Button>
-                <Button variant="primary" disabled={state.saving || phase !== 'draft' || hasErrors} onClick={saveDraft}>
+                <Button variant={saveDisabled ? 'outline' : 'primary'} disabled={saveDisabled} onClick={saveDraft}>
                   {t.saveSettingsButton}
                 </Button>
               </div>

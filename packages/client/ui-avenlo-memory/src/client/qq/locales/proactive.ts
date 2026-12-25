@@ -23,6 +23,7 @@ export interface QqProactiveCopy {
   readonly quietSeparator: string
   readonly quietEqualHint: string
   readonly quietRangeHint: string
+  readonly tensionLabel: string
   readonly triggerNowButton: string
   readonly triggeringNowButton: string
   readonly ownerAddressSyncNote: string
@@ -166,6 +167,17 @@ const EXTRACT_REASONS: Readonly<Record<QqLocale, Readonly<Record<string, string>
   },
 }
 
+function formatLlmFailedReason(raw: string, locale: QqLocale): string {
+  const detail = raw.slice('llm_failed:'.length).trim()
+  if (detail) {
+    const mapped = translateQqErrorCode(detail, locale)
+    if (mapped !== detail && !/(?:llm_failed|send_failed):/iu.test(mapped)) return mapped
+  }
+  return locale === 'en'
+    ? 'Model or network request failed; check your model settings and retry'
+    : '模型服务或网络连接失败，请检查模型配置后重试'
+}
+
 /**
  * Translate a `triggerProactiveReachoutNow` reason code into localized plain language.
  * @param reason - Raw receipt reason code from Host.
@@ -184,14 +196,7 @@ export function translateProactiveReason(reason: string, locale: QqLocale): stri
       : '主动消息发送失败，请确认 QQ 连接正常后重试'
   }
   if (/^llm_failed:/iu.test(clean)) {
-    const detail = clean.slice('llm_failed:'.length).trim()
-    return locale === 'en'
-      ? (detail
-        ? `Model request failed (${detail}); check model settings or network and retry`
-        : 'Model request failed; check model settings or network and retry')
-      : (detail
-        ? `模型请求失败（${detail}），请检查模型配置或网络后重试`
-        : '模型请求失败，请检查模型配置或网络后重试')
+    return formatLlmFailedReason(clean, locale)
   }
   return translateQqErrorCode(clean, locale)
 }
@@ -208,14 +213,7 @@ export function translateExtractMemoryReason(reason: string, locale: QqLocale): 
   const direct = EXTRACT_REASONS[locale][clean] ?? EXTRACT_REASONS[locale][clean.toLowerCase()]
   if (direct !== undefined) return direct
   if (/^llm_failed:/iu.test(clean)) {
-    const detail = clean.slice('llm_failed:'.length).trim()
-    return locale === 'en'
-      ? (detail
-        ? `Model request failed (${detail}); check model settings or network and retry`
-        : 'Model request failed; check model settings or network and retry')
-      : (detail
-        ? `模型请求失败（${detail}），请检查模型配置或网络后重试`
-        : '模型请求失败，请检查模型配置或网络后重试')
+    return formatLlmFailedReason(clean, locale)
   }
   return translateQqErrorCode(clean, locale)
 }
@@ -246,6 +244,7 @@ export function createQqProactiveTranslator(locale: QqLocale): QqProactiveCopy {
       quietSeparator: 'to',
       quietEqualHint: 'Same start and end hour means no quiet hours.',
       quietRangeHint: 'No scheduled proactive QQ check-ins during this window.',
+      tensionLabel: 'Tension',
       triggerNowButton: 'Reach Out to Me Now',
       triggeringNowButton: 'Reaching out…',
       ownerAddressSyncNote: 'Once Your QQ Number is saved, replies, proactive check-ins, and shared videos automatically use your Companion nickname settings.',
@@ -276,6 +275,7 @@ export function createQqProactiveTranslator(locale: QqLocale): QqProactiveCopy {
     quietSeparator: '~',
     quietEqualHint: '起止时间相同，表示全天不设免打扰。',
     quietRangeHint: '该时段内不会触发定时主动找你。',
+    tensionLabel: '触发值',
     triggerNowButton: '现在就让她找我',
     triggeringNowButton: '正在让她找你…',
     ownerAddressSyncNote: '填好「你的 QQ 号」后，她在 QQ 回复、主动找你和分享视频时都会自动沿用「搭子 → 对我的称呼」设置。',

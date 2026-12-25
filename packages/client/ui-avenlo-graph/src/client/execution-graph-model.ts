@@ -6,6 +6,7 @@ import type {
   SessionEventLike,
   SessionEventLikeEntry,
 } from '@deepseek-ai/dsh-api-session-controller/client'
+import { isPlainRecord } from '@deepseek-ai/dsh-client-ui-primitives'
 
 export {
   assistantToolSegments,
@@ -142,10 +143,6 @@ const MAX_DETAIL_CHARS = 1200
 const SUBAGENT_EXACT_NAMES = new Set(['subagent', 'subagent_fork', 'invoke_subagent'])
 const WORKFLOW_EXACT_NAMES = new Set(['workflow', 'workflow_run', 'tool_workflow', 'run_workflow'])
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
 function nonNegativeFinite(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
 }
@@ -180,7 +177,7 @@ export function classifyExecutionTool(name: string): ExecutionToolCategory {
 
 /** Narrow an untyped `tokenUsage` projection value into {@link ExecutionTokenUsage}. */
 export function parseTokenUsageProjection(raw: unknown): ExecutionTokenUsage | null {
-  if (!isRecord(raw)) return null
+  if (!isPlainRecord(raw)) return null
   const uncachedInputTokens = nonNegativeFinite(raw.uncachedInputTokens)
   const outputTokens = nonNegativeFinite(raw.outputTokens)
   const cacheReadTokens = nonNegativeFinite(raw.cacheReadTokens)
@@ -259,7 +256,7 @@ function extractTextBlocks(content: unknown): string {
   if (!Array.isArray(content)) return ''
   const parts: string[] = []
   for (const block of content) {
-    if (isRecord(block) && block.type === 'text' && typeof block.text === 'string') {
+    if (isPlainRecord(block) && block.type === 'text' && typeof block.text === 'string') {
       parts.push(block.text)
     }
   }
@@ -404,7 +401,7 @@ export function foldExecutionGraph(
     if (event.type === 'user/message') {
       if (isSurfaceReplace(event)) continue
       const source = event.data.source
-      if (!isRecord(source) || source.kind !== 'user') continue
+      if (!isPlainRecord(source) || source.kind !== 'user') continue
       const rawText = extractTextBlocks(event.data.content)
       const turn = currentTurn > 0 ? currentTurn : 1
       const steering = turnHasHumanPrompt.has(turn)
@@ -444,7 +441,7 @@ export function foldExecutionGraph(
         liveAssistants.set(turnStep, live)
       }
       const chunk = event.data.chunk
-      if (isRecord(chunk)) {
+      if (isPlainRecord(chunk)) {
         if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
           live.text += chunk.text
         } else if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {

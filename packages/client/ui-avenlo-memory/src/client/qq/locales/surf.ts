@@ -18,7 +18,7 @@ export interface QqSurfCopy {
   readonly openOriginalLink: string
   readonly sharedToOwnerLabel: string
   readonly listAria: string
-  readonly savingInlineNote: string
+  readonly douyinCooldownPrefix: string
   frameCountOption(count: number): string
   methodReadout(frameCount: number): string
   filterOptionLabel(filter: QqSurfPlatformFilter, count: number): string
@@ -165,7 +165,7 @@ export function createQqSurfTranslator(locale: QqLocale): QqSurfCopy {
       openOriginalLink: 'Open video ↗',
       sharedToOwnerLabel: 'Shared to owner',
       listAria: 'Watched videos history',
-      savingInlineNote: 'Saving…',
+      douyinCooldownPrefix: 'Douyin: ',
       frameCountOption: (count) => {
         if (count === 0) return '0 frames · summary only'
         if (count === 4) return '4 frames (default)'
@@ -214,7 +214,7 @@ export function createQqSurfTranslator(locale: QqLocale): QqSurfCopy {
     openOriginalLink: '打开原视频 ↗',
     sharedToOwnerLabel: '已分享给主人',
     listAria: '看过的视频记录',
-    savingInlineNote: '保存中…',
+    douyinCooldownPrefix: '抖音：',
     frameCountOption: (count) => {
       if (count === 0) return '0 帧 · 仅读简介'
       if (count === 4) return '4 帧（默认）'

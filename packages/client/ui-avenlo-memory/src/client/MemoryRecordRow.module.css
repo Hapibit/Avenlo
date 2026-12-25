@@ -46,7 +46,7 @@ ul > li.record {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 3px 8px;
+  gap: 3px 12px;
   color: var(--dsw-alias-label-secondary);
   font-size: 12px;
   line-height: 18px;
@@ -55,16 +55,7 @@ ul > li.record {
 }
 
 .meta > span,
-.facts > span { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
-.meta > span + span::before,
-.facts > span + span::before {
-  content: '';
-  flex: none;
-  width: 3px;
-  height: 3px;
-  border-radius: 50%;
-  background: var(--dsw-alias-border-l3);
-}
+.facts > span { display: inline-flex; align-items: center; min-width: 0; }
 
 .meta .pinned { color: color-mix(in srgb, var(--avenlo-hue-tangerine) 75%, var(--dsw-alias-label-primary)); gap: 4px; }
 

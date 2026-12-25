@@ -415,7 +415,7 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
 
     expect(screen.queryByText('早该过期的互动余韵')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: zh.heroUpdates }))
-    expect(screen.queryByText(zh.heroAmbientToggle)).toBeNull()
+    expect(screen.queryByText('桌面陪伴感知')).toBeNull()
     expect(screen.getByText(zh.heroMindEmpty)).toBeTruthy()
     expect(screen.getByRole('button', { name: zh.heroConsolidateCompactBtn })).toBeTruthy()
     expect(screen.queryByRole('heading', { name: zh.heroMindHeading, level: 3 })).toBeNull()
@@ -709,7 +709,7 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
       expect(triggerBtn.textContent).toBe('大肥鱼')
       expect(triggerBtn.getAttribute('title')).toBe('大肥鱼 · 轻松')
 
-      expect(screen.queryByRole('switch', { name: zh.capsuleAmbientToggle })).toBeNull()
+      expect(screen.queryByRole('switch', { name: '桌面陪伴感知' })).toBeNull()
       const deckVoiceSwitch = screen.getByRole('switch', { name: zh.capsuleVoiceToggle })
       await waitFor(() => {
         expect(deckVoiceSwitch.getAttribute('aria-checked')).toBe('false')

@@ -27,7 +27,6 @@ import {
   isCompanionStyle,
   isCompanionStyleLength,
   isCompanionSwearLevel,
-  isPlainRecord,
   isUserAddressScene,
   parseCompanionPersonaCard,
   sassFromPlayfulness,
@@ -372,10 +371,7 @@ describe('companion-card domain portability', () => {
   })
 
   it('validates CompanionStyle draft structures including userAddresses and legacy omitted sliders', () => {
-    expect(isPlainRecord({})).toBe(true)
-    expect(isPlainRecord([])).toBe(false)
-    expect(isPlainRecord(null)).toBe(false)
-
+    expect(isCompanionStyle([])).toBe(false)
     expect(isCompanionStyle(null)).toBe(false)
     expect(isCompanionStyle({
       ...baseStyle(),

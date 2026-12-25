@@ -180,8 +180,6 @@ export interface QqLoginCopy {
   readonly biliQrAlt: string
   readonly biliPhaseWaiting: string
   readonly biliPhaseScanned: string
-  readonly biliPhaseExpired: string
-  readonly biliPhaseIdle: string
   readonly manageBiliLink: string
   installStageLabel(state: QqInstallJobState, stage: string): string
   installPercent(percent: number): string
@@ -309,7 +307,6 @@ export interface QqTranslator {
   stickerChip(chip: { readonly zh: string; readonly en: string }): string
   stickerMeta(tags: readonly string[], sizeBytes: number, usageCount: number): string
   surfBudget(used: number, cap: number): string
-  surfEntryTitle(platform: 'bilibili' | 'douyin', title: string): string
   peerHeader(displayName: string, maskedId: string): string
   peerMeta(scopeType: 'social_dm' | 'social_group', count: number, memo: string): string
 }
@@ -356,7 +353,7 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
       qrPlaceholderIdle: 'Click to get QR code',
       phoneStepsTitle: 'How to scan',
       phoneStep1: '1. Open mobile QQ → tap "+" → Scan',
-      phoneStep2: '2. Scan the QR code on the left',
+      phoneStep2: '2. Scan the QR code',
       phoneStep3: '3. Tap "Confirm Login" on your phone',
       installAndScanButton: 'Install & Scan to Connect',
       startAndScanButton: 'Start Bridge & Scan',
@@ -401,8 +398,6 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
       biliQrAlt: 'Bilibili login QR code',
       biliPhaseWaiting: 'Scan with the Bilibili app',
       biliPhaseScanned: 'Scanned; confirm on your phone',
-      biliPhaseExpired: 'QR code expired; refresh to retry',
-      biliPhaseIdle: 'Scan with the Bilibili app to sign in',
       manageBiliLink: 'Bilibili account ›',
       installStageLabel: (state, stage) => {
         const clean = translateInstallStage(stage, 'en')
@@ -556,7 +551,7 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
       voiceCardSubtitle: nativeSilkAvailable =>
         (nativeSilkAvailable
           ? 'Native SILK voice messages enabled; pick a voice and preview locally (never sent to QQ).'
-          : 'Pick a voice for QQ voice messages and preview locally (never sent to QQ).'),
+          : 'Native SILK encoder is not installed; voice messages send as 24 kHz WAV via NapCat transcoding. Preview locally (never sent to QQ).'),
       tabStickers: count => `Stickers (${count})`,
       tabLedger: count => `Activity & Friends (${count})`,
       deliveryChoice: target =>
@@ -582,7 +577,6 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
       stickerChip: chip => chip.en,
       stickerMeta: (tags, bytes, uses) => `${tags.join(' · ') || 'Untagged'} · ${(bytes / 1024).toFixed(1)} KB · Used ${uses}x`,
       surfBudget: (used, cap) => `Daily budget: ${used} / ${cap} tokens`,
-      surfEntryTitle: (platform, title) => `[${platform === 'bilibili' ? 'Bilibili' : 'Douyin'}] ${title}`,
       peerHeader: (name, masked) => `${name} (${masked})`,
       peerMeta: (scopeType, count, memo) =>
         `${scopeType === 'social_group' ? 'Group' : 'Direct chat'} · ${count} messages · ${memo || 'No notes'}`,
@@ -623,7 +617,7 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
     qrPlaceholderIdle: '点右侧按钮获取二维码',
     phoneStepsTitle: '手机扫码步骤',
     phoneStep1: '1. 打开手机 QQ，点右上角「+」→ 扫一扫',
-    phoneStep2: '2. 扫描左侧二维码',
+    phoneStep2: '2. 扫描二维码',
     phoneStep3: '3. 在手机上点「确认登录」，页面会自动更新',
     installAndScanButton: '一键安装并扫码登录',
     startAndScanButton: '启动并扫码登录',
@@ -668,8 +662,6 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
     biliQrAlt: 'B 站登录二维码',
     biliPhaseWaiting: '请用 B 站 App 扫一扫',
     biliPhaseScanned: '已扫码，请在手机确认登录',
-    biliPhaseExpired: '二维码已过期，请刷新重试',
-    biliPhaseIdle: '用 B 站 App 扫一扫即可登录',
     manageBiliLink: '管理 B 站账号 ›',
     installStageLabel: (state, stage) => {
       const clean = translateInstallStage(stage, 'zh')
@@ -823,7 +815,7 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
     voiceCardSubtitle: nativeSilkAvailable =>
       (nativeSilkAvailable
         ? '支持原生 SILK 语音条发送，选一个喜欢的声音可在本地试听（不会发到 QQ）。'
-        : '用于 QQ 语音条发送，选一个喜欢的声音可在本地试听（不会发到 QQ）。'),
+        : '未安装原生 SILK 编码器，语音条将通过 24 kHz WAV 由 NapCat 转码发送；选一个喜欢的声音可在本地试听（不会发到 QQ）。'),
     tabStickers: count => `表情包 (${count})`,
     tabLedger: count => `动态与群友 (${count})`,
     deliveryChoice: target =>
@@ -849,7 +841,6 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
     stickerChip: chip => chip.zh,
     stickerMeta: (tags, bytes, uses) => `${tags.join(' · ') || '未分类'} · ${(bytes / 1024).toFixed(1)} KB · 用过 ${uses} 次`,
     surfBudget: (used, cap) => `今日已用约 ${used} / ${cap} token`,
-    surfEntryTitle: (platform, title) => `[${platform === 'bilibili' ? 'B站' : '抖音'}] ${title}`,
     peerHeader: (name, masked) => `${name}（${masked}）`,
     peerMeta: (scopeType, count, memo) =>
       `${scopeType === 'social_group' ? '群聊' : '私聊'} · ${count} 轮互动 · ${memo || '暂无备注'}`,

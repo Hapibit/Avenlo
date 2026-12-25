@@ -28,6 +28,7 @@ import {
   MAX_EXPLAIN_SNAPSHOT_CONTROL_VAL_CHARS,
   MAX_EXPLAIN_SNAPSHOT_PARAM_KEYS,
   MAX_EXPLAIN_STATE_SUMMARY_CHARS,
+  escapeHtml,
   serializeSafeInlineJson,
 } from './frame-constants.ts'
 import {
@@ -312,20 +313,6 @@ export function resolveHostExplainTheme(): ExplainResolvedTheme {
   return { vars, colorScheme }
 }
 
-const HTML_ATTR_ESCAPE_RE = /[&"<>]/gu
-const HTML_ATTR_ESCAPES: Readonly<Record<string, string>> = {
-  '&': '&amp;',
-  '"': '&quot;',
-  '<': '&lt;',
-  '>': '&gt;',
-}
-
-function escapeHtmlAttr(value: string): string {
-  if (!HTML_ATTR_ESCAPE_RE.test(value)) return value
-  HTML_ATTR_ESCAPE_RE.lastIndex = 0
-  return value.replace(HTML_ATTR_ESCAPE_RE, ch => HTML_ATTR_ESCAPES[ch] ?? ch)
-}
-
 /** Options for {@link buildExplainFrameDoc}. */
 export interface BuildExplainFrameDocOptions {
   /** Validated inline HTML body. */
@@ -407,9 +394,9 @@ const DEFAULT_FRAME_KIND_LITERALS = {
   restoreKindLiteral: JSON.stringify(EXPLAIN_RESTORE_STATE_WIRE_KIND),
 }
 
-const ESCAPED_OFFLINE_CSP_ATTR = escapeHtmlAttr(EXPLAIN_OFFLINE_CSP)
-const ESCAPED_SHELL_CSP_ATTR = escapeHtmlAttr(EXPLAIN_SHELL_CSP)
-const ESCAPED_FRAME_SANDBOX_ATTR = escapeHtmlAttr(EXPLAIN_FRAME_SANDBOX)
+const ESCAPED_OFFLINE_CSP_ATTR = escapeHtml(EXPLAIN_OFFLINE_CSP, 'double-quoted-attr')
+const ESCAPED_SHELL_CSP_ATTR = escapeHtml(EXPLAIN_SHELL_CSP, 'double-quoted-attr')
+const ESCAPED_FRAME_SANDBOX_ATTR = escapeHtml(EXPLAIN_FRAME_SANDBOX, 'double-quoted-attr')
 
 const FRAME_RESIZE_STATIC_BODY = [
   `  var HEIGHT_KIND = ${JSON.stringify(EXPLAIN_HEIGHT_WIRE_KIND)};`,
@@ -644,7 +631,7 @@ export function buildExplainShellDoc(options: BuildExplainShellDocOptions): stri
     `<style>${shellCss}</style>`,
     '</head>',
     '<body>',
-    `<iframe id="avenlo-explain-inner" sandbox="${ESCAPED_FRAME_SANDBOX_ATTR}" srcdoc="${escapeHtmlAttr(options.innerDoc)}"></iframe>`,
+    `<iframe id="avenlo-explain-inner" sandbox="${ESCAPED_FRAME_SANDBOX_ATTR}" srcdoc="${escapeHtml(options.innerDoc, 'double-quoted-attr')}"></iframe>`,
     `<script>${relayScript}</script>`,
     '</body>',
     '</html>',

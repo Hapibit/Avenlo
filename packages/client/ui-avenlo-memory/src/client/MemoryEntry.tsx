@@ -88,7 +88,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const {
     t, useResource, review, remember, correct, correctWithIntent, forget, changeScope, undo, promoteToGlobal, reverifyRecord,
     listDueStudyReviews, recordStudyReview, listPendingSuggestions, settlePendingSuggestions, dismissPendingSuggestions,
-    rollbackCausalClosure, inspectHealth, runDreamHygiene, scanLocalCardEdits, commitLocalCardEdits, setGrowthEnabled,
+    rollbackCausalClosure, inspectHealth, runDreamHygiene, setGrowthEnabled,
     removeRecent, unshareRecent, companionActions, requestReview, verifyLedger, capsuleRuntime, listEscalations,
     acknowledgeEscalation, listProspectiveTriggers, addProspectiveTrigger, resolveProspectiveTrigger,
     snoozeProspectiveTrigger, removeProspectiveTrigger, dismissRippleAlert, resolveConflictPair, loadGraphRecords,
@@ -120,7 +120,6 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const [feedback, setFeedback] = useState<MemoryKey | null>(null)
   const [reviewResult, setReviewResult] = useState<string | null>(null)
   const [ledgerReport, setLedgerReport] = useState<import('@deepseek-ai/dsh-avenlo-memory/types').MemoryLedgerReport | null>(null)
-  const [cardScanReport, setCardScanReport] = useState<import('./types.ts').MemoryLocalCardScanReport | null>(null)
   const [healthReport, setHealthReport] = useState<MemoryHealthReport | null>(null)
   const [healthLoading, setHealthLoading] = useState(false)
   const [healthStaging, setHealthStaging] = useState(false)
@@ -164,7 +163,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const [sceneFilter, setSceneFilter] = useState<string>('all')
   const [scopeFilter, setScopeFilter] = useState<MemoryOwnerFilter>('all')
   const [historyStatusFilter, setHistoryStatusFilter] = useState<NonNullable<MemoryOwnerQuery['historyStatus']>>('all')
-  const [historySection, setHistorySection] = useState<'changes' | 'evolutions'>('changes')
+  const [historySection, setHistorySection] = useState<'changes' | 'evolutions'>('evolutions')
   const [filtersOpen, setFiltersOpen] = useState(false)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const [newScope, setNewScope] = useState<MemoryScope['kind'] | 'auto'>(owner ? 'global' : 'auto')
@@ -1443,192 +1442,168 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
               <p className={management.emptyTitle}>{t('emptyHistory')}</p>
               <p className={management.emptyHint}>{t('emptyHistoryHint')}</p>
             </div>
-            : <div className={css.historyGroups}>
-              <SegmentedControl id={tabId} label={t('historyTab')} value={historySection} onChange={(value) => {
-                setHistorySection(value)
-                if (value === 'evolutions' && historyStatusFilter !== 'all') { setHistoryStatusFilter('all'); resetListPages() }
-              }} options={[
-                { value: 'changes', label: `${t('changesTab')} ${data.historyTotal}` },
-                { value: 'evolutions', label: t('evolutionTab') },
-              ]} />
-              {owner && <div className={`${css.memoryTools} ${page ? css.toolsSurface : ''}`}>
-                <div className={css.homeSearch}>
-                  <label className={css.searchField}><input className={css.textInput} type="search" aria-label={t('searchMemory')} placeholder={t('searchMemory')} maxLength={256} value={searchText} onChange={(event) => {
-                    setSearchText(event.currentTarget.value); resetListPages()
-                  }} /></label>
-                  <Tooltip
-                    label={reviewSessionId === undefined ? t('memoryReviewNeedSession') : t('memoryReviewHint')}
-                    side="bottom" portal openOnClick={reviewSessionId === undefined}
-                  >
-                    <span tabIndex={reviewSessionId === undefined ? 0 : undefined}>
-                      <Button size="sm" variant="outline" className={css.reviewButton}
-                        title={reviewSessionId === undefined ? t('memoryReviewNeedSession') : t('memoryReviewHint')}
-                        disabled={!ready || requestReview === undefined || reviewSessionId === undefined}
-                        onClick={() => {
-                          if (requestReview === undefined || reviewSessionId === undefined) return
-                          void perform(async (signal) => {
-                            const result = await requestReview(reviewSessionId, signal)
-                            if (signal.aborted) return {}
-                            const text = result.text.trim()
-                            setReviewResult(text === '' || text === '- 无' || text === '无' ? '' : text)
-                            return {}
-                          }, 'memoryReviewDone', false, 'memoryReviewFailed')
-                        }}>{t('memoryReviewAction')}</Button>
-                    </span>
-                  </Tooltip>
-                  <Button size="sm" variant="outline" className={css.reviewButton} title={t('ledgerHint')} disabled={!ready || verifyLedger === undefined}
-                    onClick={() => {
-                      if (verifyLedger === undefined) return
-                      void perform(async (signal) => {
-                        const report = await verifyLedger(signal)
-                        if (signal.aborted) return {}
-                        setLedgerReport(report)
-                        return {}
-                      }, 'ledgerChecked', false, 'ledgerFailed')
-                    }}>{t('ledgerAction')}</Button>
-                  {scanLocalCardEdits !== undefined && (
-                    <Button size="sm" variant="outline" className={css.reviewButton} title={t('scanLocalCardsHint')} disabled={!ready}
+            : (() => {
+              const historyTools = <>
+                {owner && <div className={`${css.memoryTools} ${page ? css.toolsSurface : ''}`}>
+                  <div className={css.homeSearch}>
+                    <div className={css.searchField}>
+                      <Input
+                        className={css.searchInput ?? ''}
+                        icon={<IconSearchOutlineRegular size={16} />}
+                        type="search"
+                        aria-label={t('searchMemory')}
+                        placeholder={t('searchMemory')}
+                        maxLength={256}
+                        value={searchText}
+                        onChange={(event) => {
+                          setSearchText(event.currentTarget.value); resetListPages()
+                        }}
+                      />
+                    </div>
+                    <Tooltip
+                      label={reviewSessionId === undefined ? t('memoryReviewNeedSession') : t('memoryReviewHint')}
+                      side="bottom" portal openOnClick={reviewSessionId === undefined}
+                    >
+                      <span tabIndex={reviewSessionId === undefined ? 0 : undefined}>
+                        <Button size="sm" variant="outline" className={css.reviewButton}
+                          title={reviewSessionId === undefined ? t('memoryReviewNeedSession') : t('memoryReviewHint')}
+                          disabled={!ready || requestReview === undefined || reviewSessionId === undefined}
+                          onClick={() => {
+                            if (requestReview === undefined || reviewSessionId === undefined) return
+                            void perform(async (signal) => {
+                              const result = await requestReview(reviewSessionId, signal)
+                              if (signal.aborted) return {}
+                              const text = result.text.trim()
+                              setReviewResult(text === '' || text === '- 无' || text === '无' ? '' : text)
+                              return {}
+                            }, 'memoryReviewDone', false, 'memoryReviewFailed')
+                          }}>{t('memoryReviewAction')}</Button>
+                      </span>
+                    </Tooltip>
+                    <Button size="sm" variant="outline" className={css.reviewButton} title={t('ledgerHint')} disabled={!ready || verifyLedger === undefined}
                       onClick={() => {
+                        if (verifyLedger === undefined) return
                         void perform(async (signal) => {
-                          const report = await scanLocalCardEdits(signal)
+                          const report = await verifyLedger(signal)
                           if (signal.aborted) return {}
-                          setCardScanReport(report)
-                          return { feedbackKey: report.readOnlyExport === true ? 'scanLocalCardsReadOnlyFeedback' : 'scanLocalCardsChecked' }
-                        }, 'scanLocalCardsChecked', false, 'scanLocalCardsFailed')
-                      }}>{t('scanLocalCardsAction')}</Button>
-                  )}
-                </div>
-                {cardScanReport !== null && <section className={css.reviewResult} aria-label={t('scanLocalCardsTitle')}>
-                  <header><strong>{t('scanLocalCardsTitle')}</strong><button type="button" className={css.inlineActionButton} onClick={() => { setCardScanReport(null) }}>{t('memoryReviewClose')}</button></header>
-                  {cardScanReport.readOnlyExport === true
-                    ? <p>{t('scanLocalCardsReadOnlyNotice')}</p>
-                    : <>
-                      {cardScanReport.bulkDeleteTripped && <p className={css.alert}>{t('scanBulkDeleteWarning')}</p>}
-                      {cardScanReport.diffs.length === 0
-                        ? <p>{t('scanLocalCardsEmpty')}</p>
-                        : <>
-                          <ul>
-                            {cardScanReport.diffs.map(diff => (
-                              <li key={`${diff.id}:${diff.kind}`}>
-                                <code>{diff.cardPath}</code> ({diff.kind})
-                                {diff.blockedReason !== undefined ? ` — ${diff.blockedReason}` : diff.newText !== undefined ? ` → ${diff.newText.slice(0, 80)}` : ''}
-                              </li>
-                            ))}
-                          </ul>
-                          {commitLocalCardEdits !== undefined && cardScanReport.diffs.some(d => d.blockedReason === undefined) && (
-                            <Button size="sm" variant="primary" disabled={!ready} onClick={() => {
-                              const safeDiffs = cardScanReport.diffs.filter(d => d.blockedReason === undefined)
-                              void perform(async (signal) => {
-                                await commitLocalCardEdits(safeDiffs, signal)
-                                if (!signal.aborted) setCardScanReport(null)
-                                return {}
-                              }, 'localCardsSynced')
-                            }}>{t('commitLocalCardsAction', { count: cardScanReport.diffs.filter(d => d.blockedReason === undefined).length })}</Button>
-                          )}
-                        </>}
-                    </>}
-                </section>}
-                {ledgerReport !== null && <section className={css.reviewResult} aria-label={t('ledgerTitle')}>
-                  <header><strong>{t('ledgerTitle')}</strong><button type="button" className={css.inlineActionButton} onClick={() => { setLedgerReport(null) }}>{t('memoryReviewClose')}</button></header>
-                  {ledgerReport.ok
-                    ? <p>{t('ledgerOk', { records: ledgerReport.records, drafts: ledgerReport.drafts, evolutions: ledgerReport.evolutions })}</p>
-                    : <><p>{t('ledgerIssues', { count: ledgerReport.issues.length })}</p><ul>{ledgerReport.issues.map(issue => <li key={issue}>{issue}</li>)}</ul></>}
-                </section>}
-                {reviewResult !== null && <section className={css.reviewResult} aria-label={t('memoryReviewTitle')}>
-                  <header><strong>{t('memoryReviewTitle')}</strong><button type="button" className={css.inlineActionButton} onClick={() => { setReviewResult(null) }}>{t('memoryReviewClose')}</button></header>
-                  <small className={css.muted}>{t('memoryReviewScopeNote')}</small>
-                  {reviewResult === '' ? <p>{t('memoryReviewEmpty')}</p> : <pre>{reviewResult}</pre>}
-                </section>}
-                {historySection === 'changes' && <div className={css.filterRow}>
-                  <span className={css.filterLabel}>{t('historyStatus')}</span>
-                  <fieldset className={css.segmentedGroup} aria-label={t('historyStatus')}>
-                    {HISTORY_STATUS_FILTERS.map(status => <button key={status} type="button" className={css.filterChip} aria-pressed={historyStatusFilter === status}
-                      onClick={() => { setHistoryStatusFilter(status); resetListPages() }}>{t(HISTORY_STATUS_LABELS[status])}</button>)}
-                  </fieldset>
+                          setLedgerReport(report)
+                          return {}
+                        }, 'ledgerChecked', false, 'ledgerFailed')
+                      }}>{t('ledgerAction')}</Button>
+                  </div>
+                  {ledgerReport !== null && <section className={css.reviewResult} aria-label={t('ledgerTitle')}>
+                    <header><strong>{t('ledgerTitle')}</strong><button type="button" className={css.inlineActionButton} onClick={() => { setLedgerReport(null) }}>{t('memoryReviewClose')}</button></header>
+                    {ledgerReport.ok
+                      ? <p>{t('ledgerOk', { records: ledgerReport.records, drafts: ledgerReport.drafts, evolutions: ledgerReport.evolutions })}</p>
+                      : <><p>{t('ledgerIssues', { count: ledgerReport.issues.length })}</p><ul>{ledgerReport.issues.map(issue => <li key={issue}>{issue}</li>)}</ul></>}
+                  </section>}
+                  {reviewResult !== null && <section className={css.reviewResult} aria-label={t('memoryReviewTitle')}>
+                    <header><strong>{t('memoryReviewTitle')}</strong><button type="button" className={css.inlineActionButton} onClick={() => { setReviewResult(null) }}>{t('memoryReviewClose')}</button></header>
+                    <small className={css.muted}>{t('memoryReviewScopeNote')}</small>
+                    {reviewResult === '' ? <p>{t('memoryReviewEmpty')}</p> : <pre>{reviewResult}</pre>}
+                  </section>}
+                  {historySection === 'changes' && <div className={css.filterRow}>
+                    <span className={css.filterLabel}>{t('historyStatus')}</span>
+                    <fieldset className={css.segmentedGroup} aria-label={t('historyStatus')}>
+                      {HISTORY_STATUS_FILTERS.map(status => <button key={status} type="button" className={css.filterChip} aria-pressed={historyStatusFilter === status}
+                        onClick={() => { setHistoryStatusFilter(status); resetListPages() }}>{t(HISTORY_STATUS_LABELS[status])}</button>)}
+                    </fieldset>
+                  </div>}
+                  {historyFiltered && <div className={css.filterMeta}>
+                    {inheritedFilters.length > 0 && <span className={css.filterOrigin}>
+                      {t('memoryAppliedFilters')} · {inheritedFilters.join(' · ')}
+                    </span>}
+                    <span>{t('filteredResultCount', { count: historySection === 'changes' ? data.historyTotal : data.evolutionTotal })}</span>
+                    {(historySection === 'changes' ? data.history.length > 0 : data.evolutions.length > 0)
+                    && <button type="button" className={css.filterClear} onClick={clearFilters}>{t('clearFilters')}</button>}
+                  </div>}
                 </div>}
-                {historyFiltered && <div className={css.filterMeta}>
-                  {inheritedFilters.length > 0 && <span className={css.filterOrigin}>
-                    {t('memoryAppliedFilters')} · {inheritedFilters.join(' · ')}
-                  </span>}
+                {!owner && historyFiltered && <div className={css.filterMeta}>
+                  {inheritedFilters.length > 0 && <span className={css.filterOrigin}>{t('memoryAppliedFilters')} · {inheritedFilters.join(' · ')}</span>}
                   <span>{t('filteredResultCount', { count: historySection === 'changes' ? data.historyTotal : data.evolutionTotal })}</span>
                   {(historySection === 'changes' ? data.history.length > 0 : data.evolutions.length > 0)
                   && <button type="button" className={css.filterClear} onClick={clearFilters}>{t('clearFilters')}</button>}
                 </div>}
-              </div>}
-              {!owner && historyFiltered && <div className={css.filterMeta}>
-                {inheritedFilters.length > 0 && <span className={css.filterOrigin}>{t('memoryAppliedFilters')} · {inheritedFilters.join(' · ')}</span>}
-                <span>{t('filteredResultCount', { count: historySection === 'changes' ? data.historyTotal : data.evolutionTotal })}</span>
-                {(historySection === 'changes' ? data.history.length > 0 : data.evolutions.length > 0)
-                && <button type="button" className={css.filterClear} onClick={clearFilters}>{t('clearFilters')}</button>}
-              </div>}
-              {historySection === 'changes'
-                ? <section role="tabpanel" id={`${tabId}-changes-panel`} aria-labelledby={`${tabId}-changes`} className={`${css.memorySection} ${page ? css.sheetSection : ''}`}>
-                  <div className={management.sectionHeading}><h3 className={management.sectionTitle}>{t('history')}</h3></div>
-                  {data.history.length === 0 ? (historyFiltered
-                    ? <FilteredEmpty t={t} onClear={clearFilters} />
-                    : <div className={css.historyEmpty}>
-                      <IconClockOutlineRegular size={26} />
-                      <p className={management.emptyTitle}>{t('historyEmpty')}</p>
-                      <p className={management.emptyHint}>{t('emptyHistoryHint')}</p>
-                    </div>) : <ul className={`${css.list} ${management.timeline}`}>
-                    {data.history.map(record => <li key={record.id} className={management.timelineItem} data-status={record.status}>
-                      <p className={management.timelineText}>{record.text}</p>
-                      <div className={management.historyMeta}>
-                        <Tag>{t(record.category)}</Tag>
-                        {record.proceduralSkill !== undefined && (
-                          <Tag tone={record.proceduralSkill.outcome === 'failure_recovery' ? 'warning' : 'success'}>
-                            {t(record.proceduralSkill.outcome === 'failure_recovery' ? 'skillBadgeRecovery' : 'skillBadgeSuccess')}
-                          </Tag>
-                        )}
-                        <span>{t(record.status)}</span>
-                        <span>{t(record.scope.kind)}</span>
-                        <span>{formatMemoryTime(record.createdAt)}</span>
-                        {record.validFrom !== undefined && <span>{t('validFromLabel', { at: formatMemoryTime(record.validFrom) })}</span>}
-                        {record.validTo !== undefined && <span>{t('validToLabel', { at: formatMemoryTime(record.validTo) })}</span>}
-                        <span>{t('useCount', { count: record.useCount })}</span>
-                      </div>
-                      <p className={management.source}>{t('source', { source: record.source.detail })}</p>
-                      {(record.status === 'stale_suspect' || record.status === 'needs_reverify') && (
-                        <div className={management.rowActions}>
-                          {reverifyRecord !== undefined && confirmingObsoleteId !== record.id && (
-                            <Button size="sm" variant="primary" disabled={!ready} onClick={() => {
-                              void perform(signal => reverifyRecord(record.id, signal), 'reverifiedValid')
-                            }}>{t('confirmStillValid')}</Button>
+              </>
+              return <div className={css.historyGroups}>
+                <SegmentedControl id={tabId} label={t('historyTab')} value={historySection} onChange={(value) => {
+                  setHistorySection(value)
+                  if (value === 'evolutions' && historyStatusFilter !== 'all') { setHistoryStatusFilter('all'); resetListPages() }
+                }} options={[
+                  { value: 'changes', label: `${t('changesTab')} ${data.historyTotal}` },
+                  { value: 'evolutions', label: `${t('evolutionTab')} ${data.evolutionTotal}` },
+                ]} />
+                {historySection === 'changes' && historyTools}
+                {historySection === 'changes'
+                  ? <section role="tabpanel" id={`${tabId}-changes-panel`} aria-labelledby={`${tabId}-changes`} className={`${css.memorySection} ${page ? css.sheetSection : ''}`}>
+                    <div className={management.sectionHeading}><h3 className={management.sectionTitle}>{t('history')}</h3></div>
+                    {data.history.length === 0 ? (historyFiltered
+                      ? <FilteredEmpty t={t} onClear={clearFilters} />
+                      : <div className={css.historyEmpty}>
+                        <IconClockOutlineRegular size={26} />
+                        <p className={management.emptyTitle}>{t('historyEmpty')}</p>
+                        <p className={management.emptyHint}>{t('emptyHistoryHint')}</p>
+                      </div>) : <ul className={`${css.list} ${management.timeline}`}>
+                      {data.history.map(record => <li key={record.id} className={management.timelineItem} data-status={record.status}>
+                        <p className={management.timelineText}>{record.text}</p>
+                        <div className={management.historyMeta}>
+                          <Tag>{t(record.category)}</Tag>
+                          {record.proceduralSkill !== undefined && (
+                            <Tag tone={record.proceduralSkill.outcome === 'failure_recovery' ? 'warning' : 'success'}>
+                              {t(record.proceduralSkill.outcome === 'failure_recovery' ? 'skillBadgeRecovery' : 'skillBadgeSuccess')}
+                            </Tag>
                           )}
-                          {confirmingObsoleteId === record.id ? <>
-                            <Button size="sm" variant="primary" disabled={!ready} onClick={() => {
-                              setConfirmingObsolete(null)
-                              void perform(signal => forget([record.id], signal), 'forgotten', false)
-                            }}>{t('confirmMarkObsolete')}</Button>
-                            <Button size="sm" variant="outline" disabled={!ready} onClick={() => {
-                              setConfirmingObsolete(null)
-                            }}>{t('cancelSettings')}</Button>
-                          </> : <Button size="sm" variant="outline" disabled={!ready} onClick={() => {
-                            setConfirmingObsolete({ id: record.id, key: confirmContextKey })
-                          }}>{t('markObsolete')}</Button>}
+                          <span>{t(record.status)}</span>
+                          <span>{t(record.scope.kind)}</span>
+                          <span>{formatMemoryTime(record.createdAt)}</span>
+                          {record.validFrom !== undefined && <span>{t('validFromLabel', { at: formatMemoryTime(record.validFrom) })}</span>}
+                          {record.validTo !== undefined && <span>{t('validToLabel', { at: formatMemoryTime(record.validTo) })}</span>}
+                          <span>{t('useCount', { count: record.useCount })}</span>
                         </div>
-                      )}
-                    </li>)}
-                  </ul>}
-                  <Pagination label={t('history')} page={data.historyPage} pages={data.historyPages} onPage={setHistoryPage} t={t} />
-                </section>
-                : <MemoryEvolutionsTabPanel
-                  panelId={`${tabId}-evolutions-panel`} tabLabelId={`${tabId}-evolutions`} page={page}
-                  {...(data.persona === undefined ? {} : { persona: data.persona })}
-                  evolutions={data.evolutions} evolutionTotal={data.evolutionTotal}
-                  evolutionPage={data.evolutionPage} evolutionPages={data.evolutionPages}
-                  evolutionRecordById={evolutionRecordById} historyFiltered={historyFiltered} ready={ready}
-                  confirmContextKey={confirmContextKey} t={t} onClearFilters={clearFilters} onEvolutionPage={setEvolutionPage}
-                  onUndo={(id) => { void perform(signal => undo(id, signal), 'undone') }}
-                  {...(rollbackCausalClosure === undefined ? {} : {
-                    onRollbackCausalClosure: (targetId) => { void perform(signal => rollbackCausalClosure(targetId, signal), 'causalRollbackDone') },
-                  })}
-                  {...(companionActions === undefined ? {} : { companionActions })}
-                  {...(reviewSessionId === undefined ? {} : { sessionId: reviewSessionId })}
-                  onEvolved={() => { setRevision(value => value + 1) }}
-                  {...(hasCompanion && !memoryOnlyPopover ? { onManageGrowth: openCompanionGrowth } : {})}
-                />}
-            </div>)}
+                        <p className={management.source}>{t('source', { source: record.source.detail })}</p>
+                        {(record.status === 'stale_suspect' || record.status === 'needs_reverify') && (
+                          <div className={management.rowActions}>
+                            {reverifyRecord !== undefined && confirmingObsoleteId !== record.id && (
+                              <Button size="sm" variant="primary" disabled={!ready} onClick={() => {
+                                void perform(signal => reverifyRecord(record.id, signal), 'reverifiedValid')
+                              }}>{t('confirmStillValid')}</Button>
+                            )}
+                            {confirmingObsoleteId === record.id ? <>
+                              <Button size="sm" variant="primary" disabled={!ready} onClick={() => {
+                                setConfirmingObsolete(null)
+                                void perform(signal => forget([record.id], signal), 'forgotten', false)
+                              }}>{t('confirmMarkObsolete')}</Button>
+                              <Button size="sm" variant="outline" disabled={!ready} onClick={() => {
+                                setConfirmingObsolete(null)
+                              }}>{t('cancelSettings')}</Button>
+                            </> : <Button size="sm" variant="outline" disabled={!ready} onClick={() => {
+                              setConfirmingObsolete({ id: record.id, key: confirmContextKey })
+                            }}>{t('markObsolete')}</Button>}
+                          </div>
+                        )}
+                      </li>)}
+                    </ul>}
+                    <Pagination label={t('history')} page={data.historyPage} pages={data.historyPages} onPage={setHistoryPage} t={t} />
+                  </section>
+                  : <MemoryEvolutionsTabPanel
+                    panelId={`${tabId}-evolutions-panel`} tabLabelId={`${tabId}-evolutions`} page={page}
+                    {...(data.persona === undefined ? {} : { persona: data.persona })}
+                    evolutions={data.evolutions} evolutionTotal={data.evolutionTotal}
+                    evolutionPage={data.evolutionPage} evolutionPages={data.evolutionPages}
+                    evolutionRecordById={evolutionRecordById} historyFiltered={historyFiltered} ready={ready}
+                    confirmContextKey={confirmContextKey} t={t} onClearFilters={clearFilters} onEvolutionPage={setEvolutionPage}
+                    onUndo={(id) => { void perform(signal => undo(id, signal), 'undone') }}
+                    {...(rollbackCausalClosure === undefined ? {} : {
+                      onRollbackCausalClosure: (targetId) => { void perform(signal => rollbackCausalClosure(targetId, signal), 'causalRollbackDone') },
+                    })}
+                    {...(companionActions === undefined ? {} : { companionActions })}
+                    {...(reviewSessionId === undefined ? {} : { sessionId: reviewSessionId })}
+                    onEvolved={() => { setRevision(value => value + 1) }}
+                    {...(hasCompanion && !memoryOnlyPopover ? { onManageGrowth: openCompanionGrowth } : {})}
+                    toolbar={historyTools}
+                  />}
+              </div>
+            })())}
           {tab === 'companion' && data.persona !== undefined && data.current !== undefined && <>
             {page && !settingsOpen && (
               <CompanionLifeHero

@@ -241,11 +241,11 @@
   corner-shape: round;
   background: color-mix(in srgb, var(--preview-hue) 11%, transparent);
   color: color-mix(in srgb, var(--preview-hue) 60%, var(--dsw-alias-label-primary));
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
 }
 
-.livePreviewBadge { color: var(--dsw-alias-label-tertiary); font-size: 11.5px; line-height: 1.3; }
+.livePreviewBadge { color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 1.3; }
 .livePreviewWave { display: inline-flex; align-items: flex-end; gap: 3px; height: 18px; flex: none; }
 
 .livePreviewWaveBar {
@@ -290,7 +290,7 @@
   background: transparent;
   color: var(--dsw-alias-label-secondary);
   font: inherit;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   cursor: pointer;
   transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, transform 110ms ease-out;
@@ -301,127 +301,11 @@
   color: var(--dsw-alias-state-business-primary);
 }
 
-.livePreviewCustomTag { color: var(--dsw-alias-label-tertiary); font-size: 11.5px; line-height: 1.4; }
+.livePreviewCustomTag { color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 1.4; }
 
 /* Band 1: Sliders */
 .sliderGrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px 28px; padding-bottom: 20px; border-bottom: 0.5px solid var(--dsw-alias-border-l1); }
-.sliderTrackWrap { position: relative; display: flex; align-items: center; }
-
-.sliderBubble {
-  position: absolute;
-  bottom: calc(100% + 4px);
-  left: clamp(20px, var(--slider-fill, 50%), calc(100% - 20px));
-  z-index: 2;
-  pointer-events: none;
-  min-width: 28px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  corner-shape: round;
-  background: var(--dsw-alias-state-business-primary);
-  color: var(--dsw-alias-label-primary-foreground);
-  font-size: 11.5px;
-  font-weight: 500;
-  line-height: 1.35;
-  text-align: center;
-  font-variant-numeric: tabular-nums;
-  opacity: 0;
-  transform: translate(-50%, 6px) scale(0.84);
-  transition: transform 180ms cubic-bezier(0.34, 1.56, 0.64, 1), opacity 140ms ease;
-}
-
-.sliderCell[data-dragging="true"] .sliderBubble,
-.sliderCell:has(.sliderInput:focus-visible) .sliderBubble { opacity: 1; transform: translate(-50%, 0) scale(1); }
 .sliderCell { gap: 7px; }
-.sliderHeader { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 13.5px; font-weight: 500; color: var(--dsw-alias-label-primary); }
-
-.sliderValue {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 2.4em;
-  padding: 1px 8px;
-  border-radius: 999px;
-  corner-shape: round;
-  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 10%, transparent);
-  color: var(--dsw-alias-state-business-primary);
-  font-size: 12px;
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms ease;
-}
-
-.sliderCell[data-dragging="true"] .sliderValue {
-  transform: scale(1.06);
-  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 16%, transparent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-alias-state-business-primary) 18%, transparent);
-}
-
-.sliderInput {
-  --slider-fill: 50%;
-  appearance: none;
-  -webkit-appearance: none;
-  display: block;
-  box-sizing: border-box;
-  width: 100%;
-  height: 28px;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  border-radius: var(--dsw-radius-sm);
-  background: transparent;
-  cursor: pointer;
-  touch-action: pan-y;
-}
-
-.sliderInput::-webkit-slider-runnable-track {
-  height: 5px;
-  border-radius: 999px;
-  corner-shape: round;
-  background: linear-gradient(to right, var(--dsw-alias-state-business-primary) 0%, var(--dsw-alias-state-business-primary) var(--slider-fill), color-mix(in srgb, var(--dsw-alias-label-primary) 11%, transparent) var(--slider-fill), color-mix(in srgb, var(--dsw-alias-label-primary) 11%, transparent) 100%);
-}
-
-.sliderInput::-webkit-slider-thumb {
-  appearance: none;
-  -webkit-appearance: none;
-  box-sizing: border-box;
-  width: 19px;
-  height: 19px;
-  margin-top: -7px;
-  border: 0.5px solid var(--dsw-alias-border-l4);
-  border-radius: 50%;
-  corner-shape: round;
-  background: var(--dsw-alias-bg-layer-1);
-  transition: transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.sliderInput::-moz-range-track { height: 5px; border-radius: 999px; corner-shape: round; background: color-mix(in srgb, var(--dsw-alias-label-primary) 11%, transparent); }
-.sliderInput::-moz-range-progress { height: 5px; border-radius: 999px; corner-shape: round; background: var(--dsw-alias-state-business-primary); }
-
-.sliderInput::-moz-range-thumb {
-  box-sizing: border-box;
-  width: 19px;
-  height: 19px;
-  border: 0.5px solid var(--dsw-alias-border-l4);
-  border-radius: 50%;
-  corner-shape: round;
-  background: var(--dsw-alias-bg-layer-1);
-  transition: transform 120ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 120ms ease;
-}
-
-.sliderCell[data-dragging="true"] .sliderInput::-webkit-slider-thumb {
-  transform: scale(1.14);
-  border-color: var(--dsw-alias-label-secondary);
-  box-shadow: 0 2px 6px color-mix(in srgb, var(--dsw-alias-state-business-primary) 30%, transparent);
-}
-
-.sliderCell[data-dragging="true"] .sliderInput::-moz-range-thumb {
-  transform: scale(1.14);
-  border-color: var(--dsw-alias-label-secondary);
-  box-shadow: 0 2px 6px color-mix(in srgb, var(--dsw-alias-state-business-primary) 30%, transparent);
-}
-
-.sliderInput:disabled { opacity: 0.45; cursor: not-allowed; }
-.sliderScale { display: flex; justify-content: space-between; color: var(--dsw-alias-label-tertiary); font-size: 12px; font-variant-numeric: tabular-nums; }
 
 /* Band 2: Segmented & Switch Rows */
 .settingRowChoices {
@@ -660,7 +544,7 @@
 .preview h3 { margin: 0 0 10px; color: var(--dsw-alias-label-secondary); font-size: 13px; font-weight: 500; }
 .previewBody { border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-lg); background: var(--dsw-alias-bg-layer-1); padding: 14px 16px; overflow-wrap: anywhere; }
 .previewGroup + .previewGroup { margin-top: 12px; padding-top: 12px; border-top: 0.5px solid var(--dsw-alias-border-l1); }
-.previewGroupLabel { display: block; margin-bottom: 6px; color: var(--dsw-alias-label-tertiary); font-size: 11.5px; font-weight: 500; letter-spacing: 0.01em; }
+.previewGroupLabel { display: block; margin-bottom: 6px; color: var(--dsw-alias-label-tertiary); font-size: 12px; font-weight: 500; letter-spacing: 0.01em; }
 .previewBody > strong { display: inline-block; padding: 2px 6px; margin: 0 -6px; border-radius: var(--dsw-radius-xs); font-size: 15.5px; font-weight: 500; }
 .previewBody p { margin: 10px 0 0; padding: 6px 8px; margin-inline: -8px; border-radius: var(--dsw-radius-sm); font-size: 13.5px; line-height: 1.65; white-space: pre-wrap; }
 .previewValues { gap: 4px; margin: 0; font-size: 13px; line-height: 1.55; font-variant-numeric: tabular-nums; }
@@ -737,7 +621,7 @@ button.dangerConfirmBtn {
 .addressInput { grid-area: input; min-width: 0; }
 .addressAddBtn { grid-area: add; min-height: 36px; border-radius: var(--dsw-radius-md); white-space: nowrap; }
 .addressSceneRow { grid-area: scenes; display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
-.addressScenePrefix { flex: none; margin-inline-end: 4px; color: var(--dsw-alias-label-tertiary); font-size: 11.5px; font-weight: 500; white-space: nowrap; }
+.addressScenePrefix { flex: none; margin-inline-end: 4px; color: var(--dsw-alias-label-tertiary); font-size: 12px; font-weight: 500; white-space: nowrap; }
 
 .addressSceneChip {
   box-sizing: border-box;
@@ -807,7 +691,7 @@ button.dangerConfirmBtn {
   background: var(--dsw-alias-settings-well-fill);
   color: var(--dsw-alias-label-secondary);
   font: inherit;
-  font-size: 11.5px;
+  font-size: 12px;
   cursor: pointer;
   transition: background-color 140ms ease, color 140ms ease;
 }
@@ -865,7 +749,7 @@ button.dangerConfirmBtn {
   corner-shape: round;
   background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 14%, transparent);
   color: var(--dsw-alias-state-warn-label, var(--dsw-alias-state-warn-primary));
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   animation: badgeTick 220ms cubic-bezier(0.34, 1.56, 0.64, 1);
@@ -907,7 +791,7 @@ button.dangerConfirmBtn {
   corner-shape: round;
   background: var(--dsw-alias-state-success-primary);
   color: var(--dsw-alias-label-primary-foreground);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1;
 }
 
@@ -955,7 +839,6 @@ button.dangerConfirmBtn {
 
 /* Consolidated focus-visible rings */
 .livePreviewSceneBtn:focus-visible,
-.sliderInput:focus-visible,
 .trialQuickSaveLink:focus-visible,
 .archetypeButton:focus-visible,
 .addressSceneChip:focus-visible,
@@ -973,7 +856,6 @@ button.dangerConfirmBtn {
 
 @media (hover: hover) and (pointer: fine) {
   .silentCard:hover { border-color: var(--dsw-alias-border-l3); }
-  .sliderCell:not([data-dragging="true"]) .sliderInput:hover:not(:disabled)::-webkit-slider-thumb { transform: scale(1.08); }
   .settingRowChoices:not(:disabled) label:hover:not([data-selected="true"]) { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }
   .traitActions > button:hover:not(:disabled),
   .archetypeButton:hover:not(:disabled):not([data-selected="true"]),
@@ -1032,14 +914,10 @@ button.dangerConfirmBtn {
   .livePreviewMessage,
   .livePreviewWaveBar,
   .livePreviewSceneBtn,
-  .sliderBubble,
   .sectionPanel[data-section-active="true"],
   .sectionPanel[data-section-active="true"][data-nav-dir="forward"],
   .sectionPanel[data-section-active="true"][data-nav-dir="backward"],
   .trialQuote,
-  .sliderValue,
-  .sliderInput::-webkit-slider-thumb,
-  .sliderInput::-moz-range-thumb,
   .settingRowChoices label,
   .traitActions > button,
   .archetypeButton,
@@ -1056,11 +934,6 @@ button.dangerConfirmBtn {
     transition: opacity 120ms ease, color 120ms ease, border-color 120ms ease;
   }
 
-  .sliderCell[data-dragging="true"] .sliderValue,
-  .sliderCell[data-dragging="true"] .sliderInput::-webkit-slider-thumb,
-  .sliderCell[data-dragging="true"] .sliderInput::-moz-range-thumb,
-  .sliderInput:hover:not(:disabled)::-webkit-slider-thumb,
-  .sliderInput:hover:not(:disabled)::-moz-range-thumb,
   .settingRowChoices:not(:disabled) label:active,
   .traitActions > button:active:not(:disabled),
   .archetypeButton:active:not(:disabled),

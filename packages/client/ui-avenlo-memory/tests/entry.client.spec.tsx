@@ -13,7 +13,7 @@ import type { CompanionPageProps } from '../src/client/CompanionPage.tsx'
 import type { MemoryOwnerCommand, MemoryOwnerPlan } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { GrowthId, PersonaRecord, PersonaUpdate } from '@deepseek-ai/dsh-avenlo-companion/types'
 import { en, zh, type MemoryKey } from '../src/client/locales.ts'
-import { formatCompanionSaveError } from '../src/client/ui-helpers.ts'
+import { formatCompanionSaveError, formatFriendlyMemoryError } from '../src/client/ui-helpers.ts'
 import type { CompanionPageView, MemoryPageView } from '../src/client/types.ts'
 import { lifestyleFixture } from './lifestyle-fixture.ts'
 
@@ -327,7 +327,8 @@ it('filters history by status and search, resets pages, and keeps the change and
   render(<CompanionPage {...f.props} />)
   fireEvent.click(screen.getByRole('tab', { name: '历史与演化' }))
   expect(screen.getByRole('tab', { name: '变更记录 2' })).toBeTruthy()
-  expect(screen.getByRole('tab', { name: zh.evolutionTab })).toBeTruthy()
+  expect(screen.getByRole('tab', { name: `${zh.evolutionTab} 1` }).getAttribute('aria-selected')).toBe('true')
+  fireEvent.click(screen.getByRole('tab', { name: '变更记录 2' }))
   fireEvent.click(within(screen.getByRole('navigation', { name: '历史记录' })).getByRole('button', { name: '下一页' }))
   let address = new URL(addresses.findLast(candidate => candidate.startsWith('dsh-resource://avenloowner/'))!)
   expect(address.pathname).toMatch(/\/all\/0\/0\/1\/0\//u)
@@ -344,7 +345,7 @@ it('filters history by status and search, resets pages, and keeps the change and
   fireEvent.click(screen.getByRole('button', { name: '全部' }))
   address = new URL(addresses.findLast(candidate => candidate.startsWith('dsh-resource://avenloowner/'))!)
   expect(address.searchParams.get('historyStatus')).toBe('all')
-  fireEvent.click(screen.getByRole('tab', { name: zh.evolutionTab }))
+  fireEvent.click(screen.getByRole('tab', { name: `${zh.evolutionTab} 1` }))
   expect(screen.queryByText('旧版本内容')).toBeNull()
   expect(screen.getByText(/更正内容/u)).toBeTruthy()
   expect(screen.getByText('旧 1 条 → 演化出 1 条')).toBeTruthy()
@@ -374,13 +375,15 @@ it('distinguishes an empty memory library from a filtered empty result and clear
   expect(screen.queryByRole('searchbox', { name: zh.searchMemory })).toBeNull()
   fireEvent.click(screen.getByRole('tab', { name: '历史与演化' }))
   expect(screen.getByRole('searchbox', { name: zh.searchMemory })).toHaveProperty('value', '')
+  expect(screen.getByRole('tab', { name: `${zh.evolutionTab} 0` }).getAttribute('aria-selected')).toBe('true')
+  fireEvent.click(screen.getByRole('tab', { name: '变更记录 0' }))
   expect(screen.getByText('还没有历史记录')).toBeTruthy()
   expect(screen.getByText(zh.emptyHistoryHint)).toBeTruthy()
   expect(screen.getByRole('tab', { name: '变更记录 0' })).toBeTruthy()
   fireEvent.change(screen.getByRole('searchbox', { name: '搜索记忆' }), { target: { value: '不存在' } })
   expect(screen.getByText('没有符合当前筛选的内容。')).toBeTruthy()
   expect(screen.getByRole('tab', { name: '变更记录 0' })).toBeTruthy()
-  fireEvent.click(screen.getByRole('tab', { name: zh.evolutionTab }))
+  fireEvent.click(screen.getByRole('tab', { name: `${zh.evolutionTab} 0` }))
   expect(screen.getByText('没有符合当前筛选的内容。')).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: '清空筛选' }))
   expect(screen.getByText('还没有演化记录')).toBeTruthy()
@@ -407,6 +410,7 @@ it('shows priority, usage and last use on current rows and enriches history and 
   expect(within(row).getByText(/最近使用/u)).toBeTruthy()
   expect(within(row).getByText('来源：原用户表述')).toBeTruthy()
   fireEvent.click(screen.getByRole('tab', { name: '历史与演化' }))
+  fireEvent.click(screen.getByRole('tab', { name: '变更记录 1' }))
   const historyRow = screen.getByText('一起讨论过网络').closest('li')!
   expect(within(historyRow).getByText('用户事实')).toBeTruthy()
   expect(within(historyRow).getByText('已取代')).toBeTruthy()
@@ -414,7 +418,7 @@ it('shows priority, usage and last use on current rows and enriches history and 
   expect(within(historyRow).getByText('未知时间')).toBeTruthy()
   expect(within(historyRow).getByText('使用 2 次')).toBeTruthy()
   expect(within(historyRow).getByText('来源：原用户表述')).toBeTruthy()
-  fireEvent.click(screen.getByRole('tab', { name: zh.evolutionTab }))
+  fireEvent.click(screen.getByRole('tab', { name: `${zh.evolutionTab} 1` }))
   const evolutionRow = screen.getByText(/更新了内容/u).closest('li')!
   expect(within(evolutionRow).getByText('旧 1 条 → 演化出 1 条')).toBeTruthy()
   expect(within(evolutionRow).getByText('演化前')).toBeTruthy()
@@ -1066,7 +1070,7 @@ it('honors the Host undone flag even when its undo audit is on another page', ()
   render(<MemoryEntry {...f.props} />)
   fireEvent.click(screen.getByRole('button', { name: '记忆簿' }))
   fireEvent.click(screen.getByRole('tab', { name: '历史与演化' }))
-  fireEvent.click(screen.getByRole('tab', { name: /^演化/u }))
+  expect(screen.getByRole('tab', { name: /^演化 2$/u }).getAttribute('aria-selected')).toBe('true')
   const rows = screen.getAllByRole('button', { name: '撤销此次演化' })
   expect(rows[0]).toHaveProperty('disabled', true); expect(rows[1]).toHaveProperty('disabled', false)
   fireEvent.click(rows[0]!); expect(f.actions.undo).not.toHaveBeenCalled()
@@ -1079,7 +1083,7 @@ it('keeps a user-openable empty entry and omits cautious drafts completely', () 
   fireEvent.click(screen.getByRole('button', { name: '记忆簿' }))
   expect(screen.getByRole('dialog', { name: '记忆簿' })).toBeTruthy()
   expect(screen.queryByRole('region', { name: zh.pending })).toBeNull()
-  expect(screen.queryByText(zh.emptyPending)).toBeNull()
+  expect(screen.queryByText('当前没有谨慎草稿')).toBeNull()
   expect(screen.queryByRole('checkbox', { name: zh.cautious })).toBeNull()
   expect(screen.queryByRole('button', { name: '处理本页草稿' })).toBeNull()
   expect(f.review).not.toHaveBeenCalled()
@@ -1200,8 +1204,10 @@ it('shows recent notes and expiry history, routes undo, and supports inline manu
   expect(f.actions.remember).toHaveBeenCalledWith('喜欢用图理解', 'user_fact', undefined, undefined, expect.any(AbortSignal))
   expect(screen.queryByRole('textbox', { name: '手动记下 · 记忆正文' })).toBeNull()
   fireEvent.click(screen.getByRole('tab', { name: '历史与演化' }))
+  expect(screen.getByRole('tab', { name: /^演化 1$/u }).getAttribute('aria-selected')).toBe('true')
+  fireEvent.click(screen.getByRole('tab', { name: '变更记录 1' }))
   expect(screen.getByText(/已到期/)).toBeTruthy()
-  fireEvent.click(screen.getByRole('tab', { name: /^演化/u }))
+  fireEvent.click(screen.getByRole('tab', { name: /^演化 1$/u }))
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '撤销此次演化' })) })
   expect(f.actions.undo).toHaveBeenCalledWith('expiry-one', expect.any(AbortSignal))
 })
@@ -1226,10 +1232,11 @@ it('keeps the current page intact while history and evolution pages move separat
   expect(screen.queryByRole('button', { name: '下一页' })).toBeNull()
   fireEvent.click(screen.getByRole('tab', { name: '历史与演化' }))
   expect(screen.getByRole('tab', { name: '变更记录 25' })).toBeTruthy()
-  expect(screen.getByRole('tab', { name: zh.evolutionTab })).toBeTruthy()
+  expect(screen.getByRole('tab', { name: `${zh.evolutionTab} 25` }).getAttribute('aria-selected')).toBe('true')
+  fireEvent.click(screen.getByRole('tab', { name: '变更记录 25' }))
   fireEvent.click(within(screen.getByRole('navigation', { name: '历史记录' })).getByRole('button', { name: '下一页' }))
   expect(screen.getByText('历史20')).toBeTruthy()
-  fireEvent.click(screen.getByRole('tab', { name: zh.evolutionTab }))
+  fireEvent.click(screen.getByRole('tab', { name: `${zh.evolutionTab} 25` }))
   expect(screen.queryByText('历史20')).toBeNull()
   fireEvent.click(within(screen.getByRole('navigation', { name: '演化记录' })).getByRole('button', { name: '下一页' }))
   expect(screen.getByText(/演化20$/u)).toBeTruthy()
@@ -1392,7 +1399,7 @@ it('preserves a pending todo mutation across background refresh and displays onl
   }
   const t = (key: MemoryKey) => zh[key]
   const view = render(<PersonalTodos active t={t} actions={actions} refreshKey={0} />)
-  const toggle = await screen.findByRole('checkbox', { name: '完成待办：联系项目' })
+  const toggle = await screen.findByRole('checkbox', { name: '联系项目' })
   fireEvent.click(toggle)
   expect(toggle).toHaveProperty('checked', false)
   view.rerender(<PersonalTodos active t={t} actions={actions} refreshKey={1} />)
@@ -1400,7 +1407,7 @@ it('preserves a pending todo mutation across background refresh and displays onl
   expect(toggle).toHaveProperty('checked', false)
   current = { ...row, done: true, updatedAt: 2 }
   await act(async () => { result.resolve(undefined); await result.promise })
-  await waitFor(() => { expect(screen.getByRole('checkbox', { name: '完成待办：联系项目' })).toHaveProperty('checked', true) })
+  await waitFor(() => { expect(screen.getByRole('checkbox', { name: '联系项目' })).toHaveProperty('checked', true) })
   expect(actions.update).toHaveBeenCalledWith('todo-1', { done: true }, 1, expect.any(AbortSignal))
 })
 
@@ -2260,4 +2267,33 @@ it('localizes all companion byte-limit save errors in English without hardcoded 
   expect(alert.textContent).toContain(en.companionSaveErrDescriptionBytes)
   expect(alert.textContent).not.toMatch(/[\u4e00-\u9fff]/u)
   view.unmount()
+})
+
+it('sanitizes raw LLM and transport errors in zh/en while preserving readable domain messages', () => {
+  const enT = ((key: MemoryKey) => en[key]) as CompanionPageProps['t']
+  const zhT = ((key: MemoryKey) => zh[key]) as CompanionPageProps['t']
+  const samples = [
+    { raw: 'DeepSeek Messages transport failed', zhKey: 'errLlmTransport', enKey: 'errLlmTransport' },
+    { raw: 'HTTP 401 unauthorized invalid_api_key', zhKey: 'errLlmAuth', enKey: 'errLlmAuth' },
+    { raw: 'HTTP 403 Forbidden', zhKey: 'errLlmAuth', enKey: 'errLlmAuth' },
+    { raw: '402 insufficient balance', zhKey: 'errLlmQuota', enKey: 'errLlmQuota' },
+    { raw: '429 Too Many Requests rate limit', zhKey: 'errLlmRateLimit', enKey: 'errLlmRateLimit' },
+    { raw: '503 Service Unavailable', zhKey: 'errLlmServer', enKey: 'errLlmServer' },
+    { raw: 'connect ECONNREFUSED 127.0.0.1:443', zhKey: 'errLlmTransport', enKey: 'errLlmTransport' },
+    { raw: 'read ECONNRESET', zhKey: 'errLlmTransport', enKey: 'errLlmTransport' },
+    { raw: 'getaddrinfo ENOTFOUND api.example.com', zhKey: 'errLlmTransport', enKey: 'errLlmTransport' },
+    { raw: 'getaddrinfo EAI_AGAIN api.example.com', zhKey: 'errLlmTransport', enKey: 'errLlmTransport' },
+    { raw: 'TypeError [ERR_INVALID_URL]: Invalid URL', zhKey: 'errLlmTransport', enKey: 'errLlmTransport' },
+    { raw: 'fetch failed', zhKey: 'errLlmTransport', enKey: 'errLlmTransport' },
+    { raw: 'request timeout after 30000ms', zhKey: 'errLlmTimeout', enKey: 'errLlmTimeout' },
+  ] as const
+  for (const sample of samples) {
+    expect(formatFriendlyMemoryError(new Error(sample.raw), zh.growthEvolveFailed)).toBe(zh[sample.zhKey])
+    expect(formatFriendlyMemoryError(new Error(sample.raw), en.growthEvolveFailed)).toBe(en[sample.enKey])
+    expect(formatCompanionSaveError(sample.raw, zhT)).toBe(zh[sample.zhKey])
+    expect(formatCompanionSaveError(sample.raw, enT)).toBe(en[sample.enKey])
+  }
+  expect(formatFriendlyMemoryError(new Error('Failed to fetch'), zh.digestActionFailed)).toBe(zh.digestActionFailed)
+  expect(formatFriendlyMemoryError(new Error('queue rejected'), zh.growthEvolveFailed)).toBe('queue rejected')
+  expect(formatCompanionSaveError('queue rejected', enT)).toBe('queue rejected')
 })

@@ -2,6 +2,8 @@
 .chatHost {
   min-width: 0;
   container-type: inline-size;
+  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
+  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
 }
 
 .chatHost > .chatCard {
@@ -34,7 +36,8 @@
   gap: 8px;
   margin: 0;
   padding: 8px 12px;
-  border: 0.5px solid var(--dsw-alias-border-l2);
+  border: 0;
+  border-inline-start: 2px solid var(--dsw-alias-border-l3);
   border-radius: var(--dsw-radius-md);
   background: var(--dsw-alias-bg-layer-2);
   color: var(--dsw-alias-label-secondary);
@@ -45,13 +48,13 @@
 }
 
 .statusStrip[data-tone="success"] {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 34%, var(--dsw-alias-border-l2));
+  border-inline-start-color: var(--dsw-alias-state-success-primary);
   background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 7%, var(--dsw-alias-bg-layer-1));
   color: var(--dsw-alias-label-primary);
 }
 
 .statusStrip[data-tone="warning"] {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 40%, var(--dsw-alias-border-l2));
+  border-inline-start-color: var(--dsw-alias-state-warn-primary);
   background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 8%, var(--dsw-alias-bg-layer-1));
   color: var(--dsw-alias-state-warn-label, var(--dsw-alias-label-primary));
 }
@@ -106,39 +109,9 @@
 
 .searchInput,
 .composerInput {
-  box-sizing: border-box;
   width: 100%;
   min-width: 0;
   height: 34px;
-  min-height: 34px;
-  padding: 0 10px;
-  border: 0.5px solid var(--dsw-alias-settings-input-stroke, var(--dsw-alias-border-l3));
-  border-radius: var(--dsw-radius-md);
-  background: var(--dsw-alias-settings-input-fill, var(--dsw-alias-bg-layer-1));
-  color: var(--dsw-alias-label-primary);
-  caret-color: var(--dsw-alias-label-primary);
-  font: inherit;
-  font-size: 13px;
-  line-height: 20px;
-  transition: border-color 140ms ease, background-color 140ms ease;
-}
-
-.searchInput::placeholder,
-.composerInput::placeholder {
-  color: var(--dsw-alias-label-tertiary);
-}
-
-.searchInput:focus-visible,
-.composerInput:focus-visible {
-  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-  outline-offset: -1px;
-  border-color: var(--dsw-alias-state-business-primary);
-}
-
-.searchInput:disabled,
-.composerInput:disabled {
-  opacity: 0.58;
-  cursor: default;
 }
 
 .conversationList {
@@ -231,12 +204,12 @@
   color: var(--dsw-alias-label-secondary);
 }
 
-/* Fill-free 12px dot-separated metadata matching MemoryRecordRow.module.css. */
+/* Fill-free 12px metadata separated by clean spacing. */
 .dotMeta {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 2px 7px;
+  gap: 2px 10px;
   color: var(--dsw-alias-label-secondary);
   font-size: 12px;
   line-height: 1.45;
@@ -247,17 +220,7 @@
 .dotMeta > span {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
   min-width: 0;
-}
-
-.dotMeta > span + span::before {
-  content: '';
-  flex: none;
-  width: 3px;
-  height: 3px;
-  border-radius: 50%;
-  background: var(--dsw-alias-border-l3);
 }
 
 .ownerInk {
@@ -455,7 +418,7 @@
 .messageMeta {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 10px;
   font-size: 12px;
   line-height: 1.4;
   font-variant-numeric: tabular-nums;
@@ -465,16 +428,6 @@
 .messageMeta > span {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-}
-
-.messageMeta > span + span::before {
-  content: '';
-  flex: none;
-  width: 3px;
-  height: 3px;
-  border-radius: 50%;
-  background: var(--dsw-alias-border-l3);
 }
 
 .messageBubble {
@@ -640,9 +593,25 @@
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
+@media (pointer: coarse), (max-width: 688px) {
+  .trustSelect {
+    min-height: 36px;
+    height: 36px;
+  }
+
+  .threadActionBtn {
+    min-height: 36px;
+  }
+
   .searchInput,
   .composerInput,
+  .sendButton {
+    height: 40px;
+    min-height: 40px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
   .conversationItem,
   .trustSelect {
     transition: none;

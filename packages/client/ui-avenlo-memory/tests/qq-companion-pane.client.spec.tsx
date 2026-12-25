@@ -1991,7 +1991,7 @@ describe('QqLoginCard QR & Managed NapCat wizard', () => {
     const enStage = enT.login.installStageLabel('running', '准备下载')
     expect(/[\u3400-\u9fff]/u.test(enStage)).toBe(false)
 
-    // Voice subtitle omits SILK claim when nativeSilkAvailable is not true, and shows native SILK when true.
+    // Voice subtitle honestly discloses missing native SILK encoder + 24 kHz WAV NapCat fallback when false, and native SILK when true.
     const defaultRemote = makeRemote({
       getOverview: vi.fn(async () => ({
         ok: true as const,
@@ -2000,8 +2000,15 @@ describe('QqLoginCard QR & Managed NapCat wizard', () => {
     })
     const view = render(<QqCompanionPane remote={defaultRemote} active sampleTabLabel="QQ 分身" />)
     await waitFor(() => { expect(screen.getByText(zhT.phaseSaved)).toBeTruthy() })
-    expect(screen.getByText(zhT.voiceCardSubtitle(false))).toBeTruthy()
-    expect(screen.queryByText(/SILK|WASM/i)).toBeNull()
+    const fallbackSubtitle = zhT.voiceCardSubtitle(false)
+    expect(screen.getByText(fallbackSubtitle)).toBeTruthy()
+    expect(fallbackSubtitle).toContain('未安装原生 SILK')
+    expect(fallbackSubtitle).toContain('24 kHz WAV')
+    expect(fallbackSubtitle).toContain('NapCat')
+    const enFallbackSubtitle = enT.voiceCardSubtitle(false)
+    expect(enFallbackSubtitle).toContain('Native SILK')
+    expect(enFallbackSubtitle).toContain('24 kHz WAV')
+    expect(enFallbackSubtitle).toContain('NapCat')
     view.unmount()
 
     const silkRemote = makeRemote({
@@ -2962,8 +2969,11 @@ describe('QQ UX P1/P2 fixes: local NapCat import, sticker inline edit, Bilibili 
       await waitFor(() => {
         expect(screen.getByText(zhAgent.sectionTitle)).toBeTruthy()
       })
-      // Directly visible/expanded by default (no closed <details> fold hiding remote task modes)
-      expect(screen.getByText(zhAgent.sectionTitle).closest('details')).toBeNull()
+      // Auto-opens inside <details> when task is running (no heading tags inside <summary>).
+      const agentSummaryText = screen.getByText(zhAgent.sectionTitle)
+      const agentDetails = agentSummaryText.closest('details')
+      expect(agentDetails?.open).toBe(true)
+      expect(agentSummaryText.closest('summary')?.querySelector('h1,h2,h3,h4,h5,h6')).toBeNull()
       expect(screen.getByText(zhAgent.sectionSubtitle)).toBeTruthy()
       for (const mode of ['off', 'explicit', 'auto'] as const) {
         expect(screen.getByRole('radio', { name: zhAgent.modeChoice(mode) })).toBeTruthy()
@@ -3014,7 +3024,9 @@ describe('QQ UX P1/P2 fixes: local NapCat import, sticker inline edit, Bilibili 
     await waitFor(() => {
       expect(screen.getByText(enAgent.sectionTitle)).toBeTruthy()
     })
-    expect(screen.getByText(enAgent.sectionTitle).closest('details')).toBeNull()
+    const enAgentDetails = screen.getByText(enAgent.sectionTitle).closest('details')
+    expect(enAgentDetails?.open).toBe(true)
+    expect(screen.getByText(enAgent.sectionTitle).closest('summary')?.querySelector('h1,h2,h3,h4,h5,h6')).toBeNull()
     expect(screen.getByText(enAgent.sectionSubtitle)).toBeTruthy()
     for (const mode of ['off', 'explicit', 'auto'] as const) {
       expect(screen.getByRole('radio', { name: enAgent.modeChoice(mode) })).toBeTruthy()
@@ -3022,5 +3034,130 @@ describe('QQ UX P1/P2 fixes: local NapCat import, sticker inline edit, Bilibili 
     expect(screen.getByText(enAgent.taskStatusReadout('running'))).toBeTruthy()
     expect(screen.getByRole('button', { name: enAgent.cancelTaskButton })).toBeTruthy()
     expect(screen.getByText(enAgent.securityNote)).toBeTruthy()
+  })
+
+  it('shows post-QR empty ownerQq callout with focus action, single surf control, voice audition placement, and folded idle agent section', async () => {
+    const zhT = createQqTranslator('zh')
+    const zhAgent = createQqAgentWorkTranslator('zh')
+    const remote = makeRemote({
+      getOverview: vi.fn(async () => ({
+        ok: true as const,
+        value: makeOverview({
+          gatewayStatus: 'connected',
+          maskedOwnerQq: '',
+          ownerAgentMode: 'off',
+          ownerAgentTask: { status: 'idle' },
+        }),
+      })),
+    })
+
+    render(<QqCompanionPane remote={remote} active sampleTabLabel="QQ 分身" />)
+    await waitFor(() => { expect(screen.getByText(zhT.phaseSaved)).toBeTruthy() })
+
+    // Post-QR empty ownerQq callout renders with role="status" and focuses Owner QQ input.
+    const callout = screen.getByRole('status')
+    expect(callout.textContent).toContain('还差一步：填写你的 QQ 号')
+    const ownerInput = screen.getByRole('textbox', { name: zhT.ownerQqField })
+    fireEvent.click(within(callout).getByRole('button', { name: '去填写 QQ 号' }))
+    expect(document.activeElement).toBe(ownerInput)
+
+    // Typing an Owner QQ hides the empty-owner callout immediately.
+    fireEvent.change(ownerInput, { target: { value: '12345678' } })
+    expect(screen.queryByText('还差一步：填写你的 QQ 号')).toBeNull()
+
+    // Duplicate draft-deferred surf checkbox is removed from gateway; link navigates to ledger.
+    expect(screen.queryByRole('checkbox', { name: zhT.surfEnableCheck })).toBeNull()
+    expect(screen.getByRole('button', { name: zhT.login.manageBiliLink })).toBeTruthy()
+
+    // Audition button resides inside voice section (outside saveFooter) alongside heading.
+    const voiceHeading = screen.getByRole('heading', { name: zhT.voiceCardTitle })
+    const voiceGroup = voiceHeading.closest<HTMLElement>('[role="group"]')!
+    expect(within(voiceGroup).getByRole('button', { name: zhT.auditionButton })).toBeTruthy()
+
+    // Agent work section starts folded when mode is 'off' and task is 'idle', hiding redundant '空闲'.
+    const agentDetails = screen.getByText(zhAgent.sectionTitle).closest('details')
+    expect(agentDetails?.open).toBe(false)
+    const agentSummary = agentDetails?.querySelector('summary')
+    expect(agentSummary?.textContent).toContain(zhAgent.modeChoice('off'))
+    expect(agentSummary?.textContent).not.toContain(zhAgent.taskStateLabel('idle'))
+
+    // Clicking the surf link switches directly to the ledger tab.
+    fireEvent.click(screen.getByRole('button', { name: zhT.login.manageBiliLink }))
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: zhT.tabLedger(2) }).getAttribute('aria-selected')).toBe('true')
+    })
+  })
+
+  it('polls overview every 3s while ownerAgentTask runs, skips when hidden, and clears interval on completion and unmount', async () => {
+    vi.useFakeTimers()
+    const origVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState')
+    const setVisibility = (value: 'visible' | 'hidden'): void => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value })
+    }
+    try {
+      setVisibility('visible')
+      const runningOv = makeOverview({
+        ownerAgentMode: 'explicit',
+        ownerAgentTask: { status: 'running', taskId: 'poll-1', sessionId: 'sess-1', summary: '执行检查中' },
+        availableAgentSessions: [{ id: 'sess-1', label: 'Avenlo · sess-1' }],
+      })
+      const completedOv = makeOverview({
+        ownerAgentMode: 'explicit',
+        ownerAgentTask: { status: 'completed', taskId: 'poll-1', sessionId: 'sess-2', summary: '全部通过' },
+        availableAgentSessions: [
+          { id: 'sess-1', label: 'Avenlo · sess-1' },
+          { id: 'sess-2', label: 'Avenlo · sess-2' },
+        ],
+      })
+      const getOverview = vi.fn()
+        .mockResolvedValueOnce({ ok: true as const, value: runningOv })
+        .mockResolvedValueOnce({ ok: true as const, value: runningOv })
+        .mockResolvedValueOnce({ ok: true as const, value: completedOv })
+      const remote = makeRemote({ getOverview })
+      const zhAgent = createQqAgentWorkTranslator('zh')
+
+      const view = render(<QqCompanionPane remote={remote} active sampleTabLabel="QQ 分身" />)
+      await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve() })
+      expect(getOverview).toHaveBeenCalledTimes(1)
+      expect(screen.getByText(zhAgent.taskStatusReadout('running'))).toBeTruthy()
+
+      // Hidden tab skips polling tick.
+      setVisibility('hidden')
+      await act(async () => { vi.advanceTimersByTime(3000) })
+      expect(getOverview).toHaveBeenCalledTimes(1)
+
+      // Visible tab polls and keeps running state fresh.
+      setVisibility('visible')
+      await act(async () => { vi.advanceTimersByTime(3000); await Promise.resolve() })
+      expect(getOverview).toHaveBeenCalledTimes(2)
+
+      // Next tick transitions task to completed, adds new session, and stops polling immediately.
+      await act(async () => { vi.advanceTimersByTime(3000); await Promise.resolve(); await Promise.resolve() })
+      expect(getOverview).toHaveBeenCalledTimes(3)
+      expect(screen.getByText(zhAgent.taskStatusReadout('completed'))).toBeTruthy()
+      const sessionSelect = screen.getByRole('combobox', { name: zhAgent.targetSessionAria })
+      expect(within(sessionSelect).getByText('Avenlo · sess-2')).toBeTruthy()
+
+      await act(async () => { vi.advanceTimersByTime(9000) })
+      expect(getOverview).toHaveBeenCalledTimes(3)
+      view.unmount()
+
+      // Unmounting while still running clears the active interval with zero leaked calls.
+      const leakOv = makeOverview({
+        ownerAgentMode: 'auto',
+        ownerAgentTask: { status: 'running', taskId: 'poll-2', summary: '长任务' },
+      })
+      const leakGetOverview = vi.fn(async () => ({ ok: true as const, value: leakOv }))
+      const leakView = render(<QqCompanionPane remote={makeRemote({ getOverview: leakGetOverview })} active sampleTabLabel="QQ 分身" />)
+      await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve() })
+      expect(leakGetOverview).toHaveBeenCalledTimes(1)
+      leakView.unmount()
+      await act(async () => { vi.advanceTimersByTime(9000) })
+      expect(leakGetOverview).toHaveBeenCalledTimes(1)
+    } finally {
+      if (origVisibility) Object.defineProperty(document, 'visibilityState', origVisibility)
+      else Reflect.deleteProperty(document, 'visibilityState')
+      vi.useRealTimers()
+    }
   })
 })

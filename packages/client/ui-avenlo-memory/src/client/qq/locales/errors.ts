@@ -603,6 +603,63 @@ const INSTALL_STAGES: Readonly<Record<QqLocale, Readonly<Record<string, string>>
   },
 }
 
+const RAW_LLM_OR_TRANSPORT_PATTERNS: ReadonlyArray<{
+  readonly tests: readonly RegExp[]
+  readonly zh: string
+  readonly en: string
+}> = [
+  {
+    tests: [/\b(?:401|403)\b|unauthorized|forbidden|invalid[_\s-]?api[_\s-]?key|auth(?:entication)?\s+failed/iu],
+    zh: '模型鉴权失败，请检查 API Key 是否正确或已过期',
+    en: 'Model authentication failed; check your API key and retry',
+  },
+  {
+    tests: [/\b402\b|insufficient[_\s-]?(?:balance|quota|funds|credits?)|quota(?:\s+exceeded)?|payment\s+required/iu],
+    zh: '模型额度或余额不足，请检查账号额度后重试',
+    en: 'Model quota or balance is exhausted; check your account and retry',
+  },
+  {
+    tests: [/\b429\b|rate[_\s-]?limit(?:ed)?|too\s+many\s+requests/iu],
+    zh: '模型请求过于频繁，请稍后再试',
+    en: 'Model request rate limit reached; wait a moment and retry',
+  },
+  {
+    tests: [/\b50[0-4]\b|provider\s+5\d{2}|internal\s+server\s+error|bad\s+gateway|service\s+unavailable|gateway\s+timeout/iu],
+    zh: '模型服务暂时不可用，请稍后重试',
+    en: 'Model service is temporarily unavailable; please retry later',
+  },
+  {
+    tests: [/\b(?:etimedout|timed?\s*out|timeout)\b/iu],
+    zh: '请求超时，请检查网络连接后重试',
+    en: 'Request timed out; check your network connection and retry',
+  },
+  {
+    tests: [/\berr_invalid_url\b|\binvalid\s+url\b/iu],
+    zh: '服务地址格式无效，请检查连接配置后重试',
+    en: 'Invalid service URL; check your connection settings and retry',
+  },
+  {
+    tests: [
+      /\b(?:econnrefused|econnreset|enotfound|eai_again|ehostunreach|enetunreach|epipe)\b/iu,
+      /socket\s+(?:closed|hang\s+up)|deepseek\s+messages|fetch\s+failed|failed\s+to\s+fetch|load\s+failed/iu,
+      /transport\s+failed|network\s+request\s+failed|network\s*error|^(?:typeerror:|error:|networkerror)|\n\s+at\s+/iu,
+      /cannot\s+read\s+propert|is\s+not\s+a\s+function|is\s+not\s+defined/iu,
+    ],
+    zh: '模型服务或网络连接失败，请检查模型配置后重试',
+    en: 'Model or network request failed; check your model settings and retry',
+  },
+]
+
+function classifyQqTransportOrLlmError(text: string, locale: QqLocale): string | undefined {
+  if (/[\u3400-\u9fff]/u.test(text) && !/deepseek\s+messages|err_invalid_url|\n\s+at\s+/iu.test(text)) {
+    return undefined
+  }
+  for (const rule of RAW_LLM_OR_TRANSPORT_PATTERNS) {
+    if (rule.tests.some(re => re.test(text))) return rule[locale]
+  }
+  return undefined
+}
+
 /**
  * Translate a `qq.err.*` code, structured Host error code, or diagnostic message cleanly for `zh` and `en`.
  * Never leaks internal field identifiers (`mirrorBase`) or raw Chinese strings in English locale.
@@ -634,6 +691,8 @@ export function translateQqErrorCode(codeOrDetail: string, locale: QqLocale): st
       ? `QQ service error (${httpMatch[0]}). Please try again.`
       : 'QQ service reported an error. Please try again.'
   }
+  const transportMsg = classifyQqTransportOrLlmError(scrubbed, locale)
+  if (transportMsg !== undefined) return transportMsg
   return scrubbed
 }
 

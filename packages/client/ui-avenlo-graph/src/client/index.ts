@@ -267,7 +267,15 @@ function registerGraphUi(ctx: Context): void {
     },
     protectPractice(sessionId, protectedGlobs, allowGlobs, signal) {
       const candidate = practiceRemote ?? readPracticeRemote(ctx)
-      if (candidate === undefined || typeof candidate.protect !== 'function') return Promise.resolve(undefined)
+      if (candidate === undefined || typeof candidate.protect !== 'function') {
+        return Promise.resolve({
+          ok: false as const,
+          error: {
+            code: 'PRACTICE_UNAVAILABLE',
+            message: 'Practice protection service is unavailable',
+          },
+        })
+      }
       return Promise.resolve(
         candidate.protect(sessionId, protectedGlobs, allowGlobs, signal ?? new AbortController().signal),
       )

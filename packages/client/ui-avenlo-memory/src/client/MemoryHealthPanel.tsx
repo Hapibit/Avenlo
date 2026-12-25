@@ -462,7 +462,6 @@ export function MemoryHealthPanel({
                         <span className={css.metaTone} data-tone="warn">
                           {t(DUPLICATE_REASON_KEYS[cluster.reason])}
                         </span>
-                        <span className={css.metaDivider} aria-hidden="true">·</span>
                         <span className={css.metaText}>
                           {t('healthDuplicateSimilarity', {
                             percent: Math.max(0, Math.min(100, Math.round(cluster.similarity * 100))),
@@ -511,10 +510,7 @@ export function MemoryHealthPanel({
                               {t(CONTRADICTION_REASON_KEYS[pair.reason])}
                             </span>
                             {displaySignal.length > 0 && (
-                              <>
-                                <span className={css.metaDivider} aria-hidden="true">·</span>
-                                <span className={css.metaSignal}>{displaySignal}</span>
-                              </>
+                              <span className={css.metaSignal}>{displaySignal}</span>
                             )}
                           </div>
                           {(
@@ -632,7 +628,6 @@ export function MemoryHealthPanel({
                       <div className={css.itemHeader}>
                         <div className={css.itemMeta}>
                           <span className={css.metaTone} data-tone="warn">{t(item.status)}</span>
-                          <span className={css.metaDivider} aria-hidden="true">·</span>
                           <span className={css.metaText}>{t(DOMAIN_KEYS[item.domain])}</span>
                         </div>
                         {onReverifyRecord !== undefined && (
@@ -677,9 +672,7 @@ export function MemoryHealthPanel({
                         <div className={css.itemHeader}>
                           <div className={css.itemMeta}>
                             <span className={css.metaTone} data-tone="warn">{t('healthFlakyBadge')}</span>
-                            <span className={css.metaDivider} aria-hidden="true">·</span>
                             <span className={css.metaText}>{t(DOMAIN_KEYS[item.domain])}</span>
-                            <span className={css.metaDivider} aria-hidden="true">·</span>
                             <span className={css.metaText}>
                               {t('healthFlakyScoreMeta', { score: item.utilityScore })}
                             </span>
@@ -724,11 +717,8 @@ export function MemoryHealthPanel({
                       <p className={css.itemText}>{candidate.text}</p>
                       <div className={css.itemMeta}>
                         <span className={css.metaText}>{t(ROT_REASON_KEYS[candidate.reason])}</span>
-                        <span className={css.metaDivider} aria-hidden="true">·</span>
                         <span className={css.metaText}>{t(DOMAIN_KEYS[candidate.domain])}</span>
-                        <span className={css.metaDivider} aria-hidden="true">·</span>
                         <span className={css.metaText}>{t(candidate.scopeKind)}</span>
-                        <span className={css.metaDivider} aria-hidden="true">·</span>
                         <span className={css.metaText}>
                           {t('healthRotMeta', {
                             days: Math.max(0, Math.round(candidate.idleDays)),

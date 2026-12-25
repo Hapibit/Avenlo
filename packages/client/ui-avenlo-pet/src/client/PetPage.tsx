@@ -27,6 +27,7 @@ import {
 import { PetPlacementSection } from './PetPlacementSection.tsx'
 import { PetSelectMenu } from './PetSelectMenu.tsx'
 import { DEFAULT_PET_SIZE_PX } from './pet-size.ts'
+import { formatPetFailureDetail } from './pet-error.ts'
 import type { PetPageInjected } from './types.ts'
 import { buildClientStartupGreeting } from './uuid.ts'
 import css from './PetPage.module.css'
@@ -352,17 +353,10 @@ export function PetPage({
       return true
     } catch (error) {
       if (!controller.signal.aborted) {
+        const key: PetKey = scope === 'growth' ? 'growthWriteFailed' : scope === 'whisper' ? 'whisperSaveFailed' : scope === 'proactive' ? 'proactiveSaveFailed' : 'writeFailed'
         setFailed(true)
-        setFeedback(
-          scope === 'growth'
-            ? 'growthWriteFailed'
-            : scope === 'whisper'
-              ? 'whisperSaveFailed'
-              : scope === 'proactive'
-                ? 'proactiveSaveFailed'
-                : 'writeFailed',
-        )
-        setFailureDetail(error instanceof Error ? error.message : String(error))
+        setFeedback(key)
+        setFailureDetail(formatPetFailureDetail(error, t(key)))
       }
       return false
     } finally {
@@ -391,7 +385,7 @@ export function PetPage({
       const resumed = await resumeFromPanicSilence()
       if (mountedRef.current && resumed === false) { setFailed(true); setFeedback('resumeFromPanicSilenceFailed'); setFailureDetail(null) }
     } catch (error) {
-      if (mountedRef.current) { setFailed(true); setFeedback('resumeFromPanicSilenceFailed'); setFailureDetail(error instanceof Error ? error.message : String(error)) }
+      if (mountedRef.current) { setFailed(true); setFeedback('resumeFromPanicSilenceFailed'); setFailureDetail(formatPetFailureDetail(error, t('resumeFromPanicSilenceFailed'))) }
     } finally {
       if (mountedRef.current) setResumingPanic(false)
     }
@@ -481,7 +475,7 @@ export function PetPage({
       selectedId.current = nextId
       setRequestedPetId(nextId)
     } catch (error) {
-      setCollectionFailure(error instanceof Error ? error.message : String(error))
+      setCollectionFailure(formatPetFailureDetail(error, t('petCollectionFailed')))
     }
   }
   const runCollectionAction = async (action: (signal: AbortSignal) => Promise<void>): Promise<void> => {
@@ -493,7 +487,7 @@ export function PetPage({
     try {
       await action(controller.signal)
     } catch (error) {
-      if (!controller.signal.aborted) setCollectionFailure(error instanceof Error ? error.message : String(error))
+      if (!controller.signal.aborted) setCollectionFailure(formatPetFailureDetail(error, t('petCollectionFailed')))
     } finally {
       if (collectionRequest.current === controller) {
         collectionRequest.current = null; collectionTarget.current = null
@@ -788,7 +782,6 @@ export function PetPage({
                     </button>
                   </div>
                   <Input
-                    className={css.pixelInput ?? ''}
                     id={`pet-size-${petId}`}
                     type="number"
                     min={1}
@@ -837,7 +830,6 @@ export function PetPage({
                 <label htmlFor={`${fieldId}-offset-x`} className={css.field}>
                   <span className={css.fieldLabel}>{t('offsetX')}</span>
                   <Input
-                    className={css.pixelInput ?? ''}
                     id={`${fieldId}-offset-x`}
                     type="number"
                     aria-invalid={!validOffsetX || undefined}
@@ -851,7 +843,6 @@ export function PetPage({
                 <label htmlFor={`${fieldId}-offset-y`} className={css.field}>
                   <span className={css.fieldLabel}>{t('offsetY')}</span>
                   <Input
-                    className={css.pixelInput ?? ''}
                     id={`${fieldId}-offset-y`}
                     type="number"
                     aria-invalid={!validOffsetY || undefined}

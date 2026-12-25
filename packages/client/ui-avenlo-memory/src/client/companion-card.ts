@@ -5,6 +5,7 @@
  * Only shareable identity (`name`, `description`) and `CompanionStyle` are ever serialized;
  * private memories, mood history, vitals, diaries, growth traits, and session IDs are excluded.
  */
+import { isPlainRecord } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { CompanionStyle, PersonaRecord, UserAddressEntry, UserAddressScene } from '@deepseek-ai/dsh-avenlo-companion/types'
 
 /** Current version tag for portable companion persona cards. */
@@ -91,15 +92,6 @@ export type CompanionPersonaCardParseErrorReason =
 export type CompanionPersonaCardParseResult =
   | { readonly ok: true; readonly card: CompanionPersonaCardV1 }
   | { readonly ok: false; readonly reason: CompanionPersonaCardParseErrorReason }
-
-/**
- * Check whether an unknown value is a non-null plain object record (excluding arrays).
- * @param value - Unknown value to inspect.
- * @returns `true` when `value` is a non-array object record.
- */
-export function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
 
 /**
  * Check whether an unknown value is a supported {@link CompanionStyle} length mode.

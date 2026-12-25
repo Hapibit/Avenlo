@@ -1,6 +1,6 @@
 import type React from 'react'
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Input, SegmentedControl } from '@deepseek-ai/dsh-client-ui-primitives'
 import { HomeCard } from '../HomeCard.tsx'
 import lifeCss from '../LifestylePanels.module.css'
 import { createQqTranslator, translateQqErrorCode, type QqLocale } from './locales.ts'
@@ -77,6 +77,7 @@ export function QqMemoriesCard(props: QqMemoriesCardProps): React.JSX.Element {
   const t = createQqTranslator(locale)
   const [showAll, setShowAll] = useState(false)
   const extractSelectId = useId()
+  const scopeFilterId = useId()
 
   const [loading, setLoading] = useState(Boolean(remote))
   const [memories, setMemories] = useState<readonly QqLearnedMemoryItem[]>([])
@@ -268,26 +269,26 @@ export function QqMemoriesCard(props: QqMemoriesCardProps): React.JSX.Element {
     >
       <div role="search" className={proCss.memoryToolbar}>
         <div className={proCss.memoryFilterRow}>
-          <input
+          <Input
             type="search"
-            className={proCss.searchInput}
+            className={proCss.searchInput ?? ''}
             aria-label={copy.searchLabel}
             placeholder={copy.searchPlaceholder}
             value={searchQuery}
             onChange={(event) => { setSearchQuery(event.currentTarget.value); setShowAll(false) }}
           />
-          <div className={proCss.scopeFilterGroup} role="group" aria-label={copy.scopeFilterAria}>
-            {SCOPE_FILTERS.map(filter => (
-              <button
-                key={filter}
-                type="button"
-                className={proCss.scopeFilterBtn}
-                aria-pressed={scopeFilter === filter}
-                onClick={() => { setScopeFilter(filter); setShowAll(false) }}
-              >
-                {copy.scopeFilterLabel(filter, counts[filter])}
-              </button>
-            ))}
+          <div className={proCss.scopeFilterWrap}>
+            <SegmentedControl<QqMemoryScopeFilter>
+              id={scopeFilterId}
+              label={copy.scopeFilterAria}
+              value={scopeFilter}
+              options={SCOPE_FILTERS.map(filter => ({
+                value: filter,
+                label: copy.scopeFilterLabel(filter, counts[filter]),
+              }))}
+              onChange={(next) => { setScopeFilter(next); setShowAll(false) }}
+              className={proCss.scopeFilterControl}
+            />
           </div>
         </div>
 

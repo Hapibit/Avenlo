@@ -2,6 +2,7 @@
  * Pure Markdown & structured JSON backup serializer and safe bounded import parser
  * for Avenlo long-term memories.
  */
+import { isPlainRecord } from '@deepseek-ai/dsh-client-ui-primitives'
 import type {
   MemoryCategory,
   MemoryDomain,
@@ -344,10 +345,6 @@ export function exportMemoriesToMarkdown(
   }
 
   return `${lines.join('\n').replace(/\n+$/u, '')}\n`
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function utf8ByteLength(value: string): number {

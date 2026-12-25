@@ -1,6 +1,7 @@
 /** Session-storage draft persistence helpers for companion identity and style editors. */
 import type { GrowthId } from '@deepseek-ai/dsh-avenlo-companion/types'
-import { isCompanionStyle, isPlainRecord } from './companion-card.ts'
+import { isPlainRecord } from '@deepseek-ai/dsh-client-ui-primitives'
+import { isCompanionStyle } from './companion-card.ts'
 import { samePersonaIdentity, samePersonaStyle } from './CompanionSettings.tsx'
 import type {
   CompanionEditDrafts,

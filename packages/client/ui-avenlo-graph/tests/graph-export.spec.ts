@@ -392,6 +392,11 @@ describe('graph-export domain module', () => {
 
     const emptyCanvasSvg = buildGraphSvgString([], [])
     expect(emptyCanvasSvg).toContain('viewBox="0 0 480 280"')
+
+    const darkSvg = buildGraphSvgString(rfNodes, rfEdges, { title: 'Live Canvas', theme: 'dark' })
+    const lightSvg = buildGraphSvgString(rfNodes, rfEdges, { title: 'Live Canvas', theme: 'light' })
+    expect(darkSvg).toContain('fill="#161618"')
+    expect(lightSvg).toContain('fill="#F5F6F8"')
   })
 
   it('escapes brackets and parentheses in Markdown footnote link text and URLs', () => {

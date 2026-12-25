@@ -4,6 +4,7 @@ import { Button, Input, Switch, Tag } from '@deepseek-ai/dsh-client-ui-primitive
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 import type { PetCustomAppearance, PetImportFile, PetUpdate, PetView } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { NS, PetKey } from './locales.ts'
+import { formatPetFailureDetail } from './pet-error.ts'
 import type { PetPageInjected } from './types.ts'
 import css from './PetPage.module.css'
 
@@ -736,7 +737,7 @@ export function PetAppearanceSection({
           </div>
         </div>
         {feedbackScope === 'growth' && feedback !== null && <p role={failed ? 'alert' : 'status'} className={css.feedback}>
-          {t(feedback)}{failureDetail !== null && <span data-pet-failure-detail=""> {failureDetail}</span>}
+          {t(feedback)}{failureDetail !== null && formatPetFailureDetail(failureDetail, t(feedback)) !== null && <span data-pet-failure-detail=""> {formatPetFailureDetail(failureDetail, t(feedback))}</span>}
         </p>}
         {data.growth.stages.length === 0 ? <div className={css.stageConfirm}>
           <p className={css.hint}>{t('noStages')}</p>

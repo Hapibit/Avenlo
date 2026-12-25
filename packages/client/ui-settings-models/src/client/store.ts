@@ -387,10 +387,19 @@ export function onboardingReadiness(state: ModelsSettingsState): OnboardingReadi
     }
   }
   if (state.rows.some(providerUsable)) return { kind: 'provider-ready' }
-  const row = state.rows.find(candidate =>
+  const deepSeekRow = state.rows.find(candidate =>
     candidate.entry.provider === 'deepseek-official'
     && candidate.entry.settingsNs === 'llm-deepseek'
     && candidate.entry.settingsPath.length === 0)
+  const bailianRow = state.rows.find(candidate =>
+    candidate.entry.provider === 'aliyun-bailian'
+    && candidate.entry.settingsNs === 'llm-pi-ai'
+    && candidate.entry.settingsPath.length === 2
+    && candidate.entry.settingsPath[0] === 'providers'
+    && candidate.entry.settingsPath[1] === 'aliyun-bailian')
+  const row = deepSeekRow?.entry.active ? deepSeekRow
+    : bailianRow?.entry.active ? bailianRow
+      : deepSeekRow ?? bailianRow
   if (row === undefined) return { kind: 'adapter-absent' }
   if (!row.entry.active) {
     return {

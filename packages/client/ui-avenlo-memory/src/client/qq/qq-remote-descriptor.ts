@@ -25,6 +25,7 @@ const lazySchema = (build: SchemaFactory): SchemaFactory => {
 const optStr = () => z.union([z.undefined(), z.string()]).readonly().optional()
 const optBool = () => z.union([z.undefined(), z.literal(false), z.literal(true)]).readonly().optional()
 const optNum = () => z.union([z.undefined(), z.number()]).readonly().optional()
+const optNullableNum = () => z.union([z.undefined(), z.literal(null), z.number()]).readonly().optional()
 
 const deliveryTarget = () => z.union([
   z.literal('desktop_pet'),
@@ -70,6 +71,7 @@ const surfWatchModeSchema = () => z.union([
 const surfStatusObject = () => z.object({
   enabled: z.boolean().readonly(),
   pausedUntilMs: z.union([z.literal(null), z.number()]).readonly(),
+  douyinPausedUntilMs: optNullableNum(),
   lastSurfAt: z.union([z.literal(null), z.number()]).readonly(),
   lastReason: z.union([z.literal(null), z.string()]).readonly(),
   running: z.boolean().readonly(),
@@ -117,6 +119,7 @@ const overviewObject = () => z.object({
     enabled: z.boolean().readonly(),
     publicCommentLockedOff: z.literal(true).readonly(),
     biliPausedUntilMs: z.union([z.literal(null), z.number()]).readonly(),
+    douyinPausedUntilMs: optNullableNum(),
     dailyTokensUsed: z.number().readonly(),
     dailyTokensCap: z.literal(12000).readonly(),
     frameCount: optNum(),

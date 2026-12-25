@@ -89,3 +89,28 @@ export function serializeSafeInlineJson(value: unknown): string {
   SAFE_INLINE_JSON_ESCAPE_RE.lastIndex = 0
   return serialized.replace(SAFE_INLINE_JSON_ESCAPE_RE, ch => SAFE_INLINE_JSON_ESCAPES[ch] ?? ch)
 }
+
+const HTML_ESCAPE_TEST_RE = /[&<>"']/u
+const HTML_ESCAPE_REPLACE_RE = /[&<>"']/gu
+const HTML_ATTR_ESCAPE_TEST_RE = /[&"<>]/u
+const HTML_ATTR_ESCAPE_REPLACE_RE = /[&"<>]/gu
+const HTML_ESCAPE_MAP: Readonly<Record<string, string>> = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+}
+
+/**
+ * Escape HTML special characters for text/attribute interpolation.
+ * @param value - Raw string to escape.
+ * @param mode - `'html'` (default) escapes `& < > " '`; `'double-quoted-attr'` preserves `'` inside double-quoted attributes.
+ * @returns Escaped HTML-safe string.
+ */
+export function escapeHtml(value: string, mode: 'html' | 'double-quoted-attr' = 'html'): string {
+  const testPattern = mode === 'double-quoted-attr' ? HTML_ATTR_ESCAPE_TEST_RE : HTML_ESCAPE_TEST_RE
+  if (!testPattern.test(value)) return value
+  const replacePattern = mode === 'double-quoted-attr' ? HTML_ATTR_ESCAPE_REPLACE_RE : HTML_ESCAPE_REPLACE_RE
+  return value.replace(replacePattern, ch => HTML_ESCAPE_MAP[ch] ?? ch)
+}

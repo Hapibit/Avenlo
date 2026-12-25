@@ -1,6 +1,6 @@
 import type React from 'react'
 import { useEffect, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent, type KeyboardEvent } from 'react'
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Input, Pill } from '@deepseek-ai/dsh-client-ui-primitives'
 import { HomeCard } from '../HomeCard.tsx'
 import lifeCss from '../LifestylePanels.module.css'
 import {
@@ -452,19 +452,19 @@ export function QqStickersPanel(props: QqStickersPanelProps): React.JSX.Element 
           {QQ_STICKER_TAG_CHIPS.map((chip) => {
             const selected = activeTag === chip.filterValue
             return (
-              <button
+              <Pill
                 key={chip.filterValue || 'all'}
-                type="button"
-                className={stCss.filterChip}
+                active={selected}
                 aria-pressed={selected}
                 data-active={selected ? 'true' : 'false'}
+                className={stCss.filterChip}
                 onClick={() => {
                   setUploadError(null)
                   onSelectFilterTag(chip.filterValue)
                 }}
               >
                 {t.stickerChip(chip)}
-              </button>
+              </Pill>
             )
           })}
         </div>
@@ -606,16 +606,16 @@ export function QqStickersPanel(props: QqStickersPanelProps): React.JSX.Element 
                     >
                       <label className={stCss.stickerEditField}>
                         <span className={stCss.stickerEditLabel}>{t.stickers.editCaptionLabel}</span>
-                        <input
+                        <Input
                           ref={editCaptionInputRef}
                           type="text"
-                          className={stCss.stickerEditInput}
+                          className={stCss.stickerEditInput ?? ''}
                           maxLength={48}
                           placeholder={t.stickers.editCaptionPlaceholder}
                           value={editCaption}
                           disabled={savingEdit}
                           onChange={(e) => {
-                            setEditCaption(e.target.value)
+                            setEditCaption(e.currentTarget.value)
                             if (editError) setEditError(null)
                           }}
                           onKeyDown={onEditKeyDown}
@@ -623,15 +623,15 @@ export function QqStickersPanel(props: QqStickersPanelProps): React.JSX.Element 
                       </label>
                       <label className={stCss.stickerEditField}>
                         <span className={stCss.stickerEditLabel}>{t.stickers.editTagsLabel}</span>
-                        <input
+                        <Input
                           type="text"
-                          className={stCss.stickerEditInput}
+                          className={stCss.stickerEditInput ?? ''}
                           maxLength={96}
                           placeholder={t.stickers.editTagsPlaceholder}
                           value={editTagsText}
                           disabled={savingEdit}
                           onChange={(e) => {
-                            setEditTagsText(e.target.value)
+                            setEditTagsText(e.currentTarget.value)
                             if (editError) setEditError(null)
                           }}
                           onKeyDown={onEditKeyDown}
@@ -641,21 +641,24 @@ export function QqStickersPanel(props: QqStickersPanelProps): React.JSX.Element 
                         <p role="alert" className={stCss.stickerEditError}>{editError}</p>
                       )}
                       <div className={stCss.stickerEditActions}>
-                        <button
+                        <Button
                           type="submit"
-                          className={`${stCss.stickerActionBtn} ${stCss.stickerSaveBtn}`}
+                          size="sm"
+                          variant="primary"
+                          className={stCss.stickerActionBtn}
                           disabled={savingEdit || !remote}
                         >
                           {savingEdit ? t.stickers.editSavingButton : t.stickers.editSaveButton}
-                        </button>
-                        <button
-                          type="button"
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
                           className={stCss.stickerActionBtn}
                           disabled={savingEdit}
                           onClick={cancelEditSticker}
                         >
                           {t.stickers.editCancelButton}
-                        </button>
+                        </Button>
                       </div>
                     </form>
                   ) : (
@@ -676,17 +679,19 @@ export function QqStickersPanel(props: QqStickersPanelProps): React.JSX.Element 
                         </span>
                       </div>
                       <div className={stCss.stickerActions}>
-                        <button
-                          type="button"
+                        <Button
+                          size="sm"
+                          variant="outline"
                           className={stCss.stickerActionBtn}
                           aria-pressed={st.pinManual}
                           disabled={stickerBusy}
                           onClick={() => { onTogglePin(st) }}
                         >
                           {st.pinManual ? t.unpinButton : t.pinButton}
-                        </button>
-                        <button
-                          type="button"
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
                           className={stCss.stickerActionBtn}
                           aria-pressed={st.noRandom}
                           data-active={st.noRandom ? 'true' : 'false'}
@@ -695,23 +700,25 @@ export function QqStickersPanel(props: QqStickersPanelProps): React.JSX.Element 
                           onClick={() => { onToggleNoRandom(st) }}
                         >
                           {st.noRandom ? t.noRandomLockedButton : t.allowRandomButton}
-                        </button>
-                        <button
-                          type="button"
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
                           className={stCss.stickerActionBtn}
                           disabled={stickerBusy || !remote}
                           onClick={() => { startEditSticker(st) }}
                         >
                           {t.stickers.editButton}
-                        </button>
-                        <button
-                          type="button"
-                          className={`${stCss.stickerActionBtn} ${stCss.stickerDeleteBtn}`}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className={`${stCss.stickerActionBtn ?? ''} ${stCss.stickerDeleteBtn ?? ''}`}
                           disabled={stickerBusy}
                           onClick={() => { onDeleteSticker(st) }}
                         >
                           {t.deleteButton}
-                        </button>
+                        </Button>
                       </div>
                     </>
                   )}

@@ -492,18 +492,36 @@ describe('QqProactiveSection controls, progress bar, save/discard & triggerProac
     render(<QqCompanionPane remote={remote} active sampleTabLabel="QQ 分身" />)
     await waitFor(() => { expect(screen.getByText(zhT.phaseSaved)).toBeTruthy() })
 
-    // Verify heading, tension progress bar, and owner nickname sync note.
-    expect(screen.getByRole('heading', { name: proT.sectionTitle })).toBeTruthy()
+    // Verify heading, top-level switch & tension progress bar sit outside <details>.
+    const proHeading = screen.getByRole('heading', { name: proT.sectionTitle })
+    expect(proHeading.closest('details')).toBeNull()
+    const enableSwitch = screen.getByRole('switch', { name: proT.enableCheck })
+    expect(enableSwitch.closest('details')).toBeNull()
+    expect(enableSwitch.getAttribute('aria-checked')).toBe('false')
     const progressEl = screen.getByRole('progressbar', { name: proT.tensionProgressAria })
+    expect(progressEl.closest('details')).toBeNull()
     expect(progressEl.getAttribute('value')).toBe('42')
     expect(progressEl.getAttribute('max')).toBe('85')
+    expect(progressEl.getAttribute('data-disabled')).toBe('true')
+    expect(progressEl.parentElement?.getAttribute('data-disabled')).toBe('true')
+    expect(screen.getByText(proT.tensionLabel)).toBeTruthy()
     expect(screen.getByText('42 / 85')).toBeTruthy()
+    const topLevelTriggerBtn = screen.getByRole('button', { name: proT.triggerNowButton })
+    expect(topLevelTriggerBtn.closest('details')).toBeNull()
+
+    // Toggle top-level switch directly, then expand <details> for tuning sliders.
+    fireEvent.click(enableSwitch)
+    expect(enableSwitch.getAttribute('aria-checked')).toBe('true')
+    expect(progressEl.getAttribute('data-disabled')).toBeNull()
+    expect(progressEl.parentElement?.getAttribute('data-disabled')).toBeNull()
+    const proDetailsSummary = screen.getByText('阈值、涨速与安静时段')
+    expect(proDetailsSummary.closest('summary')?.querySelector('h1,h2,h3,h4,h5,h6')).toBeNull()
+    fireEvent.click(proDetailsSummary)
     expect(screen.getByText(proT.ownerAddressSyncNote)).toBeTruthy()
     expect(proT.ownerAddressSyncNote).toContain('「你的 QQ 号」')
     expect(proT.ownerAddressSyncNote).not.toContain('主人验证 QQ 号')
 
-    // Edit all 6 proactive fields and save.
-    fireEvent.click(screen.getByRole('checkbox', { name: proT.enableCheck }))
+    // Edit remaining 5 proactive fields and save.
     fireEvent.change(screen.getByRole('slider', { name: proT.thresholdLabel }), { target: { value: '70' } })
     fireEvent.change(screen.getByRole('slider', { name: proT.rateLabel }), { target: { value: '1.2' } })
     fireEvent.change(screen.getByRole('spinbutton', { name: proT.minIntervalLabel }), { target: { value: '120' } })
@@ -557,6 +575,24 @@ describe('QqProactiveSection controls, progress bar, save/discard & triggerProac
       expect(/[\u3400-\u9fff]/u.test(translateProactiveReason(code, 'en'))).toBe(false)
     }
     expect(translateProactiveReason('llm_failed:DeepSeek Messages transport failed', 'zh')).not.toContain('llm_failed:')
+    expect(translateProactiveReason('llm_failed:DeepSeek Messages transport failed', 'zh')).not.toMatch(/DeepSeek Messages|transport failed/i)
+    expect(translateProactiveReason('llm_failed:DeepSeek Messages transport failed', 'en')).not.toMatch(/llm_failed:|DeepSeek Messages|transport failed/i)
+    for (const rawCode of [
+      'llm_failed:HTTP 401 unauthorized',
+      'llm_failed:402 insufficient balance',
+      'llm_failed:429 rate limit exceeded',
+      'llm_failed:ERR_INVALID_URL',
+      'llm_failed:ECONNREFUSED',
+      'llm_failed:EAI_AGAIN',
+      'llm_failed:fetch failed',
+    ]) {
+      const zhMsg = translateProactiveReason(rawCode, 'zh')
+      const enMsg = translateProactiveReason(rawCode, 'en')
+      expect(/[\u3400-\u9fff]/u.test(zhMsg), `expected CJK for ${rawCode}: ${zhMsg}`).toBe(true)
+      expect(zhMsg).not.toMatch(/llm_failed:|DeepSeek Messages|ERR_INVALID_URL|ECONNREFUSED|EAI_AGAIN|fetch failed/i)
+      expect(enMsg).not.toMatch(/llm_failed:|ERR_INVALID_URL|ECONNREFUSED|EAI_AGAIN/i)
+      expect(enMsg).not.toContain('—')
+    }
   })
 })
 
@@ -607,16 +643,16 @@ describe('QqMemoriesCard listing, filtering, deletion & extraction', () => {
     expect(dmRow.textContent).toContain('阿晴（好友私聊）')
     expect(dmRow.textContent).not.toContain(memT.bridgedToCoreLabel)
 
-    // Scope filter narrows rows accurately with clean single-row labels (no nested parens).
-    const scopeGroup = screen.getByRole('group', { name: memT.scopeFilterAria })
-    expect(within(scopeGroup).getByRole('button', { name: '主人 1' })).toBeTruthy()
-    expect(within(scopeGroup).getByRole('button', { name: '私聊 1' })).toBeTruthy()
-    fireEvent.click(within(scopeGroup).getByRole('button', { name: '群聊 1' }))
+    // Scope filter uses SegmentedControl (tablist/tab) accurately with clean single-row labels.
+    const scopeGroup = screen.getByRole('tablist', { name: memT.scopeFilterAria })
+    expect(within(scopeGroup).getByRole('tab', { name: '主人 1' })).toBeTruthy()
+    expect(within(scopeGroup).getByRole('tab', { name: '私聊 1' })).toBeTruthy()
+    fireEvent.click(within(scopeGroup).getByRole('tab', { name: '群聊 1' }))
     expect(within(screen.getByRole('list', { name: memT.listAria })).getAllByRole('listitem')).toHaveLength(1)
     expect(screen.getByText(/合作解谜游戏/)).toBeTruthy()
 
     // Search filter + clear filter recovery.
-    fireEvent.click(within(scopeGroup).getByRole('button', { name: '全部 3' }))
+    fireEvent.click(within(scopeGroup).getByRole('tab', { name: '全部 3' }))
     const searchBox = screen.getByRole('searchbox', { name: memT.searchLabel })
     fireEvent.change(searchBox, { target: { value: '乌龙茶' } })
     expect(within(screen.getByRole('list', { name: memT.listAria })).getAllByRole('listitem')).toHaveLength(1)

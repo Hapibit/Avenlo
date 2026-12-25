@@ -10,7 +10,6 @@ export interface QqAgentWorkCopy {
   readonly targetSessionLabel: string
   readonly targetSessionAria: string
   readonly autoSelectSessionOption: string
-  readonly taskStatusLabel: string
   readonly cancelTaskButton: string
   readonly cancellingButton: string
   readonly cancelledFeedback: string
@@ -38,7 +37,6 @@ export function createQqAgentWorkTranslator(locale: QqLocale): QqAgentWorkCopy {
       targetSessionLabel: 'Target desktop session',
       targetSessionAria: 'Select target desktop Agent session',
       autoSelectSessionOption: 'Auto-select most recently active desktop session',
-      taskStatusLabel: 'Desktop task status',
       cancelTaskButton: 'Cancel Task',
       cancellingButton: 'Cancelling…',
       cancelledFeedback: 'Cancelled the running desktop task.',
@@ -90,7 +88,6 @@ export function createQqAgentWorkTranslator(locale: QqLocale): QqAgentWorkCopy {
     targetSessionLabel: '目标桌面会话',
     targetSessionAria: '选择接收 QQ 任务的目标桌面会话',
     autoSelectSessionOption: '自动选择最近活跃桌面会话',
-    taskStatusLabel: '当前任务状态',
     cancelTaskButton: '取消任务',
     cancellingButton: '正在取消…',
     cancelledFeedback: '已取消正在执行的电脑任务。',

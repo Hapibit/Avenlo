@@ -763,4 +763,107 @@ describe('P1 PersonalTodos & CompanionPromises real-time sync and overdue priori
       vi.useRealTimers()
     }
   })
+
+  it('skips memory-only subscribeChanges in CompanionPromises, requires 2-step delete, and renders retry on failed load', async () => {
+    vi.useFakeTimers()
+    try {
+      const addresses: string[] = []
+      let notifyChange: ((scope?: 'memory' | 'companion') => void) | undefined
+      let shouldFail = false
+      const onPromisesChanged = vi.fn()
+      const applyLife = vi.fn(async () => {})
+      const useResource = ((address: string) => {
+        addresses.push(address)
+        if (shouldFail) {
+          return { status: 'failed', value: undefined, failure: new Error('companion offline') }
+        }
+        const base = lifestyleFixture()
+        base.life.promises = [{
+          id: 'p-del',
+          text: '待确认删除的约定',
+          dueAt: 0,
+          status: 'pending' as const,
+          source: 'user',
+          conversation: 'c1',
+          createdAt: 1,
+          doneAt: 0,
+          remindedAt: 0,
+        }]
+        return { status: 'live', value: base, failure: undefined }
+      }) as never
+
+      const view = render(
+        <CompanionPromises
+          active
+          t={tZh}
+          useResource={useResource}
+          subscribeChanges={(refresh) => { notifyChange = refresh }}
+          onPromisesChanged={onPromisesChanged}
+          companionActions={{
+            savePersona: vi.fn(),
+            setGrowthEnabled: vi.fn(),
+            addGrowth: vi.fn(),
+            editGrowth: vi.fn(),
+            removeGrowth: vi.fn(),
+            applyLife,
+          }}
+        />,
+      )
+
+      expect(addresses.at(-1)?.endsWith('/0')).toBe(true)
+      act(() => { notifyChange?.('memory') })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(150)
+      })
+      expect(addresses.at(-1)?.endsWith('/0')).toBe(true)
+
+      act(() => { notifyChange?.('companion') })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(150)
+      })
+      expect(addresses.at(-1)?.endsWith('/1')).toBe(true)
+
+      const card = screen.getByRole('region', { name: zh.companionPromisesHeading })
+      fireEvent.click(within(card).getByRole('button', { name: zh.lifeRemove }))
+      expect(applyLife).not.toHaveBeenCalled()
+      fireEvent.click(within(card).getByRole('button', { name: zh.cancelSettings }))
+      expect(applyLife).not.toHaveBeenCalled()
+      expect(within(card).getByRole('button', { name: zh.lifeMarkDone })).toBeTruthy()
+
+      fireEvent.click(within(card).getByRole('button', { name: zh.lifeRemove }))
+      await act(async () => {
+        fireEvent.click(within(card).getByRole('button', { name: zh.lifeConfirmRemove }))
+      })
+      expect(applyLife).toHaveBeenCalledWith({ kind: 'promise-remove', id: 'p-del' }, expect.any(AbortSignal))
+      expect(onPromisesChanged).toHaveBeenCalledTimes(1)
+
+      shouldFail = true
+      view.rerender(
+        <CompanionPromises
+          active
+          t={tZh}
+          useResource={useResource}
+          subscribeChanges={(refresh) => { notifyChange = refresh }}
+          onPromisesChanged={onPromisesChanged}
+          companionActions={{
+            savePersona: vi.fn(),
+            setGrowthEnabled: vi.fn(),
+            addGrowth: vi.fn(),
+            editGrowth: vi.fn(),
+            removeGrowth: vi.fn(),
+            applyLife,
+          }}
+        />,
+      )
+      const alert = screen.getByRole('alert')
+      expect(alert.textContent).toContain(zh.lifeReadFailed)
+      expect(alert.textContent).toContain('companion offline')
+      shouldFail = false
+      fireEvent.click(within(alert).getByRole('button', { name: zh.lifeRetry }))
+      expect(screen.getByRole('region', { name: zh.companionPromisesHeading })).toBeTruthy()
+      expect(screen.queryByRole('alert')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

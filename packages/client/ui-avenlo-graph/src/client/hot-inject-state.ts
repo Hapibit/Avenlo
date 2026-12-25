@@ -3,6 +3,7 @@
  * & honest revocable queue dock.
  */
 import type { SessionFace } from '@deepseek-ai/dsh-api-session-controller/client'
+import { isPlainRecord } from '@deepseek-ai/dsh-client-ui-primitives'
 
 /** Branded item id accepted by `ISession.updateQueue`. */
 export type HotInjectQueueItemId = Parameters<SessionFace['updateQueue']>[0]
@@ -49,10 +50,6 @@ export type HotInjectRevokeEntry =
 
 export type HotInjectRevokeMap = Readonly<Record<string, HotInjectRevokeEntry>>
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
 function parseInboxLane(
   rawList: unknown,
   lane: 'next-step' | 'next-turn',
@@ -60,12 +57,12 @@ function parseInboxLane(
   if (!Array.isArray(rawList)) return []
   const items: HotInjectQueueItem[] = []
   for (const candidate of rawList) {
-    if (!isRecord(candidate) || typeof candidate.id !== 'string' || candidate.id === '') continue
+    if (!isPlainRecord(candidate) || typeof candidate.id !== 'string' || candidate.id === '') continue
     const textParts: string[] = []
     let hasAttachments = false
     if (Array.isArray(candidate.content)) {
       for (const block of candidate.content) {
-        if (!isRecord(block)) continue
+        if (!isPlainRecord(block)) continue
         if (block.type === 'text' && typeof block.text === 'string') {
           textParts.push(block.text)
         } else if (block.type === 'image' || block.type === 'file') {
@@ -90,7 +87,7 @@ function parseInboxLane(
  * into ordered steering + pending queue items.
  */
 export function parseInboxProjection(raw: unknown): readonly HotInjectQueueItem[] {
-  if (!isRecord(raw)) return []
+  if (!isPlainRecord(raw)) return []
   const steering = parseInboxLane(raw['next-step'], 'next-step')
   const pending = parseInboxLane(raw['next-turn'], 'next-turn')
   return [...steering, ...pending]

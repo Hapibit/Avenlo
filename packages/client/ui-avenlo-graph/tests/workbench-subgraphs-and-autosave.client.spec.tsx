@@ -617,7 +617,107 @@ describe('Graph Workbench UX, subgraphs, autosave, and Client Integration', () =
     expect(drafts[4]).toContain('concept-only')
   })
 
-  it('creates child subgraphs, renders returnToMasterGraph breadcrumb, and flushes child edits before returning', async () => {
+  it('never fakes practiceDrafted when practice protection is missing, returns unavailable/undefined, or fails', async () => {
+    const sid = 'practice-guard-honesty'
+    const store = getGraphSessionStore(sid, zh.fileName)
+    store.loadSynchronizedText(JSON.stringify({
+      format: 'avenlo-graph',
+      version: 1,
+      name: 'Honest Practice',
+      nodes: [{ id: 'n1', label: 'Mutex', x: 0, y: 0 }],
+      edges: [],
+    }), 'honest.graph.json')
+    act(() => {
+      store.setNodes(list => list.map(node => ({ ...node, selected: true })), { persist: false })
+    })
+    const drafts: string[] = []
+    setSessionDrafter(async (_id, draft) => {
+      drafts.push(draft)
+      return 'drafted'
+    })
+
+    const updateSpy = vi.fn(async () => ({ ok: true as const, value: undefined }))
+    const baseRemote: GraphSelectionRemote = {
+      update: updateSpy,
+      clear: vi.fn(async () => ({ ok: true as const, value: undefined })),
+      current: vi.fn(async () => ({ ok: true as const, value: null })),
+      watch: () => emptySelectionStream(),
+      watchWrites: () => emptyWriteStream(),
+      readGraph: vi.fn(async () => ({ ok: true as const, value: { filePath: 'honest.graph.json', text: '{}', sha256: '0'.repeat(64), workspaceId: 'ws-1' } })),
+      writeGraph: vi.fn(async () => ({ ok: true as const, value: { filePath: 'honest.graph.json', text: '{}', sha256: '0'.repeat(64), workspaceId: 'ws-1' } })),
+    }
+
+    const scenarios: readonly {
+      readonly label: string
+      readonly remote: GraphSelectionRemote
+      readonly expectedStatus: string
+    }[] = [
+      {
+        label: 'missing protectPractice',
+        remote: baseRemote,
+        expectedStatus: zh.practiceUnavailable,
+      },
+      {
+        label: 'PRACTICE_UNAVAILABLE envelope',
+        remote: {
+          ...baseRemote,
+          protectPractice: vi.fn(async () => ({
+            ok: false,
+            error: { code: 'PRACTICE_UNAVAILABLE', message: 'Practice protection service is unavailable' },
+          })),
+        },
+        expectedStatus: zh.practiceUnavailable,
+      },
+      {
+        label: 'undefined reply',
+        remote: {
+          ...baseRemote,
+          protectPractice: vi.fn(async () => undefined),
+        },
+        expectedStatus: zh.practiceUnavailable,
+      },
+      {
+        label: 'service failure envelope',
+        remote: {
+          ...baseRemote,
+          protectPractice: vi.fn(async () => ({
+            ok: false,
+            error: { code: 'PERMISSION_DENIED', message: 'denied' },
+          })),
+        },
+        expectedStatus: zh.practiceFailed,
+      },
+    ]
+
+    for (const scenario of scenarios) {
+      await act(async () => {
+        root?.render(
+          <ReactFlowProvider>
+            <GraphCanvas
+              t={(key: GraphKey) => zh[key]}
+              sessionId={sid}
+              useSessions={select => select(emptySessionList)}
+              useWorkspaces={select => select(emptyWorkspaces)}
+              selection={scenario.remote}
+              managedWrites
+            />
+          </ReactFlowProvider>,
+        )
+      })
+      const practiceBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+        btn => btn.getAttribute('aria-label') === zh.practiceSelection,
+      )
+      expect(practiceBtn, scenario.label).toBeDefined()
+      await act(async () => { practiceBtn?.click() })
+      const statusEl = container.querySelector('[role="status"]')
+      expect(statusEl?.textContent, scenario.label).toBe(scenario.expectedStatus)
+      expect(statusEl?.textContent, scenario.label).not.toBe(zh.practiceDrafted)
+      expect(drafts, scenario.label).toHaveLength(0)
+      expect(updateSpy, scenario.label).not.toHaveBeenCalled()
+    }
+  })
+
+  it('creates child subgraphs, renders returnUpOneLevel breadcrumb, and flushes child edits before returning', async () => {
     const sid = 'wave3a-master-child'
     const workspaceId = 'd'.repeat(64)
     const masterSha1 = '1'.repeat(64)
@@ -782,8 +882,8 @@ describe('Graph Workbench UX, subgraphs, autosave, and Client Integration', () =
     const moreMenuLabels = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]'))
       .map(btn => btn.textContent)
     expect(moreMenuLabels).not.toContain(zh.autoLayout)
-    expect(moreMenuLabels).not.toContain(zh.layoutVertical)
-    expect(moreMenuLabels).not.toContain(zh.layoutHorizontal)
+    expect(moreMenuLabels).not.toContain('纵向分层布局')
+    expect(moreMenuLabels).not.toContain('横向流程布局')
     expect(moreMenuLabels).not.toContain(zh.exportSvg)
     act(() => { container.querySelector<HTMLButtonElement>(`button[aria-label="${zh.moreActions}"]`)?.click() })
 

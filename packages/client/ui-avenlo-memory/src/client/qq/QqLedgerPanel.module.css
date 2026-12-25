@@ -111,52 +111,20 @@
   min-width: 0;
 }
 
-.surfFilterGroup {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  scrollbar-width: none;
-  gap: 2px;
-  padding: 2px;
-  border-radius: var(--dsw-radius-md);
-  background: var(--dsw-alias-settings-well-fill, var(--dsw-alias-bg-layer-2));
+.surfFilterWrap {
   max-width: 100%;
   min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 
-.surfFilterGroup::-webkit-scrollbar {
+.surfFilterWrap::-webkit-scrollbar {
   display: none;
 }
 
-.surfFilterBtn {
-  box-sizing: border-box;
-  flex: 0 0 auto;
-  min-height: 28px;
-  padding: 4px 10px;
-  border: 0.5px solid transparent;
-  border-radius: var(--dsw-radius-sm);
-  background: transparent;
-  color: var(--dsw-alias-label-secondary);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1.4;
+.surfFilterControl {
+  flex-wrap: nowrap;
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
-}
-
-.surfFilterBtn[aria-pressed="true"] {
-  border-color: var(--dsw-alias-border-l2);
-  background: var(--dsw-alias-bg-layer-1);
-  color: var(--dsw-alias-label-primary);
-}
-
-.surfFilterBtn:focus-visible {
-  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-  outline-offset: 1px;
 }
 
 /* Flush hairline watched-video list (zero nested card cages). */
@@ -290,10 +258,6 @@
     border-color: var(--dsw-alias-border-l4, var(--dsw-alias-border-l3));
   }
 
-  .surfFilterBtn:hover:not([aria-pressed="true"]) {
-    color: var(--dsw-alias-label-primary);
-  }
-
   .surfExternalLink:hover {
     background: var(--dsw-alias-interactive-bg-hover);
     text-decoration: underline;
@@ -301,15 +265,17 @@
   }
 }
 
-@media (pointer: coarse) {
-  .surfFilterBtn,
+@media (pointer: coarse), (max-width: 688px) {
+  .surfSelect,
+  .surfFilterControl [role="tab"],
   .surfExternalLink {
     min-height: 36px;
+    height: 36px;
   }
 }
 
 @container (max-width: 520px) {
-  .surfFilterBtn,
+  .surfFilterControl [role="tab"],
   .surfExternalLink {
     min-height: 36px;
   }
@@ -317,7 +283,6 @@
 
 @media (prefers-reduced-motion: reduce) {
   .surfSelect,
-  .surfFilterBtn,
   .surfExternalLink {
     transition: none;
   }

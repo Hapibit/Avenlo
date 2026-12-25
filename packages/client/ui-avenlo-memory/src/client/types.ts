@@ -193,8 +193,10 @@ export interface MemoryPageView extends MemoryOverview {
 }
 /** The global companion read does not need an Agent or a Session. */
 export type CompanionPageView = { persona: PersonaRecord; current: CompanionSnapshot }
+/** Source stream tag carried by live invalidation callbacks so listeners skip unrelated streams. */
+export type MemoryChangeScope = 'memory' | 'companion'
 /** Invalidates an open view on a Host revision until the owning signal aborts. */
-export type MemoryChangeSubscription = (refresh: () => void, signal: AbortSignal) => void
+export type MemoryChangeSubscription = (refresh: (scope?: MemoryChangeScope) => void, signal: AbortSignal) => void
 /** 可供模拟生活自主调度选择和绑定的根会话选项。 */
 export interface CompanionRootSessionOption {
   readonly id: string

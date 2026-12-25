@@ -496,6 +496,7 @@ describe('Phase 2: Companion Prop Handoff & Memory/History P0/P1/P2 Fixes', () =
 
     // Switch to History & Evolution -> inherited filter pill, filtered count, and honest disabled tooltip without session
     fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
+    fireEvent.click(screen.getByRole('tab', { name: `${zh.changesTab} 1` }))
     expect(screen.getByText(`${zh.memoryAppliedFilters} · ${zh.ai_background}`)).toBeTruthy()
     expect(screen.getByText(translate('filteredResultCount', { count: 1 }))).toBeTruthy()
     const reviewBtn = screen.getByRole('button', { name: zh.memoryReviewAction })
@@ -530,7 +531,7 @@ describe('Phase 2: Companion Prop Handoff & Memory/History P0/P1/P2 Fixes', () =
     expect(within(region).getByText(/建议合并咖啡偏好/u)).toBeTruthy()
   })
 
-  it('[P0-2] honestly reports readOnlyExport local memory cards without reusing ledgerChecked toast', async () => {
+  it('[P0-2] removes the dead local-card scan stub button while keeping ledger verification intact', async () => {
     const pageView = makePageView()
     const scanLocalCardEdits = vi.fn(async () => ({
       scannedFiles: 0,
@@ -543,14 +544,9 @@ describe('Phase 2: Companion Prop Handoff & Memory/History P0/P1/P2 Fixes', () =
 
     render(<CompanionPage {...props} />)
     fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: zh.scanLocalCardsAction }))
-    })
-    expect(scanLocalCardEdits).toHaveBeenCalledTimes(1)
-    const section = screen.getByRole('region', { name: zh.scanLocalCardsTitle })
-    expect(within(section).getByText(zh.scanLocalCardsReadOnlyNotice)).toBeTruthy()
-    expect(screen.getByRole('status').textContent).toBe(zh.scanLocalCardsReadOnlyFeedback)
-    expect(screen.getByRole('status').textContent).not.toContain(zh.ledgerChecked)
+    expect(screen.queryByRole('button', { name: '检查本地导出' })).toBeNull()
+    expect(screen.getByRole('button', { name: zh.ledgerAction })).toBeTruthy()
+    expect(scanLocalCardEdits).not.toHaveBeenCalled()
   })
 
   it('[P1] clears stale category/scope/domain filters when jumpToSearch locates a topic or conflict', async () => {
@@ -628,6 +624,7 @@ describe('Phase 2: Companion Prop Handoff & Memory/History P0/P1/P2 Fixes', () =
 
     render(<CompanionPage {...props} />)
     fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
+    fireEvent.click(screen.getByRole('tab', { name: `${zh.changesTab} 25` }))
     fireEvent.click(screen.getByRole('button', { name: zh.statusDeleted }))
     const historyAddr = new URL(addresses.findLast(addr => addr.startsWith('dsh-resource://avenloowner/'))!)
     expect(historyAddr.searchParams.get('historyStatus')).toBe('deleted')
@@ -651,10 +648,11 @@ describe('Phase 2: Companion Prop Handoff & Memory/History P0/P1/P2 Fixes', () =
     expect(zh.ledgerAction).toBe('账本核对')
     expect(zh.memScenesLabel).toBe('高频话题')
     expect(zh.ripplePanelTitle).toBe('关联记忆变动提醒')
-    expect(zh.scanLocalCardsAction).toBe('检查本地导出')
+    expect('scanLocalCardsAction' in zh).toBe(false)
+    expect('commitLocalCardsAction' in en).toBe(false)
     expect(Object.keys(zh).sort()).toEqual(Object.keys(en).sort())
     const allValues = [...Object.values(zh), ...Object.values(en)].join('\n')
     expect(allValues).not.toContain('账本校验')
-    expect(zh.scanLocalCardsHint).not.toContain('files/cards/*.md')
+    expect(allValues).not.toContain('files/cards/*.md')
   })
 })

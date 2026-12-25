@@ -6,6 +6,7 @@ import { startPetDesktopBridge, type PetBridgeRemote, type PetVoiceControl } fro
 import type { PetVoiceState } from '../src/client/desktop-bridge-types.ts'
 import { createPetBridgeRequestController } from '../src/client/desktop-bridge-requests.ts'
 import { createPetBridgeVoiceController } from '../src/client/desktop-bridge-voice.ts'
+import { AsrStreamUnavailableError } from '../src/client/pet-asr-stream.ts'
 import { petFixture } from './fixture.ts'
 
 async function flush(): Promise<void> {
@@ -1380,6 +1381,76 @@ describe('desktop bridge ephemeral voice and single-pet call safety', () => {
     } finally {
       await bridge.dispose()
       await bridge.done
+    }
+  })
+
+  it('short-circuits streaming ASR to batch transcription for 60s on STREAMING_UNSUPPORTED_FOR_PROVIDER and retries after TTL', async () => {
+    vi.useFakeTimers()
+    try {
+      const f = bridgeFixture('sess-short' as SessionId)
+      const recordSpeechStream = vi.fn(async () => {
+        const err = Object.assign(
+          new AsrStreamUnavailableError('Streaming ASR is only available for Aliyun Bailian; use batch transcription for openai-compatible.'),
+          { code: 'STREAMING_UNSUPPORTED_FOR_PROVIDER' },
+        )
+        throw err
+      })
+      const recordSpeech = vi.fn(async () => ({
+        stop: vi.fn(async () => 'AQID'),
+        cancel: vi.fn(),
+      }))
+      const transcribeSpeech = vi.fn(async () => '批量识别结果')
+      const sendInput = vi.fn(async (_sid: SessionId, _text: string, requestId: string) => ({ queued: true as const, requestId }))
+
+      const ctrl = createPetBridgeVoiceController({
+        desktop: { ...f.desktop, notice: vi.fn(async () => {}) },
+        remote: { transcribeSpeech, sendInput },
+        sessionFailedText: '无法打开新会话',
+        lifetimeSignal: new AbortController().signal,
+        currentSession: () => 'sess-short' as SessionId,
+        newSession: vi.fn(async () => 'sess-short' as SessionId),
+        cancelled: () => false,
+        getCurrentGeneration: () => 2,
+        stopSpeech: vi.fn(),
+        markChatReplySeen: vi.fn(),
+        presentChatReplyBubble: vi.fn(),
+        onError: f.onError,
+        recordSpeech,
+        recordSpeechStream,
+      })
+
+      // First PTT attempts streaming, falls back immediately to batch.
+      await ctrl.togglePushToTalk(2, true, 'hold')
+      await ctrl.togglePushToTalk(2, false, 'hold')
+      expect(recordSpeechStream).toHaveBeenCalledTimes(1)
+      expect(recordSpeech).toHaveBeenCalledTimes(1)
+      expect(transcribeSpeech).toHaveBeenCalledTimes(1)
+
+      // Second PTT within 60s skips the failing WS handshake and goes straight to batch.
+      vi.advanceTimersByTime(30_000)
+      await ctrl.togglePushToTalk(2, true, 'hold')
+      await ctrl.togglePushToTalk(2, false, 'hold')
+      expect(recordSpeechStream).toHaveBeenCalledTimes(1)
+      expect(recordSpeech).toHaveBeenCalledTimes(2)
+      expect(transcribeSpeech).toHaveBeenCalledTimes(2)
+
+      // After 60s TTL expires (and even via message-only fallback without .code), streaming is re-attempted once.
+      recordSpeechStream.mockImplementationOnce(async () => {
+        throw new AsrStreamUnavailableError('Streaming ASR is only available for Aliyun Bailian; use batch transcription for openai-compatible.')
+      })
+      vi.advanceTimersByTime(30_001)
+      await ctrl.togglePushToTalk(2, true, 'hold')
+      await ctrl.togglePushToTalk(2, false, 'hold')
+      expect(recordSpeechStream).toHaveBeenCalledTimes(2)
+      expect(recordSpeech).toHaveBeenCalledTimes(3)
+
+      // Immediately re-short-circuited after the message-only detection too.
+      await ctrl.togglePushToTalk(2, true, 'hold')
+      await ctrl.togglePushToTalk(2, false, 'hold')
+      expect(recordSpeechStream).toHaveBeenCalledTimes(2)
+      expect(recordSpeech).toHaveBeenCalledTimes(4)
+    } finally {
+      vi.useRealTimers()
     }
   })
 })

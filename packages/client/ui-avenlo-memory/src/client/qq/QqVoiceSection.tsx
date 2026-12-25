@@ -1,10 +1,11 @@
 import type React from 'react'
-import { useId } from 'react'
-import { Checkbox } from '@deepseek-ai/dsh-client-ui-primitives'
+import { useEffect, useId, useRef, useState } from 'react'
+import { Button, Checkbox } from '@deepseek-ai/dsh-client-ui-primitives'
 import { HomeChoices } from '../HomeCard.tsx'
 import { NumberField, TextField } from '../LifestyleFields.tsx'
 import lifeCss from '../LifestylePanels.module.css'
 import { translateQqErrorCode, type QqLocale, type QqTranslator } from './locales.ts'
+import { createQqGatewayTranslator } from './locales/gateway.ts'
 import type { QqTtsBackend, QqVoiceReplyMode } from './qq-contract.ts'
 import {
   DEFAULT_TTS_BACKEND_OPTION,
@@ -29,11 +30,14 @@ export interface QqVoiceSectionProps {
   readonly t: QqTranslator
   readonly draft: QqSettingsDraft
   readonly disabled: boolean
+  readonly auditioning: boolean
+  readonly auditionDisabled: boolean
   readonly nativeSilkAvailable?: boolean | undefined
   readonly hasSavedApiKey: boolean
   readonly voiceErrorEntries: ReadonlyArray<readonly [string, string]>
   readonly auditionAudioBase64: string | null
   readonly audioRef: React.RefObject<HTMLAudioElement>
+  readonly onAudition: () => void
   readonly onPatch: (patch: Partial<QqSettingsDraft>) => void
 }
 
@@ -47,23 +51,48 @@ export function QqVoiceSection(props: QqVoiceSectionProps): React.JSX.Element {
     t,
     draft,
     disabled,
+    auditioning,
+    auditionDisabled,
     nativeSilkAvailable,
     hasSavedApiKey,
     voiceErrorEntries,
     auditionAudioBase64,
     audioRef,
+    onAudition,
     onPatch,
   } = props
   const voiceHeadingId = useId()
+  const gatewayCopy = createQqGatewayTranslator(locale)
+  const hasVoiceErrors = voiceErrorEntries.length > 0
+  const [detailsOpen, setDetailsOpen] = useState(hasVoiceErrors)
+  const prevHasVoiceErrorsRef = useRef(hasVoiceErrors)
+  useEffect(() => {
+    if (hasVoiceErrors && !prevHasVoiceErrorsRef.current) setDetailsOpen(true)
+    prevHasVoiceErrorsRef.current = hasVoiceErrors
+  }, [hasVoiceErrors])
   const selectedBackend = TTS_BACKEND_OPTIONS.find(o => o.value === draft.ttsBackend)
     ?? DEFAULT_TTS_BACKEND_OPTION
 
   return (
     <div className={qqCss.sectionDivider} role="group" aria-labelledby={voiceHeadingId}>
-      <details className={qqCss.fold} open={voiceErrorEntries.length > 0 || undefined}>
+      <div className={qqCss.voiceHeader}>
+        <div className={qqCss.voiceHeaderTitle}>
+          <h3 id={voiceHeadingId} className={qqCss.sectionHeading}>{t.voiceCardTitle}</h3>
+          <span className={qqCss.voiceHeaderMeta}>
+            {t.voiceReplyModeChoice(draft.voiceReplyMode)} · {t.ttsBackendChoice(draft.ttsBackend)}
+          </span>
+        </div>
+        <Button size="sm" variant="outline" disabled={auditionDisabled} onClick={onAudition}>
+          {auditioning ? t.auditioningButton : t.auditionButton}
+        </Button>
+      </div>
+      <details
+        className={qqCss.fold}
+        open={detailsOpen}
+        onToggle={(event) => { setDetailsOpen(event.currentTarget.open) }}
+      >
         <summary>
-          <h3 id={voiceHeadingId}>{t.voiceCardTitle}</h3>
-          <span>{t.voiceReplyModeChoice(draft.voiceReplyMode)} · {t.ttsBackendChoice(draft.ttsBackend)}</span>
+          <span>{gatewayCopy.voiceDetailsSummary}</span>
         </summary>
         <div className={qqCss.foldBody}>
           <p className={lifeCss.note}>{t.voiceCardSubtitle(nativeSilkAvailable)}</p>

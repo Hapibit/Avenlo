@@ -2,6 +2,8 @@
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 import type { MemoryDraft } from '@deepseek-ai/dsh-avenlo-memory/types'
 import { defaultScopeKind, needsSensitiveConfirmation } from '@deepseek-ai/dsh-avenlo-memory/confirmation-policy'
+import { detectLocaleFromCopy } from './companion-persona-locales.ts'
+import { companionSaveErrEn, companionSaveErrZh } from './contract/locales/companion-save-errors.ts'
 import type { MemoryKey, NS } from './locales.ts'
 
 /**
@@ -46,22 +48,79 @@ export function pendingDraftReasonKey(draft: MemoryDraft): MemoryKey {
   return 'pendingReasonReview'
 }
 
+/** Localized error-hint keys classified from raw LLM or transport error messages. */
+export type CompanionTransportErrorKey =
+  | 'errLlmAuth'
+  | 'errLlmQuota'
+  | 'errLlmRateLimit'
+  | 'errLlmServer'
+  | 'errLlmTimeout'
+  | 'errLlmTransport'
+
+const TRANSPORT_ERROR_RULES: readonly {
+  readonly key: CompanionTransportErrorKey
+  readonly patterns: readonly RegExp[]
+}[] = [
+  { key: 'errLlmAuth', patterns: [/\b(?:401|403)\b|unauthorized|forbidden|invalid[_\s-]?api[_\s-]?key|auth(?:entication)?\s+failed/iu] },
+  {
+    key: 'errLlmQuota',
+    patterns: [/\b402\b|insufficient[_\s-]?(?:balance|quota|funds|credits?)|quota(?:\s+exceeded)?|payment\s+required/iu],
+  },
+  { key: 'errLlmRateLimit', patterns: [/\b429\b|rate[_\s-]?limit(?:ed)?|too\s+many\s+requests/iu] },
+  {
+    key: 'errLlmServer',
+    patterns: [/\b50[0-4]\b|internal\s+server\s+error|bad\s+gateway|service\s+unavailable|gateway\s+timeout/iu],
+  },
+  { key: 'errLlmTimeout', patterns: [/\b(?:etimedout|timed?\s*out|timeout)\b/iu] },
+  {
+    key: 'errLlmTransport',
+    patterns: [
+      /\b(?:econnrefused|econnreset|enotfound|eai_again|err_invalid_url|ehostunreach|enetunreach|epipe)\b/iu,
+      /socket\s+hang\s+up|invalid\s+url|deepseek\s+messages|fetch\s+failed|network\s*error|transport\s+failed/iu,
+    ],
+  },
+]
+
 /**
- * Map raw transport/abort exceptions to localized user-facing copy while preserving domain messages.
+ * Classify raw LLM, HTTP status, URL, or transport error text without losing readable domain errors.
+ * @param raw - Trimmed error message string.
+ * @returns Specific localized hint key, `'fallback'` for opaque transport/stack noise, or `undefined` to keep `raw`.
+ */
+export function classifyRawErrorKey(raw: string): CompanionTransportErrorKey | 'fallback' | undefined {
+  const clean = raw.trim()
+  if (clean === '' || /\n\s+at\s+/u.test(clean)) return 'fallback'
+  for (const rule of TRANSPORT_ERROR_RULES) {
+    if (rule.patterns.some(re => re.test(clean))) return rule.key
+  }
+  if (
+    /^(?:typeerror:|error:|networkerror|failed\s+to\s+fetch|load\s+failed|network\s+request\s+failed)/iu.test(clean)
+    || /\b(?:abort(?:ed|error)|cannot\s+read\s+propert|is\s+not\s+a\s+function|is\s+not\s+defined)\b/iu.test(clean)
+  ) {
+    return 'fallback'
+  }
+  return undefined
+}
+
+/**
+ * Map raw transport/LLM/abort exceptions to localized user-facing copy while preserving domain messages.
  * @param error Caught rejection or thrown value.
- * @param fallback Localized fallback copy when no readable message exists or raw transport noise is caught.
+ * @param fallback Localized fallback copy when no readable message exists or opaque noise is caught.
  * @returns User-readable error detail string.
  */
 export function formatFriendlyMemoryError(error: unknown, fallback: string): string {
   if (!(error instanceof Error)) return fallback
   const raw = error.message.trim()
-  if (raw === '') return fallback
-  if (
-    /^(?:typeerror:|error:|networkerror|failed\s+to\s+fetch|load\s+failed|network\s+request\s+failed)/iu.test(raw)
-    || /\b(?:econnrefused|econnreset|etimedout|timed?\s*out|abort(?:ed|error))\b/iu.test(raw)
-  ) {
-    return fallback
+  const kind = classifyRawErrorKey(raw)
+  if (kind === 'fallback') return fallback
+  if (kind !== undefined) {
+    return detectLocaleFromCopy(fallback) === 'zh' ? companionSaveErrZh[kind] : companionSaveErrEn[kind]
   }
+  const isJsRuntimeError = error instanceof TypeError
+    || error instanceof ReferenceError
+    || error instanceof RangeError
+    || error instanceof SyntaxError
+    || error instanceof URIError
+  if (isJsRuntimeError && !/[\u3400-\u9fff]/u.test(raw)) return fallback
   return raw
 }
 
@@ -96,7 +155,10 @@ export function formatCompanionSaveError(raw: string, t: TranslateNS<typeof NS>)
   if (/companion:\s*(?:persona record byte limit exceeded|complete domain exceeds \d+ bytes)/iu.test(raw)) {
     return t('companionSaveErrRecordBytes')
   }
-  return raw
+  const kind = classifyRawErrorKey(raw)
+  if (kind === 'fallback') return t('settingsSaveFailed')
+  if (kind !== undefined) return t(kind)
+  return raw.trim()
 }
 
 /**

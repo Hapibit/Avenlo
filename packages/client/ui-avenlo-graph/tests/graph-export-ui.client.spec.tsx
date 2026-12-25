@@ -259,6 +259,95 @@ describe('GraphCanvas offline Export menu UI', () => {
     expect(container.querySelector('[role="status"]')?.textContent).toBe(en.exportedSvg)
   })
 
+  it('places PNG export inside the Export menu (not More) and shares the exact visibility-aware dark/light SVG output with SVG export', async () => {
+    const blobs: Blob[] = []
+    const downloads: string[] = []
+    const createObjectURL = vi.fn((blob: Blob) => {
+      blobs.push(blob)
+      return `blob:unified-${String(blobs.length)}`
+    })
+    const revokeObjectURL = vi.fn()
+    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL, revokeObjectURL }))
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      downloads.push(this.download)
+    })
+    const drawImage = vi.fn()
+    const scale = vi.fn()
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ scale, drawImage } as never)
+    vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation((cb) => {
+      cb(new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }))
+    })
+    class FakeImage {
+      onload: (() => void) | null = null
+      onerror: (() => void) | null = null
+      set src(_value: string) {
+        queueMicrotask(() => { this.onload?.() })
+      }
+    }
+    vi.stubGlobal('Image', FakeImage)
+
+    const collapsedGraph: GraphFile = {
+      format: 'avenlo-graph',
+      version: 1,
+      name: 'Unified Export',
+      nodes: [
+        { id: 'f-collapsed', kind: 'frame', label: 'Hidden Group', x: 0, y: 0, width: 420, height: 220, collapsed: true },
+        { id: 'n-secret', parentId: 'f-collapsed', label: 'CollapsedChildNode', x: 24, y: 64 },
+        { id: 'n-visible', label: 'VisibleNode', x: 520, y: 64 },
+      ],
+      edges: [
+        { id: 'e-hidden', source: 'n-secret', target: 'n-visible', label: 'HiddenEdgeLabel' },
+      ],
+    }
+
+    const sid = 'export-unified-svg-png'
+    const store = getGraphSessionStore(sid, zh.fileName)
+    store.loadSynchronizedText(JSON.stringify(collapsedGraph), 'unified.graph.json')
+    document.body.setAttribute('data-ds-dark-theme', '')
+    renderCanvas(sid)
+
+    // More menu must NOT duplicate PNG export.
+    const moreBtn = container.querySelector<HTMLButtonElement>(`button[aria-label="${zh.moreActions}"]`)
+    expect(moreBtn).not.toBeNull()
+    act(() => { moreBtn?.click() })
+    const moreLabels = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]'))
+      .map(btn => btn.textContent)
+    expect(moreLabels).not.toContain(zh.exportPng)
+    act(() => { moreBtn?.click() })
+
+    // Export menu contains BOTH SVG and PNG entries.
+    const exportBtn = container.querySelector<HTMLButtonElement>(`button[aria-label="${zh.exportMenu}"]`)
+    expect(exportBtn).not.toBeNull()
+    act(() => { exportBtn?.click() })
+    const exportLabels = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]'))
+      .map(btn => btn.textContent)
+    expect(exportLabels).toContain(zh.exportDownloadSvg)
+    expect(exportLabels).toContain(zh.exportPng)
+
+    const svgBtn = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]'))
+      .find(btn => btn.textContent === zh.exportDownloadSvg)
+    await act(async () => { svgBtn?.click() })
+
+    act(() => { exportBtn?.click() })
+    const pngBtn = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]'))
+      .find(btn => btn.textContent === zh.exportPng)
+    await act(async () => { pngBtn?.click() })
+
+    expect(downloads).toEqual(['Unified Export.svg', 'Unified Export.png'])
+    expect(blobs[0]?.type).toBe('image/svg+xml;charset=utf-8')
+    expect(blobs[1]?.type).toBe('image/svg+xml;charset=utf-8')
+    expect(blobs[2]?.type).toBe('image/png')
+    const downloadedSvg = await readBlobText(blobs[0]!)
+    const pngSourceSvg = await readBlobText(blobs[1]!)
+    expect(pngSourceSvg).toBe(downloadedSvg)
+    expect(downloadedSvg).toContain('fill="#161618"')
+    expect(downloadedSvg).toContain('VisibleNode')
+    expect(downloadedSvg).not.toContain('CollapsedChildNode')
+    expect(downloadedSvg).not.toContain('HiddenEdgeLabel')
+    expect(container.querySelector('[role="status"]')?.textContent).toBe(zh.exportedPng)
+    vi.unstubAllGlobals()
+  })
+
   it('closes the Export menu on Escape, restores focus, and surfaces clipboard copy errors gracefully', async () => {
     const sid = 'export-escape-and-error'
     const store = getGraphSessionStore(sid, zh.fileName)

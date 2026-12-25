@@ -19,6 +19,7 @@ import {
 } from './growth-evolution-helpers.ts'
 import type { NS } from './locales.ts'
 import { FilteredEmpty, Pagination } from './memory-entry-parts.tsx'
+import { formatFriendlyMemoryError } from './ui-helpers.ts'
 import css from './MemoryEntry.module.css'
 import management from './MemoryManagement.module.css'
 import evo from './GrowthEvolution.module.css'
@@ -105,7 +106,7 @@ export function GrowthEvolutionHubBar({
         setEvolving(false)
         setStatus({
           kind: 'failed',
-          detail: cause instanceof Error ? cause.message : '',
+          detail: formatFriendlyMemoryError(cause, t('growthEvolveFailed')),
         })
       },
     )
@@ -235,6 +236,7 @@ export interface MemoryEvolutionsTabPanelProps {
   readonly sessionId?: SessionId | undefined
   readonly onEvolved: () => void
   readonly onManageGrowth?: (() => void) | undefined
+  readonly toolbar?: React.ReactNode
 }
 
 /**
@@ -263,6 +265,7 @@ export function MemoryEvolutionsTabPanel({
   sessionId,
   onEvolved,
   onManageGrowth,
+  toolbar,
 }: MemoryEvolutionsTabPanelProps): React.JSX.Element {
   const onEvolveGlobal = resolveGlobalGrowthEvolve(companionActions, sessionId)
   return (
@@ -283,14 +286,17 @@ export function MemoryEvolutionsTabPanel({
           {...(onManageGrowth === undefined ? {} : { onManageGrowth })}
         />
       )}
+      {toolbar}
       <section
         className={`${css.memorySection} ${page ? css.sheetSection : ''}`}
         aria-label={t('growthHubLogDividerHeading')}
       >
-        <div className={management.sectionHeading}>
-          <h3 className={management.sectionTitle}>{t('growthHubLogDividerHeading')}</h3>
-          <span className={css.count}>{evolutionTotal}</span>
-          <small className={management.emptyHint}>{t('growthHubLogDividerHint')}</small>
+        <div className={evo.logHeader}>
+          <div className={evo.hubTitleRow}>
+            <h3 className={evo.hubTitle}>{t('growthHubLogDividerHeading')}</h3>
+            <span className={evo.hubCount}>{evolutionTotal}</span>
+          </div>
+          <p className={evo.hubSubtitle}>{t('growthHubLogDividerHint')}</p>
         </div>
         {evolutions.length === 0 ? (
           historyFiltered

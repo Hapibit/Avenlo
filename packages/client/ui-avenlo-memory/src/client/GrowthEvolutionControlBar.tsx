@@ -21,6 +21,7 @@ import {
   type PersonaRecordWithGrowthMeta,
 } from './growth-evolution-helpers.ts'
 import type { MemoryKey, NS } from './locales.ts'
+import { formatFriendlyMemoryError } from './ui-helpers.ts'
 import css from './MemoryEntry.module.css'
 import settings from './CompanionSettings.module.css'
 import evo from './GrowthEvolution.module.css'
@@ -85,9 +86,13 @@ export function GrowthEvolutionOutcomeLine({
   readonly t: PropsLocale<typeof NS>['t']
 }): React.JSX.Element {
   if (status.kind === 'failed') {
+    const base = t('growthEvolveFailed')
+    const rawDetail = status.detail.trim()
+    const detail = rawDetail === '' ? '' : formatFriendlyMemoryError(new Error(rawDetail), base)
+    const text = detail === '' || detail === base ? base : `${base} ${detail}`
     return (
       <p className={evo.feedbackLine} data-kind="failed" role="alert">
-        {`${t('growthEvolveFailed')} ${status.detail}`.trim()}
+        {text}
       </p>
     )
   }
@@ -200,9 +205,7 @@ export function GrowthEvolutionControlBar({
       }
     } catch (cause) {
       if (!mountedRef.current) return
-      const detail = cause instanceof Error && cause.message.trim().length > 0
-        ? cause.message
-        : t('growthAutoSaveFailed')
+      const detail = formatFriendlyMemoryError(cause, t('growthAutoSaveFailed'))
       setAutoNotice({ kind: 'failed', text: detail })
     } finally {
       submittingAutoRef.current = false

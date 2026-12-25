@@ -1,9 +1,10 @@
 import type React from 'react'
 import { useEffect, useId, useRef, useState } from 'react'
-import { Button, Checkbox } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import { NumberField } from '../LifestyleFields.tsx'
 import lifeCss from '../LifestylePanels.module.css'
 import { translateQqErrorCode, type QqLocale } from './locales.ts'
+import { createQqGatewayTranslator } from './locales/gateway.ts'
 import { createQqProactiveTranslator, translateProactiveReason } from './locales/proactive.ts'
 import type { QqCompanionUiRemote, QqProactiveReachoutStatus } from './qq-contract.ts'
 import {
@@ -75,6 +76,7 @@ export function QqProactiveSection(props: QqProactiveSectionProps): React.JSX.El
   } = props
 
   const copy = createQqProactiveTranslator(locale)
+  const gatewayCopy = createQqGatewayTranslator(locale)
   const headingId = useId()
   const thresholdId = useId()
   const rateId = useId()
@@ -153,34 +155,72 @@ export function QqProactiveSection(props: QqProactiveSectionProps): React.JSX.El
   const thresholdPct = sliderPercent(draft.proactiveThreshold, PROACTIVE_THRESHOLD_MIN, PROACTIVE_THRESHOLD_MAX)
   const ratePct = sliderPercent(draft.proactiveRate, PROACTIVE_RATE_MIN, PROACTIVE_RATE_MAX)
   const quietEqual = draft.proactiveQuietStartHour === draft.proactiveQuietEndHour
+  const tensionRatio = effectiveThreshold > 0 ? Math.min(1, clampedProgressValue / effectiveThreshold) : 0
+  const hasFieldErrors = fieldErrors.length > 0
+  const [detailsOpen, setDetailsOpen] = useState(hasFieldErrors)
+  const prevHasFieldErrorsRef = useRef(hasFieldErrors)
+  useEffect(() => {
+    if (hasFieldErrors && !prevHasFieldErrorsRef.current) setDetailsOpen(true)
+    prevHasFieldErrorsRef.current = hasFieldErrors
+  }, [hasFieldErrors])
 
   return (
     <div className={qqCss.sectionDivider} role="group" aria-labelledby={headingId}>
-      <details className={qqCss.fold} open={fieldErrors.length > 0 || undefined}>
-        <summary className={proCss.proactiveHeader}>
-          <h3 id={headingId} className={proCss.sectionHeading}>{copy.sectionTitle}</h3>
-          <span className={proCss.proactiveHeaderMeta}>
-            <span className={qqCss.statusReadout} data-tone={statusTone}>{statusLabel}</span>
+      <div className={proCss.proactiveHeader}>
+        <h3 id={headingId} className={proCss.sectionHeading}>{copy.sectionTitle}</h3>
+        <span className={proCss.proactiveHeaderMeta}>
+          <span className={qqCss.statusReadout} data-tone={statusTone}>{statusLabel}</span>
+          <span className={proCss.tensionNumbersGroup}>
+            <span className={proCss.tensionLabel}>{copy.tensionLabel}</span>
             <span className={proCss.tensionNumbers}>{copy.tensionReadout(liveTension, effectiveThreshold)}</span>
           </span>
-        </summary>
-        <div className={qqCss.foldBody}>
-          <progress
-            className={proCss.tensionProgress}
-            value={clampedProgressValue}
-            max={effectiveThreshold}
-            data-quiet={inQuietHours ? 'true' : undefined}
-            aria-label={copy.tensionProgressAria}
-            aria-valuetext={copy.tensionProgressText(liveTension, effectiveThreshold)}
-          />
-
-          <Checkbox
+          <Switch
             label={copy.enableCheck}
             checked={draft.proactiveReachoutEnabled}
             disabled={disabled}
             onChange={(proactiveReachoutEnabled) => { onPatch({ proactiveReachoutEnabled }) }}
           />
+        </span>
+      </div>
 
+      <div
+        className={proCss.tensionTrack}
+        data-quiet={inQuietHours ? 'true' : undefined}
+        data-disabled={!draft.proactiveReachoutEnabled ? 'true' : undefined}
+      >
+        <span
+          aria-hidden="true"
+          className={proCss.tensionFill}
+          style={{ transform: `scaleX(${tensionRatio})` }}
+        />
+        <progress
+          className={proCss.tensionProgress}
+          value={clampedProgressValue}
+          max={effectiveThreshold}
+          data-quiet={inQuietHours ? 'true' : undefined}
+          data-disabled={!draft.proactiveReachoutEnabled ? 'true' : undefined}
+          aria-label={copy.tensionProgressAria}
+          aria-valuetext={copy.tensionProgressText(liveTension, effectiveThreshold)}
+        />
+      </div>
+
+      {remote && (
+        <div className={proCss.proactiveActionRow}>
+          <Button size="sm" variant="outline" disabled={disabled || triggering} onClick={handleTriggerNow}>
+            {triggering ? copy.triggeringNowButton : copy.triggerNowButton}
+          </Button>
+        </div>
+      )}
+
+      <details
+        className={qqCss.fold}
+        open={detailsOpen}
+        onToggle={(event) => { setDetailsOpen(event.currentTarget.open) }}
+      >
+        <summary>
+          <span>{gatewayCopy.proactiveDetailsSummary}</span>
+        </summary>
+        <div className={qqCss.foldBody}>
           <div className={proCss.proactiveGrid}>
             <div className={proCss.sliderField}>
               <div className={proCss.sliderLabelRow}>
@@ -290,13 +330,6 @@ export function QqProactiveSection(props: QqProactiveSectionProps): React.JSX.El
             </div>
           </div>
           <p className={lifeCss.note}>{copy.ownerAddressSyncNote}</p>
-          {remote && (
-            <div className={proCss.proactiveActionRow}>
-              <Button size="sm" variant="outline" disabled={disabled || triggering} onClick={handleTriggerNow}>
-                {triggering ? copy.triggeringNowButton : copy.triggerNowButton}
-              </Button>
-            </div>
-          )}
         </div>
       </details>
 

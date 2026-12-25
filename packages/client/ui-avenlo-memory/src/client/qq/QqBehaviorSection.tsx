@@ -1,6 +1,6 @@
 import type React from 'react'
 import { useId } from 'react'
-import { Checkbox } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import { HomeChoices } from '../HomeCard.tsx'
 import lifeCss from '../LifestylePanels.module.css'
 import type { QqLocale } from './locales.ts'
@@ -39,18 +39,24 @@ export function QqBehaviorSection(props: QqBehaviorSectionProps): React.JSX.Elem
       </div>
 
       <div className={qqCss.behaviorCheckGroup}>
-        <Checkbox
-          label={copy.autoReplyCheck}
-          checked={draft.autoReplyEnabled}
-          disabled={disabled}
-          onChange={(autoReplyEnabled) => { onPatch({ autoReplyEnabled }) }}
-        />
-        <Checkbox
-          label={copy.allowStrangerPrivateCheck}
-          checked={draft.allowStrangerPrivate}
-          disabled={disabled}
-          onChange={(allowStrangerPrivate) => { onPatch({ allowStrangerPrivate }) }}
-        />
+        <div className={qqCss.switchRow}>
+          <span className={qqCss.switchLabel}>{copy.autoReplyCheck}</span>
+          <Switch
+            label={copy.autoReplyCheck}
+            checked={draft.autoReplyEnabled}
+            disabled={disabled}
+            onChange={(autoReplyEnabled) => { onPatch({ autoReplyEnabled }) }}
+          />
+        </div>
+        <div className={qqCss.switchRow}>
+          <span className={qqCss.switchLabel}>{copy.allowStrangerPrivateCheck}</span>
+          <Switch
+            label={copy.allowStrangerPrivateCheck}
+            checked={draft.allowStrangerPrivate}
+            disabled={disabled}
+            onChange={(allowStrangerPrivate) => { onPatch({ allowStrangerPrivate }) }}
+          />
+        </div>
       </div>
 
       <HomeChoices<QqGroupReplyMode>
@@ -65,24 +71,33 @@ export function QqBehaviorSection(props: QqBehaviorSectionProps): React.JSX.Elem
       <div className={qqCss.behaviorSubGroup} role="group" aria-labelledby={entertainmentHeadingId}>
         <h4 id={entertainmentHeadingId} className={qqCss.subHeading}>{copy.entertainmentHeading}</h4>
         <div className={qqCss.behaviorCheckGroup}>
-          <Checkbox
-            label={copy.pokeBackCheck}
-            checked={draft.pokeBackEnabled}
-            disabled={disabled}
-            onChange={(pokeBackEnabled) => { onPatch({ pokeBackEnabled }) }}
-          />
-          <Checkbox
-            label={copy.biliShareToOwnerCheck}
-            checked={draft.biliShareToOwnerEnabled}
-            disabled={disabled}
-            onChange={(biliShareToOwnerEnabled) => { onPatch({ biliShareToOwnerEnabled }) }}
-          />
-          <Checkbox
-            label={copy.bubbleHumanizeCheck}
-            checked={draft.bubbleHumanizeEnabled}
-            disabled={disabled}
-            onChange={(bubbleHumanizeEnabled) => { onPatch({ bubbleHumanizeEnabled }) }}
-          />
+          <div className={qqCss.switchRow}>
+            <span className={qqCss.switchLabel}>{copy.pokeBackCheck}</span>
+            <Switch
+              label={copy.pokeBackCheck}
+              checked={draft.pokeBackEnabled}
+              disabled={disabled}
+              onChange={(pokeBackEnabled) => { onPatch({ pokeBackEnabled }) }}
+            />
+          </div>
+          <div className={qqCss.switchRow}>
+            <span className={qqCss.switchLabel}>{copy.biliShareToOwnerCheck}</span>
+            <Switch
+              label={copy.biliShareToOwnerCheck}
+              checked={draft.biliShareToOwnerEnabled}
+              disabled={disabled}
+              onChange={(biliShareToOwnerEnabled) => { onPatch({ biliShareToOwnerEnabled }) }}
+            />
+          </div>
+          <div className={qqCss.switchRow}>
+            <span className={qqCss.switchLabel}>{copy.bubbleHumanizeCheck}</span>
+            <Switch
+              label={copy.bubbleHumanizeCheck}
+              checked={draft.bubbleHumanizeEnabled}
+              disabled={disabled}
+              onChange={(bubbleHumanizeEnabled) => { onPatch({ bubbleHumanizeEnabled }) }}
+            />
+          </div>
         </div>
       </div>
     </div>

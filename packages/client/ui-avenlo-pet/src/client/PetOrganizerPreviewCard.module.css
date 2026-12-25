@@ -142,7 +142,7 @@
 }
 
 .path {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--dsw-font-markdown-code-font-family);
   font-size: 12px;
   line-height: 1.45;
   color: var(--dsw-alias-label-primary);

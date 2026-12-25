@@ -1,6 +1,6 @@
 /** 个人待办界面，记录和写入均由桌宠 Host 持有。 */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Button, IconChecklistOutlineRegular, isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Checkbox, IconChecklistOutlineRegular, isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
 import { TODO_TEXT_MAX } from '@deepseek-ai/dsh-avenlo-pet/todo-constraints'
 import { detectDiaryLocale, translateDiary } from './companion-diary-locales.ts'
 import type { MemoryKey } from './locales.ts'
@@ -63,20 +63,24 @@ function TodoRow({
 }) {
   const dueAt = item.dueAt
   const due = dueAt === null ? null : new Date(dueAt).toLocaleString()
+  const dueLabel = t('todoDue')
+  const dueText = due === null ? null : (/[\u4e00-\u9fff]/.test(dueLabel) ? `${dueLabel}：${due}` : `${dueLabel}: ${due}`)
   return <li className={css.row} data-done={item.done} data-editing={editing} data-overdue={overdue ? 'true' : undefined}>
-    <label className={css.check}>
-      <input type="checkbox" aria-label={`${t('todoComplete')}：${item.text}`} checked={item.done} disabled={busy}
-        onChange={(event) => { onToggle(event.currentTarget.checked) }} />
-      <span className={css.text}>{item.text}</span>
-    </label>
+    <Checkbox
+      className={css.check}
+      checked={item.done}
+      disabled={busy}
+      label={item.text}
+      onChange={onToggle}
+    />
     <div className={css.rowMeta}>
-      {dueAt !== null && due !== null && (
+      {dueAt !== null && due !== null && dueText !== null && (
         <span
           role="note"
           className={css.dueChip}
           data-overdue={overdue}
-          aria-label={`${t('todoDue')}：${due}`}
-          title={`${t('todoDue')}：${due}`}
+          aria-label={dueText}
+          title={dueText}
         >
           {due}
         </span>

@@ -96,6 +96,16 @@ export function QqAgentWorkSection(props: QqAgentWorkSectionProps): React.JSX.El
 
   const currentTask: QqOwnerAgentTaskStatus = task ?? { status: 'idle' }
   const isRunning = currentTask.status === 'running'
+  const shouldAutoOpen = draft.ownerAgentMode !== 'off'
+    || currentTask.status === 'running'
+    || currentTask.status === 'failed'
+    || fieldErrors.length > 0
+  const [detailsOpen, setDetailsOpen] = useState(shouldAutoOpen)
+
+  useEffect(() => {
+    if (shouldAutoOpen) setDetailsOpen(true)
+  }, [shouldAutoOpen])
+
   const selectedSessionValue = draft.ownerAgentSessionId ?? ''
   const hasSavedMissingSession = Boolean(
     selectedSessionValue && !availableSessions.some(item => item.id === selectedSessionValue),
@@ -131,66 +141,84 @@ export function QqAgentWorkSection(props: QqAgentWorkSectionProps): React.JSX.El
 
   return (
     <div className={qqCss.sectionDivider} role="group" aria-labelledby={headingId}>
-      <div className={qqCss.subHeader}>
-        <h3 id={headingId} className={qqCss.sectionHeading}>{copy.sectionTitle}</h3>
-        <p className={lifeCss.note}>{copy.sectionSubtitle}</p>
-      </div>
-
-      <HomeChoices<QqOwnerAgentMode>
-        label={copy.modeGroupLabel}
-        hint={copy.modeGroupHint}
-        value={draft.ownerAgentMode}
-        items={OWNER_AGENT_MODES.map(value => ({ value, label: copy.modeChoice(value) }))}
-        disabled={disabled}
-        onChange={(ownerAgentMode) => { onPatch({ ownerAgentMode }) }}
-      />
-
-      <div className={qqCss.agentWorkField}>
-        <label htmlFor={sessionSelectId} className={proCss.sliderLabel}>{copy.targetSessionLabel}</label>
-        <span className={proCss.selectWrap}>
-          <select
-            id={sessionSelectId}
-            className={`${proCss.nativeSelect} ${qqCss.agentWorkSelect}`}
-            aria-label={copy.targetSessionAria}
-            value={selectedSessionValue}
-            disabled={disabled}
-            onChange={(event) => {
-              const raw = event.currentTarget.value.trim()
-              onPatch({ ownerAgentSessionId: raw ? raw : null })
-            }}
-          >
-            <option value="">{copy.autoSelectSessionOption}</option>
-            {availableSessions.map(item => (
-              <option key={item.id} value={item.id}>{item.label}</option>
-            ))}
-            {hasSavedMissingSession && (
-              <option value={selectedSessionValue}>{copy.missingSavedSessionOption(selectedSessionValue)}</option>
+      <details
+        className={qqCss.fold}
+        open={detailsOpen}
+        onToggle={(event) => { setDetailsOpen(event.currentTarget.open) }}
+      >
+        <summary>
+          <span id={headingId} className={qqCss.foldTitleText}>{copy.sectionTitle}</span>
+          <span className={qqCss.foldMetaRow}>
+            <span>{copy.modeChoice(draft.ownerAgentMode)}</span>
+            {!(draft.ownerAgentMode === 'off' && currentTask.status === 'idle') && (
+              <span className={qqCss.statusReadout} data-tone={taskStatusTone(currentTask.status)}>
+                {copy.taskStateLabel(currentTask.status)}
+              </span>
             )}
-          </select>
-          <SelectChevron />
-        </span>
-      </div>
-
-      <div className={qqCss.agentWorkStatusRow}>
-        <div className={qqCss.agentWorkStatusMeta}>
-          <span className={qqCss.statusReadout} data-tone={taskStatusTone(currentTask.status)}>
-            {copy.taskStatusReadout(currentTask.status)}
           </span>
-          {currentTask.summary && (
-            <span className={lifeCss.note}>{copy.taskSummaryText(currentTask.summary)}</span>
-          )}
+        </summary>
+        <div className={qqCss.foldBody}>
+          <p className={lifeCss.note}>{copy.sectionSubtitle}</p>
+
+          <HomeChoices<QqOwnerAgentMode>
+            label={copy.modeGroupLabel}
+            hint={copy.modeGroupHint}
+            value={draft.ownerAgentMode}
+            items={OWNER_AGENT_MODES.map(value => ({ value, label: copy.modeChoice(value) }))}
+            disabled={disabled}
+            onChange={(ownerAgentMode) => { onPatch({ ownerAgentMode }) }}
+          />
+
+          <div className={qqCss.agentWorkField}>
+            <label htmlFor={sessionSelectId} className={proCss.sliderLabel}>{copy.targetSessionLabel}</label>
+            <span className={proCss.selectWrap}>
+              <select
+                id={sessionSelectId}
+                className={`${proCss.nativeSelect} ${qqCss.agentWorkSelect}`}
+                aria-label={copy.targetSessionAria}
+                value={selectedSessionValue}
+                disabled={disabled}
+                onChange={(event) => {
+                  const raw = event.currentTarget.value.trim()
+                  onPatch({ ownerAgentSessionId: raw ? raw : null })
+                }}
+              >
+                <option value="">{copy.autoSelectSessionOption}</option>
+                {availableSessions.map(item => (
+                  <option key={item.id} value={item.id}>{item.label}</option>
+                ))}
+                {hasSavedMissingSession && (
+                  <option value={selectedSessionValue}>{copy.missingSavedSessionOption(selectedSessionValue)}</option>
+                )}
+              </select>
+              <SelectChevron />
+            </span>
+          </div>
+
+          <div className={qqCss.agentWorkStatusRow}>
+            <div className={qqCss.agentWorkStatusMeta}>
+              <span className={qqCss.statusReadout} data-tone={taskStatusTone(currentTask.status)}>
+                {copy.taskStatusReadout(currentTask.status)}
+              </span>
+              {currentTask.summary && (
+                <span className={lifeCss.note}>{copy.taskSummaryText(currentTask.summary)}</span>
+              )}
+            </div>
+            {isRunning && remote && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={cancelling}
+                onClick={handleCancelTask}
+              >
+                {cancelling ? copy.cancellingButton : copy.cancelTaskButton}
+              </Button>
+            )}
+          </div>
+
+          <p className={lifeCss.note}>{copy.securityNote}</p>
         </div>
-        {isRunning && remote && (
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={cancelling}
-            onClick={handleCancelTask}
-          >
-            {cancelling ? copy.cancellingButton : copy.cancelTaskButton}
-          </Button>
-        )}
-      </div>
+      </details>
 
       {fieldErrors.map(([key, code]) => (
         <p key={key} className={qqCss.fieldError}>{translateQqErrorCode(code, locale)}</p>
@@ -201,8 +229,6 @@ export function QqAgentWorkSection(props: QqAgentWorkSectionProps): React.JSX.El
       {cancelError && (
         <p role="alert" className={qqCss.errorCallout}>{cancelError}</p>
       )}
-
-      <p className={lifeCss.note}>{copy.securityNote}</p>
     </div>
   )
 }

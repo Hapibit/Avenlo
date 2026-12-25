@@ -1,6 +1,7 @@
 /** Merges live companion promises into the personal to-do tab without disturbing standalone to-do persistence. */
 import { useEffect, useRef, useState } from 'react'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { LifeCommand } from '@deepseek-ai/dsh-avenlo-companion/types'
 import { detectDiaryLocale, translateDiary } from './companion-diary-locales.ts'
 import type { MemoryKey } from './locales.ts'
 import type { MemoryEntryProps } from './MemoryEntry.tsx'
@@ -47,6 +48,7 @@ export function CompanionPromises({
   onManagePromises,
 }: CompanionPromisesProps) {
   const [busyId, setBusyId] = useState<string | null>(null)
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [celebration, setCelebration] = useState<string | null>(null)
   const [revision, setRevision] = useState(0)
@@ -64,6 +66,7 @@ export function CompanionPromises({
       controllerRef.current = null
       clearCelebrationTimer()
       setBusyId(null)
+      setConfirmRemoveId(null)
       setCelebration(null)
     }
     return () => {
@@ -76,7 +79,9 @@ export function CompanionPromises({
     if (!active || subscribeChanges === undefined || companionActions?.applyLife === undefined) return
     const subController = new AbortController()
     let debounceTimer: ReturnType<typeof setTimeout> | null = null
-    subscribeChanges(() => {
+    subscribeChanges((scope) => {
+      // Unrelated memory mutations do not change companion promises; skip rebuilding lifestyleAddress.
+      if (scope === 'memory') return
       if (subController.signal.aborted) return
       if (debounceTimer !== null) clearTimeout(debounceTimer)
       debounceTimer = setTimeout(() => {
@@ -91,10 +96,31 @@ export function CompanionPromises({
   }, [active, subscribeChanges, companionActions?.applyLife])
   const day = localDay()
   const resource = useResource<'avenlolifestyle'>(active && companionActions?.applyLife !== undefined ? lifestyleAddress(day, day.slice(0, 7), revision) : '')
+  const livePromises = active && companionActions?.applyLife !== undefined && resource.status === 'live'
+    ? resource.value?.life.promises
+    : undefined
 
-  if (!active || companionActions?.applyLife === undefined || resource.status !== 'live' || resource.value === undefined) {
-    return null
+  useEffect(() => {
+    if (confirmRemoveId === null || livePromises === undefined) return
+    if (!livePromises.some(item => item.id === confirmRemoveId)) {
+      setConfirmRemoveId(null)
+    }
+  }, [confirmRemoveId, livePromises])
+
+  if (!active || companionActions?.applyLife === undefined) return null
+  if (resource.status === 'failed') {
+    const loadError = formatFriendlyMemoryError(resource.failure, t('lifeReadFailed'))
+    return <section className={css.card} aria-label={t('companionPromisesHeading')}>
+      <header className={css.header}>
+        <h2>{t('companionPromisesHeading')}</h2>
+      </header>
+      <div className={css.alert} role="alert">
+        <div><strong>{t('lifeReadFailed')}</strong><p>{loadError}</p></div>
+        <Button size="sm" variant="outline" onClick={() => { setRevision(value => value + 1) }}>{t('lifeRetry')}</Button>
+      </div>
+    </section>
   }
+  if (resource.status !== 'live' || resource.value === undefined) return null
   const promises = resource.value.life.promises
   if (promises.length === 0) return null
 
@@ -121,25 +147,16 @@ export function CompanionPromises({
   const overdueCount = promises.filter(isOverdue).length
 
   const applyLife = companionActions.applyLife
-  const updateStatus = (id: string, status: 'done' | 'missed') => {
+  const runPromiseAction = (id: string, command: LifeCommand, onSuccess?: () => void) => {
     controllerRef.current?.abort()
     const controller = new AbortController()
     controllerRef.current = controller
     setBusyId(id)
+    setConfirmRemoveId(null)
     setError(null)
-    void applyLife({ kind: 'promise-status', id, status }, controller.signal).then(() => {
+    void applyLife(command, controller.signal).then(() => {
       if (!controller.signal.aborted) {
-        if (status === 'done') {
-          clearCelebrationTimer()
-          setCelebration(translateDiary(diaryLocale, 'promiseKeptFeedback'))
-          celebrationTimerRef.current = setTimeout(() => {
-            celebrationTimerRef.current = null
-            setCelebration(null)
-          }, 4_500)
-        } else {
-          clearCelebrationTimer()
-          setCelebration(null)
-        }
+        onSuccess?.()
         setRevision(value => value + 1)
         onPromisesChanged?.()
       }
@@ -150,6 +167,27 @@ export function CompanionPromises({
         controllerRef.current = null
         setBusyId(null)
       }
+    })
+  }
+  const updateStatus = (id: string, status: 'done' | 'missed') => {
+    runPromiseAction(id, { kind: 'promise-status', id, status }, () => {
+      if (status === 'done') {
+        clearCelebrationTimer()
+        setCelebration(translateDiary(diaryLocale, 'promiseKeptFeedback'))
+        celebrationTimerRef.current = setTimeout(() => {
+          celebrationTimerRef.current = null
+          setCelebration(null)
+        }, 4_500)
+      } else {
+        clearCelebrationTimer()
+        setCelebration(null)
+      }
+    })
+  }
+  const removePromise = (id: string) => {
+    runPromiseAction(id, { kind: 'promise-remove', id }, () => {
+      clearCelebrationTimer()
+      setCelebration(null)
     })
   }
 
@@ -212,19 +250,28 @@ export function CompanionPromises({
             <div className={css.rowMeta}>
               {promise.dueAt > 0 && (
                 <span className={css.promiseDueReadout} data-overdue={overdue ? 'true' : undefined}>
-                  {overdue ? `${translateDiary(diaryLocale, 'promiseOverdueBadge')} · ` : ''}
-                  {t('lifePromiseDueAt', { time: formatDueAt(promise.dueAt) })}
+                  {overdue && <span>{translateDiary(diaryLocale, 'promiseOverdueBadge')}</span>}
+                  <span>{t('lifePromiseDueAt', { time: formatDueAt(promise.dueAt) })}</span>
                 </span>
               )}
               <span className={css.promiseStatusReadout} data-status={promise.status}>
                 {t(promise.status === 'done' ? 'lifeDone' : promise.status === 'missed' ? 'lifeMissed' : 'lifePending')}
               </span>
-              {promise.status === 'pending' && <div className={css.rowActions}>
-                <Button size="sm" variant="outline" className={css.compactAction} disabled={busyId !== null}
-                  onClick={() => { updateStatus(promise.id, 'done') }}>{t('lifeMarkDone')}</Button>
-                <Button size="sm" variant="ghost" className={css.compactAction} disabled={busyId !== null}
-                  onClick={() => { updateStatus(promise.id, 'missed') }}>{t('lifeMarkMissed')}</Button>
-              </div>}
+              <div className={css.rowActions}>
+                {promise.status === 'pending' && confirmRemoveId !== promise.id && <>
+                  <Button size="sm" variant="outline" className={css.compactAction} disabled={busyId !== null}
+                    onClick={() => { updateStatus(promise.id, 'done') }}>{t('lifeMarkDone')}</Button>
+                  <Button size="sm" variant="ghost" className={css.compactAction} disabled={busyId !== null}
+                    onClick={() => { updateStatus(promise.id, 'missed') }}>{t('lifeMarkMissed')}</Button>
+                </>}
+                {confirmRemoveId === promise.id ? <>
+                  <Button size="sm" variant="ghost" className={`${css.compactAction} ${css.dangerAction}`} disabled={busyId !== null}
+                    onClick={() => { removePromise(promise.id) }}>{t('lifeConfirmRemove')}</Button>
+                  <Button size="sm" variant="ghost" className={css.compactAction} disabled={busyId !== null}
+                    onClick={() => { setConfirmRemoveId(null) }}>{t('cancelSettings')}</Button>
+                </> : <Button size="sm" variant="ghost" className={`${css.compactAction} ${css.dangerAction}`} disabled={busyId !== null}
+                  onClick={() => { setConfirmRemoveId(promise.id) }}>{t('lifeRemove')}</Button>}
+              </div>
             </div>
           </li>
         )

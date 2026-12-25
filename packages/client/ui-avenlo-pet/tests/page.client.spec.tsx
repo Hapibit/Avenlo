@@ -646,7 +646,7 @@ it('hides unsupported placeholders in the legacy pet view while keeping implemen
   expect(screen.getByText(zh.collisionShake)).toBeTruthy()
   expect(screen.queryByText('未接通')).toBeNull()
   expect(screen.queryByLabelText('显示位置')).toBeNull()
-  expect(screen.queryAllByText(zh.statusDesktopManaged)).toHaveLength(0)
+  expect(screen.queryAllByText('桌面应用管理')).toHaveLength(0)
 })
 
 it('leaves supported pet behavior toggles editable', () => {
@@ -966,7 +966,7 @@ it('explains how to restore a replaced stage appearance and reports stale confir
 it('omits license banner from PetPage UI and persists startupGreeting toggle', async () => {
   const f = fixture()
   render(<PetPage {...f.props} />)
-  expect(screen.queryByText(new RegExp(zh.licenseTitle))).toBeNull()
+  expect(screen.queryByText(/素材许可/)).toBeNull()
   expect(screen.queryByText(/CC BY-NC-SA 4\.0/)).toBeNull()
 
   const greetingMode = screen.getByRole('button', { name: zh.startupGreetingFeature })

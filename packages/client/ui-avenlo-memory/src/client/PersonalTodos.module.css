@@ -93,7 +93,11 @@
   transition: border-color 140ms ease;
 }
 
-.composer:focus-within { border-color: var(--dsw-alias-label-secondary); }
+.composer:focus-within {
+  border-color: var(--dsw-alias-label-secondary);
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
 
 .srOnly {
   position: absolute;
@@ -193,6 +197,7 @@
   width: 54px;
   aspect-ratio: 1;
   border-radius: 50%;
+  corner-shape: round;
   background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 8%, transparent);
   color: var(--dsw-alias-state-business-primary);
 }
@@ -255,7 +260,7 @@
   background: var(--avenlo-hue-coral);
 }
 
-.check {
+.row .check {
   display: flex;
   align-items: flex-start;
   gap: 10px;
@@ -266,16 +271,18 @@
   cursor: pointer;
 }
 
-.check input { flex: none; width: 16px; height: 16px; margin: 4px 0 0; accent-color: var(--avenlo-hue-jade); cursor: pointer; }
+.row .check input { flex: none; width: 16px; height: 16px; margin: 4px 0 0; accent-color: var(--avenlo-hue-jade); cursor: pointer; }
 
-.check input:focus-visible {
+.row .check input:focus-visible {
   outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 2px;
   border-radius: var(--dsw-radius-xs);
 }
 
+.row .check > span,
 .text { min-width: 0; color: var(--dsw-alias-label-primary); font-weight: 500; overflow-wrap: anywhere; }
 
+.row[data-done="true"] .check > span,
 .row[data-done="true"] .text {
   color: var(--dsw-alias-label-secondary);
   text-decoration: line-through;
@@ -312,6 +319,7 @@
 .promiseStatusReadout {
   display: inline-flex;
   align-items: center;
+  gap: 8px;
   font-size: 12px;
   line-height: 1.5;
   font-variant-numeric: tabular-nums;

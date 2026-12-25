@@ -124,6 +124,11 @@ export function formatQqChatTime(timestampMs: number, nowMs = Date.now()): strin
   return `${mo}-${dy} ${hh}:${mm}`
 }
 
+const SEND_FAILED_OPAQUE_PATTERNS: readonly RegExp[] = [
+  /socket|timeout|timed?\s*out|econn|enotfound|eai_again/iu,
+  /err_invalid_url|deepseek\s+messages|fetch\s+failed|transport\s+failed|network\s+error|onebot/iu,
+]
+
 /**
  * Translate a `pushTestNudge` receipt reason string cleanly into the active UI locale.
  * @param reason - Raw receipt reason code or message.
@@ -138,12 +143,16 @@ export function translateTestPushReason(reason: string, locale: QqLocale): strin
   const sendFailedMatch = /^send_failed:(.*)$/iu.exec(clean)
   if (sendFailedMatch) {
     const detail = (sendFailedMatch[1] ?? '').trim()
-    if (!detail) {
-      return locale === 'en' ? 'Failed to send test nudge; please retry' : '测试消息发送失败，请稍后重试'
+    const fallback = locale === 'en'
+      ? 'Failed to send test nudge; check QQ connection and retry'
+      : '测试消息发送失败，请确认 QQ 连接正常后重试'
+    if (!detail) return fallback
+    if (SEND_FAILED_OPAQUE_PATTERNS.some(re => re.test(detail))) {
+      return fallback
     }
     const mappedDetail = translateQqErrorCode(detail, locale)
-    if (locale === 'zh' && mappedDetail === detail && !/[\u3400-\u9fff]/u.test(detail)) {
-      return '测试消息发送失败，请确认 QQ 连接正常后重试'
+    if (mappedDetail === detail && !/[\u3400-\u9fff]/u.test(detail)) {
+      return fallback
     }
     return locale === 'en' ? `Send failed: ${mappedDetail}` : `发送失败：${mappedDetail}`
   }

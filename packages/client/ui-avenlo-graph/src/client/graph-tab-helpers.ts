@@ -44,7 +44,7 @@ export const LAYOUT_MENU_HEIGHT = 128
 /** Estimated width in pixels of the offline export menu for viewport clamping. */
 export const EXPORT_MENU_WIDTH = 236
 /** Estimated height in pixels of the offline export menu for viewport clamping. */
-export const EXPORT_MENU_HEIGHT = 176
+export const EXPORT_MENU_HEIGHT = 212
 /** Estimated width in pixels of the workspace graph switcher menu. */
 export const GRAPH_MENU_WIDTH = 288
 /** Estimated height in pixels of the workspace graph switcher menu. */
@@ -1131,6 +1131,8 @@ const GRAPH_ERROR_STATUS_KEYS: ReadonlySet<GraphKey> = new Set([
   'exportFailed',
   'exportCopyFailed',
   'exportGraphFailed',
+  'practiceUnavailable',
+  'practiceFailed',
 ])
 
 const GRAPH_WARNING_STATUS_KEYS: ReadonlySet<GraphKey> = new Set([

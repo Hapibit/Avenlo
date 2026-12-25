@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState, type JSX } from 'react'
 import {
   Button,
+  Checkbox,
   PathLabel,
   SegmentedControl,
   SelectMenu,
@@ -493,23 +494,17 @@ export function MemorySettingsPage({
 
                 <div className={css.scopeList}>
                   {scopeToggleRows.map(row => (
-                    <label key={row.id} className={css.scopeRow}>
-                      <input
-                        id={row.id}
-                        type="checkbox"
-                        className={css.checkbox}
-                        disabled={disabled}
-                        aria-label={t(row.labelKey)}
-                        aria-describedby={privacyId}
+                    <div key={row.id} className={css.scopeRow}>
+                      <Checkbox
+                        className={css.scopeCheckbox}
                         checked={row.checked}
-                        onChange={(event) => {
-                          embedding.edit(row.field, String(event.currentTarget.checked))
+                        disabled={disabled}
+                        label={t(row.labelKey)}
+                        onChange={(next) => {
+                          embedding.edit(row.field, String(next))
                         }}
                       />
-                      <span className={css.scopeText}>
-                        <span className={css.scopeTitle}>{t(row.labelKey)}</span>
-                      </span>
-                    </label>
+                    </div>
                   ))}
                 </div>
 
@@ -520,27 +515,19 @@ export function MemorySettingsPage({
                   ) : (
                     <ul className={css.workspaceList}>
                       {workspaces.map(ws => (
-                        <li key={ws.workspaceId}>
-                          <label className={css.scopeRow}>
-                            <input
-                              type="checkbox"
-                              className={css.checkbox}
-                              disabled={disabled}
-                              aria-label={t(remote ? 'memoryRemoteAuthorizeWorkspaceItem' : 'memoryAuthorizeWorkspaceItem', { workspace: ws.title })}
-                              aria-describedby={privacyId}
-                              checked={selectedIds.includes(ws.workspaceId)}
-                              onChange={(event) => {
-                                const checked = event.currentTarget.checked
-                                updateSelection(previous => (checked
-                                  ? (previous.includes(ws.workspaceId) ? previous : [...previous, ws.workspaceId])
-                                  : previous.filter(id => id !== ws.workspaceId)))
-                              }}
-                            />
-                            <span className={css.scopeText}>
-                              <span className={css.scopeTitle}>{ws.title}</span>
-                              <PathLabel path={ws.path} className={css.workspacePath} />
-                            </span>
-                          </label>
+                        <li key={ws.workspaceId} className={`${css.scopeRow} ${css.scopeWorkspaceRow}`}>
+                          <Checkbox
+                            className={css.scopeCheckbox}
+                            checked={selectedIds.includes(ws.workspaceId)}
+                            disabled={disabled}
+                            label={t(remote ? 'memoryRemoteAuthorizeWorkspaceItem' : 'memoryAuthorizeWorkspaceItem', { workspace: ws.title })}
+                            onChange={(checked) => {
+                              updateSelection(previous => (checked
+                                ? (previous.includes(ws.workspaceId) ? previous : [...previous, ws.workspaceId])
+                                : previous.filter(id => id !== ws.workspaceId)))
+                            }}
+                          />
+                          <PathLabel path={ws.path} className={css.workspacePath} />
                         </li>
                       ))}
                     </ul>

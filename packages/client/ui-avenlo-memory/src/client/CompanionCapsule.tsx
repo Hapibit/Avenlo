@@ -1,6 +1,7 @@
 /** Unified session-header companion life-status capsule and quick-control deck. */
 import type React from 'react'
-import { useEffect, useId, useRef, useState, useSyncExternalStore, type RefObject } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore, type RefObject } from 'react'
+import { Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 import type { MemoryId, SessionMemoryLens } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -470,7 +471,6 @@ export function CompanionCapsuleDeck({
   onClosePopover,
   onModalOpenChange,
 }: CompanionCapsuleDeckProps): React.JSX.Element {
-  const controlId = useId()
   const [budget, setBudget] = useState<CompanionProactiveBudget>(() => ({
     ...DEFAULT_BUDGET,
   }))
@@ -779,22 +779,17 @@ export function CompanionCapsuleDeck({
         ] as const).map(item => (
           <div key={item.idSuffix} className={css.toggleRow}>
             <div className={css.toggleCopy}>
-              <span id={`${controlId}-${item.idSuffix}-label`} className={css.toggleTitle}>
+              <span className={css.toggleTitle}>
                 {t(item.labelKey)}
               </span>
               <small className={css.toggleHint}>{t(item.hintKey)}</small>
             </div>
-            <button
-              type="button"
-              role="switch"
-              className={css.switchBtn}
-              aria-checked={item.checked}
-              aria-labelledby={`${controlId}-${item.idSuffix}-label`}
+            <Switch
+              checked={item.checked}
+              label={t(item.labelKey)}
               disabled={deckBusy || effectiveSilent}
-              onClick={item.onToggle}
-            >
-              <span className={css.switchThumb} aria-hidden="true" />
-            </button>
+              onChange={() => { item.onToggle() }}
+            />
           </div>
         ))}
       </div>

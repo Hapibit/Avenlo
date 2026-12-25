@@ -1,6 +1,6 @@
 import type React from 'react'
 import { useId, useState } from 'react'
-import { Button, Checkbox } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Checkbox, SegmentedControl } from '@deepseek-ai/dsh-client-ui-primitives'
 import { HomeCard } from '../HomeCard.tsx'
 import lifeCss from '../LifestylePanels.module.css'
 import type { QqLocale, QqTranslator } from './locales.ts'
@@ -17,7 +17,7 @@ import type {
   QqPeerProfile,
   QqSurfItem,
 } from './qq-contract.ts'
-import { toSafeHttpsUrl } from './qq-pane-helpers.ts'
+import { resolveSurfControlsView, toSafeHttpsUrl } from './qq-pane-helpers.ts'
 import { normalizeSurfFrameCount, SURF_FRAME_COUNT_OPTIONS } from './qq-ui-controller.ts'
 import qqCss from './QqCompanionPane.module.css'
 import ledgerCss from './QqLedgerPanel.module.css'
@@ -110,10 +110,19 @@ export function QqLedgerPanel(props: QqLedgerPanelProps): React.JSX.Element {
 
   const surfT = createQqSurfTranslator(locale)
   const frameSelectId = useId()
+  const filterControlId = useId()
   const [showAllActivity, setShowAllActivity] = useState(false)
   const [platformFilter, setPlatformFilter] = useState<QqSurfPlatformFilter>('all')
 
   const surfStatus = overview?.surfStatus
+  const douyinCooldownLabel = resolveSurfControlsView({
+    surfStatus,
+    silentLatchActive: overview?.silentLatchActive === true,
+    triggering: triggeringPlatform !== null,
+    saving: savingSurf,
+    locale,
+    t,
+  }).douyinCooldownLabel
   const surfEnabled = overview?.surfConfig.enabled ?? false
   const selectedFrameCount = normalizeSurfFrameCount(overview?.surfConfig.frameCount)
   const frameCountOptions = SURF_FRAME_COUNT_OPTIONS.includes(selectedFrameCount)
@@ -186,6 +195,11 @@ export function QqLedgerPanel(props: QqLedgerPanelProps): React.JSX.Element {
               <span className={qqCss.statusReadout} data-tone={surfPillMeta.tone}>
                 {surfPillMeta.label}
               </span>
+              {douyinCooldownLabel && (
+                <span className={qqCss.statusReadout} data-tone="warning">
+                  {douyinCooldownLabel}
+                </span>
+              )}
               {overview && (
                 <span className={lifeCss.note}>
                   {t.surfBudget(overview.surfConfig.dailyTokensUsed, overview.surfConfig.dailyTokensCap)}
@@ -221,18 +235,18 @@ export function QqLedgerPanel(props: QqLedgerPanelProps): React.JSX.Element {
           )}
 
           <div className={ledgerCss.surfFilterBar}>
-            <div className={ledgerCss.surfFilterGroup} role="group" aria-label={surfT.filterGroupAria}>
-              {PLATFORM_FILTERS.map(filter => (
-                <button
-                  key={filter}
-                  type="button"
-                  className={ledgerCss.surfFilterBtn}
-                  aria-pressed={platformFilter === filter}
-                  onClick={() => { setPlatformFilter(filter); setShowAllActivity(false) }}
-                >
-                  {surfT.filterOptionLabel(filter, filterCounts[filter])}
-                </button>
-              ))}
+            <div className={ledgerCss.surfFilterWrap}>
+              <SegmentedControl<QqSurfPlatformFilter>
+                id={filterControlId}
+                label={surfT.filterGroupAria}
+                value={platformFilter}
+                options={PLATFORM_FILTERS.map(filter => ({
+                  value: filter,
+                  label: surfT.filterOptionLabel(filter, filterCounts[filter]),
+                }))}
+                onChange={(next) => { setPlatformFilter(next); setShowAllActivity(false) }}
+                className={ledgerCss.surfFilterControl}
+              />
             </div>
             {remote && onRefreshLedger && (
               <Button

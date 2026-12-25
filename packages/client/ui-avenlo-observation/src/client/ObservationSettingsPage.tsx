@@ -130,6 +130,8 @@ export function ObservationSettingsPage({
   const [revokeDone, setRevokeDone] = useState(false)
   const [groundingDraft, setGroundingDraft] = useState<{ endpoint: string; model: string } | null>(null)
   const [featureSavedDone, setFeatureSavedDone] = useState(false)
+  const [preferencesOpen, setPreferencesOpen] = useState(false)
+  const prevEnableControlRef = useRef<boolean | null>(null)
   const lifetimeRef = useRef<AbortController | null>(null)
   const settingsGenerationRef = useRef(0)
   const [streamEpoch, setStreamEpoch] = useState(0)
@@ -148,6 +150,13 @@ export function ObservationSettingsPage({
   const settings = settingsResource.data
   const loading = settingsResource.loading
   const loadFailed = settingsResource.error !== null
+  useEffect(() => {
+    if (settings === null) return
+    if (prevEnableControlRef.current !== settings.enableControl) {
+      setPreferencesOpen(settings.enableControl)
+      prevEnableControlRef.current = settings.enableControl
+    }
+  }, [settings])
   const {
     abort: abortSettingsResource,
     clearError: clearSettingsResourceError,
@@ -347,7 +356,6 @@ export function ObservationSettingsPage({
                 <div className={css.titleGroup}>
                   <h3>{t('settingsControlTitle')}</h3>
                   <span className={css.statusMeta} data-tone={settings.enableControl ? 'warning' : 'neutral'}>
-                    <span className={css.statusDot} aria-hidden="true" />
                     <span>{settings.enableControl ? t('settingsControlBadgeOn') : t('settingsControlBadgeOff')}</span>
                   </span>
                 </div>
@@ -425,7 +433,6 @@ export function ObservationSettingsPage({
                     className={css.statusMeta}
                     data-tone={!settings.ambientEnabled ? 'neutral' : settings.ambientPaused ? 'warning' : 'success'}
                   >
-                    <span className={css.statusDot} aria-hidden="true" />
                     <span>
                       {!settings.ambientEnabled
                         ? t('settingsAmbientBadgeOff')
@@ -460,7 +467,11 @@ export function ObservationSettingsPage({
           {showFeatureControls && (
             <>
               <div className={css.settingRow} data-avenlo-settings-card="codrive" data-control-inactive={settings.enableControl ? undefined : 'true'}>
-                <details className={css.preferenceDetails} open={settings.enableControl}>
+                <details
+                  className={css.preferenceDetails}
+                  open={preferencesOpen}
+                  onToggle={(event) => { setPreferencesOpen(event.currentTarget.open) }}
+                >
                   <summary>
                     <span>{t('settingsControlPreferences')}</span>
                     {!settings.enableControl && (

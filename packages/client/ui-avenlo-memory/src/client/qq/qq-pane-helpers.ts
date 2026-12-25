@@ -1,5 +1,6 @@
 import { PANIC_HIDE_PET_EVENT, PANIC_TOGGLE_EVENT } from '../PanicSwitch.tsx'
 import { translateQqErrorCode, type QqLocale, type QqTranslator } from './locales.ts'
+import { createQqSurfTranslator } from './locales/surf.ts'
 import type { QqSurfRuntimeStatus } from './qq-contract.ts'
 
 function startOfLocalDayMs(date: Date): number {
@@ -39,6 +40,12 @@ export function isSurfCoolingDown(
   return surfStatus?.pausedUntilMs !== null
     && surfStatus?.pausedUntilMs !== undefined
     && surfStatus.pausedUntilMs > nowMs
+}
+
+function readDouyinPausedUntilMs(surfStatus: QqSurfRuntimeStatus | undefined): number | null {
+  if (!surfStatus || !('douyinPausedUntilMs' in surfStatus)) return null
+  const raw: unknown = Reflect.get(surfStatus, 'douyinPausedUntilMs')
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : null
 }
 
 /** Resolve the fill-free status tone and label for the Bilibili surf status readout. */
@@ -124,17 +131,24 @@ export function resolveDouyinTriggerDisabledTitle(opts: {
   readonly silentLatchActive: boolean
   readonly locale: QqLocale
   readonly t: QqTranslator
+  readonly nowMs?: number | undefined
 }): string | undefined {
   const { triggering, surfStatus, silentLatchActive, locale, t } = opts
+  const nowMs = opts.nowMs ?? Date.now()
   if (triggering || surfStatus?.running) return t.surfStatusRunning
   if (silentLatchActive) return translateQqErrorCode('qq.err.surf_silent_active', locale)
   if (surfStatus?.enabled === false) return translateQqErrorCode('qq.err.surf_disabled', locale)
+  const douyinPaused = readDouyinPausedUntilMs(surfStatus)
+  if (douyinPaused !== null && douyinPaused > nowMs) {
+    return t.surfStatusCooldown(formatSurfCooldownTime(douyinPaused, locale, nowMs))
+  }
   return undefined
 }
 
 /** Derived surf status, skip readout, and platform trigger button guards for `QqLedgerPanel`. */
 export interface QqSurfControlsView {
   readonly pillMeta: { readonly tone: 'neutral' | 'info' | 'warning' | 'success'; readonly label: string }
+  readonly douyinCooldownLabel: string | null
   readonly skipReason: string | null
   readonly biliDisabled: boolean
   readonly biliTitle: string | undefined
@@ -155,15 +169,20 @@ export function resolveSurfControlsView(opts: {
   const { surfStatus, silentLatchActive, triggering, saving, locale, t } = opts
   const nowMs = opts.nowMs ?? Date.now()
   const baseDisabled = triggering || saving || surfStatus?.running === true || silentLatchActive || surfStatus?.enabled === false
+  const douyinPaused = readDouyinPausedUntilMs(surfStatus)
+  const surfT = createQqSurfTranslator(locale)
   return {
     pillMeta: resolveSurfPillMeta(surfStatus, triggering, locale, t, nowMs),
+    douyinCooldownLabel: douyinPaused !== null && douyinPaused > nowMs
+      ? `${surfT.douyinCooldownPrefix}${t.surfStatusCooldown(formatSurfCooldownTime(douyinPaused, locale, nowMs))}`
+      : null,
     skipReason: surfStatus?.lastReason && !isSurfNonSkipReason(surfStatus.lastReason)
       ? translateQqErrorCode(surfStatus.lastReason, locale)
       : null,
     biliDisabled: baseDisabled || isSurfCoolingDown(surfStatus, nowMs),
     biliTitle: resolveSurfTriggerDisabledTitle({ triggering, surfStatus, silentLatchActive, locale, t, nowMs }),
-    douyinDisabled: baseDisabled,
-    douyinTitle: resolveDouyinTriggerDisabledTitle({ triggering, surfStatus, silentLatchActive, locale, t }),
+    douyinDisabled: baseDisabled || (douyinPaused !== null && douyinPaused > nowMs),
+    douyinTitle: resolveDouyinTriggerDisabledTitle({ triggering, surfStatus, silentLatchActive, locale, t, nowMs }),
   }
 }
 

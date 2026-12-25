@@ -158,7 +158,7 @@ export function SettingsSection({ title, status, unsaved, children }: {
   return <section className={css.settingsSection} aria-label={title}>
     <details>
       <summary>
-        <h2>{title}</h2>
+        <span className={css.settingsSectionTitle}>{title}</span>
         {unsaved && <span className={css.unsavedMark} role="img" aria-label={unsaved} />}
         {status}
         <IconChevronDownOutlineRegular size={16} />
