@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { isAllowedMediaHost, safeFetchMediaBuffer } from './media-guard.ts'
 import type { QqOneBotClient } from './onebot-client.ts'
+import { BILI_HOST_RE, DOUYIN_HOST_RE, sniffImageMime } from './qq-shared-utils.ts'
 import {
   canHarvestWithinHourlyCap,
   MAX_STICKER_BYTES,
@@ -24,6 +25,8 @@ import {
   type VisionModelExclusion,
 } from './vision-router.ts'
 import { MAX_RAW_WAV_BYTES, transcribeInboundQqPtt } from './voice-queue.ts'
+
+export { sniffImageMime } from './qq-shared-utils.ts'
 
 const MAX_RAW_WAV_BASE64_CHARS = Math.ceil((MAX_RAW_WAV_BYTES * 4) / 3) + 64
 const MAX_VIDEO_DIGESTS_PER_BATCH = 2
@@ -112,29 +115,6 @@ export function createBoundedBase64Cache(
   }
 }
 
-/** Detect supported image MIME type strictly from magic bytes, returning `null` for non-image payloads.
- * @param buf - Raw fetched byte buffer.
- * @returns Supported image MIME type or `null`.
- */
-export function sniffImageMime(buf: Buffer): 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp' | null {
-  if (
-    buf.length >= 8
-    && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
-    && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a
-  ) return 'image/png'
-  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg'
-  if (buf.length >= 6) {
-    const gifSig = buf.subarray(0, 6).toString('ascii')
-    if (gifSig === 'GIF87a' || gifSig === 'GIF89a') return 'image/gif'
-  }
-  if (
-    buf.length >= 12
-    && buf.subarray(0, 4).toString('ascii') === 'RIFF'
-    && buf.subarray(8, 12).toString('ascii') === 'WEBP'
-  ) return 'image/webp'
-  return null
-}
-
 /** Validated raw image content part ready for multimodal prompt admission. */
 export interface RawImageContentPart {
   readonly type: 'image'
@@ -186,8 +166,6 @@ function extractVideoUrlsFromBatch(batch: readonly InboundQqMessage[]): string[]
 }
 
 const MAX_OUTBOUND_OWNER_VIDEO_LINKS = 3
-const BILI_HOST_OUTBOUND_RE = /^(?:b23\.tv|(?:[^.]+\.)*bilibili\.com)$/iu
-const DOUYIN_HOST_OUTBOUND_RE = /^(?:[^.]+\.)*(?:ies)?douyin\.com$/iu
 const OUTBOUND_TITLE_HINT_RE = /《([^《》\r\n]{1,100})》/u
 
 function parseOutboundVideoLink(rawUrl: string): {
@@ -204,7 +182,7 @@ function parseOutboundVideoLink(rawUrl: string): {
   }
   const host = parsed.hostname.toLowerCase()
   const pathAndQuery = `${parsed.pathname}${parsed.search}`
-  if (BILI_HOST_OUTBOUND_RE.test(host)) {
+  if (BILI_HOST_RE.test(host)) {
     const bv = /\b(BV[0-9A-Za-z]{10})\b/u.exec(pathAndQuery)?.[1]
     if (bv) {
       return { platform: 'bilibili', videoId: bv, url: `https://www.bilibili.com/video/${bv}`, fallbackTitle: `B 站视频 ${bv}` }
@@ -221,7 +199,7 @@ function parseOutboundVideoLink(rawUrl: string): {
     }
     return null
   }
-  if (DOUYIN_HOST_OUTBOUND_RE.test(host)) {
+  if (DOUYIN_HOST_RE.test(host)) {
     const awemeId = /\/(?:share\/)?video\/(\d{6,24})\b/u.exec(parsed.pathname)?.[1]
     if (awemeId) {
       return { platform: 'douyin', videoId: awemeId, url: parsed.toString(), fallbackTitle: `抖音视频 ${awemeId}` }
@@ -451,7 +429,7 @@ export async function preprocessBatchMedia(params: {
       videoUrls.map(async (url) => {
         if (isCancelled()) return null
         const t = now()
-        const digest = await fetchVideoLinkDigest(url, { surf: params.surf, nowMs: t })
+        const digest = await fetchVideoLinkDigest(url, { surf: params.surf, nowMs: t, log })
         if (!digest) return null
         try {
           const validUrl = validateChatLinkUrl(url, digest.platform, digest.videoId)

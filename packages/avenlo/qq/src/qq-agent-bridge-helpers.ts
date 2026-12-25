@@ -7,6 +7,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { basename } from 'node:path'
+import { isRecord } from './qq-shared-utils.ts'
 import { QQ_LIST_CONTACTS_TOOL_NAME, QQ_SEND_TOOL_NAME } from './qq-tools.ts'
 import {
   sliceUtf16Safe,
@@ -22,10 +23,28 @@ export const MAX_QQ_REPLY_CHUNKS = 4
 const MAX_TASK_SUMMARY_CHARS = 96
 const MAX_SESSION_LABEL_SNIPPET = 28
 
-const RECURSION_DENIED_TOOLS: readonly string[] = [
+const QQ_RECURSION_DENIED_TOOLS: readonly string[] = [
   QQ_SEND_TOOL_NAME,
   QQ_LIST_CONTACTS_TOOL_NAME,
 ]
+
+/** Irreversible physical desktop GUI takeover tools denied during remote QQ-initiated tasks. */
+export const GUI_TAKEOVER_DENIED_TOOLS: readonly string[] = [
+  'avenlo_observe_act',
+  'avenlo_observe_gui_script',
+  'avenlo_observe_ptc',
+  'avenlo_observe_l1',
+  'avenlo_observe_replay_skill',
+]
+
+/** Complete set of QQ recursion and desktop GUI takeover tools restricted during QQ-bridged turns. */
+export const QQ_BRIDGE_DENIED_TOOLS: readonly string[] = [
+  ...QQ_RECURSION_DENIED_TOOLS,
+  ...GUI_TAKEOVER_DENIED_TOOLS,
+]
+
+const QQ_RECURSION_DENIED_TOOL_SET: ReadonlySet<string> = new Set(QQ_RECURSION_DENIED_TOOLS)
+const GUI_TAKEOVER_DENIED_TOOL_SET: ReadonlySet<string> = new Set(GUI_TAKEOVER_DENIED_TOOLS)
 
 export const CANCEL_COMMAND_RE = /^\/(?:cancel|stop|取消|停止干活)(?:\s*)$/iu
 export const EXPLICIT_TASK_RE = /^\/(?:do|work|agent|干活|执行)(?:(?:\s+|[:：]\s*)([\s\S]*))?$/iu
@@ -115,7 +134,11 @@ export interface StructuralAgentUserMessage {
   readonly id: string
   readonly role: 'user'
   readonly content: ReadonlyArray<{ readonly type: 'text'; readonly text: string }>
-  readonly source: { readonly kind: 'user' }
+  readonly source: {
+    readonly kind: 'user'
+    readonly origin: 'avenlo-qq-owner'
+    readonly qqMessageId?: string
+  }
 }
 
 /** Structural tool registry subset used for temporary anti-recursion denial. */
@@ -159,10 +182,17 @@ export interface StructuralBridgeSession {
   subscribe?(listener: (event: StructuralSessionEvent) => void): () => void
 }
 
+/** Structural durable inbox subset inspected to verify whether owned QQ messages remain queued. */
+export interface StructuralBridgeInbox {
+  readonly nextStep?: readonly { readonly id?: string | undefined }[] | undefined
+  readonly nextTurn?: readonly { readonly id?: string | undefined }[] | undefined
+}
+
 /** Structural live desktop root Agent handle driven by `qq-agent-bridge.ts`. */
 export interface StructuralBridgeAgent {
   readonly id?: string | undefined
   readonly status?: string | undefined
+  readonly inbox?: StructuralBridgeInbox | undefined
   readonly session?: StructuralBridgeSession | undefined
   readonly ctx?: {
     readonly tools?: StructuralBridgeAgentTools | undefined
@@ -183,10 +213,6 @@ export interface StructuralBridgeAgentsRegistry {
 
 interface StructuralMemoryContextLensService {
   getSessionLens(sessionId: string): unknown
-}
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function isBridgeAgentsRegistry(value: unknown): value is StructuralBridgeAgentsRegistry {
@@ -230,10 +256,14 @@ function readSessionLensFailClosed(
   try {
     service = readHostService(ctx, 'avenloMemoryContext')
   } catch (err) {
-    log?.warn?.(`[avenlo-qq] avenloMemoryContext lookup skipped: ${err instanceof Error ? err.message : String(err)}`)
-    return 'full'
+    log?.warn?.(`[avenlo-qq] avenloMemoryContext lookup threw; failing closed to incognito: ${err instanceof Error ? err.message : String(err)}`)
+    return 'incognito'
   }
-  if (!isMemoryContextLensService(service)) return 'full'
+  if (service === undefined) return 'full'
+  if (!isMemoryContextLensService(service)) {
+    log?.warn?.('[avenlo-qq] avenloMemoryContext service is invalid; failing closed to incognito')
+    return 'incognito'
+  }
   try {
     const lens: unknown = service.getSessionLens(sessionId)
     return lens === 'incognito' || lens === 'workspace' || lens === 'full' ? lens : 'full'
@@ -331,6 +361,42 @@ export function formatSessionLabel(agent: StructuralBridgeAgent, sessionId: stri
     return shortId
   }
   return shortId
+}
+
+/** Discovered eligible desktop root session ranked by recent activity. */
+export interface EligibleDesktopRoot {
+  readonly agent: StructuralBridgeAgent
+  readonly sessionId: string
+  readonly label: string
+  readonly timeMs: number
+  readonly seq: number
+  readonly index: number
+}
+
+export function listEligibleDesktopRoots(
+  ctx: DshHostContextLike,
+  log?: LoggerLike,
+): EligibleDesktopRoot[] {
+  const agents = readAgentsRegistry(ctx)
+  if (!agents) return []
+  const roots = agents.roots()
+  const eligible: EligibleDesktopRoot[] = []
+  for (let i = 0; i < roots.length; i += 1) {
+    const agent = roots[i]
+    if (!agent || !isEligibleDesktopRootAgent(ctx, agents, agent, log)) continue
+    const sessionId = resolveAgentSessionId(agent)
+    const activity = readSessionActivityScore(agent)
+    eligible.push({
+      agent,
+      sessionId,
+      label: formatSessionLabel(agent, sessionId),
+      timeMs: activity.timeMs,
+      seq: activity.seq,
+      index: i,
+    })
+  }
+  eligible.sort((a, b) => (b.timeMs - a.timeMs) || (b.seq - a.seq) || (b.index - a.index))
+  return eligible
 }
 
 /**
@@ -484,13 +550,83 @@ export function summarizeTask(text: string): string {
   return `${sliceUtf16Safe(singleLine, MAX_TASK_SUMMARY_CHARS - 1)}…`
 }
 
-export function createBridgeUserMessage(text: string): StructuralAgentUserMessage {
+export function createBridgeUserMessage(text: string, qqMessageId?: string): StructuralAgentUserMessage {
+  const cleanMessageId = typeof qqMessageId === 'string' ? qqMessageId.trim() : ''
+  const source: StructuralAgentUserMessage['source'] = cleanMessageId
+    ? Object.freeze({ kind: 'user' as const, origin: 'avenlo-qq-owner' as const, qqMessageId: cleanMessageId })
+    : Object.freeze({ kind: 'user' as const, origin: 'avenlo-qq-owner' as const })
   return Object.freeze({
     id: randomUUID(),
     role: 'user' as const,
     content: Object.freeze([Object.freeze({ type: 'text' as const, text })]),
-    source: Object.freeze({ kind: 'user' as const }),
+    source,
   })
+}
+
+export function readFallbackAssistantReply(
+  agent: StructuralBridgeAgent,
+  startSeq: number,
+  log?: LoggerLike,
+): string | null {
+  const session = agent.session
+  if (!session) return null
+  let lastPureText: string | null = null
+  if (typeof session.deriveSurfaceMessages === 'function') {
+    try {
+      const entries = session.deriveSurfaceMessages()
+      for (const entry of entries) {
+        if (typeof entry.seq === 'number' && entry.seq < startSeq) continue
+        const msg = entry.message
+        if (isRecord(msg) && msg.role === 'assistant') {
+          const pure = extractPureAssistantText(msg.content)
+          if (pure) lastPureText = pure
+        }
+      }
+    } catch (err) {
+      log?.warn?.(`[avenlo-qq] fallback surface message read failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+  if (lastPureText) return lastPureText
+  const rawEvents = readSessionEvents(session)
+  if (rawEvents) {
+    for (const ev of rawEvents) {
+      if (typeof ev.seq === 'number' && ev.seq < startSeq) continue
+      const pure = extractPureAssistantText(readAssistantMessageContentFromEvent(ev))
+      if (pure) lastPureText = pure
+    }
+  }
+  return lastPureText
+}
+
+/** Result of inspecting `agent.inbox` for still-queued owned QQ bridge messages. */
+export type OwnedInboxQueueState = 'queued' | 'not_queued' | 'unavailable'
+
+export function hasOwnedMessageQueuedInInbox(
+  agent: StructuralBridgeAgent | undefined,
+  ownedIds: ReadonlySet<string>,
+  log?: LoggerLike,
+): OwnedInboxQueueState {
+  const inbox = agent?.inbox
+  if (!isRecord(inbox)) return 'unavailable'
+  let nextStep: unknown
+  let nextTurn: unknown
+  try {
+    nextStep = inbox.nextStep
+    nextTurn = inbox.nextTurn
+  } catch (err) {
+    log?.warn?.(`[avenlo-qq] agent.inbox inspection skipped: ${err instanceof Error ? err.message : String(err)}`)
+    return 'unavailable'
+  }
+  const lists: Array<readonly unknown[]> = []
+  if (Array.isArray(nextStep)) lists.push(nextStep)
+  if (Array.isArray(nextTurn)) lists.push(nextTurn)
+  if (lists.length === 0) return 'unavailable'
+  for (const list of lists) {
+    for (const item of list) {
+      if (isRecord(item) && typeof item.id === 'string' && ownedIds.has(item.id)) return 'queued'
+    }
+  }
+  return 'not_queued'
 }
 
 /**
@@ -499,10 +635,14 @@ export function createBridgeUserMessage(text: string): StructuralAgentUserMessag
  */
 export interface BridgeTurnTracker {
   readonly addOwnedMessageId: (messageId: string) => void
+  readonly removeOwnedMessageId: (messageId: string) => void
   readonly getReplyFloorSeq: () => number
   readonly canReadFallback: () => boolean
-  readonly observe: (event: StructuralSessionEvent) =>
+  readonly observeInboxDiscarded: (messageId: string) =>
     | { readonly action: 'ignore' }
+    | { readonly action: 'all_discarded' }
+  readonly observe: (event: StructuralSessionEvent) =>
+    | { readonly action: 'ignore'; readonly clearReply?: boolean | undefined }
     | { readonly action: 'assistant_text'; readonly text: string }
     | { readonly action: 'settle_turn'; readonly event: StructuralSessionEvent }
 }
@@ -511,42 +651,68 @@ export function createBridgeTurnTracker(params: {
   readonly initialMessageId: string
   readonly dispatchMode: 'followup' | 'steer'
   readonly startSeq: number
+  readonly inspectInbox?: ((ownedIds: ReadonlySet<string>) => OwnedInboxQueueState) | undefined
 }): BridgeTurnTracker {
   const ownedIds = new Set<string>([params.initialMessageId])
+  const pendingOwnedIds = new Set<string>([params.initialMessageId])
   let phase: 'followup_pending' | 'awaiting_our_user_message' | 'ours_active' =
     params.dispatchMode === 'steer' ? 'awaiting_our_user_message' : 'followup_pending'
   let replyFloorSeq = params.startSeq
 
+  const checkInbox = (): OwnedInboxQueueState => (
+    params.inspectInbox ? params.inspectInbox(ownedIds) : 'unavailable'
+  )
+
   return {
     addOwnedMessageId(messageId: string): void {
-      if (messageId) ownedIds.add(messageId)
+      if (!messageId) return
+      ownedIds.add(messageId)
+      pendingOwnedIds.add(messageId)
+    },
+    removeOwnedMessageId(messageId: string): void {
+      if (!messageId) return
+      ownedIds.delete(messageId)
+      pendingOwnedIds.delete(messageId)
     },
     getReplyFloorSeq(): number {
       return replyFloorSeq
     },
     canReadFallback(): boolean {
-      return phase !== 'awaiting_our_user_message'
+      return phase !== 'awaiting_our_user_message' && checkInbox() !== 'queued'
+    },
+    observeInboxDiscarded(messageId: string) {
+      if (!messageId || !ownedIds.has(messageId)) return { action: 'ignore' }
+      pendingOwnedIds.delete(messageId)
+      if (phase === 'ours_active') return { action: 'ignore' }
+      if (pendingOwnedIds.size > 0 || checkInbox() === 'queued') return { action: 'ignore' }
+      return { action: 'all_discarded' }
     },
     observe(event: StructuralSessionEvent) {
       if (event.type === 'user/message') {
         const msgId = readUserMessageIdFromEvent(event)
         if (msgId && ownedIds.has(msgId)) {
+          pendingOwnedIds.delete(msgId)
           phase = 'ours_active'
           if (typeof event.seq === 'number') replyFloorSeq = event.seq
         } else if (phase === 'followup_pending') {
           phase = 'awaiting_our_user_message'
         }
-        return { action: 'ignore' }
+        return { action: 'ignore', clearReply: true }
       }
       if (event.type === 'assistant/message') {
         if (phase === 'awaiting_our_user_message') return { action: 'ignore' }
+        if (phase === 'followup_pending' && checkInbox() === 'queued') return { action: 'ignore' }
         const pure = extractPureAssistantText(readAssistantMessageContentFromEvent(event))
         return pure !== null ? { action: 'assistant_text', text: pure } : { action: 'ignore' }
       }
       if (event.type === 'turn/end') {
+        if (checkInbox() === 'queued') {
+          phase = 'awaiting_our_user_message'
+          return { action: 'ignore', clearReply: true }
+        }
         if (phase === 'awaiting_our_user_message') {
           const outcome = readTurnEndOutcome(event)
-          if (outcome.kind === 'completed') return { action: 'ignore' }
+          if (outcome.kind === 'completed') return { action: 'ignore', clearReply: true }
         }
         return { action: 'settle_turn', event }
       }
@@ -558,20 +724,19 @@ export function createBridgeTurnTracker(params: {
 export function installRecursionLock(agent: StructuralBridgeAgent, log?: LoggerLike): () => void {
   const tools = readAgentTools(agent)
   if (!tools) return () => {}
+  // Enforce via tools.guard({ recheckAtDispatch: true }) without mutating tools.restrict
+  // so the root agent's tool-schema KV cache stays intact.
   const disposers: Array<() => void> = []
-  if (typeof tools.restrict === 'function') {
-    try {
-      const undo = tools.restrict({ deny: [...RECURSION_DENIED_TOOLS] })
-      if (typeof undo === 'function') disposers.push(undo)
-    } catch (err) {
-      log?.info?.(`[avenlo-qq] tools.restrict skipped for scoped QQ tools: ${err instanceof Error ? err.message : String(err)}`)
-    }
-  }
   if (typeof tools.guard === 'function') {
     try {
       const undoGuard = tools.guard((execution) => {
-        if (execution.name === QQ_SEND_TOOL_NAME || execution.name === QQ_LIST_CONTACTS_TOOL_NAME) {
+        const name = execution.name
+        if (typeof name !== 'string') return undefined
+        if (QQ_RECURSION_DENIED_TOOL_SET.has(name)) {
           return 'QQ tools are temporarily restricted during a QQ-initiated desktop agent task to prevent recursion.'
+        }
+        if (GUI_TAKEOVER_DENIED_TOOL_SET.has(name)) {
+          return 'Desktop GUI takeover tools are restricted during remote QQ-initiated tasks because physical input cannot be supervised remotely.'
         }
         return undefined
       }, { recheckAtDispatch: true })
@@ -584,7 +749,7 @@ export function installRecursionLock(agent: StructuralBridgeAgent, log?: LoggerL
   return () => {
     if (released) return
     released = true
-    for (const undo of disposers.reverse()) {
+    for (const undo of [...disposers].reverse()) {
       try {
         undo()
       } catch (err) {

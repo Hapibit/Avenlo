@@ -391,21 +391,13 @@ export function createAvenloQqRuntime(
   const handlePoke = createQqPokeHandler({
     memory,
     rateLimiter,
+    chat,
     getClient: () => client,
     getBotQq: () => configState.botQq,
     getBehaviorConfig,
+    getCompanionContext: readCompanionContext,
     isSilent: () => configState.silentLatchActive,
     isDisposed: () => disposed,
-    recordOutgoing: ({ scopeKey, text, createdAt }) => {
-      chat.recordMessage({
-        scopeKey,
-        direction: 'out',
-        senderId: configState.botQq.trim() || 'avenlo',
-        senderName: readCompanionContext()?.name || 'Avenlo',
-        text,
-        createdAt,
-      })
-    },
     nowMs: nowFn,
     log,
   })
@@ -565,6 +557,7 @@ export function createAvenloQqRuntime(
     log,
   )
 
+  const recordOwnerPromise = createCompanionPromiseRecorder(() => readService('avenloCompanion'), log)
   turnPipeline = createQqTurnPipeline({
     memory,
     stickers,
@@ -575,7 +568,7 @@ export function createAvenloQqRuntime(
     getBehaviorConfig,
     getCompanionContext: readCompanionContext,
     recallDesktopOwnerMemories: (query, limit) => readDesktopOwnerMemories(readService('avenloMemoryDigest'), query, limit, log),
-    recordOwnerPromise: createCompanionPromiseRecorder(() => readService('avenloCompanion'), log),
+    recordOwnerPromise,
     getBotQq: () => configState.botQq,
     ...(runtimeOpts.sleep !== undefined ? { sleep: runtimeOpts.sleep } : {}),
     getClient: () => client,
@@ -657,6 +650,8 @@ export function createAvenloQqRuntime(
     getBotQq: () => configState.botQq,
     getSelfName: () => readCompanionContext()?.name || 'Avenlo',
     getOwnerAddress: getPrimaryOwnerAddress,
+    getCompanionContext: readCompanionContext,
+    getQuietHours: () => readProactiveReachoutConfig(configState),
     isSurfEnabled: () => configState.surfEnabled,
     isShareToOwnerEnabled: () => configState.biliShareToOwnerEnabled ?? true,
     isSilent: () => configState.silentLatchActive,
@@ -738,6 +733,7 @@ export function createAvenloQqRuntime(
     getPreferredSessionId: () => configState.ownerAgentSessionId ?? null,
     getBotQq: () => configState.botQq,
     getSelfName: () => readCompanionContext()?.name || 'Avenlo',
+    recordOwnerPromise,
     isSilent: () => configState.silentLatchActive,
     isDisposed: () => disposed,
     ...(runtimeOpts.agentSlowNoticeMs !== undefined ? { slowNoticeMs: runtimeOpts.agentSlowNoticeMs } : {}),

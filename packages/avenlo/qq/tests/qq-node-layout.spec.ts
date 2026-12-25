@@ -22,6 +22,7 @@ import {
   waitWebuiReady,
 } from '../src/index.ts'
 import { readNapcatConfigFiles } from '../src/napcat-provisioner-helpers.ts'
+import { allocateClosedEphemeralPort, allocateClosedEphemeralPortPair } from './port-test-helper.ts'
 
 const tempDirs: string[] = []
 
@@ -48,6 +49,34 @@ function createStandaloneNodeTree(root: string): void {
   writeFileSync(join(root, 'napcat.bat'), '@echo off\r\n"%~dp0node.exe" "%~dp0index.js" %*\r\n', 'utf8')
   writeFileSync(join(root, 'napcat', 'napcat.mjs'), 'export {}\n', 'utf8')
   writeFileSync(join(root, 'napcat', 'config', 'napcat.json'), '{"fileLog":false}\n', 'utf8')
+}
+
+function makeValidInstallZipBuf(minPayloadBytes = 1024 * 1024 + 64): Buffer {
+  const nameBuf = Buffer.from('NapCat.Shell/payload.bin', 'utf8')
+  const dataBuf = Buffer.alloc(minPayloadBytes, 0x2a)
+  const local = Buffer.alloc(30 + nameBuf.length + dataBuf.length)
+  local.writeUInt32LE(0x04034b50, 0)
+  local.writeUInt16LE(20, 4)
+  local.writeUInt32LE(dataBuf.length, 18)
+  local.writeUInt32LE(dataBuf.length, 22)
+  local.writeUInt16LE(nameBuf.length, 26)
+  nameBuf.copy(local, 30)
+  dataBuf.copy(local, 30 + nameBuf.length)
+  const cd = Buffer.alloc(46 + nameBuf.length)
+  cd.writeUInt32LE(0x02014b50, 0)
+  cd.writeUInt16LE(0x0314, 4)
+  cd.writeUInt16LE(20, 6)
+  cd.writeUInt32LE(dataBuf.length, 20)
+  cd.writeUInt32LE(dataBuf.length, 24)
+  cd.writeUInt16LE(nameBuf.length, 28)
+  nameBuf.copy(cd, 46)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(1, 8)
+  eocd.writeUInt16LE(1, 10)
+  eocd.writeUInt32LE(cd.length, 12)
+  eocd.writeUInt32LE(local.length, 16)
+  return Buffer.concat([local, cd, eocd])
 }
 
 afterEach(() => {
@@ -97,7 +126,7 @@ describe('standalone NapCat.Shell.Windows.Node layout & default install', () => 
     })
 
     // ensureNapcatTokens writes into <root>/napcat/config/{webui,onebot11}.json, preserving napcat.json
-    const ensured = await ensureNapcatTokens(nodeDir)
+    const ensured = await ensureNapcatTokens(nodeDir, await allocateClosedEphemeralPortPair())
     expect(ensured.configDir).toBe(join(nodeDir, 'napcat', 'config'))
     expect(existsSync(join(nodeDir, 'napcat', 'config', 'webui.json'))).toBe(true)
     expect(existsSync(join(nodeDir, 'napcat', 'config', 'onebot11.json'))).toBe(true)
@@ -133,6 +162,7 @@ describe('standalone NapCat.Shell.Windows.Node layout & default install', () => 
       managedRoot: join(stateDir, 'napcat'),
       manifestPath: join(stateDir, 'napcat.json'),
       platform: 'win32',
+      ...(await allocateClosedEphemeralPortPair()),
       now: () => 1_700_000_000_000,
       runExec: async () => ({ error: new Error('unused'), stdout: '', stderr: '' }),
     })
@@ -161,8 +191,7 @@ describe('standalone NapCat.Shell.Windows.Node layout & default install', () => 
     const fakeQqExe = join(fakeQqDir, 'QQ.exe')
     writeFileSync(fakeQqExe, 'stub-qq', 'utf8')
 
-    const validZipBuf = Buffer.alloc(1024 * 1024 + 64, 0x00)
-    Buffer.from([0x50, 0x4b, 0x03, 0x04]).copy(validZipBuf, 0)
+    const validZipBuf = makeValidInstallZipBuf()
     const downloadedUrls: string[] = []
     const killedPids: string[] = []
 
@@ -190,7 +219,7 @@ describe('standalone NapCat.Shell.Windows.Node layout & default install', () => 
       fetchImpl: async (input) => {
         const url = typeof input === 'string' ? input : (input instanceof URL ? input.toString() : input.url)
         downloadedUrls.push(url)
-        return new Response(validZipBuf, { status: 200, headers: { 'content-length': String(validZipBuf.length) } })
+        return new Response(new Uint8Array(validZipBuf), { status: 200, headers: { 'content-length': String(validZipBuf.length) } })
       },
       execFileImpl: (file, args, _opts, cb) => {
         if (file === 'reg.exe' || file === 'powershell.exe') { cb(new Error('not running'), '', ''); return }
@@ -219,7 +248,7 @@ describe('standalone NapCat.Shell.Windows.Node layout & default install', () => 
     expect(qq.installed).toBe(true)
 
     // Default install (no explicit asset) MUST pick NapCat.Shell.Windows.Node.zip
-    const installed = await prov.install({ release })
+    const installed = await prov.install({ release, ...(await allocateClosedEphemeralPortPair()) })
     expect(installed.ok).toBe(true)
     expect(installed.asset).toBe('NapCat.Shell.Windows.Node.zip')
     expect(installed.assetKind).toBe('node')
@@ -237,7 +266,12 @@ describe('standalone NapCat.Shell.Windows.Node layout & default install', () => 
       return origStop()
     }
     prov.startedAt = Date.now()
-    const reinstalled = await prov.install({ release, force: true, asset: 'node' })
+    const reinstalled = await prov.install({
+      release,
+      force: true,
+      asset: 'node',
+      ...(await allocateClosedEphemeralPortPair()),
+    })
     expect(reinstalled.ok).toBe(true)
     expect(reinstalled.alreadyInstalled).toBe(false)
     expect(stopCalls).toBe(1)
@@ -256,9 +290,10 @@ describe('false running status regression & zombie child cleanup', () => {
     mkdirSync(join(napcatDir, 'config'), { recursive: true })
     writeFileSync(join(napcatDir, 'launcher-user.bat'), '@echo off\r\n', 'utf8')
     writeFileSync(join(napcatDir, 'napcat.mjs'), 'export {}\n', 'utf8')
+    const closedPort = await allocateClosedEphemeralPort()
     writeFileSync(
       join(napcatDir, 'config', 'webui.json'),
-      JSON.stringify({ host: '127.0.0.1', port: 64993, token: 'tok-shell-123456' }),
+      JSON.stringify({ host: '127.0.0.1', port: closedPort, token: 'tok-shell-123456' }),
       'utf8',
     )
 
@@ -488,9 +523,10 @@ describe('QqLoginCoordinator forceReinstall switch to standalone Node edition', 
     writeFileSync(join(oldVersionDir, 'napcat.mjs'), 'export {}\n', 'utf8')
     const lockedFile = join(oldVersionDir, 'NapCatWinBootHook.dll')
     writeFileSync(lockedFile, 'locked-binary', 'utf8')
+    const oldClosedPort = await allocateClosedEphemeralPort()
     writeFileSync(
       join(oldVersionDir, 'config', 'webui.json'),
-      JSON.stringify({ host: '127.0.0.1', port: 64994, token: 'old-shell-tok-1234' }),
+      JSON.stringify({ host: '127.0.0.1', port: oldClosedPort, token: 'old-shell-tok-1234' }),
       'utf8',
     )
     writeFileSync(
@@ -500,14 +536,13 @@ describe('QqLoginCoordinator forceReinstall switch to standalone Node edition', 
         dir: oldVersionDir,
         versionDir: oldVersionDir,
         asset: 'NapCat.Shell.zip',
-        webui: { host: '127.0.0.1', port: 64994, token: 'old-shell-tok-1234' },
+        webui: { host: '127.0.0.1', port: oldClosedPort, token: 'old-shell-tok-1234' },
         onebot: { host: '127.0.0.1', port: 3001, token: 'old-ob-tok-12345' },
       }),
       'utf8',
     )
 
-    const validZipBuf = Buffer.alloc(1024 * 1024 + 64, 0x00)
-    Buffer.from([0x50, 0x4b, 0x03, 0x04]).copy(validZipBuf, 0)
+    const validZipBuf = makeValidInstallZipBuf()
     const release = {
       tag_name: 'v4.18.42',
       assets: [{
@@ -525,7 +560,7 @@ describe('QqLoginCoordinator forceReinstall switch to standalone Node edition', 
       resolveHostIps: async () => ['1.1.1.1'],
       fetchImpl: async () => {
         if (failDownload) return new Response('gateway error', { status: 502 })
-        return new Response(validZipBuf, { status: 200, headers: { 'content-length': String(validZipBuf.length) } })
+        return new Response(new Uint8Array(validZipBuf), { status: 200, headers: { 'content-length': String(validZipBuf.length) } })
       },
       execFileImpl: (file, args, _opts, cb) => {
         if (file === 'tar.exe' && args[0] === '-tf') {
@@ -563,7 +598,12 @@ describe('QqLoginCoordinator forceReinstall switch to standalone Node edition', 
     failDownload = false
     const lockFd = openSync(lockedFile, 'r+')
     try {
-      const upgraded = await prov.install({ release, asset: 'node', force: true })
+      const upgraded = await prov.install({
+        release,
+        asset: 'node',
+        force: true,
+        ...(await allocateClosedEphemeralPortPair()),
+      })
       expect(upgraded.ok).toBe(true)
       expect(upgraded.version).toBe('4.18.42')
       expect(upgraded.assetKind).toBe('node')
@@ -673,9 +713,10 @@ describe('startup cancellation, 30s default timeout, and WebUI warmup retries (B
     const stateDir = makeTempDir('avenlo-qq-start-cancel-')
     const napcatDir = join(stateDir, 'napcat', '4.18.42-node-12345678')
     createStandaloneNodeTree(napcatDir)
+    const cancelClosedPort = await allocateClosedEphemeralPort()
     writeFileSync(
       join(napcatDir, 'napcat', 'config', 'webui.json'),
-      JSON.stringify({ host: '127.0.0.1', port: 64991, token: 'tok-cancel-12345' }),
+      JSON.stringify({ host: '127.0.0.1', port: cancelClosedPort, token: 'tok-cancel-12345' }),
       'utf8',
     )
 

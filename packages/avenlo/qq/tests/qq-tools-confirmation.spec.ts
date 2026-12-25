@@ -4,7 +4,7 @@ import {
   asQqGroupId,
   asQqUserId,
   attachQqDesktopTools,
-  buildQqTurnSystemPrompt,
+  buildQqStaticSystemPrompt,
   createAvenloQqRuntime,
   createQqDesktopToolDefinitions,
   FORBIDDEN_SOCIAL_TOOLS,
@@ -683,12 +683,153 @@ describe('avenlo_qq_send confirmation gate, inspectSendTarget, and parameter bou
       }],
       verifiedOwnerQqId: ownerId,
     })
-    const prompt = buildQqTurnSystemPrompt(principal, [], {
+    const prompt = buildQqStaticSystemPrompt(principal, {
       suppliedCapabilities: SUPPLIED_QQ_CAPABILITIES,
-      allowAmbientSkip: false,
     })
     expect(prompt).not.toContain('video_digest')
     expect(prompt).toContain('sticker_send')
     expect(prompt).toContain('voice_say')
+  })
+
+  it('normalizes camelCase aliases on avenlo_qq_send, rejects dual snake+camel keys, documents QQ_ID_RE & 2000-char cap, and emits localized actionable hints', async () => {
+    const db = new DatabaseSync(':memory:') as SqlDatabaseLike
+    const ownerId = asQqUserId('10001')
+    const harness = createActionSocketHarness()
+    let clockMs = 8_000_000
+    const rt = createAvenloQqRuntime({ avenloCoreDb: db }, {
+      onebotWsUrl: 'ws://127.0.0.1:3001',
+      botQqId: '123456',
+      ownerQqId: ownerId,
+    }, {
+      nowMs: () => clockMs,
+      sleep: async () => {},
+      createSocket: async () => harness.socket,
+    })
+    await rt.connectGateway()
+
+    const [listTool, sendTool] = createQqDesktopToolDefinitions({
+      chat: rt.chat,
+      getGatewayStatus: () => rt.getGatewayStatus(),
+      isSilent: () => rt.isSilent(),
+      isDisposed: () => false,
+    })
+    const rootAgent = createRootAgent()
+
+    // 1. Schema documents QQ_ID_RE format and 2000-char limit
+    const sendProps = sendTool.parameters.properties as Record<string, { description?: string }>
+    expect(sendProps.target_id?.description).toContain('5–19')
+    expect(sendProps.target_id?.description).toContain('6–64')
+    expect(sendProps.target_id?.description).toContain('OpenID')
+    expect(sendProps.text?.description).toContain('2000')
+
+    // 2. camelCase aliases (targetType, targetId) normalize cleanly and succeed
+    const camelRes = JSON.parse((await sendTool.execute(
+      { targetType: 'private', targetId: ownerId, text: '驼峰别名自动兼容' },
+      { agent: rootAgent },
+    )).result) as { ok: boolean; value?: { sent: boolean; scopeKey: string } }
+    expect(camelRes.ok).toBe(true)
+    expect(camelRes.value).toMatchObject({ sent: true, scopeKey: 'owner_main' })
+
+    // 3. Dual camelCase + snake_case keys are rejected cleanly with ToolArgsError + Chinese hint
+    clockMs += 5_000
+    await expect(sendTool.execute(
+      { target_type: 'private', targetType: 'private', target_id: ownerId, text: '冲突' },
+      { agent: rootAgent },
+    )).rejects.toThrow(/不能同时传入 target_type 与 targetType/u)
+    await expect(sendTool.execute(
+      { target_type: 'private', target_id: ownerId, targetId: ownerId, text: '冲突' },
+      { agent: rootAgent },
+    )).rejects.toThrow(/不能同时传入 target_id 与 targetId/u)
+
+    // 4. Unsupported keys emit Chinese hint listing exact allowed keys
+    await expect(listTool.execute({ foo: 1 }, { agent: rootAgent }))
+      .rejects.toThrow(/不支持的参数：foo.*仅允许传入：query, type, sync, limit/u)
+    await expect(sendTool.execute({ target_type: 'private', target_id: ownerId, text: 'hi', bar: 2 }, { agent: rootAgent }))
+      .rejects.toThrow(/不支持的参数：bar.*仅允许传入：target_type, target_id, text/u)
+
+    // 5. Validation fieldErrors provide actionable Chinese hints with format details
+    const badId = JSON.parse((await sendTool.execute(
+      { target_type: 'private', target_id: '0123', text: '测试' },
+      { agent: rootAgent },
+    )).result) as { ok: boolean; code?: string; fieldErrors?: Record<string, string> }
+    expect(badId.ok).toBe(false)
+    expect(badId.code).toBe('VALIDATION_ERROR')
+    expect(badId.fieldErrors?.target_id).toContain('5–19')
+    expect(badId.fieldErrors?.target_id).toContain('OpenID')
+
+    const tooLong = JSON.parse((await sendTool.execute(
+      { target_type: 'private', target_id: ownerId, text: 'a'.repeat(2_001) },
+      { agent: rootAgent },
+    )).result) as { ok: boolean; code?: string; fieldErrors?: Record<string, string> }
+    expect(tooLong.ok).toBe(false)
+    expect(tooLong.code).toBe('VALIDATION_ERROR')
+    expect(tooLong.fieldErrors?.text).toContain('2000')
+
+    rt.dispose()
+  })
+
+  it('blocks __proto__, constructor, prototype injection payloads and prototype-only properties on QQ desktop tools', async () => {
+    const db = new DatabaseSync(':memory:') as SqlDatabaseLike
+    const ownerId = asQqUserId('10001')
+    const harness = createActionSocketHarness()
+    const rt = createAvenloQqRuntime({ avenloCoreDb: db }, {
+      onebotWsUrl: 'ws://127.0.0.1:3001',
+      botQqId: '123456',
+      ownerQqId: ownerId,
+    }, {
+      nowMs: () => 9_000_000,
+      sleep: async () => {},
+      createSocket: async () => harness.socket,
+    })
+    await rt.connectGateway()
+
+    const [listTool, sendTool] = createQqDesktopToolDefinitions({
+      chat: rt.chat,
+      getGatewayStatus: () => rt.getGatewayStatus(),
+      isSilent: () => rt.isSilent(),
+      isDisposed: () => false,
+    })
+    const rootAgent = createRootAgent()
+
+    const expectRejectedToolArgs = async (promise: Promise<unknown>, expectedFragment?: RegExp): Promise<void> => {
+      let caught: unknown
+      try {
+        await promise
+      } catch (err) {
+        caught = err
+      }
+      expect(caught).toBeInstanceOf(Error)
+      const err = caught as Error
+      expect(err.name).toBe('ToolArgsError')
+      expect(err.message.startsWith('invalid arguments:')).toBe(true)
+      if (expectedFragment !== undefined) {
+        expect(err.message).toMatch(expectedFragment)
+      }
+    }
+
+    // 1. JSON.parse __proto__ setter bypass payloads are rejected before normalization
+    const protoPayloadStranger: unknown = JSON.parse('{"__proto__":{"target_type":"private","target_id":"12345","text":"hi"}}')
+    await expectRejectedToolArgs(sendTool.execute(protoPayloadStranger, { agent: rootAgent }), /__proto__/u)
+
+    const protoPayloadOwner: unknown = JSON.parse(`{"__proto__":{"target_type":"private","target_id":"${ownerId}","text":"hi"}}`)
+    await expectRejectedToolArgs(sendTool.execute(protoPayloadOwner, { agent: rootAgent }), /__proto__/u)
+
+    // 2. constructor / prototype own keys are also rejected on sendTool and listTool
+    const ctorPayload: unknown = JSON.parse(`{"constructor":{"prototype":{}},"target_type":"private","target_id":"${ownerId}","text":"hi"}`)
+    await expectRejectedToolArgs(sendTool.execute(ctorPayload, { agent: rootAgent }), /constructor/u)
+
+    const prototypeKeyPayload: unknown = JSON.parse(`{"prototype":{},"target_type":"private","target_id":"${ownerId}","text":"hi"}`)
+    await expectRejectedToolArgs(sendTool.execute(prototypeKeyPayload, { agent: rootAgent }), /prototype/u)
+
+    const listProtoPayload: unknown = JSON.parse('{"__proto__":{"limit":1}}')
+    await expectRejectedToolArgs(listTool.execute(listProtoPayload, { agent: rootAgent }), /__proto__/u)
+
+    // 3. Object inheriting target fields only via prototype chain cannot bypass validation
+    const inheritedOnly: Record<string, unknown> = {}
+    Object.setPrototypeOf(inheritedOnly, { target_type: 'private', target_id: ownerId, text: 'hi' })
+    await expectRejectedToolArgs(sendTool.execute(inheritedOnly, { agent: rootAgent }))
+
+    expect(harness.sent).toHaveLength(0)
+    rt.dispose()
   })
 })

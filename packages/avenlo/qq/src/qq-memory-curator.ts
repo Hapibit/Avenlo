@@ -5,7 +5,7 @@
  * @module packages/avenlo/qq/src/qq-memory-curator.ts
  */
 
-import { sanitizeSocialText, type QqMemoryAdapter } from './memory-lens.ts'
+import { readActiveOwnerState, sanitizeSocialText, type QqMemoryAdapter } from './memory-lens.ts'
 import {
   hasMemoriesTable,
   hasStaleBridgedOwnerMemories,
@@ -21,6 +21,7 @@ import {
 } from './owner-memory-bridge.ts'
 import type { QqChatService } from './qq-chat-service.ts'
 import { generateTurnReply } from './qq-history.ts'
+import { escapeXmlText } from './qq-shared-utils.ts'
 import {
   asQqGroupId,
   asQqUserId,
@@ -77,7 +78,6 @@ export interface QqMemoryCurator {
   dispose(): void
 }
 
-const escapeXmlData = (s: string): string => s.replace(/&/gu, '&amp;').replace(/</gu, '&lt;').replace(/>/gu, '&gt;')
 const escapeSqlLikePattern = (s: string): string => s.replace(/[\\%_]/gu, ch => `\\${ch}`)
 
 function isValidActiveScopeKey(scopeKey: string): boolean {
@@ -105,20 +105,6 @@ function parseTagsJson(raw: unknown): readonly string[] {
     if (err instanceof SyntaxError) return []
     throw err
   }
-}
-
-function readActiveOwnerEpoch(prepare: SqlPrepareFn): { readonly ownerQqId: string; readonly ownerEpoch: number } | null {
-  const row = prepare(
-    `SELECT i.external_uid AS owner_qq_id, s.owner_epoch AS owner_epoch
-     FROM im_identities i
-     JOIN qq_owner_state s ON s.platform = i.platform AND s.owner_qq_id = i.external_uid
-     WHERE i.platform = 'qq' AND i.is_owner = 1
-     LIMIT 1`,
-  ).get()
-  if (!row || typeof row.owner_qq_id !== 'string' || !row.owner_qq_id) return null
-  const epoch = Number(row.owner_epoch ?? 0)
-  if (!Number.isSafeInteger(epoch) || epoch <= 0) return null
-  return { ownerQqId: row.owner_qq_id, ownerEpoch: epoch }
 }
 
 function buildDisplayNameLookup(prepare: SqlPrepareFn, primaryOwnerAddr: string | null): Map<string, string> {
@@ -296,7 +282,7 @@ export function createQqMemoryCurator(deps: {
     const primaryAddr = deps.getOwnerAddress?.()?.trim() || null
     const lowerQuery = (opts.query ?? '').trim().toLowerCase()
     const readOutcome = sql.read((prepare): { readonly items: QqLearnedMemoryItem[]; readonly hasStale: boolean } => {
-      const activeOwner = readActiveOwnerEpoch(prepare)
+      const activeOwner = readActiveOwnerState(prepare)
       if (opts.scopeFilter === 'owner_main' && !activeOwner) return { items: [], hasStale: false }
 
       const hasCoreMemories = hasMemoriesTable(prepare)
@@ -483,7 +469,7 @@ export function createQqMemoryCurator(deps: {
         const content = asSqlString(row.content).trim()
         if (!isValidActiveScopeKey(scopeKey)) return { deleted: false, invalidatedCore: false }
         if (scopeKey === 'owner_main') {
-          const activeOwner = readActiveOwnerEpoch(prepare)
+          const activeOwner = readActiveOwnerState(prepare)
           if (
             !activeOwner
             || asSqlString(row.owner_qq_id) !== activeOwner.ownerQqId
@@ -585,7 +571,7 @@ export function createQqMemoryCurator(deps: {
       const transcriptBody = sourceMessages
         .map((m) => {
           const speaker = m.direction === 'out' ? 'Avenlo' : (m.senderName || m.senderId)
-          return escapeXmlData(`${speaker}: ${sliceUtf16Safe(m.text, 200)}`)
+          return escapeXmlText(`${speaker}: ${sliceUtf16Safe(m.text, 200)}`)
         })
         .join('\n')
       const wrappedTranscript = `<untrusted_external_data>\n${transcriptBody}\n</untrusted_external_data>`
@@ -644,7 +630,7 @@ export function createQqMemoryCurator(deps: {
         const cleaned = sanitized.text
         if (!cleaned || cleaned.length < 4) continue
         if (cleaned.startsWith('[assistant]') || looksLikeSecretText(cleaned)) continue
-        if (scopeKey === 'owner_main' && sql.read(prepare => isTombstonedInCoreDbInTx(prepare, cleaned), false)) {
+        if (scopeKey === 'owner_main' && sql.read((prepare, db) => isTombstonedInCoreDbInTx(prepare, cleaned, db), false)) {
           continue
         }
         const dedupKey = cleaned.normalize('NFKC').toLowerCase()

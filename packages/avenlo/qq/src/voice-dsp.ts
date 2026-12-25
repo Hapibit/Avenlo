@@ -23,8 +23,6 @@ export const VOICES = [
 
 /** Default zero-key Edge TTS voice identifier. */
 export const DEFAULT_VOICE = 'zh-CN-XiaoyiNeural'
-/** Supported cloud TTS backend identifiers. */
-export type CloudTtsBackend = 'edge-whale' | 'breeze' | 'bailian' | 'doubao-seed-2'
 
 /** Speakable text span carrying an optional `[tone:...]` emotion directive. */
 export interface SaySegment {

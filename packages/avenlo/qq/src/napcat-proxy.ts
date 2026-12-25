@@ -13,11 +13,11 @@ import { connect as tlsConnect } from 'node:tls'
 import { isPrivateOrLoopbackIp } from './media-guard.ts'
 import { isSafePublicHostname, NapCatInstallError } from './napcat-provisioner-helpers.ts'
 import type { RunExecFn } from './napcat-installer.ts'
+import { sanitizeRedirectHopHeaders } from './qq-shared-utils.ts'
 
 const MAX_REDIRECT_HOPS = 5
 const PROXY_CONNECT_TIMEOUT_MS = 10_000
 const WIN_INET_REG_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'
-const SENSITIVE_REDIRECT_HEADERS: ReadonlySet<string> = new Set(['authorization', 'cookie', 'proxy-authorization'])
 
 function ssrfErr(stage: string, detail: string, cause?: unknown): NapCatInstallError {
   return new NapCatInstallError(`SSRF_BLOCKED: ${detail}`, { stage, code: 'SSRF_BLOCKED', cause })
@@ -34,15 +34,6 @@ function redirectLimitErr(stage: string, url?: string): NapCatInstallError {
 async function cancelReadableBestEffort(stream: { cancel(reason?: unknown): Promise<void> } | null, reason?: string): Promise<boolean> {
   if (!stream) return false
   try { await stream.cancel(reason); return true } catch { return false }
-}
-
-function sanitizeHopHeaders(headers: Record<string, string>, sameOrigin: boolean): Record<string, string> {
-  if (sameOrigin) return headers
-  const cleaned: Record<string, string> = {}
-  for (const [k, v] of Object.entries(headers)) {
-    if (!SENSITIVE_REDIRECT_HEADERS.has(k.toLowerCase())) cleaned[k] = v
-  }
-  return cleaned
 }
 
 function assertEmbeddedTargetSafe(pathname: string, stage: string): void {
@@ -103,19 +94,37 @@ async function resolveAndVerifyHopIp(
   return pinned
 }
 
+/** Optional TLS trust options for pinned or proxied HTTPS requests (`rejectUnauthorized` always remains `true`). */
+export interface ProxiedHttpsTlsOptions {
+  readonly ca?: string | Buffer | readonly (string | Buffer)[] | undefined
+}
+
+function normalizeTlsCa(ca: ProxiedHttpsTlsOptions['ca']): string | Buffer | Array<string | Buffer> | undefined {
+  if (ca === undefined) return undefined
+  return typeof ca === 'string' || Buffer.isBuffer(ca) ? ca : [...ca]
+}
+
+function sanitizeOutboundHeaders(headers: Record<string, string>): Record<string, string> {
+  const safeHeaders: Record<string, string> = {}
+  for (const [k, v] of Object.entries(headers)) {
+    const lower = k.toLowerCase()
+    if (lower !== 'host' && lower !== 'connection') safeHeaders[k] = v
+  }
+  return safeHeaders
+}
+
 /** Open a direct HTTPS GET request pinned to a pre-validated public IP (blocking DNS rebinding). */
 export function openPinnedHttpsRequest(
   parsed: URL,
   pinnedIp: string,
   headers: Record<string, string>,
   signal: AbortSignal,
+  tlsOptions?: ProxiedHttpsTlsOptions,
 ): Promise<IncomingMessage> {
   const family: 4 | 6 = isIP(pinnedIp) === 6 ? 6 : 4
   const unbracketed = parsed.hostname.replace(/^\[|\]$/gu, '')
-  const safeHeaders: Record<string, string> = {}
-  for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() !== 'host') safeHeaders[k] = v
-  }
+  const safeHeaders = sanitizeOutboundHeaders(headers)
+  const tlsCa = normalizeTlsCa(tlsOptions?.ca)
   return new Promise((resolve, reject) => {
     if (signal.aborted) {
       reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'))
@@ -134,7 +143,10 @@ export function openPinnedHttpsRequest(
       port: parsed.port ? Number(parsed.port) : 443,
       path: `${parsed.pathname}${parsed.search}`,
       method: 'GET',
-      headers: { ...safeHeaders, Host: parsed.host },
+      agent: false,
+      rejectUnauthorized: true,
+      ...(tlsCa !== undefined ? { ca: tlsCa } : {}),
+      headers: { ...safeHeaders, Host: parsed.host, Connection: 'close' },
       lookup: (_host, lookupOpts, cb) => {
         const allMode = typeof lookupOpts === 'object' && 'all' in lookupOpts && lookupOpts.all === true
         if (allMode) cb(null, [{ address: pinnedIp, family }])
@@ -220,21 +232,25 @@ export function parseContentRange(header: string | undefined): { readonly start:
   return { start, total }
 }
 
-/** Open an HTTPS GET request to a pre-validated public URL through an HTTP CONNECT proxy tunnel. */
+/** Open an HTTPS GET request to a pre-validated public URL through an HTTP(S) CONNECT proxy tunnel. */
 export function openProxiedHttpsRequest(
   parsed: URL,
   proxyUrl: string,
   headers: Record<string, string>,
   signal: AbortSignal,
+  tlsOptions?: ProxiedHttpsTlsOptions,
 ): Promise<IncomingMessage> {
   const proxy = new URL(proxyUrl)
+  if (proxy.protocol !== 'http:' && proxy.protocol !== 'https:') {
+    return Promise.reject(new Error(`unsupported proxy protocol: ${proxy.protocol}`))
+  }
+  const proxyHost = proxy.hostname.replace(/^\[|\]$/gu, '')
+  const isHttpsProxy = proxy.protocol === 'https:'
+  const tlsCa = normalizeTlsCa(tlsOptions?.ca)
   const targetHost = parsed.hostname.replace(/^\[|\]$/gu, '')
   const targetPort = parsed.port ? Number(parsed.port) : 443
   const authority = `${isIP(targetHost) === 6 ? `[${targetHost}]` : targetHost}:${targetPort}`
-  const safeHeaders: Record<string, string> = {}
-  for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() !== 'host') safeHeaders[k] = v
-  }
+  const safeHeaders = sanitizeOutboundHeaders(headers)
   const connectHeaders: Record<string, string> = { Host: authority }
   if (proxy.username || proxy.password) {
     const rawAuth = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`
@@ -243,6 +259,7 @@ export function openProxiedHttpsRequest(
   return new Promise((resolve, reject) => {
     if (signal.aborted) { reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted')); return }
     let settled = false
+    let outerSocket: { destroy(err?: Error): void } | null = null
     let activeSocket: { destroy(err?: Error): void } | null = null
     let activeReq: { destroy(err?: Error): void } | null = null
     const fail = (err: unknown): void => {
@@ -255,30 +272,49 @@ export function openProxiedHttpsRequest(
       const reason = signal.reason instanceof Error ? signal.reason : new Error('Aborted')
       activeReq?.destroy(reason)
       activeSocket?.destroy(reason)
+      if (outerSocket && outerSocket !== activeSocket) outerSocket.destroy(reason)
       fail(reason)
     }
     signal.addEventListener('abort', onAbort, { once: true })
-    const connectReq = httpRequest({
-      hostname: proxy.hostname.replace(/^\[|\]$/gu, ''),
-      port: proxy.port ? Number(proxy.port) : (proxy.protocol === 'https:' ? 443 : 80),
+    const connectOpts = {
+      hostname: proxyHost,
+      port: proxy.port ? Number(proxy.port) : (isHttpsProxy ? 443 : 80),
       method: 'CONNECT',
       path: authority,
       headers: connectHeaders,
       timeout: PROXY_CONNECT_TIMEOUT_MS,
-    })
+      agent: false as const,
+    }
+    const connectReq = isHttpsProxy
+      ? httpsRequest({
+        ...connectOpts,
+        protocol: 'https:',
+        ...(isIP(proxyHost) === 0 ? { servername: proxyHost } : {}),
+        rejectUnauthorized: true,
+        ...(tlsCa !== undefined ? { ca: tlsCa } : {}),
+      })
+      : httpRequest({
+        ...connectOpts,
+        protocol: 'http:',
+      })
     activeReq = connectReq
     connectReq.on('timeout', () => { const err = new Error('proxy CONNECT timed out'); connectReq.destroy(err); fail(err) })
     connectReq.on('error', fail)
-    connectReq.on('connect', (connectRes, tunnelSocket) => {
+    connectReq.on('connect', (connectRes, tunnelSocket, head) => {
+      outerSocket = tunnelSocket
       activeSocket = tunnelSocket
+      tunnelSocket.on('error', fail)
       if (connectRes.statusCode !== 200) {
         const err = new Error(`proxy CONNECT failed (HTTP ${connectRes.statusCode ?? 0})`)
         tunnelSocket.destroy(err); fail(err); return
       }
+      tunnelSocket.setTimeout(0)
+      if (head.length > 0) tunnelSocket.unshift(head)
       const tlsSocket = tlsConnect({
         socket: tunnelSocket,
         ...(isIP(targetHost) === 0 ? { servername: targetHost } : {}),
         rejectUnauthorized: true,
+        ...(tlsCa !== undefined ? { ca: tlsCa } : {}),
       })
       activeSocket = tlsSocket
       tlsSocket.on('error', fail)
@@ -289,8 +325,11 @@ export function openProxiedHttpsRequest(
           port: targetPort,
           path: `${parsed.pathname}${parsed.search}`,
           method: 'GET',
-          headers: { ...safeHeaders, Host: parsed.host },
-          agent: false,
+          // Keep `agent: undefined` with `createConnection`: in Node `https.request`, `agent: false`
+          // spawns an `https.Agent` that ignores `createConnection`, while `agent: undefined` +
+          // `createConnection` bypasses `https.globalAgent` (`req.agent === undefined`) and uses `tlsSocket`.
+          agent: undefined,
+          headers: { ...safeHeaders, Host: parsed.host, Connection: 'close' },
           createConnection: () => tlsSocket,
         },
         (res) => {
@@ -380,7 +419,7 @@ export async function fetchSafeWithRedirects(opts: {
   for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
     const parsed = validateInstallOutboundUrl(currentUrl, opts.stage)
     const pinnedIp = opts.proxyUrl ? '' : await resolveAndVerifyHopIp(parsed, opts.resolveHostIps, opts.stage)
-    const hopHeaders = sanitizeHopHeaders(opts.headers, parsed.origin === initialOrigin)
+    const hopHeaders = sanitizeRedirectHopHeaders(opts.headers, parsed.origin === initialOrigin)
     opts.onBeforeHop?.()
     const res = await openOneHop(
       parsed,

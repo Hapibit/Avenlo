@@ -5,6 +5,7 @@
  * @module packages/avenlo/qq/src/qq-onebot-codec.ts
  */
 
+import { isRecord } from './qq-shared-utils.ts'
 import {
   asQqGroupId,
   asQqUserId,
@@ -66,10 +67,6 @@ export interface OneBotFetchedMessage {
 
 const CQ_TAG_RE = /\[CQ:([a-zA-Z0-9_-]+)((?:,[^\]]*)?)\]/gu
 const OUTBOUND_TOKEN_RE = /(\[at:([1-9]\d{4,18}|[A-Za-z0-9_-]{6,64})\]|\[(?:旺柴|狗头|微笑|捂脸|爱心|偷笑|哭笑|赞)\])/gu
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
 
 /** Unescape OneBot v11 CQ-code parameter entities (`&#91;`, `&#93;`, `&#44;`, `&amp;`). */
 export function unescapeCqValue(raw: string): string {

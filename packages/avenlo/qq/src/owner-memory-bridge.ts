@@ -4,7 +4,8 @@ import {
   stripLeadingSpeakerPrefixes,
   type CoreTombstoneRecordInput,
 } from './memory-tombstone-guard.ts'
-import { asSqlString, sliceUtf16Safe, type SqlPrepareFn } from './types.ts'
+import { isRecord } from './qq-shared-utils.ts'
+import { asSqlString, sliceUtf16Safe, type SqlDatabaseLike, type SqlPrepareFn } from './types.ts'
 
 const RECALL_STOPWORDS: ReadonlySet<string> = new Set([
   '什么', '怎么', '这个', '那个', '一个', '我们', '你们', '他们', '它们', '就是', '不是', '可以', '没有', '知道',
@@ -15,12 +16,18 @@ const RECALL_STOPWORDS: ReadonlySet<string> = new Set([
 
 const SECRET_LIKE_RE = new RegExp(
   [
-    '\\bsk-[A-Za-z0-9_-]{16,}\\b',
-    '|\\bgh[pousr]_[A-Za-z0-9]{20,}\\b',
+    '\\bsk-[A-Za-z0-9_-]{8,}\\b',
+    '|\\bgh[pousr]_[A-Za-z0-9_]{16,}\\b',
+    '|\\bgithub_pat_[A-Za-z0-9_]{16,}\\b',
+    '|\\bglpat-[A-Za-z0-9_-]{16,}\\b',
+    '|\\bxox[baprs]-[A-Za-z0-9-]{10,}\\b',
+    '|\\bAIza[0-9A-Za-z_-]{20,}\\b',
     '|\\bAKIA[0-9A-Z]{16}\\b',
+    '|\\beyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}(?:\\.[A-Za-z0-9_-]+)?\\b',
     '|-----BEGIN\\s+[A-Z0-9\\s-]*PRIVATE\\s+KEY-----',
-    '|\\bBearer\\s+[A-Za-z0-9._~+/=-]{8,}(?=$|\\s|[^A-Za-z0-9._~+/=-])',
-    '|(?:api[_-]?key|password|passwd|secret|access[_-]?token)\\s*[:=：]\\s*\\S{8,}',
+    '|\\bBearer\\s+[A-Za-z0-9._~+/=-]{6,}(?=$|\\s|[^A-Za-z0-9._~+/=-])',
+    '|\\bapi[_-]?key\\b',
+    '|(?:api[\\s_-]?key|access[\\s_-]?token|refresh[\\s_-]?token|secret[\\s_-]?key|password|passwd|passphrase|secret|token|密钥|密码|口令)\\s*(?:[:=：]|是|为|\\bis\\b)\\s*\\S+',
   ].join(''),
   'iu',
 )
@@ -109,7 +116,8 @@ export function containsExternalUrl(text: string): boolean {
  * @returns `true` when secret-like patterns are present.
  */
 export function looksLikeSecretText(text: string): boolean {
-  return SECRET_LIKE_RE.test(text.normalize('NFKC'))
+  const normalized = text.normalize('NFKC')
+  return SECRET_LIKE_RE.test(text) || SECRET_LIKE_RE.test(normalized)
 }
 
 /** Check whether `avenlo-memory`'s full `memories` + `memory_meta` schema is initialized in the shared SQLite DB.
@@ -204,6 +212,8 @@ export function bridgeOwnerMemoryToCoreInTx(
     readonly content: string
     readonly nowMs: number
     readonly curated?: boolean | undefined
+    readonly alreadyTombstoneChecked?: boolean | undefined
+    readonly db?: SqlDatabaseLike | undefined
   },
 ): string | null {
   if (!hasCoreMemoriesSchema(prepare)) return null
@@ -212,7 +222,7 @@ export function bridgeOwnerMemoryToCoreInTx(
     ? isCuratedOwnerMemoryEligible(trimmed)
     : !isLowSignalOwnerChitchat(trimmed)
   if (!eligible || looksLikeSecretText(trimmed)) return null
-  if (isTombstonedInCoreDbInTx(prepare, trimmed)) return null
+  if (input.alreadyTombstoneChecked !== true && isTombstonedInCoreDbInTx(prepare, trimmed, input.db)) return null
   const coreId = `${CORE_MEMORY_BRIDGE_PREFIX}e${input.ownerEpoch}:${input.qqMemoryId}`
   const nowIso = new Date(input.nowMs).toISOString()
   const payload = {
@@ -260,7 +270,7 @@ export function bridgeOwnerMemoryToCoreInTx(
 function buildInvalidatedPayloadJson(rawPayloadJson: string, nowIso: string): string {
   try {
     const parsed: unknown = JSON.parse(rawPayloadJson)
-    if (isJsonRecord(parsed)) {
+    if (isRecord(parsed)) {
       return JSON.stringify({
         ...parsed,
         status: 'invalidated',
@@ -283,7 +293,8 @@ function resolveScopeKeyFromRow(scopeKind: string, scopeId: string): string {
 /**
  * Invalidate a bridged `memories` row by `coreMemoryId`, following `supersededBy` chains (up to 10 hops
  * with cycle detection) to also invalidate the final active successor, recording zero-plaintext tombstones
- * when `memory_tombstones` exists, and bumping `doc_rev`.
+ * when `memory_tombstones` exists, and bumping `doc_rev`. Even when a `superseded` chain is broken or cyclic
+ * (no active successor), any traversed superseded nodes are still tombstoned and `doc_rev` is bumped.
  * @param prepare - Statement factory inside the active write transaction.
  * @param coreMemoryId - Target `memories.id` primary key.
  * @param nowMs - Invalidation timestamp in milliseconds.
@@ -330,7 +341,7 @@ export function invalidateCoreMemoryByIdInTx(
       let nextSupersededBy: string | null = null
       try {
         const parsed: unknown = JSON.parse(row.payload_json)
-        if (isJsonRecord(parsed) && typeof parsed.supersededBy === 'string' && parsed.supersededBy.trim()) {
+        if (isRecord(parsed) && typeof parsed.supersededBy === 'string' && parsed.supersededBy.trim()) {
           nextSupersededBy = parsed.supersededBy.trim()
         }
       } catch (err) {
@@ -342,12 +353,13 @@ export function invalidateCoreMemoryByIdInTx(
     break
   }
 
-  if (!invalidatedActive) return false
   if (toTombstone.length > 0) {
     recordCoreTombstonesInTx(prepare, toTombstone, 'qq_delete_memory', nowIso)
   }
-  bumpCoreMemoryDocRevInTx(prepare)
-  return true
+  if (invalidatedActive || toTombstone.length > 0) {
+    bumpCoreMemoryDocRevInTx(prepare)
+  }
+  return invalidatedActive
 }
 
 /** Invalidate bridged `memories` rows belonging to any prior owner or epoch during owner QQ rebind.
@@ -382,7 +394,7 @@ export function invalidatePriorOwnerBridgedMemoriesInTx(
       let nextPayloadJson = existing.payload_json
       try {
         const parsed: unknown = JSON.parse(existing.payload_json)
-        if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+        if (isRecord(parsed)) {
           nextPayloadJson = JSON.stringify({
             ...parsed,
             status: 'invalidated',
@@ -407,10 +419,6 @@ export interface CoreOwnerMemoryHit {
   readonly id: string
   readonly content: string
   readonly category: string
-}
-
-function isJsonRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function isTimestampPassed(value: unknown, nowMs: number): boolean {
@@ -440,9 +448,9 @@ function isExcludedByCorePayload(payloadJson: unknown, nowMs: number): boolean {
     if (!(err instanceof SyntaxError)) throw err
     return false
   }
-  if (!isJsonRecord(parsed)) return false
+  if (!isRecord(parsed)) return false
   if (parsed.category === 'ai_background') return true
-  if (isJsonRecord(parsed.source) && parsed.source.nature === 'fictional') return true
+  if (isRecord(parsed.source) && parsed.source.nature === 'fictional') return true
   if (isTimestampPassed(parsed.expiresAt, nowMs)) return true
   if (isTimestampInFuture(parsed.validFrom, nowMs)) return true
   if (isTimestampPassed(parsed.validTo, nowMs)) return true
@@ -469,27 +477,61 @@ export function queryCoreOwnerMemories(
 ): CoreOwnerMemoryHit[] {
   if (!hasCoreMemoriesSchema(prepare)) return []
   const cap = Math.max(1, Math.min(20, Math.trunc(input.limit)))
+  const memCols = new Set(
+    prepare('PRAGMA table_info(memories)').all().map(r => asSqlString(r.name)),
+  )
+  const hasPinnedCol = memCols.has('pinned')
+  const hasImportanceCol = memCols.has('importance')
+  const hasPrefsTable = (!hasPinnedCol || !hasImportanceCol)
+    && prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'memory_preferences'").get() !== undefined
+
   const whereClauses: string[] = [
-    "status = 'active'",
-    "scope_kind = 'global'",
-    "category != 'ai_background'",
+    "m.status = 'active'",
+    "m.scope_kind = 'global'",
+    "m.category != 'ai_background'",
   ]
   const params: unknown[] = []
   if (input.excludeQqBridged === true) {
-    whereClauses.push("id NOT LIKE 'qq-owner:%'")
+    whereClauses.push("m.id NOT LIKE 'qq-owner:%'")
   }
   const excludedIds = input.excludeCoreIds
     ? [...input.excludeCoreIds].map(id => id.trim()).filter(Boolean)
     : []
   if (excludedIds.length > 0 && excludedIds.length <= 200) {
-    whereClauses.push(`id NOT IN (${excludedIds.map(() => '?').join(', ')})`)
+    whereClauses.push(`m.id NOT IN (${excludedIds.map(() => '?').join(', ')})`)
     params.push(...excludedIds)
   }
+
+  const prefsJoin = hasPrefsTable
+    ? `LEFT JOIN memory_preferences mp
+         ON mp.fact_id = COALESCE(
+           CASE WHEN json_valid(m.payload_json) THEN NULLIF(json_extract(m.payload_json, '$.factId'), '') END,
+           m.id
+         )`
+    : ''
+  const pinnedExpr = hasPinnedCol
+    ? 'COALESCE(m.pinned, 0)'
+    : hasPrefsTable
+      ? "(CASE WHEN mp.payload_json IS NOT NULL AND json_valid(mp.payload_json) AND json_extract(mp.payload_json, '$.pinned') = 1 THEN 1 ELSE 0 END)"
+      : '0'
+  const importanceExpr = hasImportanceCol
+    ? 'COALESCE(m.importance, 0)'
+    : hasPrefsTable
+      ? "COALESCE(CASE WHEN mp.payload_json IS NOT NULL AND json_valid(mp.payload_json) THEN CAST(json_extract(mp.payload_json, '$.importance') AS REAL) END, 0)"
+      : '0'
+  const orderParts: string[] = []
+  if (hasPinnedCol || hasPrefsTable) orderParts.push('pinned_rank DESC')
+  if (hasImportanceCol || hasPrefsTable) orderParts.push('importance_rank DESC')
+  orderParts.push('m.updated_at DESC')
+
   const rows = prepare(
-    `SELECT id, category, text, valid_from, valid_to, updated_at, payload_json
-     FROM memories
+    `SELECT m.id, m.category, m.text, m.valid_from, m.valid_to, m.updated_at, m.payload_json,
+            ${pinnedExpr} AS pinned_rank,
+            ${importanceExpr} AS importance_rank
+     FROM memories m
+     ${prefsJoin}
      WHERE ${whereClauses.join(' AND ')}
-     ORDER BY updated_at DESC
+     ORDER BY ${orderParts.join(', ')}
      LIMIT 200`,
   ).all(...params)
   if (rows.length === 0) return []
@@ -512,10 +554,14 @@ export function queryCoreOwnerMemories(
     for (const kw of keywords) {
       if (lower.includes(kw)) kwScore += kw.length >= 3 ? 3 : 1.5
     }
+    const pinnedVal = Number(row.pinned_rank ?? 0)
+    const pinnedBoost = Number.isFinite(pinnedVal) && pinnedVal > 0 ? 4 : 0
+    const importanceVal = Number(row.importance_rank ?? 0)
+    const importanceBoost = Number.isFinite(importanceVal) && importanceVal > 0 ? Math.min(2, importanceVal / 50) : 0
     const recencyScore = 1 / (1 + idx * 0.08)
     scored.push({
       hit: { id, content, category },
-      score: kwScore + recencyScore,
+      score: kwScore + pinnedBoost + importanceBoost + recencyScore,
       idx,
     })
   }

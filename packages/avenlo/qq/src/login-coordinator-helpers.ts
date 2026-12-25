@@ -5,9 +5,30 @@
  */
 
 import type { BiliQrLoginService } from './bili-qr-login.ts'
-import { NapCatInstallError, validateMirrorBaseUrl, type NapCatProvisioner } from './napcat-provisioner.ts'
+import {
+  NapCatInstallError,
+  validateMirrorBaseUrl,
+  type DetectedManagedNapcat,
+  type DetectedQqInfo,
+  type NapCatProvisioner,
+} from './napcat-provisioner.ts'
 import { NapCatWebUIError, normalizeLoopbackWebuiUrl, type NapCatWebUI } from './napcat-webui.ts'
-import type { AvenloSqlSource, LoggerLike, QqLoginActionInput } from './types.ts'
+import {
+  errorMessageOf,
+  extractOb11WsFromConfig,
+  isMaskPlaceholder,
+  maskIdentifier,
+  sleepAbortable,
+} from './qq-shared-utils.ts'
+import type {
+  AvenloSqlSource,
+  LoggerLike,
+  QqInstallJobState,
+  QqLoginActionInput,
+  QqLoginPhase,
+  QqLoginStateSnapshot,
+  QqQuickLoginItem,
+} from './types.ts'
 
 /** Persisted login configuration view read by `QqLoginCoordinator`. */
 export interface QqLoginConfigView {
@@ -84,17 +105,6 @@ const TRANSIENT_STARTUP_ERR_RE = new RegExp(
 )
 const TRANSIENT_QR_EMPTY_RE = /QRCode Get Error|还没生成好?二维码/iu
 
-/** Check whether an unknown value is a plain object record. */
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-/** Extract a human-readable error message from an unknown thrown value. */
-export function errorMessageOf(error: unknown): string {
-  if (error instanceof Error) return error.message
-  return typeof error === 'string' ? error : '未知错误'
-}
-
 /** Return `true` when a NapCat WebUI poll error is terminal and should exit active polling phases. */
 export function isTerminalWebuiPollError(error: unknown): boolean {
   if (error instanceof NapCatWebUIError) {
@@ -122,19 +132,6 @@ export function formatMirrorValidationMessage(error: unknown): string {
   return '下载镜像地址格式无效，请输入有效的 https:// 地址'
 }
 
-/** Mask a QQ UIN (`12****56`) for safe UI snapshots. */
-export function maskUin(raw: string): string {
-  const s = raw.trim()
-  if (!s) return ''
-  return s.length <= 4 ? '****' : `${s.slice(0, 2)}****${s.slice(-2)}`
-}
-
-/** Check whether a token input is a masked placeholder (`••••••••` or `****`). */
-export function isMaskToken(value: string): boolean {
-  const trimmed = value.trim()
-  return trimmed === '••••••••' || /^[•*]+$/u.test(trimmed)
-}
-
 /** Extract a valid TCP port from a URL string, or `0` if absent/invalid. */
 export function parseUrlPort(rawUrl: string): number {
   if (!rawUrl.trim()) return 0
@@ -144,20 +141,32 @@ export function parseUrlPort(rawUrl: string): number {
   } catch { return 0 }
 }
 
-/** Read the first enabled OneBot v11 WebSocket server port and token from a WebUI config payload. */
-export function extractOb11WsFromConfig(cfg: Record<string, unknown> | null): { readonly port: number; readonly token: string } {
-  if (!cfg) return { port: 0, token: '' }
-  const network = isRecord(cfg.network) ? cfg.network : null
-  const servers: readonly unknown[] = network && Array.isArray(network.websocketServers)
-    ? (network.websocketServers as readonly unknown[])
-    : []
-  const enabled = servers.find((item): item is Record<string, unknown> => isRecord(item) && item.enable === true)
-  const chosen = enabled ?? (isRecord(servers[0]) ? servers[0] : null)
-  if (!chosen) return { port: 0, token: '' }
-  const port = Number(chosen.port)
-  const validP = Number.isInteger(port) && port > 0 && port < 65536 ? port : 0
-  const token = typeof chosen.token === 'string' ? chosen.token.trim() : ''
-  return { port: validP, token }
+/** Normalize a WebUI `CheckLoginStatus` response into the coordinator's `QqLoginPhase`. */
+export function resolvePolledLoginPhase(status: {
+  readonly isOffline?: boolean | undefined
+  readonly loginPhase?: string | undefined
+}): QqLoginPhase {
+  if (status.isOffline || status.loginPhase === 'offline') return 'offline'
+  if (
+    status.loginPhase === 'qrcode_scanned' || status.loginPhase === 'initializing'
+    || status.loginPhase === 'reconnecting' || status.loginPhase === 'generating_qrcode'
+    || status.loginPhase === 'ready'
+  ) {
+    return status.loginPhase
+  }
+  return 'waiting_qrcode'
+}
+
+/** Map a failed `NapCatProvisioner.start()` result to the coordinator's error-code string. */
+export function classifyStartFailureCode(res: {
+  readonly needsQqStop?: boolean | undefined
+  readonly needsUac?: boolean | undefined
+  readonly needsInstall?: boolean | undefined
+}): string {
+  if (res.needsQqStop) return 'qq-running'
+  if (res.needsUac) return 'uac-required'
+  if (res.needsInstall) return 'need-provision'
+  return 'start-failed'
 }
 
 /** Extract QQ UIN digits and nickname from a NapCat `GetLoginInfo` response record. */
@@ -193,22 +202,6 @@ function isTransientQrEmptyError(error: unknown): boolean {
   if (error instanceof NapCatWebUIError && error.kind === 'empty') return true
   const text = error instanceof NapCatWebUIError ? `${error.detail} ${error.message}` : errorMessageOf(error)
   return TRANSIENT_QR_EMPTY_RE.test(text)
-}
-
-/** Sleep for `ms` milliseconds, resolving immediately if `signal` aborts. */
-export function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return Promise.resolve()
-  return new Promise((resolve) => {
-    const onAbort = (): void => {
-      clearTimeout(timer)
-      resolve()
-    }
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort)
-      resolve()
-    }, Math.max(1, ms))
-    signal?.addEventListener('abort', onAbort, { once: true })
-  })
 }
 
 /** Outcome of `waitWebuiReady` retry loop during managed NapCat startup. */
@@ -262,7 +255,7 @@ export async function waitWebuiReady(opts: {
     }
     const remaining = deadline - opts.nowMs()
     if (remaining <= 0) break
-    await sleepAbortable(Math.min(retryIntervalMs, remaining), opts.signal)
+    await sleepAbortable(Math.max(1, Math.min(retryIntervalMs, remaining)), { signal: opts.signal, onAbort: 'resolve' })
   }
 
   if (opts.isAborted()) return { kind: 'aborted' }
@@ -301,7 +294,7 @@ export function resolveSetModeConfigPatch(
   let nextWebuiToken: string | null | undefined
   if (input.clearWebuiToken) {
     nextWebuiToken = null
-  } else if (input.webuiToken !== undefined && input.webuiToken.trim() && !isMaskToken(input.webuiToken)) {
+  } else if (input.webuiToken !== undefined && input.webuiToken.trim() && !isMaskPlaceholder(input.webuiToken)) {
     nextWebuiToken = input.webuiToken.trim()
   }
   let nextMirrorBase: string | undefined
@@ -328,6 +321,79 @@ export function resolveSetModeConfigPatch(
       ...(nextWebuiToken !== undefined ? { webuiToken: nextWebuiToken } : {}),
       ...(nextMirrorBase !== undefined ? { mirrorBase: nextMirrorBase } : {}),
     },
+  }
+}
+
+/** Validation error codes mapped to `VALIDATION_ERROR` during local NapCat import. */
+export const LOCAL_IMPORT_VALIDATION_CODES: ReadonlySet<string> = new Set([
+  'LOCAL_PATH_EMPTY',
+  'LOCAL_PATH_UNSAFE',
+  'LOCAL_PATH_NOT_FOUND',
+  'INVALID_ZIP_MAGIC',
+  'INVALID_NAPCAT_LAYOUT',
+  'UNSAFE_SYMLINK',
+  'ZIP_BOMB_LIMIT',
+])
+
+/** Build the read-only masked `QqLoginStateSnapshot` from current coordinator and provisioner state. */
+export function buildLoginStateSnapshot(input: {
+  readonly cfg: QqLoginConfigView
+  readonly platform: string
+  readonly effectiveUin: string
+  readonly qq: DetectedQqInfo | null
+  readonly managed: DetectedManagedNapcat | null
+  readonly gwConnected: boolean
+  readonly loginIsLogin: boolean
+  readonly loginPhase: QqLoginPhase
+  readonly loginQrDataUrl: string
+  readonly loginError: string
+  readonly authenticatedNickname: string
+  readonly quickList: readonly QqQuickLoginItem[]
+  readonly installJob: { readonly state: QqInstallJobState; readonly stage: string; readonly percent: number; readonly log: string }
+  readonly napcatLastError: string
+  readonly napcatLastErrorCode: string
+  readonly bili: QqLoginStateSnapshot['bili']
+}): QqLoginStateSnapshot {
+  const { cfg, qq, managed } = input
+  const mode = cfg.onebotMode
+  const isLogin = input.loginIsLogin
+  const phase: QqLoginPhase = isLogin ? 'ready' : input.loginPhase
+  const webuiPort = mode === 'managed' ? (managed?.webuiPort ?? 0) : parseUrlPort(cfg.webuiUrl)
+  const onebotPort = mode === 'managed' ? (managed?.onebotPort ?? 0) : parseUrlPort(cfg.wsUrl)
+  const webuiUrl = mode === 'managed'
+    ? (webuiPort > 0 ? `http://127.0.0.1:${webuiPort}` : '')
+    : cfg.webuiUrl
+  const hasWebuiToken = mode === 'managed' ? Boolean(managed?.webuiToken) : Boolean(cfg.webuiToken)
+
+  return {
+    safetyAcknowledged: cfg.safetyAcknowledged,
+    mode,
+    platformSupported: input.platform === 'win32',
+    qq: { installed: qq?.installed ?? false, running: qq ? qq.running : null },
+    napcat: {
+      installed: mode === 'managed' ? Boolean(managed?.installed) : Boolean(cfg.wsUrl || cfg.webuiUrl),
+      running: mode === 'managed' ? Boolean(managed?.running) : (input.gwConnected || isLogin),
+      version: managed?.version ?? '',
+      ...(managed?.installed ? { assetKind: managed.assetKind } : {}),
+      webuiPort,
+      onebotPort,
+      webuiUrl,
+      mirrorBase: (cfg.mirrorBase ?? '').trim(),
+      hasWebuiToken,
+      lastError: input.napcatLastError,
+      lastErrorCode: input.napcatLastErrorCode,
+    },
+    installJob: { ...input.installJob },
+    login: {
+      phase,
+      isLogin,
+      qrDataUrl: isLogin ? '' : input.loginQrDataUrl,
+      error: input.loginError,
+      maskedUin: maskIdentifier(input.effectiveUin),
+      nickname: input.authenticatedNickname,
+      quickList: [...input.quickList],
+    },
+    bili: input.bili,
   }
 }
 

@@ -4,8 +4,9 @@
  * Strictly isolates computer-task execution from lightweight companion chat (`turn-pipeline.ts`):
  * - Hard security gate: reachable ONLY for verified `owner_main` private DMs when `ownerAgentMode !== 'off'`,
  *   non-silent, and non-disposed. Group chats (`social_group:*`) and non-owner DMs (`social_dm:*`) are physically unreachable.
- * - Recursion prevention: temporarily denies `avenlo_qq_send` and `avenlo_qq_list_contacts` on the target agent
- *   during execution via `tools.restrict` / `tools.guard` and strictly releases in `finally`.
+ * - Recursion & takeover guard: temporarily denies `avenlo_qq_send`, `avenlo_qq_list_contacts`, and
+ *   irreversible desktop GUI takeover tools on the target agent during execution via
+ *   `tools.guard({ recheckAtDispatch: true })` and strictly releases in `finally`.
  * - Clean output extraction: forwards ONLY the final `assistant/message` plain text containing no `tool-call` blocks,
  *   with a single slow-turn progress notice (`1_500ms`), timeout cancellation (`180_000ms`), and panic-silent/dispose abort.
  *
@@ -24,27 +25,31 @@ import {
   DEFAULT_TASK_TIMEOUT_MS,
   EXPLICIT_TASK_RE,
   extractPureAssistantText,
-  formatSessionLabel,
+  GUI_TAKEOVER_DENIED_TOOLS,
+  hasOwnedMessageQueuedInInbox,
   installRecursionLock,
   isClearComputerWorkIntent,
-  isEligibleDesktopRootAgent,
-  isRecord,
   isSessionEventLike,
-  readAgentsRegistry,
-  readAssistantMessageContentFromEvent,
-  readSessionActivityScore,
+  listEligibleDesktopRoots,
+  QQ_BRIDGE_DENIED_TOOLS,
+  readFallbackAssistantReply,
   readSessionEvents,
   readTurnEndOutcome,
-  resolveAgentSessionId,
   splitReplyIntoQqChunks,
   summarizeTask,
   type StructuralAgentUserMessage,
   type StructuralBridgeAgent,
   type StructuralBridgeAgentsRegistry,
   type StructuralBridgeAgentTools,
+  type StructuralBridgeInbox,
   type StructuralBridgeSession,
   type StructuralSessionEvent,
 } from './qq-agent-bridge-helpers.ts'
+import {
+  captureOwnerQqPromises,
+  type OwnerQqPromiseInput,
+} from './qq-promise-capture.ts'
+import { isRecord } from './qq-shared-utils.ts'
 import {
   sliceUtf16Safe,
   type DshHostContextLike,
@@ -60,12 +65,15 @@ import {
 
 export {
   extractPureAssistantText,
+  GUI_TAKEOVER_DENIED_TOOLS,
   isClearComputerWorkIntent,
+  QQ_BRIDGE_DENIED_TOOLS,
   splitReplyIntoQqChunks,
   type StructuralAgentUserMessage,
   type StructuralBridgeAgent,
   type StructuralBridgeAgentsRegistry,
   type StructuralBridgeAgentTools,
+  type StructuralBridgeInbox,
   type StructuralBridgeSession,
   type StructuralSessionEvent,
 }
@@ -78,6 +86,7 @@ export type QqOwnerAgentBatchOutcome =
     readonly action:
       | 'started'
       | 'steered'
+      | 'steer_failed'
       | 'cancelled'
       | 'no_active_task'
       | 'usage_hint'
@@ -98,6 +107,7 @@ export interface QqOwnerAgentBridgeDeps {
   readonly getPreferredSessionId: () => string | null
   readonly getBotQq: () => string
   readonly getSelfName: () => string
+  readonly recordOwnerPromise?: ((input: OwnerQqPromiseInput) => void | Promise<unknown>) | undefined
   readonly isSilent: () => boolean
   readonly isDisposed: () => boolean
   readonly slowNoticeMs?: number | undefined
@@ -132,6 +142,7 @@ interface ActiveTaskRun {
   slowNoticeSent: boolean
   settled: boolean
   readonly registerSteeredMessageId: (messageId: string) => void
+  readonly unregisterSteeredMessageId: (messageId: string) => void
   readonly completion: Promise<QqOwnerAgentTaskStatus>
   readonly cancel: (options: {
     readonly status: 'cancelled' | 'timeout'
@@ -156,45 +167,8 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
 
   const isBridgeDisposed = (): boolean => disposed || deps.isDisposed()
 
-  const listEligibleRoots = (): Array<{
-    readonly agent: StructuralBridgeAgent
-    readonly sessionId: string
-    readonly label: string
-    readonly timeMs: number
-    readonly seq: number
-    readonly index: number
-  }> => {
-    const agents = readAgentsRegistry(deps.ctx)
-    if (!agents) return []
-    const roots = agents.roots()
-    const eligible: Array<{
-      readonly agent: StructuralBridgeAgent
-      readonly sessionId: string
-      readonly label: string
-      readonly timeMs: number
-      readonly seq: number
-      readonly index: number
-    }> = []
-    for (let i = 0; i < roots.length; i += 1) {
-      const agent = roots[i]
-      if (!agent || !isEligibleDesktopRootAgent(deps.ctx, agents, agent, deps.log)) continue
-      const sessionId = resolveAgentSessionId(agent)
-      const activity = readSessionActivityScore(agent)
-      eligible.push({
-        agent,
-        sessionId,
-        label: formatSessionLabel(agent, sessionId),
-        timeMs: activity.timeMs,
-        seq: activity.seq,
-        index: i,
-      })
-    }
-    eligible.sort((a, b) => (b.timeMs - a.timeMs) || (b.seq - a.seq) || (b.index - a.index))
-    return eligible
-  }
-
   const resolveTargetAgent = (): { readonly agent: StructuralBridgeAgent; readonly sessionId: string } | null => {
-    const eligible = listEligibleRoots()
+    const eligible = listEligibleDesktopRoots(deps.ctx, deps.log)
     if (eligible.length === 0) return null
     const preferred = deps.getPreferredSessionId()?.trim() || null
     if (preferred) {
@@ -259,42 +233,12 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
     }
   }
 
-  const readFallbackAssistantReply = (agent: StructuralBridgeAgent, startSeq: number): string | null => {
-    const session = agent.session
-    if (!session) return null
-    let lastPureText: string | null = null
-    if (typeof session.deriveSurfaceMessages === 'function') {
-      try {
-        const entries = session.deriveSurfaceMessages()
-        for (const entry of entries) {
-          if (typeof entry.seq === 'number' && entry.seq < startSeq) continue
-          const msg = entry.message
-          if (isRecord(msg) && msg.role === 'assistant') {
-            const pure = extractPureAssistantText(msg.content)
-            if (pure) lastPureText = pure
-          }
-        }
-      } catch (err) {
-        deps.log?.warn?.(`[avenlo-qq] fallback surface message read failed: ${err instanceof Error ? err.message : String(err)}`)
-      }
-    }
-    if (lastPureText) return lastPureText
-    const rawEvents = readSessionEvents(session)
-    if (rawEvents) {
-      for (const ev of rawEvents) {
-        if (typeof ev.seq === 'number' && ev.seq < startSeq) continue
-        const pure = extractPureAssistantText(readAssistantMessageContentFromEvent(ev))
-        if (pure) lastPureText = pure
-      }
-    }
-    return lastPureText
-  }
-
   const subscribeTargetSession = (
     agent: StructuralBridgeAgent,
     sessionId: string,
     onEvent: (event: StructuralSessionEvent) => void,
     onDisposed: () => void,
+    onInboxDiscarded: (messageId: string) => void,
   ): { readonly subscribed: boolean; readonly unsubscribe: () => void } => {
     const unsubs: Array<() => void> = []
     const seenSeqs = new Set<number>()
@@ -319,39 +263,39 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
 
     const bindCordisListener = (
       emitter: { on?(event: string, listener: (...args: unknown[]) => void): () => void } | undefined,
+      isAgentScoped: boolean,
     ): void => {
       if (!emitter || typeof emitter.on !== 'function') return
+      const matchesAgent = (candidate: unknown): boolean => (
+        candidate === agent || (isRecord(candidate) && candidate.id === sessionId)
+      )
       const offSession = emitter.on('session/event', (sessionArg: unknown, eventArg: unknown) => {
         if (!isSessionEventLike(eventArg)) return
         const matched = sessionArg === agent.session
           || (isRecord(sessionArg) && typeof sessionArg.id === 'string' && sessionArg.id === sessionId)
-        if (!matched) return
-        dedupedOnEvent(eventArg)
+        if (matched) dedupedOnEvent(eventArg)
       })
       if (typeof offSession === 'function') unsubs.push(offSession)
-
       const offAgentDisposed = emitter.on('agent/disposed', (payload: unknown) => {
-        if (!isRecord(payload)) return
-        const disposedAgent = payload.agent
-        if (disposedAgent === agent || (isRecord(disposedAgent) && disposedAgent.id === sessionId)) {
-          onDisposed()
-        }
+        if (isRecord(payload) && matchesAgent(payload.agent)) onDisposed()
       })
       if (typeof offAgentDisposed === 'function') unsubs.push(offAgentDisposed)
-
       const offSessionDisposed = emitter.on('session/disposed', (sessionArg: unknown) => {
-        if (sessionArg === agent.session || (isRecord(sessionArg) && sessionArg.id === sessionId)) {
-          onDisposed()
-        }
+        if (sessionArg === agent.session || (isRecord(sessionArg) && sessionArg.id === sessionId)) onDisposed()
       })
       if (typeof offSessionDisposed === 'function') unsubs.push(offSessionDisposed)
+      const offInboxDiscarded = emitter.on('agent/inbox/discarded', (payload: unknown) => {
+        if (!isRecord(payload)) return
+        if (payload.agent === undefined ? !isAgentScoped : !matchesAgent(payload.agent)) return
+        const msg = payload.message
+        const msgId = isRecord(msg) && typeof msg.id === 'string' ? msg.id.trim() : ''
+        if (msgId) onInboxDiscarded(msgId)
+      })
+      if (typeof offInboxDiscarded === 'function') unsubs.push(offInboxDiscarded)
     }
 
-    if (agent.ctx && typeof agent.ctx.on === 'function') {
-      bindCordisListener(agent.ctx)
-    } else if (typeof deps.ctx.on === 'function') {
-      bindCordisListener(deps.ctx)
-    }
+    if (agent.ctx && typeof agent.ctx.on === 'function') bindCordisListener(agent.ctx, true)
+    else if (typeof deps.ctx.on === 'function') bindCordisListener(deps.ctx, false)
 
     let cleaned = false
     return {
@@ -375,20 +319,22 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
     readonly sessionId: string
     readonly ownerQq: QqUserId
     readonly taskBody: string
+    readonly qqMessageId?: string | undefined
     readonly dispatchMode: 'followup' | 'steer'
   }): ActiveTaskRun => {
-    const { agent, sessionId, ownerQq, taskBody, dispatchMode } = params
+    const { agent, sessionId, ownerQq, taskBody, qqMessageId, dispatchMode } = params
     const taskId = `qq-task-${randomUUID().slice(0, 8)}`
     const startedAtMs = now()
     const summary = summarizeTask(taskBody)
     const startSeq = typeof agent.session?.seq === 'number'
       ? agent.session.seq
       : (readSessionEvents(agent.session)?.length ?? 0)
-    const userMsg = createBridgeUserMessage(taskBody)
+    const userMsg = createBridgeUserMessage(taskBody, qqMessageId)
     const turnTracker = createBridgeTurnTracker({
       initialMessageId: userMsg.id,
       dispatchMode,
       startSeq,
+      inspectInbox: ownedIds => hasOwnedMessageQueuedInInbox(agent, ownedIds, deps.log),
     })
 
     let lastPureAssistantText: string | null = null
@@ -467,6 +413,9 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
       registerSteeredMessageId: (messageId: string) => {
         turnTracker.addOwnedMessageId(messageId)
       },
+      unregisterSteeredMessageId: (messageId: string) => {
+        turnTracker.removeOwnedMessageId(messageId)
+      },
       completion,
       cancel: ({ status, notifyQqText, cancelAgent }) => finalize({ status, notifyQqText, cancelAgent }),
     }
@@ -501,7 +450,9 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
         return
       }
       const reply = lastPureAssistantText
-        ?? (turnTracker.canReadFallback() ? readFallbackAssistantReply(agent, turnTracker.getReplyFloorSeq()) : null)
+        ?? (turnTracker.canReadFallback()
+          ? readFallbackAssistantReply(agent, turnTracker.getReplyFloorSeq(), deps.log)
+          : null)
       const notifyQqText = reply || '电脑这边的任务已执行完毕，但没有产出可展示的文字回复。'
       void finalize({
         status: 'completed',
@@ -517,12 +468,13 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
       sessionId,
       (event) => {
         if (run.settled) return
-        if (event.type === 'user/message') lastPureAssistantText = null
         const step = turnTracker.observe(event)
         if (step.action === 'assistant_text') {
           lastPureAssistantText = step.text
         } else if (step.action === 'settle_turn') {
           handleSettledTurnEnd(step.event)
+        } else if (step.clearReply) {
+          lastPureAssistantText = null
         }
       },
       () => {
@@ -533,6 +485,14 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
         }).then(undefined, (err: unknown) => {
           deps.log?.warn?.(`[avenlo-qq] disposed session finalize warning: ${err instanceof Error ? err.message : String(err)}`)
         })
+      },
+      (messageId) => {
+        if (run.settled) return
+        if (turnTracker.observeInboxDiscarded(messageId).action === 'all_discarded') {
+          void finalize({ status: 'cancelled' }).then(undefined, (err: unknown) => {
+            deps.log?.warn?.(`[avenlo-qq] discarded inbox finalize warning: ${err instanceof Error ? err.message : String(err)}`)
+          })
+        }
       },
     )
     unsubscribe = sub.unsubscribe
@@ -584,7 +544,9 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
         () => {
           if (run.settled) return
           const reply = lastPureAssistantText
-            ?? (turnTracker.canReadFallback() ? readFallbackAssistantReply(agent, turnTracker.getReplyFloorSeq()) : null)
+            ?? (turnTracker.canReadFallback()
+              ? readFallbackAssistantReply(agent, turnTracker.getReplyFloorSeq(), deps.log)
+              : null)
           const notifyQqText = reply || '电脑这边的任务已执行完毕，但没有产出可展示的文字回复。'
           return finalize({ status: 'completed', notifyQqText })
         },
@@ -646,6 +608,16 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
       }
 
       recordInboundOwnerBatch(batch, verifiedOwnerQq)
+      if (!isCancelCommand) {
+        captureOwnerQqPromises({
+          batch,
+          principal,
+          isOwnerRevoked: () => deps.memory.getVerifiedOwnerQqId() !== verifiedOwnerQq,
+          recordOwnerPromise: deps.recordOwnerPromise,
+          nowMs: now(),
+          log: deps.log,
+        })
+      }
 
       if (isCancelCommand) {
         if (activeRun && !activeRun.settled) {
@@ -684,35 +656,49 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
         return { handled: true, action: 'no_session' }
       }
 
+      const primaryQqMessageId = messageIds[0]
+
       if (activeRun && !activeRun.settled) {
-        if (activeRun.agent === target.agent && typeof target.agent.steer === 'function') {
-          activeRun.summary = summarizeTask(taskBody)
-          activeRun.slowNoticeSent = true
-          lastStatus = {
-            status: 'running',
-            taskId: activeRun.taskId,
-            sessionId: activeRun.sessionId,
-            summary: activeRun.summary,
-            startedAtMs: activeRun.startedAtMs,
-            updatedAtMs: now(),
-          }
+        const currentRun = activeRun
+        if (currentRun.agent === target.agent && typeof target.agent.steer === 'function') {
+          const steerMsg = createBridgeUserMessage(taskBody, primaryQqMessageId)
+          currentRun.registerSteeredMessageId(steerMsg.id)
           try {
-            const steerMsg = createBridgeUserMessage(taskBody)
-            activeRun.registerSteeredMessageId(steerMsg.id)
             target.agent.steer(steerMsg)
           } catch (err) {
-            deps.log?.warn?.(`[avenlo-qq] agent.steer warning: ${err instanceof Error ? err.message : String(err)}`)
+            currentRun.unregisterSteeredMessageId(steerMsg.id)
+            const detail = err instanceof Error ? sliceUtf16Safe(err.message, 120) : String(err)
+            deps.log?.warn?.(`[avenlo-qq] agent.steer failed: ${detail}`)
+            await sendOwnerReply(verifiedOwnerQq, `未能把补充要求插进当前任务（${detail}），原任务仍在继续执行。`)
+            return {
+              handled: true,
+              action: 'steer_failed',
+              taskId: currentRun.taskId,
+              completion: currentRun.completion,
+            }
           }
-          await sendOwnerReply(verifiedOwnerQq, '电脑这边正在处理上一条，已把你的补充要求插进当前任务。')
+          currentRun.summary = summarizeTask(taskBody)
+          currentRun.slowNoticeSent = true
+          if (!currentRun.settled) {
+            lastStatus = {
+              status: 'running',
+              taskId: currentRun.taskId,
+              sessionId: currentRun.sessionId,
+              summary: currentRun.summary,
+              startedAtMs: currentRun.startedAtMs,
+              updatedAtMs: now(),
+            }
+            await sendOwnerReply(verifiedOwnerQq, '电脑这边正在处理上一条，已把你的补充要求插进当前任务。')
+          }
           return {
             handled: true,
             action: 'steered',
-            taskId: activeRun.taskId,
-            completion: activeRun.completion,
+            taskId: currentRun.taskId,
+            completion: currentRun.completion,
           }
         }
         await sendOwnerReply(verifiedOwnerQq, '电脑端上一条任务还在执行中，请先等它完成或发送 /cancel 取消后再派新任务。')
-        return { handled: true, action: 'busy_other_session', taskId: activeRun.taskId }
+        return { handled: true, action: 'busy_other_session', taskId: currentRun.taskId }
       }
 
       const isAgentBusy = target.agent.status === 'running'
@@ -725,6 +711,7 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
         sessionId: target.sessionId,
         ownerQq: verifiedOwnerQq,
         taskBody,
+        qqMessageId: primaryQqMessageId,
         dispatchMode,
       })
 
@@ -732,9 +719,12 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
         await sendOwnerReply(verifiedOwnerQq, '电脑这边正在处理上一条，已把你的补充要求插进当前任务。')
       }
 
+      const dispatchedAction = dispatchMode === 'steer'
+        ? (run.settled && lastStatus.status === 'failed' ? 'steer_failed' : 'steered')
+        : 'started'
       return {
         handled: true,
-        action: dispatchMode === 'steer' ? 'steered' : 'started',
+        action: dispatchedAction,
         taskId: run.taskId,
         completion: run.completion,
       }
@@ -745,7 +735,7 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
     },
 
     listAvailableSessions(): QqAgentSessionOption[] {
-      return listEligibleRoots().map(item => ({ id: item.sessionId, label: item.label }))
+      return listEligibleDesktopRoots(deps.ctx, deps.log).map(item => ({ id: item.sessionId, label: item.label }))
     },
 
     async cancelOwnerAgentTask(): Promise<QqOwnerAgentCancelReceipt> {

@@ -14,6 +14,7 @@ import {
   NapCatInstallError,
   validateZipEntryNames,
 } from './napcat-provisioner-helpers.ts'
+import { WINDOWS_RESERVED_DEVICE_RE } from './qq-shared-utils.ts'
 
 /** Maximum file/entry count permitted during local ZIP or directory import. */
 export const MAX_LOCAL_COPY_FILES = 20_000
@@ -21,8 +22,6 @@ export const MAX_LOCAL_COPY_FILES = 20_000
 export const MAX_LOCAL_COPY_DEPTH = 24
 /** Maximum total uncompressed / extracted byte size permitted during local import (2 GiB). */
 export const MAX_LOCAL_UNCOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024
-/** Windows reserved DOS device names (including CONIN$/CONOUT$, COM0/LPT0, and superscripts). */
-export const WINDOWS_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])\s*(?:\.|$)/iu
 
 const MAX_CENTRAL_DIR_BYTES = 64 * 1024 * 1024
 const EOCD_SEARCH_TAIL = 65_557

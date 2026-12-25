@@ -21,6 +21,7 @@ import {
   buildMultiTurnLlmMessages,
   generateTurnReply,
   resolveOwnerCoreMemoriesForTurn,
+  stabilizeEpochChunkedHistory,
   type DesktopOwnerMemoryHit,
 } from './qq-history.ts'
 import {
@@ -28,7 +29,6 @@ import {
   type OwnerQqPromiseInput,
 } from './qq-promise-capture.ts'
 import {
-  abortableSleep,
   buildQqStaticSystemPrompt,
   buildQqTurnDynamicPrefix,
   computeBubbleGapMs,
@@ -40,6 +40,7 @@ import {
   type QqOutboundRateLimiter,
 } from './qq-humanize.ts'
 import { buildOutboundMessageSegments, extractReplyMessageId } from './qq-onebot-codec.ts'
+import { escapeXmlText, sleepAbortable } from './qq-shared-utils.ts'
 import { ScopeTurnQueue } from './scope-turn-queue.ts'
 import {
   pickForReply,
@@ -79,6 +80,7 @@ const MAX_REPLY_TOKENS = 768
 const TURN_LLM_TIMEOUT_MS = 45_000
 const ABORT_POLL_MS = 50
 const MAX_AMBIENT_GROUPS = 256
+const HISTORY_FETCH_LIMIT = 24
 const MAX_RECENT_GROUP_REPLIES = 6
 const NEAR_DUPLICATE_WINDOW_MS = 10 * 60_000
 const QUOTE_LOOKUP_TIMEOUT_MS = 3_000
@@ -157,8 +159,6 @@ interface GroupAmbientState {
 
 const utcDayOf = (ms: number): number => Math.floor(ms / 86_400_000)
 
-const escapeXmlText = (s: string): string => s.replace(/&/gu, '&amp;').replace(/</gu, '&lt;').replace(/>/gu, '&gt;')
-
 function formatExternalNotesEnvelope(notes: readonly string[]): string {
   if (notes.length === 0) return ''
   const body = notes.map(n => escapeXmlText(sanitizeSocialText(n, 600).text)).join('\n')
@@ -171,8 +171,9 @@ function formatExternalNotesEnvelope(notes: readonly string[]): string {
  */
 export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
   const now = deps.nowMs ?? Date.now
-  const sleepFn = deps.sleep ?? abortableSleep
+  const sleepFn = deps.sleep ?? ((ms: number, signal?: AbortSignal) => sleepAbortable(ms, { signal, onAbort: 'reject', unref: true }))
   const ambientByGroup = new Map<string, GroupAmbientState>()
+  const historyAnchorIdByScope = new Map<string, number>()
   const recentRepliesByGroup = new Map<string, Array<{ readonly text: string; readonly atMs: number }>>()
   const recentHarvestMs: number[] = []
   const harvestedBase64BySha: BoundedBase64Cache = createBoundedBase64Cache()
@@ -194,6 +195,7 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
   const clearCaches = (): void => {
     harvestedBase64BySha.clear()
     ambientByGroup.clear()
+    historyAnchorIdByScope.clear()
     recentRepliesByGroup.clear()
     recentHarvestMs.length = 0
   }
@@ -403,8 +405,13 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
       if (principal.scopeKey === 'owner_main' && isOwnerRevoked()) {
         return { action: 'skipped', reason: 'owner_rebound' }
       }
-      const historyRes = deps.chat.listMessages({ scopeKey: principal.scopeKey, limit: 14 })
-      if (historyRes.ok) priorChatHistory = historyRes.value
+      const historyRes = deps.chat.listMessages({ scopeKey: principal.scopeKey, limit: HISTORY_FETCH_LIMIT })
+      if (historyRes.ok) {
+        const unblocked = principal.scopeKey === 'owner_main'
+          ? deps.memory.filterTombstonedOwnerHistory(historyRes.value)
+          : historyRes.value
+        priorChatHistory = stabilizeEpochChunkedHistory(historyAnchorIdByScope, principal.scopeKey, unblocked, 10, MAX_AMBIENT_GROUPS)
+      }
       for (const m of activeBatch) {
         if (principal.scopeKey === 'owner_main' && isOwnerRevoked()) {
           return { action: 'skipped', reason: 'owner_rebound' }
@@ -568,6 +575,7 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
       currentUserPrompt: userPrompt,
       currentDynamicPrefix: dynamicPrefix,
       currentImageParts: media.directImageParts,
+      epochChunked: true,
       assistantProvider: selection.provider,
       assistantModel: selection.model,
     })
@@ -613,6 +621,7 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
           principal,
           currentUserPrompt: fallbackPrompt,
           currentDynamicPrefix: dynamicPrefix,
+          epochChunked: true,
           assistantProvider: selection.provider,
           assistantModel: selection.model,
         })
@@ -801,6 +810,7 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
   return {
     cancelScope(scopeKey: string): void {
       harvestedBase64BySha.deleteByPrefix(`${scopeKey}::`)
+      historyAnchorIdByScope.delete(scopeKey)
       if (scopeKey === 'owner_main') lastObservedOwnerEpoch = deps.memory.getOwnerEpoch()
       scopeQueue.cancelScope(scopeKey, new Error('SCOPE_TURN_CANCELLED'))
     },

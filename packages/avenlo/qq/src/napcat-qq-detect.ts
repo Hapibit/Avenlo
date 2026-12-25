@@ -11,17 +11,18 @@ import type { RunExecFn } from './napcat-installer.ts'
 import {
   asValidPort,
   commonQQPathsWindows,
-  errorMessageOf,
   isNapcatProcessMetadata,
+  isPortOpen,
   looksLikeQrPng,
   parseCimProcessDetailJson,
   parseCimProcessJson,
   parseRegValues,
   QQ_REG_KEYS,
   qqExeFromRegistryValues,
-  samePath,
   scrubSensitiveLine,
+  waitPortClosed,
 } from './napcat-provisioner-helpers.ts'
+import { errorMessageOf, samePath } from './qq-shared-utils.ts'
 
 /** Detected local QQ NT installation and running process snapshot. */
 export interface DetectedQqInfo {
@@ -172,6 +173,105 @@ export async function findListeningPidOnPort(runExec: RunExecFn, port: number): 
   return 0
 }
 
+/** Collect deduplicated valid TCP ports from candidate port values. */
+export function collectUniqueValidPorts(candidates: readonly unknown[]): number[] {
+  const ports: number[] = []
+  for (const raw of candidates) {
+    const valid = asValidPort(raw)
+    if (valid !== null && !ports.includes(valid)) ports.push(valid)
+  }
+  return ports
+}
+
+/** Locate and terminate WMI-verified managed NapCat listeners across candidate WebUI ports. */
+export async function stopVerifiedNapcatOnPorts(opts: {
+  readonly runExec: RunExecFn
+  readonly ports: readonly number[]
+  readonly managedDir: string
+  readonly initialStopped: boolean
+  readonly log?: LoggerLike | undefined
+}): Promise<{ readonly stopped: boolean; readonly killFailed: boolean }> {
+  let stopped = opts.initialStopped
+  let killFailed = false
+  const killedPids = new Set<number>()
+  for (const port of opts.ports) {
+    const shouldInspect = !stopped || await isPortOpen(port, { timeoutMs: 250 })
+    if (!shouldInspect) continue
+    const ownerPid = await findListeningPidOnPort(opts.runExec, port)
+    if (ownerPid <= 0 || ownerPid === process.pid || killedPids.has(ownerPid)) continue
+    const verified = await isVerifiedNapcatProcessPid(opts.runExec, ownerPid, opts.managedDir)
+    if (verified) {
+      killedPids.add(ownerPid)
+      const res = await opts.runExec('taskkill.exe', ['/PID', String(ownerPid), '/T', '/F'], 15_000)
+      if (res.error) killFailed = true
+      else stopped = true
+    } else {
+      opts.log?.warn?.(`[avenlo-qq/napcat] skipped port-based taskkill for unverified PID ${ownerPid} on port ${port}`)
+    }
+  }
+  return { stopped, killFailed }
+}
+
+/** Verify all candidate WebUI ports are closed, returning the first port still listening or `null`. */
+export async function findRemainingOpenPort(
+  ports: readonly number[],
+  stopped: boolean,
+  timeoutMs: number,
+): Promise<number | null> {
+  const started = Date.now()
+  for (const port of ports) {
+    const remaining = Math.max(100, timeoutMs - (Date.now() - started))
+    const closed = stopped
+      ? await waitPortClosed(port, remaining)
+      : !(await isPortOpen(port, { timeoutMs: 400 }))
+    if (!closed) return port
+  }
+  return null
+}
+
+/** Poll candidate WebUI port (and any stdout-observed port) until ready, aborted, crashed, or deadline expires. */
+export async function waitForNapcatPortReady(opts: {
+  readonly webuiPort: number
+  readonly waitMs: number
+  readonly now: () => number
+  readonly signal: AbortSignal
+  readonly childState: {
+    readonly spawnError: string
+    readonly observedPort: number
+    readonly exited: boolean
+    readonly exitCode: number | null
+    readonly exitSignal: NodeJS.Signals | null
+    readonly startupHint: string
+  }
+  readonly waitTick: (ms: number) => Promise<void>
+}): Promise<{ readonly ready: boolean; readonly actualPort: number }> {
+  const isAborted = (): boolean => opts.signal.aborted
+  const deadline = opts.now() + opts.waitMs
+  while (opts.now() < deadline) {
+    if (isAborted() || opts.childState.spawnError) break
+    if (await isPortOpen(opts.webuiPort, { timeoutMs: 250 })) {
+      if (isAborted()) break
+      return { ready: true, actualPort: opts.webuiPort }
+    }
+    const obs = opts.childState.observedPort
+    if (obs > 0 && obs !== opts.webuiPort && await isPortOpen(obs, { timeoutMs: 250 })) {
+      if (isAborted()) break
+      return { ready: true, actualPort: obs }
+    }
+    if (isAborted()) break
+    if (opts.childState.exited) {
+      const cleanZeroExit = opts.childState.exitCode === 0
+        && opts.childState.exitSignal === null
+        && !opts.childState.startupHint
+      if (!cleanZeroExit) break
+      await opts.waitTick(Math.min(300, Math.max(1, deadline - opts.now())))
+      continue
+    }
+    await opts.waitTick(Math.min(800, Math.max(1, deadline - opts.now())))
+  }
+  return { ready: false, actualPort: opts.webuiPort }
+}
+
 /** Read a valid cached `qrcode.png` from a managed NapCat directory as a `data:image/png;base64,...` URI. */
 export function readManagedQrPngFile(managedDir: string, minMtimeMs = 0): string | null {
   if (!managedDir) return null
@@ -245,4 +345,26 @@ export function consumeNapcatOutputLine(
     state.startupHint = '启动器需要管理员权限（UAC）'
     onSignal?.()
   }
+}
+
+/** Format a human-readable start failure message from child lifecycle and parsed stdout hints. */
+export function formatNapcatStartFailure(
+  childState: {
+    readonly spawnError: string
+    readonly startupHint: string
+    readonly exitCode: number | null
+    readonly exitSignal: NodeJS.Signals | null
+    readonly exited: boolean
+  },
+  webuiPort: number,
+  assetKind: 'shell' | 'node',
+): string {
+  if (childState.spawnError) return `NapCat 启动失败：${childState.spawnError}`
+  if (childState.startupHint) return `NapCat 启动失败：${childState.startupHint}`
+  if (childState.exitCode !== null) return `NapCat 启动器已退出（code=${childState.exitCode}）`
+  if (childState.exitSignal) return `NapCat 启动器被终止（${childState.exitSignal}）`
+  if (!childState.exited && assetKind === 'shell') {
+    return `等待 WebUI 端口 ${webuiPort} 超时：本机 QQ 已拉起但 NapCat 注入未生效（可能是当前 QQ 版本不兼容或被安全软件拦截），建议切换为「免注入独立版」`
+  }
+  return `等待 WebUI 端口 ${webuiPort} 超时`
 }

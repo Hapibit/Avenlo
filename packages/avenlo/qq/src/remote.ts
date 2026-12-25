@@ -759,14 +759,19 @@ export class QqCompanionUiService extends TypertRemoteService {
     return this.impl.triggerSurfNow(input)
   }
 
-  /** List synced friends, groups, and recent QQ conversations. */
+  /** List synced friends, groups, and recent QQ conversations.
+   * @returns Conversation summary list RPC result.
+   */
   @Remote
   async listConversations(): Promise<RpcResult<QqConversationSummary[], 'UNAVAILABLE' | 'UNAUTHORIZED'>> {
     this.requireOwner()
     return this.impl.listConversations()
   }
 
-  /** List stored chat messages for a QQ conversation scope. */
+  /** List stored chat messages for a QQ conversation scope.
+   * @param input - Conversation scope key and optional message limit.
+   * @returns Stored chat message items RPC result.
+   */
   @Remote
   async listMessages(
     input: { scopeKey: string; limit?: number },
@@ -775,14 +780,19 @@ export class QqCompanionUiService extends TypertRemoteService {
     return this.impl.listMessages(input)
   }
 
-  /** Sync friends and groups from the connected OneBot v11 gateway. */
+  /** Sync friends and groups from the connected OneBot v11 gateway.
+   * @returns Contact sync counts RPC result.
+   */
   @Remote
   async syncContacts(): Promise<RpcResult<QqContactSyncResult, 'UNAVAILABLE' | 'UNAUTHORIZED'>> {
     this.requireOwner()
     return this.impl.syncContacts()
   }
 
-  /** Send a manual QQ message to a friend or group. */
+  /** Send a manual QQ message to a friend or group.
+   * @param input - Target conversation type, recipient id, and message text.
+   * @returns Manual send receipt RPC result.
+   */
   @Remote
   async sendManualMessage(
     input: { targetType: 'private' | 'group'; targetId: string; text: string },
@@ -791,7 +801,10 @@ export class QqCompanionUiService extends TypertRemoteService {
     return this.impl.sendManualMessage(input)
   }
 
-  /** Update contact or group trust status (`known`, `allowlisted`, or `blocked`). */
+  /** Update contact or group trust status (`known`, `allowlisted`, or `blocked`).
+   * @param input - Target scope key and desired trust status.
+   * @returns Updated scope key and trust status RPC result.
+   */
   @Remote
   async setContactTrust(
     input: { scopeKey: string; trustStatus: QqContactTrustStatus },
@@ -800,7 +813,10 @@ export class QqCompanionUiService extends TypertRemoteService {
     return this.impl.setContactTrust(input)
   }
 
-  /** Push a test nudge message to the verified owner QQ DM. */
+  /** Push a test nudge message to the verified owner QQ DM.
+   * @param input - Optional custom nudge text payload.
+   * @returns Test push receipt RPC result.
+   */
   @Remote
   async pushTestNudge(
     input?: { text?: string },
@@ -809,14 +825,19 @@ export class QqCompanionUiService extends TypertRemoteService {
     return this.impl.pushTestNudge(input)
   }
 
-  /** Trigger a manual proactive reachout message to the verified owner QQ DM. */
+  /** Trigger a manual proactive reachout message to the verified owner QQ DM.
+   * @returns Proactive reachout receipt RPC result.
+   */
   @Remote
   async triggerProactiveReachoutNow(): Promise<RpcResult<QqProactiveReachoutReceipt, 'UNAVAILABLE' | 'UNAUTHORIZED'>> {
     this.requireOwner()
     return this.impl.triggerProactiveReachoutNow()
   }
 
-  /** List learned QQ memories and social impressions across active scopes. */
+  /** List learned QQ memories and social impressions across active scopes.
+   * @param input - Optional memory query filter payload.
+   * @returns Learned QQ memory items RPC result.
+   */
   @Remote
   async listQqMemories(
     input?: QqListMemoriesInput,
@@ -825,7 +846,10 @@ export class QqCompanionUiService extends TypertRemoteService {
     return this.impl.listQqMemories(input)
   }
 
-  /** Delete one QQ learned memory row and invalidate any linked desktop Memory Book row. */
+  /** Delete one QQ learned memory row and invalidate any linked desktop Memory Book row.
+   * @param input - Target memory deletion request payload.
+   * @returns Deletion outcome RPC result.
+   */
   @Remote
   async deleteQqMemory(
     input: QqDeleteMemoryInput,
@@ -834,7 +858,10 @@ export class QqCompanionUiService extends TypertRemoteService {
     return this.impl.deleteQqMemory(input)
   }
 
-  /** Distill concise memories or social impressions from recent QQ chat messages in one scope. */
+  /** Distill concise memories or social impressions from recent QQ chat messages in one scope.
+   * @param input - Scope and extraction options payload.
+   * @returns Memory extraction result RPC result.
+   */
   @Remote
   async extractQqMemoriesNow(
     input: QqExtractMemoriesInput,
@@ -843,7 +870,9 @@ export class QqCompanionUiService extends TypertRemoteService {
     return this.impl.extractQqMemoriesNow(input)
   }
 
-  /** Cancel an in-flight QQ-triggered desktop Agent task initiated by the verified owner. */
+  /** Cancel an in-flight QQ-triggered desktop Agent task initiated by the verified owner.
+   * @returns Cancellation receipt RPC result.
+   */
   @Remote
   async cancelOwnerAgentTask(): Promise<RpcResult<QqOwnerAgentCancelReceipt, 'UNAVAILABLE' | 'UNAUTHORIZED'>> {
     this.requireOwner()

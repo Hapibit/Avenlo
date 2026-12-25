@@ -26,17 +26,26 @@ import {
   type QqUserId,
   type QqVoiceReplyMode,
 } from './types.ts'
-import type { PersistedQqSettings, PersistedQqSettingsInput } from './config-store.ts'
+import {
+  VALID_GROUP_REPLY_MODES,
+  VALID_OWNER_AGENT_MODES,
+  VALID_VOICE_REPLY_MODES,
+  type PersistedQqSettings,
+  type PersistedQqSettingsInput,
+} from './config-store.ts'
 import type { QqMemoryAdapter } from './memory-lens.ts'
 import {
   DEFAULT_PROACTIVE_REACHOUT_CONFIG,
   isInQuietHours,
   type QqProactiveReachoutConfig,
 } from './qq-proactive-reachout.ts'
+import { isMaskPlaceholder, maskIdentifier } from './qq-shared-utils.ts'
 import { buildStickerPreviewDataUrl } from './sticker-upload.ts'
 import { isArchivedOwnerPrivateSticker, parseStickerTagsJson, type QqStickerVault, type StickerRow } from './stickers-store.ts'
 import { PUBLIC_COMMENT_DISABLED, type CompanionSurfLedger, type SurfLedgerEntry } from './video-surf.ts'
 import { DEFAULT_VOICE, isNativeSilkAvailable } from './voice-queue.ts'
+
+export { isMaskPlaceholder, maskIdentifier, SECRET_MASK } from './qq-shared-utils.ts'
 
 /** Request payload passed to `QqRemoteConfigState.synthesizeAuditionWavBase64`. */
 export interface QqAuditionSynthRequest {
@@ -112,8 +121,6 @@ export function parseSilentEventPayload(payload: unknown): boolean | null {
   return null
 }
 
-/** Masked secret placeholder rendered in UI password fields without echoing real credentials. */
-export const SECRET_MASK = '••••••••' as const
 /** Minimum permitted TTS speech rate multiplier. */
 export const MIN_SPEECH_RATE = 0.75 as const
 /** Maximum permitted TTS speech rate multiplier. */
@@ -128,23 +135,6 @@ export const MAX_SURF_FRAME_COUNT = 8 as const
 /** Validate that a surf frame count is an integer within `[0, 8]`. */
 export const isValidSurfFrameCount = (n: unknown): n is number => (
   typeof n === 'number' && Number.isInteger(n) && n >= MIN_SURF_FRAME_COUNT && n <= MAX_SURF_FRAME_COUNT
-)
-
-/** Mask a QQ user or group identifier for safe display (`12****56`).
- * @param raw - Unmasked identifier string.
- * @returns Masked display identifier.
- */
-export const maskIdentifier = (raw: string): string => {
-  const s = raw.trim()
-  return !s ? '' : s.length <= 4 ? '****' : `${s.slice(0, 2)}****${s.slice(-2)}`
-}
-
-/** Check whether an input string is a masked secret placeholder (`••••••••` or `****`).
- * @param v - Candidate field value.
- * @returns `true` when `v` is a mask placeholder.
- */
-export const isMaskPlaceholder = (v?: string): boolean => (
-  typeof v === 'string' && (v.trim() === SECRET_MASK || /^[•*]+$/u.test(v.trim()))
 )
 
 /** Validate a QQ numeric identifier or OpenID using the shared `QQ_ID_RE` contract.
@@ -168,10 +158,6 @@ export const isValidSpeechRate = (r: number): boolean => (
 export const isIsolatedSocialScopeKey = (k: string): boolean => (
   k.startsWith('social_dm:') || k.startsWith('social_group:')
 )
-
-const VALID_GROUP_REPLY_MODES: ReadonlySet<QqGroupReplyMode> = new Set(['mention', 'smart', 'all'])
-const VALID_VOICE_REPLY_MODES: ReadonlySet<QqVoiceReplyMode> = new Set(['text_only', 'rare', 'balanced', 'frequent', 'voice_first'])
-const VALID_OWNER_AGENT_MODES: ReadonlySet<QqOwnerAgentMode> = new Set(['off', 'explicit', 'auto'])
 
 /** Validate a `QqGroupReplyMode` union literal (`'mention' | 'smart' | 'all'`). */
 export const isValidGroupReplyMode = (value: unknown): value is QqGroupReplyMode => (

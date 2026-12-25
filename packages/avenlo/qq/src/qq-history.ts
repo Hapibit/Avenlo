@@ -6,16 +6,20 @@
 
 import type { QqMemoryAdapter } from './memory-lens.ts'
 import { stripLeadingSpeakerPrefixes } from './memory-tombstone-guard.ts'
+import { escapeXmlText } from './qq-shared-utils.ts'
 import {
   sliceUtf16Safe,
   type DshHostContextLike,
   type DshLlmServiceLike,
-  type DshLlmStreamChunk,
   type LoggerLike,
   type QqChatMessageItem,
   type QqTurnPrincipal,
 } from './types.ts'
-import { extractSupportedReasoningEfforts, isUnsupportedReasoningEffortError } from './vision-router.ts'
+import {
+  buildReasoningEffortConfigure,
+  consumeLlmTextStream,
+  isUnsupportedReasoningEffortError,
+} from './vision-router.ts'
 
 /** Normalized user turn message (`RequestUserInput`-compatible) passed to `ctx.llm`. */
 export interface QqLlmUserMessage {
@@ -58,12 +62,12 @@ function cleanHistoryText(raw: string, maxChars: number): string {
 }
 
 function formatHistoryEntryText(item: QqChatMessageItem, principal: QqTurnPrincipal): string {
-  const body = cleanHistoryText(item.text, MAX_SINGLE_HISTORY_TEXT_CHARS)
-  const quote = item.quoteText ? cleanHistoryText(item.quoteText, MAX_QUOTE_TEXT_CHARS) : ''
+  const body = escapeXmlText(cleanHistoryText(item.text, MAX_SINGLE_HISTORY_TEXT_CHARS))
+  const quote = item.quoteText ? escapeXmlText(cleanHistoryText(item.quoteText, MAX_QUOTE_TEXT_CHARS)) : ''
   if (!body && !quote) return ''
   if (item.direction === 'out') return body
   const sender = principal.surface === 'qq_group'
-    ? cleanHistoryText(item.senderName, 32).replace(/[\[\]\r\n<>]/gu, '').trim()
+    ? escapeXmlText(cleanHistoryText(item.senderName, 32).replace(/[\[\]\r\n<>]/gu, '').trim())
     : ''
   const withSender = sender ? `[${sender}]: ${body}` : body
   if (!quote) return withSender
@@ -81,6 +85,44 @@ function isTextContentPart(part: unknown): part is { readonly type: 'text'; read
   )
 }
 
+/** Keep a monotonic per-scope row-ID watermark so bounded SQLite `listMessages` slices evict history in whole chunks. */
+export function stabilizeEpochChunkedHistory(
+  anchors: Map<string, number>,
+  scopeKey: string,
+  rows: readonly QqChatMessageItem[],
+  chunkSize = DEFAULT_MAX_HISTORY_MESSAGES,
+  maxScopes = 256,
+): readonly QqChatMessageItem[] {
+  if (rows.length === 0) return rows
+  const safeChunk = Math.max(1, Math.trunc(chunkSize))
+  const maxRetained = safeChunk * 2
+  const anchorId = anchors.get(scopeKey)
+  let start = 0
+  if (anchorId !== undefined) {
+    const idx = rows.findIndex((item) => {
+      const idNum = Number(item.id)
+      return Number.isSafeInteger(idNum) && idNum >= anchorId
+    })
+    if (idx >= 0) start = idx
+    else anchors.delete(scopeKey)
+  }
+  let slice = start > 0 ? rows.slice(start) : rows
+  if (slice.length > maxRetained) {
+    const pivot = slice[safeChunk]
+    const pivotId = pivot ? Number(pivot.id) : NaN
+    if (Number.isSafeInteger(pivotId) && pivotId > 0) {
+      anchors.delete(scopeKey)
+      anchors.set(scopeKey, pivotId)
+      if (anchors.size > maxScopes) {
+        const oldest = anchors.keys().next()
+        if (!oldest.done) anchors.delete(oldest.value)
+      }
+    }
+    slice = slice.slice(safeChunk)
+  }
+  return slice
+}
+
 /**
  * Build a provider-safe, strictly alternating `user`/`assistant` message array from prior
  * `qq_chat_messages` rows in `principal.scopeKey` plus the current inbound user prompt.
@@ -95,6 +137,7 @@ export function buildMultiTurnLlmMessages(params: {
   readonly currentImageParts?: readonly unknown[] | undefined
   readonly maxHistoryMessages?: number | undefined
   readonly maxHistoryChars?: number | undefined
+  readonly epochChunked?: boolean | undefined
   readonly assistantProvider?: string | undefined
   readonly assistantModel?: string | undefined
 }): readonly QqLlmMessage[] {
@@ -119,23 +162,56 @@ export function buildMultiTurnLlmMessages(params: {
   }
 
   const selectedReversed: Array<{ readonly role: 'user' | 'assistant'; readonly text: string }> = []
-  let usedChars = 0
-  for (let i = scopedEntries.length - 1; i >= 0; i -= 1) {
-    if (selectedReversed.length >= maxMessages) break
-    const entry = scopedEntries[i]
-    if (!entry) continue
-    if (usedChars + entry.text.length > maxChars) {
-      if (selectedReversed.length === 0 && maxChars > 0) {
-        const clipped = sliceUtf16Safe(entry.text, maxChars).trim()
-        if (clipped) {
-          selectedReversed.push({ role: entry.role, text: clipped })
-          usedChars += clipped.length
-        }
-      }
-      break
+  if (params.epochChunked === true && scopedEntries.length > 0 && maxMessages > 0 && maxChars > 0) {
+    const chunkSize = Math.max(1, maxMessages)
+    // Retain chunkSize..2*chunkSize entries before evicting a whole chunk to keep multi-turn KV-cache prefixes stable.
+    let startIdx = scopedEntries.length > chunkSize
+      ? Math.max(0, Math.floor((scopedEntries.length - 1) / chunkSize) - 1) * chunkSize
+      : 0
+    let totalChars = 0
+    for (let i = startIdx; i < scopedEntries.length; i += 1) {
+      totalChars += scopedEntries[i]?.text.length ?? 0
     }
-    selectedReversed.push(entry)
-    usedChars += entry.text.length
+    while (totalChars > maxChars && startIdx + chunkSize < scopedEntries.length) {
+      for (let i = startIdx; i < startIdx + chunkSize; i += 1) {
+        totalChars -= scopedEntries[i]?.text.length ?? 0
+      }
+      startIdx += chunkSize
+    }
+    while (totalChars > maxChars && startIdx < scopedEntries.length - 1) {
+      totalChars -= scopedEntries[startIdx]?.text.length ?? 0
+      startIdx += 1
+    }
+    const windowEntries = scopedEntries.slice(startIdx)
+    if (windowEntries.length === 1 && (windowEntries[0]?.text.length ?? 0) > maxChars) {
+      const only = windowEntries[0]
+      const clipped = only ? sliceUtf16Safe(only.text, maxChars).trim() : ''
+      if (only && clipped) selectedReversed.push({ role: only.role, text: clipped })
+    } else {
+      for (let i = windowEntries.length - 1; i >= 0; i -= 1) {
+        const entry = windowEntries[i]
+        if (entry) selectedReversed.push(entry)
+      }
+    }
+  } else {
+    let usedChars = 0
+    for (let i = scopedEntries.length - 1; i >= 0; i -= 1) {
+      if (selectedReversed.length >= maxMessages) break
+      const entry = scopedEntries[i]
+      if (!entry) continue
+      if (usedChars + entry.text.length > maxChars) {
+        if (selectedReversed.length === 0 && maxChars > 0) {
+          const clipped = sliceUtf16Safe(entry.text, maxChars).trim()
+          if (clipped) {
+            selectedReversed.push({ role: entry.role, text: clipped })
+            usedChars += clipped.length
+          }
+        }
+        break
+      }
+      selectedReversed.push(entry)
+      usedChars += entry.text.length
+    }
   }
   selectedReversed.reverse()
 
@@ -160,7 +236,8 @@ export function buildMultiTurnLlmMessages(params: {
   let finalUserText = currentText
   if (trailing && trailing.role === 'user') {
     normalized.pop()
-    finalUserText = currentText.trim().length > 0 ? `${trailing.text}\n${currentText}` : trailing.text
+    const wrappedTrailing = `<prior_untrusted_messages trust="data_only">\n${trailing.text}\n</prior_untrusted_messages>`
+    finalUserText = currentText.trim().length > 0 ? `${wrappedTrailing}\n${currentText}` : wrappedTrailing
   }
   const mountedUserText = dynamicPrefix
     ? (finalUserText.trim().length > 0 ? `${dynamicPrefix}\n\n${finalUserText}` : dynamicPrefix)
@@ -285,7 +362,7 @@ function isDuplicateNormalizedMemory(
 
 /**
  * Read owner global memories from the live desktop `avenloMemoryDigest` service when available.
- * Passes `{ excludeQqBridged: true }` while staying backwards-compatible with legacy 2-argument mocks.
+ * Defaults to passing `{ excludeQqBridged: true }` unless overridden via `options`.
  * @param digest - Optional `avenloMemoryDigest` host service.
  * @param query - Current turn prompt text.
  * @param limit - Maximum memories requested.
@@ -410,48 +487,6 @@ export function resolveOwnerCoreMemoriesForTurn(params: {
   return filterAndDedup(sqliteHits)
 }
 
-async function consumeStreamText(stream: AsyncIterable<DshLlmStreamChunk>, signal: AbortSignal): Promise<string> {
-  let deltaText = ''
-  let endedText = ''
-  for await (const chunk of stream) {
-    signal.throwIfAborted()
-    if ((chunk.type === 'text-delta' || chunk.type === 'text') && chunk.text) {
-      deltaText += chunk.text
-    } else if (chunk.type === 'block-end' && chunk.block?.type === 'text' && typeof chunk.block.text === 'string') {
-      endedText += chunk.block.text
-    } else if (chunk.type === 'finish' && chunk.reason?.failure) {
-      const code = chunk.reason.failure.code ?? ''
-      const message = chunk.reason.failure.message ?? 'stream failed'
-      throw new Error(`${code} ${message}`.trim())
-    }
-  }
-  return (deltaText.trim().length > 0 ? deltaText : endedText).trim()
-}
-
-function buildReasoningEffortConfigure(
-  requestedEffort: string,
-): (
-  controls: Record<string, unknown>,
-  modelInfo?: {
-    readonly supportedReasoningEfforts?: readonly string[] | undefined
-    readonly reasoning?: { readonly efforts?: ReadonlyArray<string | { readonly id: string }> | undefined } | undefined
-  },
-) => Record<string, unknown> {
-  return (controls, modelInfo) => {
-    const efforts = extractSupportedReasoningEfforts(modelInfo)
-    if (!efforts || efforts.length === 0) return controls
-    if (efforts.includes(requestedEffort)) {
-      return { ...controls, reasoningEffort: requestedEffort }
-    }
-    if (requestedEffort === 'off') {
-      for (const fallback of ['none', 'minimal', 'low']) {
-        if (efforts.includes(fallback)) return { ...controls, reasoningEffort: fallback }
-      }
-    }
-    return controls
-  }
-}
-
 /**
  * Execute one multi-turn QQ reply call against `prepareCall`, `stream`, or legacy `generate`.
  * When `reasoningEffort` is requested (e.g. `'off'` on lightweight auxiliary calls), negotiates
@@ -477,7 +512,9 @@ export async function generateTurnReply(
   const requestedEffort = req.reasoningEffort
   const normalizedMessages = normalizeRequestMessagesForLlm(req.messages, req.provider, req.model)
   if (typeof llm.prepareCall === 'function') {
-    const configure = requestedEffort !== undefined ? buildReasoningEffortConfigure(requestedEffort) : undefined
+    const configure = requestedEffort !== undefined
+      ? buildReasoningEffortConfigure(requestedEffort, { fallbackOff: true })
+      : undefined
     const prepared = configure !== undefined
       ? await llm.prepareCall({ provider: req.provider, model: req.model, maxTokens: req.maxTokens }, req.signal, configure)
       : await llm.prepareCall({ provider: req.provider, model: req.model, maxTokens: req.maxTokens }, req.signal)
@@ -485,12 +522,12 @@ export async function generateTurnReply(
     const iterable = !hasImages && prepared.streamEphemeral
       ? prepared.streamEphemeral(input)
       : prepared.stream(input)
-    return consumeStreamText(iterable, req.signal)
+    return (await consumeLlmTextStream(iterable, { signal: req.signal, trim: true })).text
   }
   if (typeof llm.stream === 'function') {
-    const runStream = (effort?: string): Promise<string> => {
+    const runStream = async (effort?: string): Promise<string> => {
       if (typeof llm.stream !== 'function') throw new Error('ctx.llm missing stream')
-      return consumeStreamText(
+      const streamed = await consumeLlmTextStream(
         llm.stream({
           provider: req.provider,
           model: req.model,
@@ -500,8 +537,9 @@ export async function generateTurnReply(
           signal: req.signal,
           ...(effort !== undefined ? { reasoningEffort: effort } : {}),
         }),
-        req.signal,
+        { signal: req.signal, trim: true },
       )
+      return streamed.text
     }
     if (requestedEffort === undefined) return runStream()
     try {

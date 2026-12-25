@@ -7,7 +7,8 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
-import { asSqlString, type SqlPrepareFn } from './types.ts'
+import { isRecord } from './qq-shared-utils.ts'
+import { asSqlString, isInActiveWriteTx, type SqlDatabaseLike, type SqlPrepareFn } from './types.ts'
 
 const MAX_TOMBSTONES = 2_000
 const SPEAKER_PREFIX_RE = /^(?!https?:\/\/)[^\r\n:：]{1,32}:\s+/u
@@ -37,10 +38,6 @@ export interface CoreTombstoneRecordInput {
   readonly text: string
   readonly scopeKey: string
   readonly category: string
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function sha256Hex(value: string): string {
@@ -109,7 +106,7 @@ function extractShingleDigests(text: string): string[] {
 }
 
 function parseTombstonePayload(raw: unknown): CoreTombstoneEntry | undefined {
-  if (!isPlainRecord(raw)) return undefined
+  if (!isRecord(raw)) return undefined
   if (
     typeof raw.id !== 'string'
     || typeof raw.contentHash !== 'string'
@@ -169,13 +166,44 @@ function loadTombstoneEntries(prepare: SqlPrepareFn, scopeFilter?: 'global'): Co
   return out
 }
 
-function matchesAnyTombstone(text: string, entries: readonly CoreTombstoneEntry[]): boolean {
+interface CachedGlobalTombstones {
+  readonly rev: number
+  readonly entries: readonly CoreTombstoneEntry[]
+  readonly contentHashes: ReadonlySet<string>
+}
+
+const globalTombstoneCacheByDb = new WeakMap<SqlDatabaseLike, CachedGlobalTombstones>()
+
+function getGlobalTombstones(
+  prepare: SqlPrepareFn,
+  db?: SqlDatabaseLike,
+): { readonly entries: readonly CoreTombstoneEntry[]; readonly contentHashes: ReadonlySet<string> } {
+  const canCache = db !== undefined && !isInActiveWriteTx(db)
+  const rev = canCache ? readTombstonesRev(prepare) : -1
+  if (canCache && rev >= 0) {
+    const cached = globalTombstoneCacheByDb.get(db)
+    if (cached !== undefined && cached.rev === rev) return cached
+  }
+  const entries = loadTombstoneEntries(prepare, 'global')
+  const contentHashes = new Set<string>()
+  for (const entry of entries) contentHashes.add(entry.contentHash)
+  if (canCache && rev >= 0) {
+    const next: CachedGlobalTombstones = { rev, entries, contentHashes }
+    globalTombstoneCacheByDb.set(db, next)
+    return next
+  }
+  return { entries, contentHashes }
+}
+
+function matchesAnyTombstone(
+  text: string,
+  entries: readonly CoreTombstoneEntry[],
+  contentHashes: ReadonlySet<string>,
+): boolean {
   const norm = normalizeForTombstoneHash(text)
   if (norm.length === 0) return false
   const contentHash = sha256Hex(norm)
-  for (const entry of entries) {
-    if (entry.contentHash === contentHash) return true
-  }
+  if (contentHashes.has(contentHash)) return true
   const candShingles = new Set(extractShingleDigests(text))
   if (candShingles.size === 0) return false
   for (const entry of entries) {
@@ -199,10 +227,12 @@ function matchesAnyTombstone(text: string, entries: readonly CoreTombstoneEntry[
 /**
  * Check whether candidate owner memory text matches any forgotten tombstone in `memory_tombstones`.
  * Checks both the verbatim text and the speaker-prefix-stripped text so `Owner: X` cannot bypass a tombstone for `X`.
+ * Outside active write transactions, when `db` is supplied and `memory_meta.tombstones_rev` is a valid non-negative
+ * integer row, parsed global tombstones are cached per `(db, rev)`. Active write transactions always bypass the cache.
  */
-export function isTombstonedInCoreDbInTx(prepare: SqlPrepareFn, text: string): boolean {
+export function isTombstonedInCoreDbInTx(prepare: SqlPrepareFn, text: string, db?: SqlDatabaseLike): boolean {
   if (!hasMemoryTombstonesTable(prepare)) return false
-  const entries = loadTombstoneEntries(prepare, 'global')
+  const { entries, contentHashes } = getGlobalTombstones(prepare, db)
   if (entries.length === 0) return false
   const candidates = new Set<string>()
   const trimmed = text.trim()
@@ -210,7 +240,7 @@ export function isTombstonedInCoreDbInTx(prepare: SqlPrepareFn, text: string): b
   const stripped = stripLeadingSpeakerPrefixes(trimmed)
   if (stripped) candidates.add(stripped)
   for (const candidate of candidates) {
-    if (matchesAnyTombstone(candidate, entries)) return true
+    if (matchesAnyTombstone(candidate, entries, contentHashes)) return true
   }
   return false
 }
@@ -219,9 +249,11 @@ function readTombstonesRev(prepare: SqlPrepareFn): number {
   const hasMeta = prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'memory_meta'").get()
   if (!hasMeta) return -1
   const row = prepare("SELECT value FROM memory_meta WHERE key = 'tombstones_rev'").get()
-  if (typeof row?.value !== 'string') return 0
-  const n = Number(row.value)
-  return Number.isSafeInteger(n) && n >= 0 ? n : 0
+  if (typeof row?.value !== 'string') return -1
+  const trimmed = row.value.trim()
+  if (!/^\d+$/u.test(trimmed)) return -1
+  const n = Number(trimmed)
+  return Number.isSafeInteger(n) && n >= 0 ? n : -1
 }
 
 /**
@@ -277,9 +309,11 @@ export function recordCoreTombstonesInTx(
     const overflow = existing.splice(0, existing.length - MAX_TOMBSTONES)
     for (const drop of overflow) deleteStmt.run(drop.id)
   }
-  const curRev = readTombstonesRev(prepare)
-  if (curRev >= 0) {
-    prepare("INSERT OR REPLACE INTO memory_meta (key, value) VALUES ('tombstones_rev', ?)").run(String(curRev + 1))
+  const hasMeta = prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'memory_meta'").get() !== undefined
+  if (hasMeta) {
+    const curRev = readTombstonesRev(prepare)
+    const nextRev = curRev >= 0 ? curRev + 1 : 1
+    prepare("INSERT OR REPLACE INTO memory_meta (key, value) VALUES ('tombstones_rev', ?)").run(String(nextRev))
   }
   return created
 }
@@ -325,13 +359,32 @@ export function pruneStaleBridgedOwnerMemoriesInTx(prepare: SqlPrepareFn): numbe
   return pruned
 }
 
+/** Strip a leading `[assistant]` echo marker so assistant replies cannot bypass tombstone checks. */
+export function stripAssistantPrefix(text: string): string {
+  return text.replace(/^\[assistant\]\s*/iu, '').trim()
+}
+
+function isContentAllowedByTombstones(
+  prepare: SqlPrepareFn,
+  checkTombstones: boolean,
+  content: string,
+  db?: SqlDatabaseLike,
+): boolean {
+  if (!checkTombstones) return true
+  const candidate = stripAssistantPrefix(content)
+  return candidate.length === 0 || !isTombstonedInCoreDbInTx(prepare, candidate, db)
+}
+
 /** Read active `owner_main` scoped memories with `memories` as the single source of truth when present. */
 export function queryActiveOwnerScopedMemories(
   prepare: SqlPrepareFn,
   ownerQqId: string,
   ownerEpoch: number,
   limit: number,
+  db?: SqlDatabaseLike,
 ): Array<{ id: number; content: string; originTrust: string; bridgedCoreId?: string | undefined }> {
+  const checkTombstones = hasMemoryTombstonesTable(prepare)
+  const fetchLimit = checkTombstones ? Math.min(200, Math.max(limit * 4, limit + 24)) : limit
   if (!hasMemoriesTable(prepare)) {
     const sql = `SELECT id, content, origin_trust FROM qq_scoped_memories
       WHERE scope_key = 'owner_main'
@@ -340,11 +393,18 @@ export function queryActiveOwnerScopedMemories(
         AND owner_epoch = ?
         AND origin_sender_id = ?
       ORDER BY created_at_ms DESC, id DESC LIMIT ?`
-    return prepare(sql).all(ownerQqId, ownerEpoch, ownerQqId, limit).map(r => ({
-      id: Number(r.id),
-      content: asSqlString(r.content),
-      originTrust: asSqlString(r.origin_trust),
-    }))
+    const out: Array<{ id: number; content: string; originTrust: string; bridgedCoreId?: string | undefined }> = []
+    for (const r of prepare(sql).all(ownerQqId, ownerEpoch, ownerQqId, fetchLimit)) {
+      const content = asSqlString(r.content)
+      if (!isContentAllowedByTombstones(prepare, checkTombstones, content, db)) continue
+      out.push({
+        id: Number(r.id),
+        content,
+        originTrust: asSqlString(r.origin_trust),
+      })
+      if (out.length >= limit) break
+    }
+    return out
   }
   const sql = `SELECT m.id, m.content, m.origin_trust, b.core_memory_id AS bridged_core_id, cm.text AS core_text, cm.status AS core_status
     FROM qq_scoped_memories m
@@ -357,24 +417,31 @@ export function queryActiveOwnerScopedMemories(
       AND m.origin_sender_id = ?
       AND (b.qq_memory_id IS NULL OR (cm.id IS NOT NULL AND cm.status = 'active'))
     ORDER BY m.created_at_ms DESC, m.id DESC LIMIT ?`
-  return prepare(sql).all(ownerQqId, ownerEpoch, ownerQqId, limit).map((r) => {
+  const out: Array<{ id: number; content: string; originTrust: string; bridgedCoreId?: string | undefined }> = []
+  for (const r of prepare(sql).all(ownerQqId, ownerEpoch, ownerQqId, fetchLimit)) {
     const coreText = asSqlString(r.core_text).trim()
     const bridgedCoreId = asSqlString(r.bridged_core_id).trim()
     const content = r.core_status === 'active' && coreText ? coreText : asSqlString(r.content)
-    return {
+    if (!isContentAllowedByTombstones(prepare, checkTombstones, content, db)) continue
+    out.push({
       id: Number(r.id),
       content,
       originTrust: asSqlString(r.origin_trust),
       ...(bridgedCoreId ? { bridgedCoreId } : {}),
-    }
-  })
+    })
+    if (out.length >= limit) break
+  }
+  return out
 }
 
-/** Read recent commute owner DM memories honoring `memories` active status when present. */
+/** Read recent commute owner DM memories honoring `memories` active status and tombstones when present. */
 export function queryRecentCommuteOwnerDms(
   prepare: SqlPrepareFn,
   lastDesktopActiveMs: number,
+  db?: SqlDatabaseLike,
 ): Array<{ id: number; content: string }> {
+  const checkTombstones = hasMemoryTombstonesTable(prepare)
+  const fetchLimit = checkTombstones ? 25 : 5
   if (!hasMemoriesTable(prepare)) {
     const sql = `SELECT m.id, m.content
       FROM qq_scoped_memories m
@@ -387,8 +454,15 @@ export function queryRecentCommuteOwnerDms(
         AND m.origin_sender_id = i.external_uid
         AND m.owner_epoch = s.owner_epoch
         AND m.created_at_ms > ?
-      ORDER BY m.created_at_ms DESC LIMIT 5`
-    return prepare(sql).all(lastDesktopActiveMs).map(r => ({ id: Number(r.id), content: asSqlString(r.content) }))
+      ORDER BY m.created_at_ms DESC LIMIT ?`
+    const out: Array<{ id: number; content: string }> = []
+    for (const r of prepare(sql).all(lastDesktopActiveMs, fetchLimit)) {
+      const content = asSqlString(r.content)
+      if (!isContentAllowedByTombstones(prepare, checkTombstones, content, db)) continue
+      out.push({ id: Number(r.id), content })
+      if (out.length >= 5) break
+    }
+    return out
   }
   const sql = `SELECT m.id, m.content, cm.text AS core_text, cm.status AS core_status
     FROM qq_scoped_memories m
@@ -404,9 +478,14 @@ export function queryRecentCommuteOwnerDms(
       AND m.owner_epoch = s.owner_epoch
       AND m.created_at_ms > ?
       AND (b.qq_memory_id IS NULL OR (cm.id IS NOT NULL AND cm.status = 'active'))
-    ORDER BY m.created_at_ms DESC LIMIT 5`
-  return prepare(sql).all(lastDesktopActiveMs).map((r) => {
+    ORDER BY m.created_at_ms DESC LIMIT ?`
+  const out: Array<{ id: number; content: string }> = []
+  for (const r of prepare(sql).all(lastDesktopActiveMs, fetchLimit)) {
     const coreText = asSqlString(r.core_text).trim()
-    return { id: Number(r.id), content: r.core_status === 'active' && coreText ? coreText : asSqlString(r.content) }
-  })
+    const content = r.core_status === 'active' && coreText ? coreText : asSqlString(r.content)
+    if (!isContentAllowedByTombstones(prepare, checkTombstones, content, db)) continue
+    out.push({ id: Number(r.id), content })
+    if (out.length >= 5) break
+  }
+  return out
 }

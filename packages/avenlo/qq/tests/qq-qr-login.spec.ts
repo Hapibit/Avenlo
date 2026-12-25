@@ -14,6 +14,7 @@ import {
   parseWindowsProxyServer,
   resolveOutboundProxyUrl,
 } from '../src/napcat-proxy.ts'
+import { allocateClosedEphemeralPort, allocateClosedEphemeralPortPair } from './port-test-helper.ts'
 import {
   BILI_AUTH_KV_KEY,
   BiliQrLoginService,
@@ -50,6 +51,34 @@ function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
   tempDirs.push(dir)
   return dir
+}
+
+function makeValidInstallZipBuf(minPayloadBytes = 1024 * 1024 + 64, fillByte = 0x2a): Buffer {
+  const nameBuf = Buffer.from('NapCat.Shell/payload.bin', 'utf8')
+  const dataBuf = Buffer.alloc(minPayloadBytes, fillByte)
+  const local = Buffer.alloc(30 + nameBuf.length + dataBuf.length)
+  local.writeUInt32LE(0x04034b50, 0)
+  local.writeUInt16LE(20, 4)
+  local.writeUInt32LE(dataBuf.length, 18)
+  local.writeUInt32LE(dataBuf.length, 22)
+  local.writeUInt16LE(nameBuf.length, 26)
+  nameBuf.copy(local, 30)
+  dataBuf.copy(local, 30 + nameBuf.length)
+  const cd = Buffer.alloc(46 + nameBuf.length)
+  cd.writeUInt32LE(0x02014b50, 0)
+  cd.writeUInt16LE(0x0314, 4)
+  cd.writeUInt16LE(20, 6)
+  cd.writeUInt32LE(dataBuf.length, 20)
+  cd.writeUInt32LE(dataBuf.length, 24)
+  cd.writeUInt16LE(nameBuf.length, 28)
+  nameBuf.copy(cd, 46)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(1, 8)
+  eocd.writeUInt16LE(1, 10)
+  eocd.writeUInt32LE(cd.length, 12)
+  eocd.writeUInt32LE(local.length, 16)
+  return Buffer.concat([local, cd, eocd])
 }
 
 function makeMinimalPng(width: number, height: number, totalBytes = 600): Buffer {
@@ -262,7 +291,7 @@ describe('napcat-provisioner safety, tokens, PNG fallback, and UIN config priori
     // Seed unsafe 0.0.0.0 webui.json to verify loopback enforcement
     writeFileSync(join(napcatDir, 'config', 'webui.json'), JSON.stringify({ host: '0.0.0.0', port: 6199, token: 'existing-token-123456' }))
 
-    const first = await ensureNapcatTokens(napcatDir)
+    const first = await ensureNapcatTokens(napcatDir, { onebotPortStart: await allocateClosedEphemeralPort() })
     expect(first.webui.host).toBe('127.0.0.1')
     expect(first.webui.port).toBe(6199)
     expect(first.webui.token).toBe('existing-token-123456')
@@ -371,8 +400,7 @@ describe('napcat-provisioner safety, tokens, PNG fallback, and UIN config priori
   it('rotates mirrors, falls back on GitHub 403 releases/latest redirect, rejects small/non-ZIP files, and extracts safely', async () => {
     const stateDir = makeTempDir('avenlo-qq-inst-')
     const requestedUrls: string[] = []
-    const validZipBuf = Buffer.alloc(1024 * 1024 + 64, 0x00)
-    Buffer.from([0x50, 0x4b, 0x03, 0x04]).copy(validZipBuf, 0)
+    const validZipBuf = makeValidInstallZipBuf()
 
     const fetchImpl: typeof fetch = async (input) => {
       const url = typeof input === 'string' ? input : (input instanceof URL ? input.toString() : input.url)
@@ -399,7 +427,7 @@ describe('napcat-provisioner safety, tokens, PNG fallback, and UIN config priori
       }
       // 4th live mirror returns valid >=1MB ZIP magic -> accepted!
       if (url.startsWith('https://hk.gh-proxy.com/')) {
-        return new Response(validZipBuf, { status: 200, headers: { 'content-length': String(validZipBuf.length) } })
+        return new Response(new Uint8Array(validZipBuf), { status: 200, headers: { 'content-length': String(validZipBuf.length) } })
       }
       return new Response('unexpected', { status: 404 })
     }
@@ -430,7 +458,7 @@ describe('napcat-provisioner safety, tokens, PNG fallback, and UIN config priori
       },
     })
 
-    const installed = await provisioner.install()
+    const installed = await provisioner.install(await allocateClosedEphemeralPortPair())
     expect(installed.ok).toBe(true)
     expect(installed.installed).toBe(true)
     expect(installed.version).toBe('4.18.41')
@@ -449,8 +477,7 @@ describe('napcat-provisioner safety, tokens, PNG fallback, and UIN config priori
   it('falls back to XingYunStar/NapCatQQ archive repo when upstream NapNeko/NapCatQQ releases/latest returns 404', async () => {
     const stateDir = makeTempDir('avenlo-qq-404-fallback-')
     const requestedUrls: string[] = []
-    const validZipBuf = Buffer.alloc(1024 * 1024 + 64, 0x00)
-    Buffer.from([0x50, 0x4b, 0x03, 0x04]).copy(validZipBuf, 0)
+    const validZipBuf = makeValidInstallZipBuf()
 
     const fetchImpl: typeof fetch = async (input) => {
       const url = typeof input === 'string' ? input : (input instanceof URL ? input.toString() : input.url)
@@ -471,7 +498,7 @@ describe('napcat-provisioner safety, tokens, PNG fallback, and UIN config priori
         }), { status: 200 })
       }
       if (url === 'https://ghproxy.net/https://github.com/XingYunStar/NapCatQQ/releases/download/v4.18.42/NapCat.Shell.Windows.Node.zip') {
-        return new Response(validZipBuf, { status: 200, headers: { 'content-length': String(validZipBuf.length) } })
+        return new Response(new Uint8Array(validZipBuf), { status: 200, headers: { 'content-length': String(validZipBuf.length) } })
       }
       return new Response('unexpected', { status: 404 })
     }
@@ -502,7 +529,7 @@ describe('napcat-provisioner safety, tokens, PNG fallback, and UIN config priori
       },
     })
 
-    const installed = await provisioner.install()
+    const installed = await provisioner.install(await allocateClosedEphemeralPortPair())
     expect(installed.ok).toBe(true)
     expect(installed.version).toBe('4.18.42')
     expect(requestedUrls).toContain('https://api.github.com/repos/NapNeko/NapCatQQ/releases/latest')
@@ -898,8 +925,7 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
   })
 
   it('hardening: fails closed on ZIP entry enumeration failure, rejects unsafe assetName, and enforces PowerShell fallback validation', async () => {
-    const validZipBuf = Buffer.alloc(1024 * 1024 + 64, 0x00)
-    Buffer.from([0x50, 0x4b, 0x03, 0x04]).copy(validZipBuf, 0)
+    const validZipBuf = makeValidInstallZipBuf()
 
     // 1. Unsafe assetName rejected before filesystem write/download
     for (const badName of ['../../escape.zip', 'dir/evil.zip', 'C:\\evil.zip', '\\??\\C:\\evil.zip', 'NUL.zip', '..']) {
@@ -912,7 +938,7 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
         resolveHostIps: async () => ['1.1.1.1'],
         fetchImpl: async () => {
           fetchCalled = true
-          return new Response(validZipBuf, { status: 200 })
+          return new Response(new Uint8Array(validZipBuf), { status: 200 })
         },
         execFileImpl: (_f, _a, _o, cb) => { cb(new Error('stub'), '', '') },
       })
@@ -937,7 +963,7 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
         platform: 'win32',
         qqCommonPaths: [],
         resolveHostIps: async () => ['1.1.1.1'],
-        fetchImpl: async () => new Response(validZipBuf, { status: 200 }),
+        fetchImpl: async () => new Response(new Uint8Array(validZipBuf), { status: 200 }),
         execFileImpl: (file, args, _o, cb) => {
           if (file === 'tar.exe' && args[0] === '-tf') { cb(new Error('tar missing'), '', ''); return }
           if (file === 'powershell.exe' && args.some(a => a.includes('ZipFile'))) {
@@ -971,7 +997,7 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
         platform: 'win32',
         qqCommonPaths: [],
         resolveHostIps: async () => ['1.1.1.1'],
-        fetchImpl: async () => new Response(validZipBuf, { status: 200 }),
+        fetchImpl: async () => new Response(new Uint8Array(validZipBuf), { status: 200 }),
         execFileImpl: (file, args, _o, cb) => {
           if (file === 'tar.exe' && args[0] === '-tf') { cb(new Error('tar missing'), '', ''); return }
           if (file === 'powershell.exe' && args.some(a => a.includes('ZipFile'))) {
@@ -1100,7 +1126,7 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
     mkdirSync(join(napcatDir, 'config'), { recursive: true })
     mkdirSync(join(napcatDir, 'cache'), { recursive: true })
     writeFileSync(join(napcatDir, 'launcher-user.bat'), '@echo off\n')
-    await ensureNapcatTokens(napcatDir)
+    await ensureNapcatTokens(napcatDir, await allocateClosedEphemeralPortPair())
 
     const qrPngPath = join(napcatDir, 'cache', 'qrcode.png')
     writeFileSync(qrPngPath, makeMinimalPng(147, 147, 600))
@@ -1270,10 +1296,11 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
     const napcatDir = join(stateDir, 'napcat', '4.18.41')
     mkdirSync(join(napcatDir, 'config'), { recursive: true })
     writeFileSync(join(napcatDir, 'launcher-user.bat'), '@echo off\n')
-    writeFileSync(join(napcatDir, 'config', 'webui.json'), JSON.stringify({ host: '127.0.0.1', port: 64991, token: 'tok-12345678' }))
+    const closedPort = await allocateClosedEphemeralPort()
+    writeFileSync(join(napcatDir, 'config', 'webui.json'), JSON.stringify({ host: '127.0.0.1', port: closedPort, token: 'tok-12345678' }))
 
     const killedPids: string[] = []
-    let wmiResponse = JSON.stringify({ ProcessId: 7777, ExecutablePath: 'C:\\Tools\\unrelated-db.exe', CommandLine: 'unrelated-db --port 64991' })
+    let wmiResponse = JSON.stringify({ ProcessId: 7777, ExecutablePath: 'C:\\Tools\\unrelated-db.exe', CommandLine: `unrelated-db --port ${closedPort}` })
 
     const fakeChild = makeFakeChild(5555)
     const prov = new NapCatProvisioner({
@@ -1289,7 +1316,7 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
           return
         }
         if (file === 'netstat.exe') {
-          cb(null, '  TCP    127.0.0.1:64991    0.0.0.0:0    LISTENING    7777\r\n', '')
+          cb(null, `  TCP    127.0.0.1:${closedPort}    0.0.0.0:0    LISTENING    7777\r\n`, '')
           return
         }
         if (file === 'powershell.exe' && args.some(a => a.includes('Win32_Process'))) {
@@ -1343,8 +1370,7 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
   })
 
   it('P0-1: resolves releases via China mirrors with independent per-attempt timeouts, falls back when repo 1 lacks Windows assets, and deduplicates trailing-slash mirrors', async () => {
-    const validZipBuf = Buffer.alloc(1024 * 1024 + 64, 0x00)
-    Buffer.from([0x50, 0x4b, 0x03, 0x04]).copy(validZipBuf, 0)
+    const validZipBuf = makeValidInstallZipBuf()
     const tarStub = (file: string, args: readonly string[], _opts: unknown, cb: (e: Error | null, o: string, err: string) => void) => {
       if (file === 'tar.exe' && args[0] === '-tf') { cb(null, 'NapCat/launcher-user.bat\n', ''); return }
       if (file === 'tar.exe' && args[0] === '-xf') {
@@ -1386,7 +1412,7 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
           return new Response('bad gateway', { status: 502 })
         }
         if (url === 'https://gh-proxy.org/https://github.com/XingYunStar/NapCatQQ/releases/download/v4.18.42/NapCat.Shell.Windows.Node.zip') {
-          return new Response(validZipBuf, { status: 200, headers: { 'content-length': String(validZipBuf.length) } })
+          return new Response(new Uint8Array(validZipBuf), { status: 200, headers: { 'content-length': String(validZipBuf.length) } })
         }
         return new Response('not found', { status: 404 })
       }
@@ -1398,7 +1424,11 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
         resolveHostIps: async () => ['1.1.1.1'],
         execFileImpl: tarStub,
       })
-      const installed = await prov.install({ mirrorBase: 'https://ghproxy.net/', releaseTimeoutMs: 60 })
+      const installed = await prov.install({
+        mirrorBase: 'https://ghproxy.net/',
+        releaseTimeoutMs: 60,
+        ...(await allocateClosedEphemeralPortPair()),
+      })
       expect(installed.ok).toBe(true)
       expect(installed.version).toBe('4.18.42')
       // Deduplicated: ghproxy.net download URL tried exactly once (not duplicated by trailing slash mismatch)
@@ -1427,7 +1457,7 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
           })
         }
         if (url.includes('XingYunStar/NapCatQQ/releases/download/v4.18.42/NapCat.Shell.Windows.Node.zip')) {
-          return new Response(validZipBuf, { status: 200, headers: { 'content-length': String(validZipBuf.length) } })
+          return new Response(new Uint8Array(validZipBuf), { status: 200, headers: { 'content-length': String(validZipBuf.length) } })
         }
         return new Response('not found', { status: 404 })
       }
@@ -1439,7 +1469,7 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
         resolveHostIps: async () => ['1.1.1.1'],
         execFileImpl: tarStub,
       })
-      const installed = await prov.install()
+      const installed = await prov.install(await allocateClosedEphemeralPortPair())
       expect(installed.ok).toBe(true)
       expect(installed.version).toBe('4.18.42')
       prov.dispose()
@@ -1582,8 +1612,7 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
   })
 
   it('P1: enforces single-flight install lock and transitions cleanly to cancelled on qq_install_cancel without abort error in lastError', async () => {
-    const validZipBuf = Buffer.alloc(1024 * 1024 + 64, 0x00)
-    Buffer.from([0x50, 0x4b, 0x03, 0x04]).copy(validZipBuf, 0)
+    const validZipBuf = makeValidInstallZipBuf()
 
     // 1. Single-flight install: 2 overlapping installs execute only 1 download
     {
@@ -1597,7 +1626,7 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
         fetchImpl: async () => {
           downloadCalls += 1
           await new Promise(r => setTimeout(r, 40))
-          return new Response(validZipBuf, { status: 200, headers: { 'content-length': String(validZipBuf.length) } })
+          return new Response(new Uint8Array(validZipBuf), { status: 200, headers: { 'content-length': String(validZipBuf.length) } })
         },
         execFileImpl: (file, args, _o, cb) => {
           if (file === 'tar.exe' && args[0] === '-tf') { cb(null, 'NapCat/launcher-user.bat\n', ''); return }
@@ -1617,7 +1646,11 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
         tag_name: 'v4.18.42',
         assets: [{ name: 'NapCat.Shell.Windows.Node.zip', size: validZipBuf.length, browser_download_url: 'https://github.com/XingYunStar/NapCatQQ/releases/download/v4.18.42/NapCat.Shell.Windows.Node.zip' }],
       }
-      const [r1, r2] = await Promise.all([prov.install({ release: rel }), prov.install({ release: rel })])
+      const ports = await allocateClosedEphemeralPortPair()
+      const [r1, r2] = await Promise.all([
+        prov.install({ release: rel, ...ports }),
+        prov.install({ release: rel, ...ports }),
+      ])
       expect(r1.ok && r2.ok).toBe(true)
       expect(downloadCalls).toBe(1)
       prov.dispose()
@@ -1675,7 +1708,8 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
     const napcatDir = join(stateDir, 'napcat', '4.18.42')
     mkdirSync(join(napcatDir, 'config'), { recursive: true })
     writeFileSync(join(napcatDir, 'launcher-user.bat'), '@echo off\n')
-    writeFileSync(join(napcatDir, 'config', 'webui.json'), JSON.stringify({ host: '127.0.0.1', port: 64992, token: 'tok-12345678' }))
+    const closedFastFailPort = await allocateClosedEphemeralPort()
+    writeFileSync(join(napcatDir, 'config', 'webui.json'), JSON.stringify({ host: '127.0.0.1', port: closedFastFailPort, token: 'tok-12345678' }))
 
     // 1. Immediate child exit (code 1) aborts 90s start wait in <1s
     {
@@ -2123,8 +2157,7 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
 
     // HTTP 206 Range resume on mid-stream stall preserves first chunk and produces valid complete ZIP
     const stateDir = makeTempDir('avenlo-qq-range-resume-')
-    const fullZip = Buffer.alloc(1024 * 1024 + 128, 0x33)
-    Buffer.from([0x50, 0x4b, 0x03, 0x04]).copy(fullZip, 0)
+    const fullZip = makeValidInstallZipBuf(1024 * 1024 + 128, 0x33)
     const splitAt = 128 * 1024
     let downloadAttempts = 0
     const seenRanges: string[] = []
@@ -2162,7 +2195,7 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
         }
         expect(range).toBe(`bytes=${splitAt}-`)
         const rest = fullZip.subarray(splitAt)
-        return new Response(rest, {
+        return new Response(new Uint8Array(rest), {
           status: 206,
           headers: {
             'content-length': String(rest.length),
@@ -2190,7 +2223,7 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
         cb(new Error('stub'), '', '')
       },
     })
-    const res = await prov.install({ stallMs: 1_000 })
+    const res = await prov.install({ stallMs: 1_000, ...(await allocateClosedEphemeralPortPair()) })
     expect(res.ok).toBe(true)
     expect(downloadAttempts).toBe(2)
     expect(seenRanges).toEqual(['', `bytes=${splitAt}-`])

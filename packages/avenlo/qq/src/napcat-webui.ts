@@ -7,6 +7,7 @@
  */
 
 import { createHash } from 'node:crypto'
+import { errorMessageOf, isRecord } from './qq-shared-utils.ts'
 import type { LoggerLike } from './types.ts'
 
 /** Default NapCat WebUI loopback origin. */
@@ -69,15 +70,6 @@ const MESSAGE_HINTS: ReadonlyArray<readonly [RegExp, string]> = [
   [/^Server token not initialized$/i, 'NapCat WebUI 还没初始化完成，稍等几秒再试'],
   [/^QRCode Refresh Error/i, '刷新二维码失败（NapCat 登录服务可能还没就绪）'],
 ]
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function errorMessageOf(error: unknown): string {
-  if (error instanceof Error) return error.message
-  return typeof error === 'string' ? error : '未知错误'
-}
 
 function humanMessage(message: string): string {
   const text = message.trim()

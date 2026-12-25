@@ -15,25 +15,76 @@ import {
 const MIN_PROMISE_MEANINGFUL_CHARS = 6
 const MAX_PROMISE_CHARS = 280
 const INVISIBLE_CTRL_RE = /[\u{E0000}-\u{E007F}\u200B-\u200F\u202A-\u202E\uFEFF]/gu
+const NON_NEWLINE_CTRL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/gu
 const QUESTION_RE = /[?？]|(?:吗|呢|么)[。！!~～\s]*$|(?:是不是|能不能|可不可以|好不好|行不行)/u
 const NEGATION_RE = new RegExp(
   [
-    '不答应|没答应|不会答应|别答应|不保证|没保证|不敢保证|别保证|别拉钩|不算数|没说好|不会陪|别承诺|不承诺',
-    '|\\b(?:don[\'’]?t|won[\'’]?t|cannot|can[\'’]?t|never)\\s+promise\\b',
+    '不答应|没答应|不会答应|别答应|不保证|没保证|不会保证|不敢保证|别保证',
+    '|别拉钩|不算数|没说好|不是说好|不会陪|别承诺|不承诺|没承诺|不会承诺|不发誓|不会发誓|不一定',
+    '|\\b(?:do\\s+not|will\\s+not|don[\'’]?t|won[\'’]?t|cannot|can[\'’]?t|never)\\s+promise\\b',
     '|\\bnot\\s+promising\\b',
   ].join(''),
   'iu',
 )
+const RETENTION_REFUSAL_RE = /别记|不要记|不许记|别保存|不要保存|\b(?:do\s+not|don['’]t)\s+(?:remember|save)\b/iu
+const STACK_TRACE_RE = new RegExp(
+  [
+    '(?:^|\\n)\\s*at\\s+(?:async\\s+)?(?:[\\w$.<>]+\\s+\\([^)\\n]+:\\d+:\\d+\\)|(?:file:\\/\\/|https?:\\/\\/|\\/|[A-Za-z]:\\\\)\\S+:\\d+:\\d+)',
+    '|(?:^|\\n)\\s*Traceback\\s+\\(most\\s+recent\\s+call\\s+last\\):',
+    '|(?:^|\\n)\\s*File\\s+"[^"\\n]+",\\s+line\\s+\\d+',
+    '|\\b(?:TypeError|ReferenceError|SyntaxError|RangeError|Error):\\s+[^\\n]+\\n\\s*at\\s+',
+  ].join(''),
+  'u',
+)
+const CODE_SYNTAX_RE = new RegExp(
+  [
+    '\\b(?:function|import|export|const|let|var|class|interface)\\b[\\s\\S]*\\{',
+    '|(?:^|\\n)\\s*(?:function\\s+[A-Za-z_$][\\w$]*\\s*\\(',
+    '|import\\s+[^\\n]+\\s+from\\s+[\'"]',
+    '|(?:const|let|var)\\s+[\\w${}[\\],\\s]+\\s*=)',
+  ].join(''),
+  'u',
+)
+const MARKUP_DUMP_RE = new RegExp(
+  [
+    '<\\/[a-z][\\w:-]*\\s*>',
+    '|<(?:div|span|script|style|html|body|head|pre|code|table|tr|td|svg|iframe|form|input|section|article)\\b[^>]*>',
+  ].join(''),
+  'iu',
+)
+const MULTILINE_CODE_INDICATOR_RE = new RegExp(
+  [
+    '[{}[\\];<>]|=>|^[ \\t]{2,}\\S',
+    '|^\\s*(?:def\\s+|class\\s+|return\\s+|if\\s*\\(|for\\s*\\(|while\\s*\\(',
+    '|\\/\\/|\\/\\*|#\\s|SELECT\\b|INSERT\\b|UPDATE\\b|DELETE\\b|CREATE\\b|\\$\\s',
+    '|(?:ERROR|WARN|INFO|DEBUG|TRACE|FATAL)\\b)',
+  ].join(''),
+  'mu',
+)
 const EXPLICIT_PROMISE_RE = new RegExp(
   [
-    '(?:^|[，,。！!；;\\s])(?:我答应你?|我保证|我发誓|我承诺|说好了|一言为定|拉钩(?:上吊)?',
-    '|明天一定|今晚一定|后天一定|周末一定|下周一定|回头一定|下次一定(?:陪|帮|带|去|给|做|看|买|写)',
-    '|一定(?:陪你|帮你|带你|给你|记得))',
+    '我答应你?|(?<![他她它谁])答应你|答应你的|我保证|我发誓|我承诺|说好了|一言为定|拉钩(?:上吊)?',
+    '|(?:明天|今晚|后天|大后天|周末|周六|周日|下周|下礼拜|回头|下次|以后)一定(?:会)?(?:陪|帮|带|去|给|做|看|买|写|把|早睡|按时|记得|改|完成)',
+    '|一定(?:会)?(?:陪你|帮你|带你|给你|记得|早睡|按时吃饭)',
     '|\\bi\\s+promise\\s+to\\s+\\S+',
     '|\\bi\\s+promise\\s+(?:i\\s+will|i[\'’]ll|we[\'’]ll)\\s+\\S+',
   ].join(''),
   'iu',
 )
+
+function looksLikeCodeOrMarkupDump(raw: string): boolean {
+  if (raw.includes('```')) return true
+  if (STACK_TRACE_RE.test(raw)) return true
+  if (CODE_SYNTAX_RE.test(raw)) return true
+  if (MARKUP_DUMP_RE.test(raw)) return true
+  const nonEmptyLines = raw.split(/\r?\n/u).map(line => line.trim()).filter(line => line.length > 0)
+  if (nonEmptyLines.length > 3) {
+    if (MULTILINE_CODE_INDICATOR_RE.test(raw)) return true
+    const kvLines = nonEmptyLines.filter(line => /^[A-Za-z_][\w.-]*\s*[:=]\s*\S+/u.test(line)).length
+    if (kvLines >= 2) return true
+  }
+  return false
+}
 
 /** Payload passed to `QqTurnPipelineDeps.recordOwnerPromise`. */
 export interface OwnerQqPromiseInput {
@@ -42,19 +93,9 @@ export interface OwnerQqPromiseInput {
   readonly messageId?: string | undefined
 }
 
-/** Optional `avenloCompanion` commitment persistence methods (`recordVoiceCommitment` is the live Cordis API). */
+/** Optional `avenloCompanion` commitment persistence API (`recordVoiceCommitment` is the public Cordis method). */
 export interface CompanionPromiseHost {
   recordVoiceCommitment?(
-    input: {
-      readonly sessionId: string
-      readonly text: string
-      readonly callId?: string
-      readonly at?: number
-      readonly source?: string
-    },
-    signal?: AbortSignal,
-  ): Promise<boolean>
-  recordVoicePromise?(
     input: {
       readonly sessionId: string
       readonly text: string
@@ -68,22 +109,28 @@ export interface CompanionPromiseHost {
 
 /**
  * Extract an explicit owner commitment/promise from a QQ DM message.
- * Rejects questions (`?`/`？`/`吗`/`呢`), negations (`不答应`/`没答应`/`别保证`),
- * secret-like credentials, and fragments shorter than 6 meaningful characters.
+ * Rejects questions, negations, explicit retention refusals, secret-like credentials,
+ * code/stack/HTML dumps, and fragments shorter than 6 meaningful characters.
  * @param text - Raw owner QQ message text.
  * @returns Trimmed promise text (`<= 280` chars) or `null` when not an explicit promise.
  */
 export function extractOwnerQqPromise(text: string): string | null {
-  const cleaned = text.replace(INVISIBLE_CTRL_RE, '').replace(/\s+/gu, ' ').trim()
-  if (!cleaned) return null
-  if (looksLikeSecretText(cleaned)) return null
+  if (typeof text !== 'string' || text.length === 0) return null
+  const stripped = text.replace(INVISIBLE_CTRL_RE, '').replace(NON_NEWLINE_CTRL_RE, ' ').trim()
+  if (stripped.length === 0) return null
+  const strippedNfkc = stripped.normalize('NFKC')
+  if (looksLikeCodeOrMarkupDump(stripped) || looksLikeCodeOrMarkupDump(strippedNfkc)) return null
+  const cleaned = stripped.replace(/\s+/gu, ' ').trim()
+  if (cleaned.length === 0) return null
   const normalized = cleaned.normalize('NFKC')
+  if (looksLikeSecretText(cleaned)) return null
+  if (RETENTION_REFUSAL_RE.test(cleaned) || RETENTION_REFUSAL_RE.test(normalized)) return null
   if (QUESTION_RE.test(cleaned) || QUESTION_RE.test(normalized)) return null
-  if (NEGATION_RE.test(normalized)) return null
+  if (NEGATION_RE.test(cleaned) || NEGATION_RE.test(normalized)) return null
   const meaningfulCount = (normalized.match(/[\p{L}\p{N}]/gu) ?? []).length
   if (meaningfulCount < MIN_PROMISE_MEANINGFUL_CHARS) return null
   if (!EXPLICIT_PROMISE_RE.test(cleaned) && !EXPLICIT_PROMISE_RE.test(normalized)) return null
-  return sliceUtf16Safe(cleaned, MAX_PROMISE_CHARS)
+  return sliceUtf16Safe(cleaned, MAX_PROMISE_CHARS).trimEnd()
 }
 
 /**
@@ -133,8 +180,7 @@ export function captureOwnerQqPromises(params: {
 }
 
 /**
- * Create a non-blocking owner promise recorder bridged to `avenloCompanion.recordVoiceCommitment`
- * (with graceful fallback to `recordVoicePromise` for minimal test doubles).
+ * Create a non-blocking owner promise recorder bridged to `avenloCompanion.recordVoiceCommitment`.
  * @param getCompanion - Lazy reader returning the optional `avenloCompanion` service.
  * @param log - Optional scoped logger.
  * @returns Fire-and-forget promise recorder safe for `QqTurnPipelineDeps.recordOwnerPromise`.
@@ -147,9 +193,7 @@ export function createCompanionPromiseRecorder(
     const companion = getCompanion()
     const recordFn = typeof companion?.recordVoiceCommitment === 'function'
       ? companion.recordVoiceCommitment.bind(companion)
-      : (typeof companion?.recordVoicePromise === 'function'
-        ? companion.recordVoicePromise.bind(companion)
-        : null)
+      : null
     if (!recordFn) return
     const payload = {
       sessionId: 'avenlo-qq:owner_main',

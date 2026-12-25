@@ -21,7 +21,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import net, { isIP } from 'node:net'
-import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { isPrivateOrLoopbackIp } from './media-guard.ts'
 import {
   isNapcatDir,
@@ -33,6 +33,14 @@ import {
   pickLauncher,
   resolveNapcatConfigDir,
 } from './napcat-node-layout.ts'
+import {
+  extractOb11WsFromConfig,
+  isRecord,
+  isSameOrParentPath,
+  sleepAbortable,
+  stripOuterQuotes,
+} from './qq-shared-utils.ts'
+import type { LoggerLike } from './types.ts'
 
 export {
   isNapcatDir,
@@ -120,21 +128,6 @@ export class NapCatInstallError extends Error {
   }
 }
 
-/** Check whether `value` is a non-null plain object record.
- * @param value - Unknown value to inspect.
- * @returns `true` when `value` is a non-array object. */
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-/** Extract a human-readable message string from an unknown thrown value.
- * @param error - Unknown error value.
- * @returns Error message string. */
-export function errorMessageOf(error: unknown): string {
-  if (error instanceof Error) return error.message
-  return typeof error === 'string' ? error : '未知错误'
-}
-
 /** Scrub tokens, secrets, and 32+ hex credentials from NapCat launcher log lines.
  * @param line - Raw log line text.
  * @returns Redacted log line. */
@@ -170,12 +163,6 @@ export function asValidToken(value: unknown): string | null {
 
 function asUnknownArray(value: unknown): readonly unknown[] {
   return Array.isArray(value) ? (value as readonly unknown[]) : []
-}
-
-/** Pause asynchronously for at least 1 millisecond.
- * @param ms - Delay duration in milliseconds. */
-export function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, Math.max(1, Math.trunc(ms))))
 }
 
 /** Apply POSIX file permissions on a best-effort basis without throwing on Windows.
@@ -223,34 +210,12 @@ export function writeJsonAtomic(filePath: string, value: unknown): void {
   }
 }
 
-/** Compare two filesystem paths for equality, case-insensitively on Windows.
- * @param left - First path.
- * @param right - Second path.
- * @param platform - Target OS platform string.
- * @returns `true` when both resolve to the same path. */
-export function samePath(left: string, right: string, platform: string = process.platform): boolean {
-  const a = resolvePath(left)
-  const b = resolvePath(right)
-  return platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
-}
-
-/** Check whether `target` lies strictly inside `root`.
- * @param root - Enclosing root directory.
- * @param target - Candidate descendant path.
- * @returns `true` when `target` is strictly nested under `root`. */
-export function isInside(root: string, target: string): boolean {
-  const rel = relative(resolvePath(root), resolvePath(target))
-  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
-}
-
 /** Assert that `target` equals or resides inside `root`, throwing `NapCatInstallError` otherwise.
  * @param root - Enclosing root directory.
  * @param target - Candidate target path.
  * @returns `true` when the containment invariant holds. */
 export function assertInside(root: string, target: string): true {
-  const rel = relative(resolvePath(root), resolvePath(target))
-  if (rel === '') return true
-  if (rel.startsWith('..') || isAbsolute(rel)) {
+  if (!isSameOrParentPath(root, target)) {
     throw new NapCatInstallError(`目标路径不在托管目录内，拒绝写入：${target}`, { stage: 'prepare', targetDir: target })
   }
   return true
@@ -277,11 +242,6 @@ export function safeVersionDirName(version: string): string {
 export function versionFromDirName(dir: string): string {
   const match = /(\d+\.\d+\.\d+(?:[-.][0-9A-Za-z]+)?)/u.exec(basename(dir))
   return match?.[1] ?? ''
-}
-
-function stripOuterQuotes(text: string): string {
-  const value = text.trim()
-  return value.startsWith('"') && value.endsWith('"') && value.length >= 2 ? value.slice(1, -1) : value
 }
 
 function extractExecutablePath(text: string): string {
@@ -472,7 +432,7 @@ export async function waitPortClosed(port: number, timeoutMs = 10_000): Promise<
   const startedAt = Date.now()
   while (Date.now() - startedAt < timeoutMs) {
     if (!(await isPortOpen(port, { timeoutMs: 400 }))) return true
-    await sleep(300)
+    await sleepAbortable(300, { onAbort: 'resolve' })
   }
   return false
 }
@@ -582,17 +542,56 @@ function listSortedDirNames(dir: string): string[] {
   }
 }
 
+/** Atomically update the managed `webui.json` port when NapCat binds a different live `observedPort`. */
+export function syncManagedWebuiPort(
+  dir: string,
+  port: number,
+  token: string,
+  log?: LoggerLike,
+): boolean {
+  if (!dir.trim() || asValidPort(port) === null) return false
+  const primaryConfigDir = resolveNapcatConfigDir(dir)
+  const fallbackConfigDir = join(dir, 'config')
+  const primaryFile = join(primaryConfigDir, 'webui.json')
+  const fallbackFile = join(fallbackConfigDir, 'webui.json')
+  const primaryExisting = readJsonSafe(primaryFile)
+  const fallbackExisting = primaryConfigDir !== fallbackConfigDir ? readJsonSafe(fallbackFile) : null
+  const targetFile = primaryExisting !== null
+    ? primaryFile
+    : (fallbackExisting !== null ? fallbackFile : primaryFile)
+  const existing = primaryExisting ?? fallbackExisting ?? {}
+  const nextToken = asValidToken(existing.token) ?? token
+  const nextConfig = {
+    ...existing,
+    host: '127.0.0.1',
+    port,
+    ...(nextToken ? { token: nextToken } : {}),
+  }
+  try {
+    writeJsonAtomic(targetFile, nextConfig)
+    chmodBestEffort(targetFile, 0o600)
+    return true
+  } catch (err) {
+    log?.warn?.(
+      `[avenlo-qq/napcat] failed to sync observed WebUI port ${port} to webui.json: ${err instanceof Error ? err.message : String(err)}`,
+    )
+    return false
+  }
+}
+
 /**
  * Read NapCat WebUI and OneBot config files, prioritizing `onebot11_<uin>.json` when `preferredUin` is known.
  * @param dir - NapCat installation directory.
  * @param manifest - Optional managed manifest fallback object.
  * @param preferredUin - Optional QQ UIN used to prioritize UIN-specific OneBot config.
+ * @param options - Optional overrides (e.g., preferring live `manifest.webui.port` for a verified running process).
  * @returns Resolved WebUI and OneBot host, port, and token fields.
  */
 export function readNapcatConfigFiles(
   dir: string,
   manifest: Record<string, unknown> | null,
   preferredUin?: string,
+  options?: { readonly preferManifestWebuiPort?: boolean | undefined },
 ): {
   readonly webuiPort: number
   readonly webuiToken: string
@@ -620,24 +619,24 @@ export function readNapcatConfigFiles(
       }
     }
   }
-  let server: Record<string, unknown> | null = null
+  let wsCfg: ReturnType<typeof extractOb11WsFromConfig> | null = null
   for (const file of candidateFiles) {
-    const cfg = readJsonSafe(file)
-    const netCfg = cfg && isRecord(cfg.network) ? cfg.network : null
-    const servers = netCfg ? asUnknownArray(netCfg.websocketServers) : []
-    const enabled = servers.find((item): item is Record<string, unknown> => isRecord(item) && item.enable === true)
-    const chosen = enabled ?? (isRecord(servers[0]) ? servers[0] : null)
-    if (chosen) {
-      server = chosen
+    const parsed = extractOb11WsFromConfig(readJsonSafe(file))
+    if (parsed.found) {
+      wsCfg = parsed
       break
     }
   }
   const mWebui = manifest && isRecord(manifest.webui) ? manifest.webui : {}
   const mOnebot = manifest && isRecord(manifest.onebot) ? manifest.onebot : {}
-  const webuiPort = asValidPort(webuiPrimary?.port) ?? asValidPort(webuiFallback?.port) ?? asValidPort(mWebui.port) ?? 0
+  const fileWebuiPort = asValidPort(webuiPrimary?.port) ?? asValidPort(webuiFallback?.port)
+  const manifestWebuiPort = asValidPort(mWebui.port)
+  const webuiPort = options?.preferManifestWebuiPort
+    ? (manifestWebuiPort ?? fileWebuiPort ?? 0)
+    : (fileWebuiPort ?? manifestWebuiPort ?? 0)
   const webuiToken = asValidToken(webuiPrimary?.token) ?? asValidToken(webuiFallback?.token) ?? asValidToken(mWebui.token) ?? ''
-  const onebotPort = asValidPort(server?.port) ?? asValidPort(mOnebot.port) ?? 0
-  const onebotToken = asValidToken(server?.token) ?? asValidToken(mOnebot.token) ?? ''
+  const onebotPort = asValidPort(wsCfg?.port) ?? asValidPort(mOnebot.port) ?? 0
+  const onebotToken = asValidToken(wsCfg?.token) ?? asValidToken(mOnebot.token) ?? ''
   const webuiHost = (typeof webuiPrimary?.host === 'string' && webuiPrimary.host)
     ? webuiPrimary.host
     : ((typeof webuiFallback?.host === 'string' && webuiFallback.host)
@@ -649,7 +648,7 @@ export function readNapcatConfigFiles(
     webuiHost,
     onebotPort,
     onebotToken,
-    onebotHost: typeof server?.host === 'string' && server.host ? server.host : (typeof mOnebot.host === 'string' ? mOnebot.host : '127.0.0.1'),
+    onebotHost: wsCfg?.host ? wsCfg.host : (typeof mOnebot.host === 'string' ? mOnebot.host : '127.0.0.1'),
   }
 }
 

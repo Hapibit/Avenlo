@@ -25,11 +25,8 @@ import {
   assertInside,
   chmodBestEffort,
   ensureNapcatTokens,
-  errorMessageOf,
   escapePowerShell,
   findReleaseAsset,
-  isInside,
-  isRecord,
   isSafeReleaseSegment,
   locateNapcatDir,
   NAPCAT_ASSETS,
@@ -41,13 +38,25 @@ import {
   readJsonSafe,
   resolveDownloadUrl,
   safeVersionDirName,
-  samePath,
   validateMirrorBaseUrl,
-  validateZipEntryNames,
   validateZipMagic,
   writeJsonAtomic,
   type NapCatReleaseAsset,
 } from './napcat-provisioner-helpers.ts'
+import {
+  assertSafeZipEntriesStrict,
+  inspectZipCentralDirectory,
+  verifyExtractedTreeSafe,
+} from './napcat-zip-guard.ts'
+import {
+  errorMessageOf,
+  isInside,
+  isRecord,
+  removeDirBestEffort,
+  samePath,
+  WINDOWS_DEVICE_PREFIX_RE,
+  WINDOWS_RESERVED_DEVICE_RE,
+} from './qq-shared-utils.ts'
 
 export { validateInstallOutboundUrl }
 
@@ -104,15 +113,6 @@ const MAX_RELEASE_BODY_BYTES = 512 * 1024
 
 function removeFileBestEffort(filePath: string): boolean {
   try { rmSync(filePath, { force: true }); return true } catch { return false }
-}
-
-function removeDirBestEffort(dirPath: string): boolean {
-  try {
-    if (existsSync(dirPath)) rmSync(dirPath, { recursive: true, force: true })
-    return true
-  } catch {
-    return false
-  }
 }
 
 function parseJsonOrNull(text: string): unknown {
@@ -365,7 +365,11 @@ const MIN_RESUME_BYTES = 65_536
 const MAX_RESUME_ATTEMPTS = 2
 const DEFAULT_DOWNLOAD_STALL_MS = 45_000
 
-async function streamToFileWithStallGuard(
+/**
+ * Stream download chunks to `destFile` while resetting the stall timer on every chunk.
+ * Flushes partial bytes cleanly on error for HTTP 206 resume without deadlocking on closed/destroyed streams.
+ */
+export async function streamToFileWithStallGuard(
   source: AsyncIterable<Buffer | Uint8Array>,
   destFile: string,
   total: number,
@@ -375,11 +379,17 @@ async function streamToFileWithStallGuard(
   onProgress: (rx: number, total: number) => void,
 ): Promise<void> {
   const out = createWriteStream(destFile, { flags: append ? 'a' : 'w' })
+  const streamState: { error: Error | null } = { error: null }
+  const onWriteError = (err: Error): void => {
+    streamState.error ??= err
+  }
+  out.on('error', onWriteError)
   let received = initialBytes
   let lastReportBytes = initialBytes
   let lastReportAt = Date.now()
   try {
     for await (const chunk of source) {
+      if (streamState.error) throw streamState.error
       resetStall()
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
       received += buf.length
@@ -391,16 +401,24 @@ async function streamToFileWithStallGuard(
         onProgress(received, total)
       }
     }
+    if (streamState.error) throw streamState.error
     out.end()
     await finished(out)
   } catch (err) {
     // End gracefully so already-written bytes flush to disk for HTTP 206 Range resume on the next attempt.
-    await new Promise<void>((resolve) => {
-      out.once('close', () => { resolve() })
-      out.once('error', () => { resolve() })
-      out.end()
-    })
+    if (!out.closed && !out.destroyed) {
+      const done = finished(out)
+      if (!out.writableEnded) out.end()
+      try {
+        await done
+      } catch (closeErr) {
+        out.destroy()
+        console.warn(`[avenlo-qq/napcat] download stream close warning: ${errorMessageOf(closeErr)}`)
+      }
+    }
     throw err
+  } finally {
+    if (out.closed || out.destroyed) out.off('error', onWriteError)
   }
   onProgress(received, total || received)
 }
@@ -536,9 +554,6 @@ async function downloadToFile(
     }
   }
 }
-
-const WINDOWS_DEVICE_PREFIX_RE = /^(?:[\\/]{2}[?.][\\/]|[\\/][?]{2}[\\/]|\\[?][\\/])/u
-const WINDOWS_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])\s*(?:\.|$)/iu
 
 function assertSafeAssetName(rawName: string): string {
   const name = rawName.trim()
@@ -736,20 +751,24 @@ export async function runNapcatInstallPipeline(input: NapCatInstallPipelineInput
       throw new NapCatInstallError(msg, { stage: 'download', code: 'DOWNLOAD_FAILED', cause: lastDownloadErr })
     }
     input.report('extract', 65, '正在校验并解压压缩包…')
-    const entries = await listZipEntries(input.runExec, input.platform, zipPath)
-    if (entries === null) {
+    try {
+      inspectZipCentralDirectory(zipPath, versionDir)
+      const entries = await listZipEntries(input.runExec, input.platform, zipPath)
+      if (entries === null) {
+        throw new NapCatInstallError('无法枚举压缩包条目，拒绝解压未校验的压缩包', {
+          stage: 'extract', code: 'EXTRACT_FAILED', targetDir: versionDir,
+        })
+      }
+      assertSafeZipEntriesStrict(entries, versionDir)
+      await extractZip(input.runExec, input.platform, zipPath, versionDir)
+    } finally {
       removeFileBestEffort(zipPath)
-      throw new NapCatInstallError('无法枚举压缩包条目，拒绝解压未校验的压缩包', {
-        stage: 'extract', code: 'EXTRACT_FAILED', targetDir: versionDir,
-      })
     }
-    try { validateZipEntryNames(entries) } catch (err) { removeFileBestEffort(zipPath); throw err }
-    await extractZip(input.runExec, input.platform, zipPath, versionDir)
+    verifyExtractedTreeSafe(versionDir)
     const installDir = locateNapcatDir(versionDir)
     if (!installDir) {
       throw new NapCatInstallError('解压后未找到 NapCat 启动文件', { stage: 'extract', code: 'EXTRACT_FAILED', targetDir: versionDir })
     }
-    removeFileBestEffort(zipPath)
     input.report('configure', 90, '正在生成本机 127.0.0.1 WebUI / OneBot 配置…')
     const tokens = await ensureNapcatTokens(installDir, { webuiPortStart: input.webuiPortStart, onebotPortStart: input.onebotPortStart })
     const installedAt = input.now()

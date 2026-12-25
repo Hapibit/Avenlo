@@ -2,6 +2,7 @@
 import { lookup } from 'node:dns/promises'
 import { request as httpsRequest } from 'node:https'
 import { isIP } from 'node:net'
+import { sanitizeRedirectHopHeaders, WINDOWS_DEVICE_PREFIX_RE } from './qq-shared-utils.ts'
 import type { LoggerLike } from './types.ts'
 
 /** Allowlisted media CDN host suffixes for QQ, Bilibili, and Douyin downloads. */
@@ -166,21 +167,6 @@ export interface SafeFetchOptions {
   readonly resolveHostIps?: ((hostname: string) => Promise<readonly string[]>) | undefined
   readonly allowAnyPublicHttpsHost?: boolean | undefined
   readonly log?: LoggerLike | undefined
-}
-
-const SENSITIVE_REDIRECT_HEADERS = new Set(['authorization', 'cookie', 'proxy-authorization'])
-
-function sanitizeHeadersForHop(
-  headers: Record<string, string> | undefined,
-  sameOrigin: boolean,
-): Record<string, string> | undefined {
-  if (!headers) return undefined
-  if (sameOrigin) return headers
-  const cleaned: Record<string, string> = {}
-  for (const [key, value] of Object.entries(headers)) {
-    if (!SENSITIVE_REDIRECT_HEADERS.has(key.toLowerCase())) cleaned[key] = value
-  }
-  return cleaned
 }
 
 function assertHttpsPort443(parsed: URL): void {
@@ -354,7 +340,7 @@ export async function safeFetchMediaBuffer(url: string, opts: SafeFetchOptions):
     if (!pinnedIp || ips.some(isPrivateOrLoopbackIp)) {
       throw new Error(`Blocked SSRF target IP for host ${parsed.hostname}`)
     }
-    const hopHeaders = sanitizeHeadersForHop(opts.headers, parsed.origin === initialOrigin)
+    const hopHeaders = opts.headers ? sanitizeRedirectHopHeaders(opts.headers, parsed.origin === initialOrigin) : undefined
 
     if (!opts.fetchImpl) {
       const pinned = await fetchPinnedHttpsHop(parsed, pinnedIp, opts.maxBytes, remainingMs(), timeoutMs, hopHeaders)
@@ -431,16 +417,6 @@ export async function safeFetchArbitraryHttpsAudio(url: string, opts: SafeFetchO
   return safeFetchMediaBuffer(url, { ...opts, allowAnyPublicHttpsHost: true })
 }
 
-/**
- * Check whether a byte buffer carries an ISO BMFF / MP4 `ftyp` box header at offset 4.
- * @param buf - Raw leading media bytes.
- * @returns `true` when `ftyp` magic bytes are present.
- */
-export function hasMp4FtypSignature(buf: Uint8Array): boolean {
-  return buf.byteLength >= 12 && buf[4] === 0x66 && buf[5] === 0x74 && buf[6] === 0x79 && buf[7] === 0x70
-}
-
-const WINDOWS_DEVICE_PREFIX_RE = /^(?:[\\/]{2}[?.][\\/]|[\\/][?]{2}[\\/]|\\[?][\\/])/u
 const WINDOWS_UNC_PATH_RE = /^[\\/]{2}[^\\/]+[\\/]/u
 const WINDOWS_DRIVE_PATH_RE = /^[a-zA-Z]:[\\/]/u
 const PROTOCOL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u

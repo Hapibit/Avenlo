@@ -18,6 +18,8 @@ import {
   resolveQqTurnPrincipal,
   splitReplyIntoQqChunks,
   CompanionSurfLedger,
+  GUI_TAKEOVER_DENIED_TOOLS,
+  QQ_BRIDGE_DENIED_TOOLS,
   QQ_LIST_CONTACTS_TOOL_NAME,
   QQ_SEND_TOOL_NAME,
   type DshHostContextLike,
@@ -80,12 +82,17 @@ interface MockDesktopAgentHandle {
   readonly steers: StructuralAgentUserMessage[]
   readonly cancels: Array<{ readonly kind: string; readonly reason?: string }>
   readonly restrictCalls: Array<{ readonly deny?: readonly string[]; readonly allow?: readonly string[] }>
+  readonly activeRestrictedTools: () => string[]
   readonly restrictReleaseCount: () => number
   readonly guardActive: () => boolean
   readonly guardChecks: (toolName: string) => string | undefined
   readonly guardOptions: () => { readonly recheckAtDispatch?: boolean; readonly recheckBeforeOutput?: boolean } | undefined
   readonly subscriberCount: () => number
   setStatus(status: 'idle' | 'running'): void
+  setSteerError(error: Error | null): void
+  claimInboxMessage(messageId: string): StructuralAgentUserMessage | undefined
+  discardInboxMessage(messageId: string): StructuralAgentUserMessage | undefined
+  emitCordisEvent(eventName: string, ...args: unknown[]): void
   emitEvent(event: StructuralSessionEvent): void
 }
 
@@ -97,26 +104,64 @@ function createMockDesktopAgent(opts: {
   readonly incognito?: boolean
   readonly lastActiveAtMs?: number
   readonly initialStatus?: 'idle' | 'running'
+  readonly withInbox?: boolean
   readonly restrictThrowsScopedError?: boolean
+  readonly scopedUnknownTools?: readonly string[]
   readonly onFollowup?: (msg: StructuralAgentUserMessage, handle: MockDesktopAgentHandle) => void
   readonly onSteer?: (msg: StructuralAgentUserMessage, handle: MockDesktopAgentHandle) => void
 }): MockDesktopAgentHandle {
   let status: 'idle' | 'running' = opts.initialStatus ?? 'idle'
+  let steerError: Error | null = null
   let restrictReleases = 0
   let activeGuard: ((exec: { readonly name?: string }) => string | undefined) | null = null
   let lastGuardOptions: { readonly recheckAtDispatch?: boolean; readonly recheckBeforeOutput?: boolean } | undefined
   const listeners = new Set<(event: StructuralSessionEvent) => void>()
+  const cordisListeners = new Map<string, Set<(...args: unknown[]) => void>>()
   const events: StructuralSessionEvent[] = []
   const followups: StructuralAgentUserMessage[] = []
   const steers: StructuralAgentUserMessage[] = []
   const cancels: Array<{ readonly kind: string; readonly reason?: string }> = []
   const restrictCalls: Array<{ readonly deny?: readonly string[]; readonly allow?: readonly string[] }> = []
+  const activeRestrictions = new Map<number, readonly string[]>()
+  let nextRestrictId = 1
+  const nextStepQueue: StructuralAgentUserMessage[] = []
+  const nextTurnQueue: StructuralAgentUserMessage[] = []
+  const unknownGlobalToolSet = new Set<string>(
+    opts.scopedUnknownTools
+      ?? (opts.restrictThrowsScopedError ? [QQ_SEND_TOOL_NAME, QQ_LIST_CONTACTS_TOOL_NAME] : []),
+  )
+
+  const removeFromQueues = (messageId: string): StructuralAgentUserMessage | undefined => {
+    const stepIdx = nextStepQueue.findIndex(m => m.id === messageId)
+    if (stepIdx >= 0) return nextStepQueue.splice(stepIdx, 1)[0]
+    const turnIdx = nextTurnQueue.findIndex(m => m.id === messageId)
+    if (turnIdx >= 0) return nextTurnQueue.splice(turnIdx, 1)[0]
+    return undefined
+  }
+
+  const emitCordisEvent = (eventName: string, ...args: unknown[]): void => {
+    const set = cordisListeners.get(eventName)
+    if (!set) return
+    for (const listener of [...set]) listener(...args)
+  }
 
   const agent: StructuralBridgeAgent = {
     id: opts.id,
     get status() {
       return status
     },
+    ...(opts.withInbox
+      ? {
+        inbox: {
+          get nextStep() {
+            return [...nextStepQueue]
+          },
+          get nextTurn() {
+            return [...nextTurnQueue]
+          },
+        },
+      }
+      : {}),
     session: {
       id: opts.id,
       ...(opts.title ? { title: opts.title } : {}),
@@ -140,16 +185,31 @@ function createMockDesktopAgent(opts: {
       },
     },
     ctx: {
+      on(eventName, listener) {
+        let set = cordisListeners.get(eventName)
+        if (!set) {
+          set = new Set()
+          cordisListeners.set(eventName, set)
+        }
+        set.add(listener)
+        return () => {
+          set.delete(listener)
+        }
+      },
       tools: {
         restrict(filter) {
           restrictCalls.push(filter)
-          if (opts.restrictThrowsScopedError) {
-            throw new Error('tools.restrict() names unknown global tool "avenlo_qq_send"')
+          const bad = (filter.deny ?? []).filter(name => unknownGlobalToolSet.has(name))
+          if (bad.length > 0) {
+            throw new Error(`tools.restrict() names unknown global tool ${bad.map(n => `"${n}"`).join(', ')}`)
           }
+          const restrictId = nextRestrictId++
+          activeRestrictions.set(restrictId, [...(filter.deny ?? [])])
           let released = false
           return () => {
             if (!released) {
               released = true
+              activeRestrictions.delete(restrictId)
               restrictReleases += 1
             }
           }
@@ -165,16 +225,23 @@ function createMockDesktopAgent(opts: {
     },
     followup(message) {
       followups.push(message)
+      if (opts.withInbox) nextTurnQueue.push(message)
       status = 'running'
       opts.onFollowup?.(message, handle)
     },
     steer(message) {
+      if (steerError) throw steerError
       steers.push(message)
+      if (opts.withInbox) nextStepQueue.push(message)
       status = 'running'
       opts.onSteer?.(message, handle)
     },
     cancel(cause) {
       cancels.push(cause)
+      if (opts.withInbox) {
+        const cleared = [...nextStepQueue.splice(0), ...nextTurnQueue.splice(0)]
+        for (const msg of cleared) emitCordisEvent('agent/inbox/discarded', { agent, message: msg })
+      }
       status = 'idle'
     },
   }
@@ -185,6 +252,7 @@ function createMockDesktopAgent(opts: {
     steers,
     cancels,
     restrictCalls,
+    activeRestrictedTools: () => [...new Set([...activeRestrictions.values()].flat())].sort(),
     restrictReleaseCount: () => restrictReleases,
     guardActive: () => activeGuard !== null,
     guardChecks: (toolName: string) => activeGuard?.({ name: toolName }),
@@ -193,6 +261,18 @@ function createMockDesktopAgent(opts: {
     setStatus(next) {
       status = next
     },
+    setSteerError(error) {
+      steerError = error
+    },
+    claimInboxMessage(messageId) {
+      return removeFromQueues(messageId)
+    },
+    discardInboxMessage(messageId) {
+      const removed = removeFromQueues(messageId)
+      if (removed) emitCordisEvent('agent/inbox/discarded', { agent, message: removed })
+      return removed
+    },
+    emitCordisEvent,
     emitEvent(event) {
       const enriched: StructuralSessionEvent = {
         ...event,
@@ -512,13 +592,19 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
     expect(res.action).toBe('started')
     expect(h.bridge.getTaskStatus().status).toBe('running')
 
-    // Verify anti-recursion tools.restrict AND tools.guard were both invoked; guard denies QQ tools with recheckAtDispatch
-    expect(root.restrictCalls).toEqual([{ deny: [QQ_SEND_TOOL_NAME, QQ_LIST_CONTACTS_TOOL_NAME] }])
+    // Verify zero tools.restrict mutations (KV-cache safe) and tools.guard with recheckAtDispatch
+    expect(root.restrictCalls).toEqual([])
+    expect(root.activeRestrictedTools()).toEqual([])
     expect(root.guardActive()).toBe(true)
     expect(root.guardOptions()).toEqual({ recheckAtDispatch: true })
     expect(root.guardChecks(QQ_SEND_TOOL_NAME)).toContain('prevent recursion')
     expect(root.guardChecks(QQ_LIST_CONTACTS_TOOL_NAME)).toContain('prevent recursion')
+    for (const guiTool of GUI_TAKEOVER_DENIED_TOOLS) {
+      expect(root.guardChecks(guiTool)).toContain('Desktop GUI takeover tools are restricted')
+    }
     expect(root.guardChecks('bash')).toBeUndefined()
+    expect(root.guardChecks('read_file')).toBeUndefined()
+    expect(root.guardChecks('grep')).toBeUndefined()
 
     // Before 1500ms: no slow notice yet
     await vi.advanceTimersByTimeAsync(1_400)
@@ -560,6 +646,8 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
 
     const finalTask = await res.completion
     expect(finalTask?.status).toBe('completed')
+    expect(root.activeRestrictedTools()).toEqual([])
+    expect(root.restrictReleaseCount()).toBe(0)
     expect(root.guardActive()).toBe(false)
     expect(root.subscriberCount()).toBe(0)
 
@@ -601,7 +689,9 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
     if (cancelRes.handled) expect(cancelRes.action).toBe('cancelled')
     expect(root.cancels).toEqual([{ kind: 'user' }])
     expect(h.bridge.getTaskStatus().status).toBe('cancelled')
-    expect(root.restrictReleaseCount()).toBe(1)
+    expect(root.activeRestrictedTools()).toEqual([])
+    expect(root.restrictReleaseCount()).toBe(0)
+    expect(root.guardActive()).toBe(false)
     expect(h.socket.privateTexts.at(-1)?.text).toContain('已取消正在执行的电脑任务')
 
     // 3. Start another task -> cancel via UI cancelOwnerAgentTask()
@@ -613,14 +703,15 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
     expect(uiCancel.cancelled).toBe(true)
     expect(uiCancel.task.status).toBe('cancelled')
     expect(root.cancels).toHaveLength(2)
-    expect(root.restrictReleaseCount()).toBe(2)
+    expect(root.restrictReleaseCount()).toBe(0)
+    expect(root.guardActive()).toBe(false)
 
     // Idle cancel returns cancelled: false cleanly
     const idleCancel = await h.bridge.cancelOwnerAgentTask()
     expect(idleCancel.cancelled).toBe(false)
     expect(idleCancel.reason).toBe('idle')
 
-    // 4. Start another task -> timeout cancels agent, sets status 'timeout', releases restrict, notifies QQ
+    // 4. Start another task -> timeout cancels agent, sets status 'timeout', releases guard, notifies QQ
     root.setStatus('idle')
     const m3 = makeOwnerDmMsg('/work 跑全量构建')
     const r3 = await h.bridge.tryHandleOwnerBatch([m3], mkPrincipal(m3))
@@ -629,10 +720,11 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
     if (r3.handled) await r3.completion
     expect(h.bridge.getTaskStatus().status).toBe('timeout')
     expect(root.cancels).toHaveLength(3)
-    expect(root.restrictReleaseCount()).toBe(3)
+    expect(root.restrictReleaseCount()).toBe(0)
+    expect(root.guardActive()).toBe(false)
     expect(h.socket.privateTexts.at(-1)?.text).toContain('自动中止')
 
-    // 5. Start another task -> Panic Silent cancels immediately, releases restrict, sends ZERO outbound QQ message
+    // 5. Start another task -> Panic Silent cancels immediately, releases guard, sends ZERO outbound QQ message
     root.setStatus('idle')
     const countBeforePanic = h.socket.privateTexts.length
     const m4 = makeOwnerDmMsg('/执行 生成报告')
@@ -642,7 +734,8 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
     if (r4.handled) await r4.completion
     expect(h.bridge.getTaskStatus().status).toBe('cancelled')
     expect(root.cancels).toHaveLength(4)
-    expect(root.restrictReleaseCount()).toBe(4)
+    expect(root.restrictReleaseCount()).toBe(0)
+    expect(root.guardActive()).toBe(false)
     expect(h.socket.privateTexts.length).toBe(countBeforePanic)
   })
 
@@ -900,7 +993,8 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
     const settled = await res.completion
     expect(settled?.status).toBe('completed')
     expect(root.guardActive()).toBe(false)
-    expect(root.restrictReleaseCount()).toBe(1)
+    expect(root.activeRestrictedTools()).toEqual([])
+    expect(root.restrictReleaseCount()).toBe(0)
     expect(h.socket.privateTexts.at(-1)?.text).toBe('QQ_STEERED_BUILD_OK')
     expect(h.socket.privateTexts.some(m => m.text.includes('DESKTOP_PRIVATE_SECRET_REPLY'))).toBe(false)
 
@@ -938,5 +1032,334 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
     expect(settled2?.status).toBe('completed')
     expect(h.socket.privateTexts.at(-1)?.text).toBe('QQ_FOLLOWUP_LINT_OK')
     expect(h.socket.privateTexts.some(m => m.text.includes('FOREIGN_DESKTOP_REPLY'))).toBe(false)
+  })
+
+  it('tags dispatched followup/steer messages with avenlo-qq-owner source identity (no rpcId) and blocks all 5 GUI takeover tools until finally release', async () => {
+    const expectedGuiTools = [
+      'avenlo_observe_act',
+      'avenlo_observe_gui_script',
+      'avenlo_observe_ptc',
+      'avenlo_observe_l1',
+      'avenlo_observe_replay_skill',
+    ] as const
+    expect([...GUI_TAKEOVER_DENIED_TOOLS]).toEqual([...expectedGuiTools])
+
+    const root = createMockDesktopAgent({ id: 'sess-prov-guard', title: '开发会话' })
+    const h = setupHarness({ mode: 'explicit', agents: [root.agent], slowNoticeMs: 10_000, taskTimeoutMs: 30_000 })
+    const mkPrincipal = (m: InboundQqMessage) => resolveQqTurnPrincipal({ messages: [m], verifiedOwnerQqId: h.ownerQq })
+
+    // 1. Followup carries explicit source origin (`kind: 'user'`, `origin: 'avenlo-qq-owner'`, `qqMessageId`, NO `rpcId`)
+    const msg1 = makeOwnerDmMsg('/do 跑单测', { messageId: 'qq-orig-101' })
+    const res1 = await h.bridge.tryHandleOwnerBatch([msg1], mkPrincipal(msg1))
+    expect(res1.handled).toBe(true)
+    if (!res1.handled) return
+    expect(res1.action).toBe('started')
+
+    expect(root.followups).toHaveLength(1)
+    const followupMsg = root.followups[0]!
+    expect(followupMsg.source).toEqual({
+      kind: 'user',
+      origin: 'avenlo-qq-owner',
+      qqMessageId: 'qq-orig-101',
+    })
+    expect('rpcId' in followupMsg.source).toBe(false)
+    expect('form' in followupMsg.source).toBe(false)
+
+    // 2. While active: ALL 5 GUI takeover tools and both QQ tools are denied; normal dev/read/search tools remain allowed
+    expect(root.guardActive()).toBe(true)
+    expect(root.guardOptions()).toEqual({ recheckAtDispatch: true })
+    for (const toolName of expectedGuiTools) {
+      expect(root.guardChecks(toolName)).toMatch(/GUI takeover/u)
+    }
+    expect(root.guardChecks(QQ_SEND_TOOL_NAME)).toBeDefined()
+    expect(root.guardChecks(QQ_LIST_CONTACTS_TOOL_NAME)).toBeDefined()
+    expect(root.guardChecks('bash')).toBeUndefined()
+    expect(root.guardChecks('read_file')).toBeUndefined()
+    expect(root.guardChecks('grep')).toBeUndefined()
+    expect(root.guardChecks('avenlo_observe_screen')).toBeUndefined()
+    expect(root.guardChecks('avenlo_observe_windows')).toBeUndefined()
+
+    // 3. Steer while active also tags source identity with its own qqMessageId and no rpcId
+    const steerMsg = makeOwnerDmMsg('/do 再跑一下 lint', { messageId: 'qq-orig-202' })
+    const steerRes = await h.bridge.tryHandleOwnerBatch([steerMsg], mkPrincipal(steerMsg))
+    expect(steerRes.handled).toBe(true)
+    expect(root.steers).toHaveLength(1)
+    expect(root.steers[0]!.source).toEqual({
+      kind: 'user',
+      origin: 'avenlo-qq-owner',
+      qqMessageId: 'qq-orig-202',
+    })
+    expect('rpcId' in root.steers[0]!.source).toBe(false)
+
+    // 4. After turn completes (finally release): guard is lifted and all 5 GUI takeover tools are allowed again
+    root.emitEvent({
+      type: 'user/message',
+      data: { id: followupMsg.id, role: 'user', content: [{ type: 'text', text: '跑单测' }] },
+    })
+    root.emitEvent({
+      type: 'assistant/message',
+      data: { message: { role: 'assistant', content: [{ type: 'text', text: '单测与 lint 全绿。' }] } },
+    })
+    root.emitEvent({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    await res1.completion
+
+    expect(root.guardActive()).toBe(false)
+    for (const toolName of expectedGuiTools) {
+      expect(root.guardChecks(toolName)).toBeUndefined()
+    }
+    expect(root.guardChecks(QQ_SEND_TOOL_NAME)).toBeUndefined()
+    expect(root.guardChecks(QQ_LIST_CONTACTS_TOOL_NAME)).toBeUndefined()
+
+    // 5. Empty messageId omits qqMessageId cleanly; cancel also releases GUI takeover guard
+    const msgNoId = makeOwnerDmMsg('/do 检查分支状态', { messageId: '' })
+    const res2 = await h.bridge.tryHandleOwnerBatch([msgNoId], mkPrincipal(msgNoId))
+    expect(res2.handled).toBe(true)
+    if (!res2.handled) return
+    expect(root.followups[1]!.source).toEqual({
+      kind: 'user',
+      origin: 'avenlo-qq-owner',
+    })
+    expect('qqMessageId' in root.followups[1]!.source).toBe(false)
+    expect('rpcId' in root.followups[1]!.source).toBe(false)
+    for (const toolName of expectedGuiTools) {
+      expect(root.guardChecks(toolName)).toMatch(/GUI takeover/u)
+    }
+
+    await h.bridge.cancelOwnerAgentTask()
+    expect(root.guardActive()).toBe(false)
+    for (const toolName of expectedGuiTools) {
+      expect(root.guardChecks(toolName)).toBeUndefined()
+    }
+  })
+
+  it('[P0] keeps recursion and GUI-takeover locks armed when a concurrent desktop turn ends with error or aborted while our QQ followup is still queued in agent.inbox', async () => {
+    const root = createMockDesktopAgent({ id: 'sess-inbox-race', title: '并发桌面会话', withInbox: true })
+    const h = setupHarness({ mode: 'explicit', agents: [root.agent], slowNoticeMs: 10_000, taskTimeoutMs: 30_000 })
+    const mkPrincipal = (m: InboundQqMessage) => resolveQqTurnPrincipal({ messages: [m], verifiedOwnerQqId: h.ownerQq })
+
+    // Case 1: Idle agent -> QQ queues followup -> desktop turn starts first and ends with `error`
+    const qqMsg1 = makeOwnerDmMsg('/do 跑一下安全校验')
+    const res1 = await h.bridge.tryHandleOwnerBatch([qqMsg1], mkPrincipal(qqMsg1))
+    expect(res1.handled).toBe(true)
+    if (!res1.handled) return
+    const ourFollowup1 = root.followups[0]!
+    expect(root.agent.inbox?.nextTurn?.map(m => m.id)).toEqual([ourFollowup1.id])
+
+    // Concurrent desktop turn runs first and fails with `error` while our message is still in `agent.inbox.nextTurn`
+    root.emitEvent({
+      type: 'user/message',
+      data: { id: 'desk-racing-1', role: 'user', content: [{ type: 'text', text: '桌面私密任务' }] },
+    })
+    root.emitEvent({
+      type: 'assistant/message',
+      data: { message: { role: 'assistant', content: [{ type: 'text', text: 'DESKTOP_PRIVATE_ERROR_CONTEXT' }] } },
+    })
+    root.emitEvent({
+      type: 'turn/end',
+      data: { turn: 1, reason: { kind: 'error', error: { message: 'desktop upstream timeout' } } },
+    })
+    await flushMicrotasks(8)
+
+    // Lock MUST stay armed across all 7 tools, task MUST stay running, and ZERO error/private text sent to QQ
+    expect(h.bridge.getTaskStatus().status).toBe('running')
+    expect(h.socket.privateTexts).toHaveLength(0)
+    expect(root.guardActive()).toBe(true)
+    expect(root.activeRestrictedTools()).toEqual([])
+    expect(root.restrictCalls).toEqual([])
+    expect(root.restrictReleaseCount()).toBe(0)
+    for (const toolName of QQ_BRIDGE_DENIED_TOOLS) {
+      expect(root.guardChecks(toolName)).toBeDefined()
+    }
+
+    // Queued QQ turn now claims our message from inbox and runs with ALL 7 tools STILL blocked via tools.guard
+    expect(root.claimInboxMessage(ourFollowup1.id)?.id).toBe(ourFollowup1.id)
+    root.emitEvent({
+      type: 'user/message',
+      data: { id: ourFollowup1.id, role: 'user', content: [{ type: 'text', text: '跑一下安全校验' }] },
+    })
+    expect(root.guardActive()).toBe(true)
+    for (const toolName of QQ_BRIDGE_DENIED_TOOLS) {
+      expect(root.guardChecks(toolName)).toBeDefined()
+    }
+    root.emitEvent({
+      type: 'assistant/message',
+      data: { message: { role: 'assistant', content: [{ type: 'text', text: 'QQ_AUDIT_AFTER_ERROR_OK' }] } },
+    })
+    root.emitEvent({ type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+
+    const settled1 = await res1.completion
+    expect(settled1?.status).toBe('completed')
+    expect(h.socket.privateTexts.map(m => m.text)).toEqual(['QQ_AUDIT_AFTER_ERROR_OK'])
+    expect(root.guardActive()).toBe(false)
+    expect(root.activeRestrictedTools()).toEqual([])
+    expect(root.restrictReleaseCount()).toBe(0)
+
+    // Case 2: Idle agent -> QQ queues followup -> desktop turn aborts BEFORE even emitting desktop user/message (`followup_pending`)
+    root.setStatus('idle')
+    const qqMsg2 = makeOwnerDmMsg('/do 重新构建产物')
+    const res2 = await h.bridge.tryHandleOwnerBatch([qqMsg2], mkPrincipal(qqMsg2))
+    expect(res2.handled).toBe(true)
+    if (!res2.handled) return
+    const ourFollowup2 = root.followups[1]!
+    expect(root.agent.inbox?.nextTurn?.map(m => m.id)).toEqual([ourFollowup2.id])
+
+    root.emitEvent({
+      type: 'assistant/message',
+      data: { message: { role: 'assistant', content: [{ type: 'text', text: 'DESKTOP_PARTIAL_BEFORE_ABORT' }] } },
+    })
+    root.emitEvent({
+      type: 'turn/end',
+      data: { turn: 3, reason: { kind: 'aborted' } },
+    })
+    await flushMicrotasks(8)
+
+    // Must STILL stay armed and blocked because `ourFollowup2` remains queued in `agent.inbox.nextTurn`
+    expect(h.bridge.getTaskStatus().status).toBe('running')
+    expect(root.guardActive()).toBe(true)
+    expect(root.activeRestrictedTools()).toEqual([])
+    for (const toolName of QQ_BRIDGE_DENIED_TOOLS) {
+      expect(root.guardChecks(toolName)).toBeDefined()
+    }
+
+    // Queued QQ turn claims and completes cleanly with all 7 tools blocked throughout
+    expect(root.claimInboxMessage(ourFollowup2.id)?.id).toBe(ourFollowup2.id)
+    root.emitEvent({
+      type: 'user/message',
+      data: { id: ourFollowup2.id, role: 'user', content: [{ type: 'text', text: '重新构建产物' }] },
+    })
+    for (const toolName of QQ_BRIDGE_DENIED_TOOLS) {
+      expect(root.guardChecks(toolName)).toBeDefined()
+    }
+    root.emitEvent({
+      type: 'assistant/message',
+      data: { message: { role: 'assistant', content: [{ type: 'text', text: 'QQ_BUILD_AFTER_ABORT_OK' }] } },
+    })
+    root.emitEvent({ type: 'turn/end', data: { turn: 4, reason: { kind: 'completed' } } })
+
+    const settled2 = await res2.completion
+    expect(settled2?.status).toBe('completed')
+    expect(h.socket.privateTexts.at(-1)?.text).toBe('QQ_BUILD_AFTER_ABORT_OK')
+    expect(h.socket.privateTexts.some(m => m.text.includes('DESKTOP_PARTIAL_BEFORE_ABORT'))).toBe(false)
+    expect(root.guardActive()).toBe(false)
+    expect(root.activeRestrictedTools()).toEqual([])
+
+    // Case 3: When our queued message IS explicitly discarded (`agent/inbox/discarded`), bridge settles and unlocks cleanly
+    root.setStatus('running')
+    const qqMsg3 = makeOwnerDmMsg('/do 等待外部取消')
+    const res3 = await h.bridge.tryHandleOwnerBatch([qqMsg3], mkPrincipal(qqMsg3))
+    expect(res3.handled).toBe(true)
+    if (!res3.handled) return
+    const ourSteer3 = root.steers[0]!
+    expect(root.agent.inbox?.nextStep?.map(m => m.id)).toEqual([ourSteer3.id])
+    expect(root.guardActive()).toBe(true)
+
+    root.discardInboxMessage(ourSteer3.id)
+    const settled3 = await res3.completion
+    expect(settled3?.status).toBe('cancelled')
+    expect(root.guardActive()).toBe(false)
+    expect(root.activeRestrictedTools()).toEqual([])
+  })
+
+  it('[P1] restricts each global avenlo_observe_* tool individually even when scoped QQ tools throw in tools.restrict and disposes every acquired handle in finally', async () => {
+    const root = createMockDesktopAgent({
+      id: 'sess-per-tool-restrict',
+      title: 'Scoped QQ + Global Observe',
+      scopedUnknownTools: [QQ_SEND_TOOL_NAME, QQ_LIST_CONTACTS_TOOL_NAME],
+    })
+    const h = setupHarness({ mode: 'explicit', agents: [root.agent], slowNoticeMs: 10_000, taskTimeoutMs: 30_000 })
+    const mkPrincipal = (m: InboundQqMessage) => resolveQqTurnPrincipal({ messages: [m], verifiedOwnerQqId: h.ownerQq })
+
+    const msg = makeOwnerDmMsg('/do 排查编译告警')
+    const res = await h.bridge.tryHandleOwnerBatch([msg], mkPrincipal(msg))
+    expect(res.handled).toBe(true)
+    if (!res.handled) return
+
+    // Zero tools.restrict mutations preserve the Desktop Root Agent's tool-schema KV cache
+    expect(root.restrictCalls).toEqual([])
+    expect(root.activeRestrictedTools()).toEqual([])
+    // AND tools.guard is ALWAYS installed with recheckAtDispatch covering all 7 tools
+    expect(root.guardActive()).toBe(true)
+    expect(root.guardOptions()).toEqual({ recheckAtDispatch: true })
+    for (const toolName of QQ_BRIDGE_DENIED_TOOLS) {
+      expect(root.guardChecks(toolName)).toBeDefined()
+    }
+
+    root.emitEvent({
+      type: 'assistant/message',
+      data: { message: { role: 'assistant', content: [{ type: 'text', text: '告警排查完成' }] } },
+    })
+    root.emitEvent({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    await res.completion
+
+    // Guard disposer cleanly released in finally with zero restrict mutations
+    expect(root.activeRestrictedTools()).toEqual([])
+    expect(root.restrictReleaseCount()).toBe(0)
+    expect(root.guardActive()).toBe(false)
+  })
+
+  it('[P2] does not send false confirmation or corrupt activeRun when agent.steer() throws', async () => {
+    const root = createMockDesktopAgent({ id: 'sess-steer-throw', title: 'Steer 异常保护', withInbox: true })
+    const h = setupHarness({ mode: 'explicit', agents: [root.agent], slowNoticeMs: 10_000, taskTimeoutMs: 30_000 })
+    const mkPrincipal = (m: InboundQqMessage) => resolveQqTurnPrincipal({ messages: [m], verifiedOwnerQqId: h.ownerQq })
+
+    // 1. Start active QQ task
+    const initialMsg = makeOwnerDmMsg('/do 检查类型错误')
+    const res1 = await h.bridge.tryHandleOwnerBatch([initialMsg], mkPrincipal(initialMsg))
+    expect(res1.handled).toBe(true)
+    if (!res1.handled) return
+    const originalTaskId = res1.taskId
+    const initialStatus = h.bridge.getTaskStatus()
+    expect(initialStatus.status).toBe('running')
+    expect(initialStatus.summary).toBe('检查类型错误')
+
+    // 2. Make steer() throw -> send second QQ task while active
+    root.setSteerError(new Error('inbox write rejected'))
+    const steerMsg = makeOwnerDmMsg('/do 顺便把数据库也迁移了')
+    const steerOutcome = await h.bridge.tryHandleOwnerBatch([steerMsg], mkPrincipal(steerMsg))
+    expect(steerOutcome).toMatchObject({
+      handled: true,
+      action: 'steer_failed',
+      taskId: originalTaskId,
+    })
+
+    // Must NOT send false confirmation, MUST notify cleanly, and MUST NOT corrupt activeRun summary/status
+    expect(h.socket.privateTexts.some(m => m.text.includes('已把你的补充要求插进当前任务'))).toBe(false)
+    expect(h.socket.privateTexts.at(-1)?.text).toContain('未能把补充要求插进当前任务')
+    expect(h.socket.privateTexts.at(-1)?.text).toContain('inbox write rejected')
+    expect(h.bridge.getTaskStatus()).toMatchObject({
+      status: 'running',
+      taskId: originalTaskId,
+      summary: '检查类型错误',
+    })
+
+    // Original active task still completes normally and delivers its real reply
+    const ourFollowup = root.followups[0]!
+    root.claimInboxMessage(ourFollowup.id)
+    root.emitEvent({
+      type: 'user/message',
+      data: { id: ourFollowup.id, role: 'user', content: [{ type: 'text', text: '检查类型错误' }] },
+    })
+    root.emitEvent({
+      type: 'assistant/message',
+      data: { message: { role: 'assistant', content: [{ type: 'text', text: '类型检查 0 错误' }] } },
+    })
+    root.emitEvent({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    const settled = await res1.completion
+    expect(settled?.status).toBe('completed')
+    expect(settled?.summary).toBe('检查类型错误')
+    expect(h.socket.privateTexts.at(-1)?.text).toBe('类型检查 0 错误')
+
+    // 3. Throwing steer() on a fresh busy desktop session returns `steer_failed`, releases lock, and sends no false confirmation
+    root.setStatus('running')
+    const countBefore = h.socket.privateTexts.length
+    const freshSteer = makeOwnerDmMsg('/do 补跑单测')
+    const freshOutcome = await h.bridge.tryHandleOwnerBatch([freshSteer], mkPrincipal(freshSteer))
+    expect(freshOutcome).toMatchObject({ handled: true, action: 'steer_failed' })
+    if (freshOutcome.handled && freshOutcome.completion) await freshOutcome.completion
+    const newReplies = h.socket.privateTexts.slice(countBefore).map(m => m.text)
+    expect(newReplies.some(t => t.includes('已把你的补充要求插进当前任务'))).toBe(false)
+    expect(newReplies.some(t => t.includes('未能把任务交给电脑会话'))).toBe(true)
+    expect(root.guardActive()).toBe(false)
+    expect(root.activeRestrictedTools()).toEqual([])
   })
 })

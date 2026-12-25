@@ -136,7 +136,11 @@ export interface SqlStatementLike {
   all(...params: unknown[]): Array<Record<string, unknown>>
 }
 /** Minimal synchronous SQLite database handle matching `node:sqlite` `DatabaseSync`. */
-export interface SqlDatabaseLike { exec(sql: string): void; prepare(sql: string): SqlStatementLike }
+export interface SqlDatabaseLike {
+  readonly isTransaction?: boolean | undefined
+  exec(sql: string): void
+  prepare(sql: string): SqlStatementLike
+}
 /** Statement factory passed into `AvenloCoreDbPort` transaction callbacks. */
 export type SqlPrepareFn = (sql: string) => SqlStatementLike
 /** Shared `$DSH_HOME/avenlo/avenlo-core.sqlite` WAL port provided by `ctx.avenloCoreDb`. */
@@ -151,7 +155,7 @@ export type AvenloSqlSource = AvenloCoreDbPort | SqlDatabaseLike
 /** Unified transaction-safe SQL execution facade avoiding nested `BEGIN IMMEDIATE`. */
 export interface SqlRunner {
   execDdl(ddl: string): void
-  read<T>(fn: (prepare: SqlPrepareFn) => T, fallback: T): T
+  read<T>(fn: (prepare: SqlPrepareFn, db: SqlDatabaseLike) => T, fallback: T): T
   writeTx<T>(fn: (prepare: SqlPrepareFn, db: SqlDatabaseLike) => T, notifyDomain?: string): T
   notifyDomain(domain: string, detail?: Record<string, unknown>): void
 }
@@ -160,7 +164,13 @@ const activePortTxBySource = new WeakMap<
   AvenloCoreDbPort,
   { readonly db: SqlDatabaseLike; readonly prepare: SqlPrepareFn; depth: number; spSeq: number; readonly pendingDomains: Set<string> }
 >()
+const activePortTxDepthByDb = new WeakMap<SqlDatabaseLike, number>()
 const activeRawTxByDb = new WeakMap<SqlDatabaseLike, { depth: number; spSeq: number }>()
+
+/** Report whether `db` is currently executing inside an active SQLite write transaction. */
+export function isInActiveWriteTx(db: SqlDatabaseLike): boolean {
+  return db.isTransaction === true || activeRawTxByDb.has(db) || (activePortTxDepthByDb.get(db) ?? 0) > 0
+}
 
 function runWithSavepoint<T>(db: SqlDatabaseLike, spName: string, fn: () => T): T {
   db.exec(`SAVEPOINT ${spName}`)
@@ -192,8 +202,8 @@ export function resolveSqlRunner(source: AvenloSqlSource): SqlRunner {
       execDdl(ddl) { source.withImmediateTx((db) => { db.exec(ddl) }) },
       read(fn, fallback) {
         const active = activePortTxBySource.get(source)
-        if (active) return fn(active.prepare)
-        return source.withRead((_db, prepare) => fn(prepare), fallback)
+        if (active) return fn(active.prepare, active.db)
+        return source.withRead((db, prepare) => fn(prepare, db), fallback)
       },
       writeTx(fn, notifyDomain) {
         const existing = activePortTxBySource.get(source)
@@ -211,11 +221,15 @@ export function resolveSqlRunner(source: AvenloSqlSource): SqlRunner {
         const pendingDomains = new Set<string>()
         const result = source.withImmediateTx((db, prepare) => {
           activePortTxBySource.set(source, { db, prepare, depth: 1, spSeq: 0, pendingDomains })
+          activePortTxDepthByDb.set(db, (activePortTxDepthByDb.get(db) ?? 0) + 1)
           try {
             const out = fn(prepare, db)
             if (notifyDomain) pendingDomains.add(notifyDomain)
             return out
           } finally {
+            const nextDepth = (activePortTxDepthByDb.get(db) ?? 1) - 1
+            if (nextDepth <= 0) activePortTxDepthByDb.delete(db)
+            else activePortTxDepthByDb.set(db, nextDepth)
             activePortTxBySource.delete(source)
           }
         })
@@ -230,7 +244,7 @@ export function resolveSqlRunner(source: AvenloSqlSource): SqlRunner {
   const prepare: SqlPrepareFn = sql => source.prepare(sql)
   return {
     execDdl(ddl) { source.exec(ddl) },
-    read(fn) { return fn(prepare) },
+    read(fn) { return fn(prepare, source) },
     notifyDomain() {
       // Standalone raw DatabaseSync has no cross-domain event bus.
     },

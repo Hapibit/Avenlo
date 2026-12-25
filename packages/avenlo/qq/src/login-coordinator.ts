@@ -8,13 +8,14 @@
 
 import { BiliQrLoginService } from './bili-qr-login.ts'
 import {
-  errorMessageOf,
+  buildLoginStateSnapshot,
+  classifyStartFailureCode,
   extractUinAndNick,
   formatMirrorValidationMessage,
   isTerminalWebuiPollError,
-  maskUin,
-  parseUrlPort,
+  LOCAL_IMPORT_VALIDATION_CODES,
   resolveAuthenticatedOneBotEndpoint,
+  resolvePolledLoginPhase,
   resolveSetModeConfigPatch,
   VALID_UIN_RE,
   waitWebuiReady,
@@ -31,6 +32,7 @@ import {
   type DetectedQqInfo,
 } from './napcat-provisioner.ts'
 import { NapCatWebUI, normalizeLoopbackWebuiUrl } from './napcat-webui.ts'
+import { errorMessageOf, maskIdentifier } from './qq-shared-utils.ts'
 import { renderQrSvgDataUrl } from './qr-svg.ts'
 import type {
   LoggerLike,
@@ -55,16 +57,6 @@ export {
   type QqLoginCoordinatorOptions,
 } from './login-coordinator-helpers.ts'
 
-const LOCAL_IMPORT_VALIDATION_CODES: ReadonlySet<string> = new Set([
-  'LOCAL_PATH_EMPTY',
-  'LOCAL_PATH_UNSAFE',
-  'LOCAL_PATH_NOT_FOUND',
-  'INVALID_ZIP_MAGIC',
-  'INVALID_NAPCAT_LAYOUT',
-  'UNSAFE_SYMLINK',
-  'ZIP_BOMB_LIMIT',
-])
-
 /** Orchestrates managed/external QQ NapCat login and Bilibili Passport QR login. */
 export class QqLoginCoordinator implements QqLoginController {
   /** Managed NapCat installer and process provisioner. */
@@ -85,6 +77,7 @@ export class QqLoginCoordinator implements QqLoginController {
   private readonly log: LoggerLike | undefined
 
   private webui: NapCatWebUI | null = null
+  private authEpoch = 0
   private installAbort: AbortController | null = null
   private installEpoch = 0
   private startAbort: AbortController | null = null
@@ -143,46 +136,24 @@ export class QqLoginCoordinator implements QqLoginController {
       qq = detectedQq
       managed = detectedManaged
     }
-    const gwConnected = this.isGatewayConnected?.() === true
-    const isLogin = this.loginIsLogin
-    const phase: QqLoginPhase = isLogin ? 'ready' : this.loginPhase
-    const webuiPort = mode === 'managed' ? (managed?.webuiPort ?? 0) : parseUrlPort(cfg.webuiUrl)
-    const onebotPort = mode === 'managed' ? (managed?.onebotPort ?? 0) : parseUrlPort(cfg.wsUrl)
-    const webuiUrl = mode === 'managed'
-      ? (webuiPort > 0 ? `http://127.0.0.1:${webuiPort}` : '')
-      : cfg.webuiUrl
-    const hasWebuiToken = mode === 'managed' ? Boolean(managed?.webuiToken) : Boolean(cfg.webuiToken)
-
-    return {
-      safetyAcknowledged: cfg.safetyAcknowledged,
-      mode,
-      platformSupported: this.platform === 'win32',
-      qq: { installed: qq?.installed ?? false, running: qq ? qq.running : null },
-      napcat: {
-        installed: mode === 'managed' ? Boolean(managed?.installed) : Boolean(cfg.wsUrl || cfg.webuiUrl),
-        running: mode === 'managed' ? Boolean(managed?.running) : (gwConnected || this.loginIsLogin),
-        version: managed?.version ?? '',
-        ...(managed?.installed ? { assetKind: managed.assetKind } : {}),
-        webuiPort,
-        onebotPort,
-        webuiUrl,
-        mirrorBase: (cfg.mirrorBase ?? '').trim(),
-        hasWebuiToken,
-        lastError: this.napcatLastError || this.provisioner.lastError,
-        lastErrorCode: this.napcatLastErrorCode,
-      },
-      installJob: { ...this.installJob },
-      login: {
-        phase,
-        isLogin,
-        qrDataUrl: isLogin ? '' : this.loginQrDataUrl,
-        error: this.loginError,
-        maskedUin: maskUin(effectiveUin),
-        nickname: this.authenticatedNickname,
-        quickList: this.quickList,
-      },
+    return buildLoginStateSnapshot({
+      cfg,
+      platform: this.platform,
+      effectiveUin,
+      qq,
+      managed,
+      gwConnected: this.isGatewayConnected?.() === true,
+      loginIsLogin: this.loginIsLogin,
+      loginPhase: this.loginPhase,
+      loginQrDataUrl: this.loginQrDataUrl,
+      loginError: this.loginError,
+      authenticatedNickname: this.authenticatedNickname,
+      quickList: this.quickList,
+      installJob: this.installJob,
+      napcatLastError: this.napcatLastError || this.provisioner.lastError,
+      napcatLastErrorCode: this.napcatLastErrorCode,
       bili: this.bili.getSnapshot(),
-    }
+    })
   }
 
   /** Execute one owner-triggered QQ or Bilibili login action and return the updated snapshot. */
@@ -207,6 +178,7 @@ export class QqLoginCoordinator implements QqLoginController {
         return { ok: true, value: await this.getLoginState() }
       }
       case 'qq_stop': {
+        this.authEpoch += 1
         this.cancelPendingStart()
         this.onDisconnectGateway?.()
         this.disposeWebui()
@@ -221,6 +193,7 @@ export class QqLoginCoordinator implements QqLoginController {
         }
         this.napcatLastError = ''
         this.napcatLastErrorCode = ''
+        this.switchingAccount = false
         this.resetLoginVisualState('idle')
         this.lastAuthenticatedSignature = ''
         return { ok: true, value: await this.getLoginState() }
@@ -332,6 +305,7 @@ export class QqLoginCoordinator implements QqLoginController {
         ...(resolved.fieldErrors ? { fieldErrors: resolved.fieldErrors } : {}),
       }
     }
+    this.authEpoch += 1
     this.updateConfig(resolved.patch)
     this.disposeWebui()
     this.napcatLastError = ''
@@ -382,6 +356,7 @@ export class QqLoginCoordinator implements QqLoginController {
         if (this.installJob.state === 'running') {
           return { ok: true, value: await this.getLoginState() }
         }
+        this.authEpoch += 1
         this.cancelPendingStart()
         this.onDisconnectGateway?.()
         this.disposeWebui()
@@ -455,9 +430,15 @@ export class QqLoginCoordinator implements QqLoginController {
     this.loginError = ''
   }
 
+  private abortSwitchVisualState(): void {
+    this.switchingAccount = false
+    this.loginPhase = 'idle'
+  }
+
   private async handleSwitchAccount(): Promise<RpcResult<QqLoginStateSnapshot, 'SAFETY_REQUIRED' | 'UNAVAILABLE'>> {
     const blocked = this.requireSafety()
     if (blocked) return blocked
+    const switchEpoch = ++this.authEpoch
     this.onDisconnectGateway?.()
     this.switchingAccount = true
     this.authenticatedUin = ''
@@ -468,53 +449,85 @@ export class QqLoginCoordinator implements QqLoginController {
     this.napcatLastErrorCode = ''
     this.resetLoginVisualState('generating_qrcode')
     if (this.getConfig().onebotMode === 'managed') {
-      if (this.webui) { await this.webui.logout(); this.disposeWebui() }
-      const stopRes = await this.provisioner.stop()
-      if (!stopRes.ok) {
-        const msg = stopRes.error ?? '切换账号前停止 NapCat 失败，请手动关闭后台进程后重试'
+      if (this.webui) {
+        try {
+          await this.webui.logout()
+        } catch (err) {
+          this.log?.warn?.(`[avenlo-qq/login] webui logout during switch_account failed: ${errorMessageOf(err)}`)
+        } finally {
+          this.disposeWebui()
+        }
+      }
+      try {
+        const stopRes = await this.provisioner.stop()
+        if (!stopRes.ok) {
+          const msg = stopRes.error ?? '切换账号前停止 NapCat 失败，请手动关闭后台进程后重试'
+          this.napcatLastError = msg
+          this.napcatLastErrorCode = 'stop-failed'
+          this.abortSwitchVisualState()
+          return { ok: false, code: 'UNAVAILABLE', message: msg }
+        }
+        await this.provisioner.clearStaleQr()
+        if (this.isAuthStale(switchEpoch)) {
+          if (this.disposed) { this.abortSwitchVisualState(); return { ok: false, code: 'UNAVAILABLE', message: '登录协调器已释放' } }
+          return { ok: true, value: await this.getLoginState() }
+        }
+        await this.startManagedAndFetchQr(false)
+        if (this.isAuthStale(switchEpoch)) return { ok: true, value: await this.getLoginState() }
+        if (
+          this.loginPhase === 'idle'
+          || this.loginPhase === 'need_provision'
+          || (this.loginPhase === 'generating_qrcode' && !this.startingManaged)
+        ) {
+          this.switchingAccount = false
+          if (this.loginPhase === 'generating_qrcode') this.loginPhase = 'idle'
+        }
+        return { ok: true, value: await this.getLoginState() }
+      } catch (err) {
+        const msg = errorMessageOf(err)
         this.napcatLastError = msg
-        this.napcatLastErrorCode = 'stop-failed'
-        this.loginPhase = 'idle'
+        this.napcatLastErrorCode = 'switch-failed'
+        this.abortSwitchVisualState()
         return { ok: false, code: 'UNAVAILABLE', message: msg }
       }
-      await this.provisioner.clearStaleQr()
-      await this.startManagedAndFetchQr(false)
-      return { ok: true, value: await this.getLoginState() }
     }
     let webui: NapCatWebUI | null = null
     try { webui = await this.ensureWebui(true) } catch (err) {
-      this.loginError = errorMessageOf(err)
-      this.loginPhase = 'idle'
+      if (!this.isAuthStale(switchEpoch)) { this.loginError = errorMessageOf(err); this.abortSwitchVisualState() }
       return { ok: true, value: await this.getLoginState() }
     }
+    if (this.isAuthStale(switchEpoch)) return { ok: true, value: await this.getLoginState() }
     if (!webui) {
-      this.loginPhase = 'idle'
+      this.abortSwitchVisualState()
       return { ok: false, code: 'UNAVAILABLE', message: '外部模式未配置本机 WebUI 凭据，请在外部 NapCat 中切换账号后重连' }
     }
     const stillLoggedInMsg = '外部 NapCat 仍保持原账号登录，请先在外部 NapCat 中退出当前账号后再获取新二维码'
     try {
       const refreshed = await webui.refreshQr()
+      if (this.isAuthStale(switchEpoch, webui)) return { ok: true, value: await this.getLoginState() }
       if (refreshed.restarting) {
-        this.loginPhase = 'reconnecting'
-        this.loginError = 'NapCat 正在后台重启以切换账号，请稍等十几秒后再试'
+        this.loginPhase = 'reconnecting'; this.loginError = 'NapCat 正在后台重启以切换账号，请稍等十几秒后再试'
         return { ok: true, value: await this.getLoginState() }
       }
       if (refreshed.qrcodeurl) {
         this.setQrSvgReady(refreshed.qrcodeurl)
-        await this.refreshQuickListBestEffort(webui)
+        await this.refreshQuickListBestEffort(webui, switchEpoch)
         return { ok: true, value: await this.getLoginState() }
       }
       const st = await webui.checkStatus()
+      if (this.isAuthStale(switchEpoch, webui)) return { ok: true, value: await this.getLoginState() }
       if (st.isLogin) {
-        this.loginPhase = 'idle'
-        this.loginError = stillLoggedInMsg
+        this.abortSwitchVisualState(); this.loginError = stillLoggedInMsg
         return { ok: true, value: await this.getLoginState() }
       }
-      this.setQrSvgReady(st.qrcodeurl || (await webui.getQr()).qrcode)
-      await this.refreshQuickListBestEffort(webui)
+      const qrCode = st.qrcodeurl || (await webui.getQr()).qrcode
+      if (this.isAuthStale(switchEpoch, webui)) return { ok: true, value: await this.getLoginState() }
+      this.setQrSvgReady(qrCode)
+      await this.refreshQuickListBestEffort(webui, switchEpoch)
     } catch (err) {
+      if (this.isAuthStale(switchEpoch, webui)) return { ok: true, value: await this.getLoginState() }
       const msg = errorMessageOf(err)
-      this.loginPhase = 'idle'
+      this.abortSwitchVisualState()
       this.loginError = /QQ Is Logined|已经登录/iu.test(msg) ? stillLoggedInMsg : msg
     }
     return { ok: true, value: await this.getLoginState() }
@@ -523,30 +536,32 @@ export class QqLoginCoordinator implements QqLoginController {
   private async handleQrRefresh(): Promise<RpcResult<QqLoginStateSnapshot, 'SAFETY_REQUIRED' | 'UNAVAILABLE'>> {
     const blocked = this.requireSafety()
     if (blocked) return blocked
+    const epoch = this.authEpoch
     const webui = await this.ensureWebui()
-    if (!webui) return { ok: false, code: 'UNAVAILABLE', message: 'NapCat WebUI 尚未就绪，请先启动 NapCat' }
+    if (!webui || this.isAuthStale(epoch, webui)) return { ok: false, code: 'UNAVAILABLE', message: 'NapCat WebUI 尚未就绪，请先启动 NapCat' }
     const isManaged = this.getConfig().onebotMode === 'managed'
     const refreshStartedAt = this.nowMs()
-    if (isManaged) await this.provisioner.clearStaleQr()
+    if (isManaged) {
+      await this.provisioner.clearStaleQr()
+      if (this.isAuthStale(epoch, webui)) return { ok: true, value: await this.getLoginState() }
+    }
     try {
       const refreshed = await webui.refreshQr()
+      if (this.isAuthStale(epoch, webui)) return { ok: true, value: await this.getLoginState() }
       if (refreshed.restarting) {
-        this.loginPhase = 'reconnecting'
-        this.loginError = 'NapCat 正在后台重启，请稍等十几秒后再试'
+        this.loginPhase = 'reconnecting'; this.loginError = 'NapCat 正在后台重启，请稍等十几秒后再试'
         return { ok: true, value: await this.getLoginState() }
       }
-      if (refreshed.qrcodeurl) {
-        this.loginQrText = refreshed.qrcodeurl
-        this.loginQrDataUrl = renderQrSvgDataUrl(refreshed.qrcodeurl)
-      }
+      if (refreshed.qrcodeurl) { this.loginQrText = refreshed.qrcodeurl; this.loginQrDataUrl = renderQrSvgDataUrl(refreshed.qrcodeurl) }
       if (isManaged) {
         const png = await this.provisioner.readQrPng(refreshStartedAt)
+        if (this.isAuthStale(epoch, webui)) return { ok: true, value: await this.getLoginState() }
         if (png) this.loginQrDataUrl = png
       }
-      if (!this.loginQrDataUrl) await this.fetchQrAndQuickList(webui, isManaged)
+      if (!this.loginQrDataUrl) await this.fetchQrAndQuickList(webui, isManaged, epoch)
       else { this.loginPhase = 'waiting_qrcode'; this.loginError = '' }
     } catch (err) {
-      this.applyWebuiError(err)
+      if (!this.isAuthStale(epoch, webui)) this.applyWebuiError(err)
     }
     return { ok: true, value: await this.getLoginState() }
   }
@@ -557,23 +572,25 @@ export class QqLoginCoordinator implements QqLoginController {
     const blocked = this.requireSafety()
     if (blocked) return blocked
     const uin = (input.uin ?? '').replace(/\D/gu, '')
-    if (!VALID_UIN_RE.test(uin)) {
-      return { ok: false, code: 'VALIDATION_ERROR', message: '快速登录需要有效的 QQ 号', fieldErrors: { uin: '无效 QQ 号' } }
-    }
+    if (!VALID_UIN_RE.test(uin)) return { ok: false, code: 'VALIDATION_ERROR', message: '快速登录需要有效的 QQ 号', fieldErrors: { uin: '无效 QQ 号' } }
+    const epoch = this.authEpoch
     const webui = await this.ensureWebui()
-    if (!webui) return { ok: false, code: 'UNAVAILABLE', message: 'NapCat WebUI 尚未就绪，无法快速登录' }
+    if (!webui || this.isAuthStale(epoch, webui)) return { ok: false, code: 'UNAVAILABLE', message: 'NapCat WebUI 尚未就绪，无法快速登录' }
     try {
       await webui.quickLogin(uin)
-      this.loginPhase = 'initializing'
-      this.loginError = ''
+      if (this.isAuthStale(epoch, webui)) return { ok: true, value: await this.getLoginState() }
+      this.loginPhase = 'initializing'; this.loginError = ''
       await this.pollQqInternal()
     } catch (err) {
-      this.applyWebuiError(err)
+      if (!this.isAuthStale(epoch, webui)) this.applyWebuiError(err)
     }
     return { ok: true, value: await this.getLoginState() }
   }
 
   private isDisposed(): boolean { return this.disposed }
+  private isAuthStale(epoch: number, webui?: NapCatWebUI | null): boolean {
+    return this.disposed || this.authEpoch !== epoch || (webui !== undefined && this.webui !== webui)
+  }
 
   private startBackgroundInstall(asset?: 'shell' | 'node', mirrorBase?: string, force = false): void {
     if (this.installJob.state === 'running') return
@@ -647,6 +664,12 @@ export class QqLoginCoordinator implements QqLoginController {
     this.startingManaged = false
   }
 
+  private resetGeneratingPhaseIfCurrent(epoch: number): void {
+    if (this.startEpoch === epoch && this.loginPhase === 'generating_qrcode') {
+      this.loginPhase = 'idle'
+    }
+  }
+
   private async startManagedAndFetchQr(allowQqRunning: boolean): Promise<void> {
     const epoch = ++this.startEpoch
     if (this.startAbort) this.startAbort.abort()
@@ -660,12 +683,10 @@ export class QqLoginCoordinator implements QqLoginController {
     const isAborted = (): boolean => startCtrl.signal.aborted || this.disposed || this.startEpoch !== epoch
     try {
       const res = await this.provisioner.start({ allowQqRunning })
-      if (isAborted() || res.cancelled) return
+      if (isAborted() || res.cancelled) { this.resetGeneratingPhaseIfCurrent(epoch); return }
       if (!res.ok) {
         this.napcatLastError = res.error ?? '启动 NapCat 失败'
-        this.napcatLastErrorCode = res.needsQqStop
-          ? 'qq-running'
-          : (res.needsUac ? 'uac-required' : (res.needsInstall ? 'need-provision' : 'start-failed'))
+        this.napcatLastErrorCode = classifyStartFailureCode(res)
         this.loginPhase = res.needsInstall ? 'need_provision' : 'idle'
         return
       }
@@ -685,7 +706,7 @@ export class QqLoginCoordinator implements QqLoginController {
         isAborted,
         signal: startCtrl.signal,
       })
-      if (isAborted() || ready.kind === 'aborted') return
+      if (isAborted() || ready.kind === 'aborted') { this.resetGeneratingPhaseIfCurrent(epoch); return }
       if (ready.kind === 'logged_in') { await this.pollQqInternal(true); return }
       if (ready.kind === 'qr') {
         this.setQrSvgReady(ready.qrcode)
@@ -707,127 +728,99 @@ export class QqLoginCoordinator implements QqLoginController {
     }
   }
 
-  private async applyManagedQrFallback(): Promise<boolean> {
+  private async applyManagedQrFallback(epoch: number, webui: NapCatWebUI): Promise<boolean> {
     const observed = this.provisioner.getObservedQrUrl()
-    if (observed) { this.loginQrText = observed; this.loginQrDataUrl = renderQrSvgDataUrl(observed); return true }
+    if (observed) {
+      if (this.isAuthStale(epoch, webui)) return false
+      this.loginQrText = observed; this.loginQrDataUrl = renderQrSvgDataUrl(observed); return true
+    }
     const png = await this.provisioner.readQrPng(0)
-    if (png) { this.loginQrDataUrl = png; return true }
-    return false
+    if (!png || this.isAuthStale(epoch, webui)) return false
+    this.loginQrDataUrl = png; return true
   }
 
-  private async fetchQrAndQuickList(webui: NapCatWebUI, isManaged: boolean): Promise<void> {
+  private async fetchQrAndQuickList(webui: NapCatWebUI, isManaged: boolean, epoch = this.authEpoch): Promise<void> {
+    if (this.isAuthStale(epoch, webui)) return
     const startedAt = this.nowMs()
-    this.loginPhase = 'generating_qrcode'
-    this.loginError = ''
+    this.loginPhase = 'generating_qrcode'; this.loginError = ''
     try {
       const qr = await webui.getQr()
-      if (qr.qrcode) {
-        this.loginQrText = qr.qrcode
-        this.loginQrDataUrl = renderQrSvgDataUrl(qr.qrcode)
-      }
+      if (this.isAuthStale(epoch, webui)) return
+      if (qr.qrcode) { this.loginQrText = qr.qrcode; this.loginQrDataUrl = renderQrSvgDataUrl(qr.qrcode) }
       if (isManaged) {
         const png = await this.provisioner.readQrPng(startedAt)
+        if (this.isAuthStale(epoch, webui)) return
         if (png) this.loginQrDataUrl = png
       }
-      this.loginPhase = 'waiting_qrcode'
-      this.loginIsLogin = false
+      this.loginPhase = 'waiting_qrcode'; this.loginIsLogin = false
     } catch (err) {
+      if (this.isAuthStale(epoch, webui)) return
       const msg = errorMessageOf(err)
-      if (/QQ Is Logined|已经登录/iu.test(msg)) {
-        await this.pollQqInternal()
-        return
-      }
-      if (isTerminalWebuiPollError(err)) {
-        this.loginPhase = 'idle'
-        this.loginIsLogin = false
-        this.loginError = msg
-        return
-      }
-      if (isManaged && !this.loginQrDataUrl && await this.applyManagedQrFallback()) {
+      if (/QQ Is Logined|已经登录/iu.test(msg)) { await this.pollQqInternal(); return }
+      if (isTerminalWebuiPollError(err)) { this.loginPhase = 'idle'; this.loginIsLogin = false; this.loginError = msg; return }
+      if (isManaged && !this.loginQrDataUrl && await this.applyManagedQrFallback(epoch, webui)) {
+        if (this.isAuthStale(epoch, webui)) return
         this.loginPhase = 'waiting_qrcode'
-      } else {
-        this.loginError = msg
-      }
+      } else if (!this.isAuthStale(epoch, webui)) this.loginError = msg
     }
-    await this.refreshQuickListBestEffort(webui)
+    if (!this.isAuthStale(epoch, webui)) await this.refreshQuickListBestEffort(webui, epoch)
   }
 
-  private async refreshQuickListBestEffort(webui: NapCatWebUI): Promise<void> {
+  private async refreshQuickListBestEffort(webui: NapCatWebUI, epoch = this.authEpoch): Promise<void> {
     try {
       const list = await webui.quickList()
-      this.quickList = list.map(item => ({
-        uin: item.uin,
-        maskedUin: maskUin(item.uin),
-        nickname: item.nickname,
-      }))
-    } catch (err) {
-      this.log?.warn?.(`[avenlo-qq/login] quickList skipped: ${errorMessageOf(err)}`)
-    }
+      if (this.isAuthStale(epoch, webui)) return
+      this.quickList = list.map(item => ({ uin: item.uin, maskedUin: maskIdentifier(item.uin), nickname: item.nickname }))
+    } catch (err) { this.log?.warn?.(`[avenlo-qq/login] quickList skipped: ${errorMessageOf(err)}`) }
   }
 
   private async pollQqInternal(allowWhileStarting = false): Promise<void> {
     if (this.startingManaged && !allowWhileStarting) return
+    const epoch = this.authEpoch
     const cfg = this.getConfig()
     let webui: NapCatWebUI | null
-    try { webui = await this.ensureWebui() } catch (err) { this.applyWebuiError(err); return }
-    if (!webui) return
+    try { webui = await this.ensureWebui() } catch (err) { if (!this.isAuthStale(epoch)) this.applyWebuiError(err); return }
+    if (!webui || this.isAuthStale(epoch, webui)) return
     let status
-    try { status = await webui.checkStatus() } catch (err) { this.applyWebuiError(err); return }
+    try { status = await webui.checkStatus() } catch (err) { if (!this.isAuthStale(epoch, webui)) this.applyWebuiError(err); return }
+    if (this.isAuthStale(epoch, webui)) return
     if (status.isLogin) {
-      this.loginIsLogin = true
-      this.loginPhase = 'ready'
-      this.loginQrDataUrl = ''
-      this.loginQrText = ''
-      this.loginError = ''
-      await this.finalizeQqLogin(webui)
-      return
+      this.loginIsLogin = true; this.loginPhase = 'ready'; this.loginQrDataUrl = ''; this.loginQrText = ''; this.loginError = ''
+      await this.finalizeQqLogin(webui, epoch); return
     }
-    this.loginIsLogin = false
-    this.loginError = status.loginError
-    if (status.isOffline || status.loginPhase === 'offline') {
-      this.loginPhase = 'offline'
-    } else if (
-      status.loginPhase === 'qrcode_scanned' || status.loginPhase === 'initializing'
-      || status.loginPhase === 'reconnecting' || status.loginPhase === 'generating_qrcode'
-      || status.loginPhase === 'ready'
-    ) {
-      this.loginPhase = status.loginPhase
-    } else {
-      this.loginPhase = 'waiting_qrcode'
-    }
+    this.loginIsLogin = false; this.loginError = status.loginError; this.loginPhase = resolvePolledLoginPhase(status)
     if (status.qrcodeurl && status.qrcodeurl !== this.loginQrText) {
-      this.loginQrText = status.qrcodeurl
-      this.loginQrDataUrl = renderQrSvgDataUrl(status.qrcodeurl)
+      this.loginQrText = status.qrcodeurl; this.loginQrDataUrl = renderQrSvgDataUrl(status.qrcodeurl)
     } else if (!this.loginQrDataUrl && cfg.onebotMode === 'managed') {
-      await this.applyManagedQrFallback()
+      await this.applyManagedQrFallback(epoch, webui)
+      if (this.isAuthStale(epoch, webui)) return
     }
-    if (this.quickList.length === 0) await this.refreshQuickListBestEffort(webui)
+    if (this.quickList.length === 0) await this.refreshQuickListBestEffort(webui, epoch)
   }
 
-  private async finalizeQqLogin(webui: NapCatWebUI): Promise<void> {
+  private async finalizeQqLogin(webui: NapCatWebUI, epoch = this.authEpoch): Promise<void> {
+    if (this.isAuthStale(epoch, webui)) return
     this.switchingAccount = false
     const cfg = this.getConfig()
     let uin = this.authenticatedUin || cfg.botQq
     let nickname = this.authenticatedNickname
     try {
       const info = await webui.getLoginInfo()
+      if (this.isAuthStale(epoch, webui)) return
       const extracted = extractUinAndNick(info)
       if (extracted.uin) uin = extracted.uin
       if (extracted.nickname) nickname = extracted.nickname
     } catch (err) {
+      if (this.isAuthStale(epoch, webui)) return
       this.log?.warn?.(`[avenlo-qq/login] getLoginInfo warning: ${errorMessageOf(err)}`)
     }
+    if (this.isAuthStale(epoch, webui)) return
     if (uin) this.authenticatedUin = uin
     if (nickname) this.authenticatedNickname = nickname
-
     const { wsUrl, oneBotToken } = await resolveAuthenticatedOneBotEndpoint({
-      cfg,
-      uin,
-      provisioner: this.provisioner,
-      webui,
-      log: this.log,
+      cfg, uin, provisioner: this.provisioner, webui, log: this.log,
     })
-
+    if (this.isAuthStale(epoch, webui)) return
     const sig = `${wsUrl}|${oneBotToken ?? ''}|${uin}`
     if (uin && wsUrl && sig !== this.lastAuthenticatedSignature) {
       this.lastAuthenticatedSignature = sig
@@ -836,18 +829,19 @@ export class QqLoginCoordinator implements QqLoginController {
   }
 
   private async ensureWebui(force = false): Promise<NapCatWebUI | null> {
+    const epoch = this.authEpoch
     const cfg = this.getConfig()
     let baseUrl = ''
     let token = ''
     if (cfg.onebotMode === 'external') {
-      baseUrl = cfg.webuiUrl.trim()
-      token = (cfg.webuiToken ?? '').trim()
+      baseUrl = cfg.webuiUrl.trim(); token = (cfg.webuiToken ?? '').trim()
     } else {
       const managed = await this.provisioner.detectManaged({ force })
+      if (this.isAuthStale(epoch)) return null
       if (managed.webuiPort > 0) baseUrl = `http://127.0.0.1:${managed.webuiPort}`
       token = managed.webuiToken
     }
-    if (!baseUrl || !token) return null
+    if (!baseUrl || !token || this.isAuthStale(epoch)) return null
     const normalized = normalizeLoopbackWebuiUrl(baseUrl)
     if (!this.webui || force || this.webui.baseUrl !== normalized || this.webui.token !== token || this.webui.disposed) {
       this.disposeWebui()
@@ -872,6 +866,7 @@ export class QqLoginCoordinator implements QqLoginController {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.authEpoch += 1
     this.cancelPendingStart()
     if (this.installAbort) { this.installAbort.abort(); this.installAbort = null }
     this.disposeWebui()

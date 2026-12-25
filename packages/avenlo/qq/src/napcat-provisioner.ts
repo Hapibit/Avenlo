@@ -14,19 +14,22 @@ import { runNapcatInstallPipeline, type NapCatInstallProgress } from './napcat-i
 import { runNapcatLocalImport } from './napcat-local-import.ts'
 import {
   clearManagedQrPngFiles,
+  collectUniqueValidPorts,
   consumeNapcatOutputLine,
   detectQQUnix,
   detectQQWindows,
   findListeningPidOnPort,
+  findRemainingOpenPort,
+  formatNapcatStartFailure,
   isVerifiedNapcatProcessPid,
   readManagedQrPngFile,
+  stopVerifiedNapcatOnPorts,
+  waitForNapcatPortReady,
   type DetectedQqInfo,
 } from './napcat-qq-detect.ts'
 import {
   asValidPort,
   ensureNapcatTokens,
-  errorMessageOf,
-  isInside,
   isNapcatDir,
   isPortOpen,
   isStandaloneNodeNapcatDir,
@@ -35,12 +38,12 @@ import {
   pickLauncher,
   readJsonSafe,
   readNapcatConfigFiles,
-  samePath,
   scrubSensitiveLine,
+  syncManagedWebuiPort,
   versionFromDirName,
-  waitPortClosed,
   writeJsonAtomic,
 } from './napcat-provisioner-helpers.ts'
+import { errorMessageOf, isInside, samePath } from './qq-shared-utils.ts'
 
 export {
   ensureNapcatTokens,
@@ -187,8 +190,9 @@ export class NapCatProvisioner {
   private readonly qqCommonPaths: readonly string[] | null
   private child: ChildProcess | null = null
   private childPid = 0
-  private stopInFlight = false
+  private stopInFlightPromise: Promise<{ readonly ok: boolean; readonly stopped: boolean; readonly error?: string }> | null = null
   private verifiedRunning = false
+  private lastStartTerminateFailed = false
   private startAbort: AbortController | null = null
   private startInFlight: Promise<NapCatStartResult> | null = null
   private installInFlight: Promise<DetectedManagedNapcat & { readonly ok: true; readonly alreadyInstalled: boolean }> | null = null
@@ -301,7 +305,10 @@ export class NapCatProvisioner {
     for (const c of candidates) {
       const resolvedDir = c.dir && isNapcatDir(c.dir) ? c.dir : (c.versionDir ? locateNapcatDir(c.versionDir) : '')
       if (!resolvedDir) continue
-      const cfg = readNapcatConfigFiles(resolvedDir, manifest, uinKey)
+      const manifestMatchesDir = Boolean(manifest && typeof manifest.dir === 'string' && samePath(manifest.dir, resolvedDir, this.platform))
+      const cfg = readNapcatConfigFiles(resolvedDir, manifest, uinKey, {
+        preferManifestWebuiPort: this.verifiedRunning && manifestMatchesDir,
+      })
       const portOpen = asValidPort(cfg.webuiPort) !== null && await isPortOpen(cfg.webuiPort, { timeoutMs: 500 })
       const marker = c.versionDir ? readJsonSafe(join(c.versionDir, '.dsh-napcat.json')) : null
       const asset = (typeof marker?.asset === 'string' ? marker.asset : '')
@@ -502,38 +509,26 @@ export class NapCatProvisioner {
   }
 
   private resetChildState(): void {
-    this.childState.exitCode = null
-    this.childState.exitSignal = null
-    this.childState.exited = false
-    this.childState.spawnError = ''
-    this.childState.startupHint = ''
-    this.childState.observedPort = 0
-    this.childState.observedQrUrl = ''
+    Object.assign(this.childState, {
+      exitCode: null, exitSignal: null, exited: false,
+      spawnError: '', startupHint: '', observedPort: 0, observedQrUrl: '',
+    })
   }
 
-  private async terminateChildTree(child: ChildProcess | null, fallbackPid = 0): Promise<void> {
-    if (!child || child.exitCode !== null) return
+  private async terminateChildTree(child: ChildProcess | null, fallbackPid = 0): Promise<boolean> {
+    if (!child || child.exitCode !== null) return true
     const pid = child.pid ?? fallbackPid
     if (this.platform === 'win32' && pid > 0) {
-      await this.runExec('taskkill.exe', ['/PID', String(pid), '/T', '/F'], 15_000)
-      return
+      const res = await this.runExec('taskkill.exe', ['/PID', String(pid), '/T', '/F'], 15_000)
+      return !res.error
     }
     try {
       child.kill()
+      return true
     } catch (err) {
       this.log?.warn?.(`[avenlo-qq/napcat] failed to kill NapCat child: ${errorMessageOf(err)}`)
+      return false
     }
-  }
-
-  private formatStartFailure(webuiPort: number, assetKind: 'shell' | 'node'): string {
-    if (this.childState.spawnError) return `NapCat 启动失败：${this.childState.spawnError}`
-    if (this.childState.startupHint) return `NapCat 启动失败：${this.childState.startupHint}`
-    if (this.childState.exitCode !== null) return `NapCat 启动器已退出（code=${this.childState.exitCode}）`
-    if (this.childState.exitSignal) return `NapCat 启动器被终止（${this.childState.exitSignal}）`
-    if (!this.childState.exited && assetKind === 'shell') {
-      return `等待 WebUI 端口 ${webuiPort} 超时：本机 QQ 已拉起但 NapCat 注入未生效（可能是当前 QQ 版本不兼容或被安全软件拦截），建议切换为「免注入独立版」`
-    }
-    return `等待 WebUI 端口 ${webuiPort} 超时`
   }
 
   /** Abort any in-flight `start()` wait loop and terminate its spawned child process. */
@@ -551,13 +546,20 @@ export class NapCatProvisioner {
   async start(
     options: { readonly uin?: string; readonly allowQqRunning?: boolean; readonly waitMs?: number } = {},
   ): Promise<NapCatStartResult> {
-    while (this.startInFlight) {
-      if (!this.startAbort?.signal.aborted) return this.startInFlight
-      const draining = this.startInFlight
-      try {
-        await draining
-      } catch (err) {
-        this.log?.warn?.(`[avenlo-qq/napcat] prior cancelled start settled: ${errorMessageOf(err)}`)
+    while (this.startInFlight || this.stopInFlightPromise) {
+      if (this.stopInFlightPromise) {
+        const stopping = this.stopInFlightPromise
+        try { await stopping } catch (err) {
+          this.log?.warn?.(`[avenlo-qq/napcat] prior stop settled before start: ${errorMessageOf(err)}`)
+        }
+        continue
+      }
+      if (this.startInFlight) {
+        if (!this.startAbort?.signal.aborted) return this.startInFlight
+        const draining = this.startInFlight
+        try { await draining } catch (err) {
+          this.log?.warn?.(`[avenlo-qq/napcat] prior cancelled start settled: ${errorMessageOf(err)}`)
+        }
       }
     }
     const startCtrl = new AbortController()
@@ -578,6 +580,7 @@ export class NapCatProvisioner {
     this.lastError = ''
     this.resetChildState()
     this.verifiedRunning = false
+    this.lastStartTerminateFailed = false
     if (this.platform !== 'win32') return { ok: false, error: '托管启动仅支持 Windows' }
     const managed = await this.detectManaged({ force: true })
     if (isAborted()) return { ok: false, cancelled: true, error: '已取消启动 NapCat' }
@@ -640,67 +643,40 @@ export class NapCatProvisioner {
     this.startedAt = launchTimestamp
     let actualPort = webuiPort
     let wakeWaiter: (() => void) | null = null
-    const wakeLoop = (): void => {
-      const fn = wakeWaiter
-      wakeWaiter = null
-      fn?.()
-    }
-    const waitTick = (ms: number): Promise<void> => {
-      if (isAborted()) return Promise.resolve()
-      return new Promise((resolve) => {
-        const timer = setTimeout(() => {
-          wakeWaiter = null
-          resolve()
-        }, Math.max(1, ms))
-        wakeWaiter = () => {
-          clearTimeout(timer)
-          resolve()
-        }
-      })
-    }
+    const wakeLoop = (): void => { const fn = wakeWaiter; wakeWaiter = null; fn?.() }
+    const waitTick = (ms: number): Promise<void> => (isAborted() ? Promise.resolve() : new Promise((resolve) => {
+      const timer = setTimeout(() => { wakeWaiter = null; resolve() }, Math.max(1, ms))
+      wakeWaiter = () => { clearTimeout(timer); resolve() }
+    }))
     signal.addEventListener('abort', wakeLoop, { once: true })
     this.attachChildOutput(child, wakeLoop)
     child.once('error', (err) => {
-      this.childState.spawnError = errorMessageOf(err)
-      this.childState.exited = true
+      if (this.child === child) {
+        this.childState.spawnError = errorMessageOf(err)
+        this.childState.exited = true
+      }
       wakeLoop()
     })
     child.once('exit', (code, signalName) => {
-      this.childState.exitCode = code
-      this.childState.exitSignal = signalName
-      this.childState.exited = true
+      if (this.child === child) {
+        this.childState.exitCode = code
+        this.childState.exitSignal = signalName
+        this.childState.exited = true
+      }
       wakeLoop()
       if (this.child === child && this.verifiedRunning) {
-        void this.reconcileOwnedProcessAfterExit(actualPort, managed.dir)
+        void this.reconcileOwnedProcessAfterExit(child, actualPort, managed.dir)
       }
     })
 
     const waitMs = options.waitMs && options.waitMs > 0 ? options.waitMs : DEFAULT_NAPCAT_START_WAIT_MS
-    const deadline = this.now() + waitMs
     let ready = false
     try {
-      while (this.now() < deadline) {
-        if (isAborted() || this.childState.spawnError) break
-        if (await isPortOpen(webuiPort, { timeoutMs: 250 })) {
-          if (isAborted()) break
-          ready = true; actualPort = webuiPort; break
-        }
-        const obs = this.childState.observedPort
-        if (obs > 0 && obs !== webuiPort && await isPortOpen(obs, { timeoutMs: 250 })) {
-          if (isAborted()) break
-          ready = true; actualPort = obs; break
-        }
-        if (isAborted()) break
-        if (this.childState.exited) {
-          const cleanZeroExit = this.childState.exitCode === 0
-            && this.childState.exitSignal === null
-            && !this.childState.startupHint
-          if (!cleanZeroExit) break
-          await waitTick(Math.min(300, Math.max(1, deadline - this.now())))
-          continue
-        }
-        await waitTick(Math.min(800, Math.max(1, deadline - this.now())))
-      }
+      const probe = await waitForNapcatPortReady({
+        webuiPort, waitMs, now: this.now, signal, childState: this.childState, waitTick,
+      })
+      ready = probe.ready
+      actualPort = probe.actualPort
     } finally {
       signal.removeEventListener('abort', wakeLoop)
     }
@@ -708,7 +684,7 @@ export class NapCatProvisioner {
       const cancelled = isAborted()
       const failedPid = child.pid ?? this.childPid
       if (child.exitCode === null && child.pid) {
-        await this.terminateChildTree(child, failedPid)
+        this.lastStartTerminateFailed = !(await this.terminateChildTree(child, failedPid))
       }
       if (this.child === child) {
         this.child = null
@@ -721,12 +697,13 @@ export class NapCatProvisioner {
         this.lastError = ''
         return { ok: false, cancelled: true, error: '已取消启动 NapCat', webuiPort, pid: failedPid }
       }
-      const msg = this.formatStartFailure(webuiPort, managed.assetKind)
+      const msg = formatNapcatStartFailure(this.childState, webuiPort, managed.assetKind)
       this.lastError = msg
       return { ok: false, error: msg, needsUac: launcher.needsUac, webuiPort, pid: failedPid, logTail: this.logTail.slice(-20) }
     }
     this.startedAt = launchTimestamp
     this.verifiedRunning = true
+    if (actualPort !== webuiPort) syncManagedWebuiPort(managed.dir, actualPort, webuiToken, this.log)
     const prevManifest = readJsonSafe(this.manifestPath()) ?? {}
     writeJsonAtomic(this.manifestPath(), {
       ...prevManifest,
@@ -740,12 +717,15 @@ export class NapCatProvisioner {
     return { ok: true, pid: this.childPid, webuiPort: actualPort, onebotPort, launcher: launcher.name, needsUac: false }
   }
 
-  private async reconcileOwnedProcessAfterExit(port: number, managedDir: string): Promise<void> {
-    if (this.stopInFlight) return
+  private async reconcileOwnedProcessAfterExit(child: ChildProcess, port: number, managedDir: string): Promise<void> {
+    const isStale = (): boolean => this.child !== child || this.stopInFlightPromise !== null
+    if (isStale()) return
     const exec = (cmd: string, args: readonly string[], timeoutMs: number, maxBuffer?: number) =>
       this.runExec(cmd, args, timeoutMs, maxBuffer)
     const ownerPid = asValidPort(port) !== null ? await findListeningPidOnPort(exec, port) : 0
+    if (isStale()) return
     const verified = ownerPid > 0 && await isVerifiedNapcatProcessPid(exec, ownerPid, managedDir || this.managedRoot())
+    if (isStale()) return
     if (!verified) {
       this.startedAt = 0
       this.verifiedRunning = false
@@ -791,65 +771,71 @@ export class NapCatProvisioner {
   /** Stop this provisioner's spawned child tree (including in-flight `start()`), or a WMI-verified managed NapCat process.
    * @param timeoutMs - Maximum milliseconds to wait for the WebUI port to close.
    * @returns Stop outcome flags and optional failure reason when cleanup cannot be verified. */
-  async stop(timeoutMs = 10_000): Promise<{ readonly ok: boolean; readonly stopped: boolean; readonly error?: string }> {
-    if (this.platform !== 'win32') return { ok: false, stopped: false, error: '托管停止仅支持 Windows' }
+  stop(timeoutMs = 10_000): Promise<{ readonly ok: boolean; readonly stopped: boolean; readonly error?: string }> {
+    if (this.platform !== 'win32') return Promise.resolve({ ok: false, stopped: false, error: '托管停止仅支持 Windows' })
+    if (this.stopInFlightPromise) return this.stopInFlightPromise
+    const run = Promise.resolve().then(() => this.performStop(timeoutMs)).finally(() => {
+      if (this.stopInFlightPromise === run) this.stopInFlightPromise = null
+    })
+    this.stopInFlightPromise = run
+    return run
+  }
+
+  private async performStop(timeoutMs: number): Promise<{ readonly ok: boolean; readonly stopped: boolean; readonly error?: string }> {
     const pendingStart = this.startInFlight
-    const hadStartingChild = Boolean(pendingStart && this.child && this.child.exitCode === null)
-    this.stopInFlight = true
-    try {
+    const startingChild = pendingStart ? this.child : null
+    const hadStartingChild = Boolean(startingChild && startingChild.exitCode === null)
+    const preCancelObservedPort = asValidPort(this.childState.observedPort)
+    let stopped = false
+    let killFailed = false
+    if (pendingStart) {
       this.cancelStart()
-      if (pendingStart) await pendingStart.then(undefined, () => undefined)
-      const childRef = this.child
-      const childPid = childRef && childRef.exitCode === null ? (childRef.pid ?? this.childPid) : 0
-      const wasOwned = this.startedAt > 0
-      const managed = await this.detectManaged({ force: true })
-      const port = asValidPort(managed.webuiPort)
-      const exec = (cmd: string, args: readonly string[], ms: number, maxBuf?: number) => this.runExec(cmd, args, ms, maxBuf)
-      let stopped = hadStartingChild
-      let killFailed = false
-      if (childPid > 0) {
-        const res = await this.runExec('taskkill.exe', ['/PID', String(childPid), '/T', '/F'], 15_000)
-        if (res.error) killFailed = true
+      await pendingStart.then(undefined, () => undefined)
+      if (hadStartingChild) {
+        if (this.lastStartTerminateFailed && startingChild?.exitCode === null) killFailed = true
         else stopped = true
       }
-      const needPortLookup = (!stopped || (hadStartingChild && port !== null && await isPortOpen(port, { timeoutMs: 250 })))
-        && (wasOwned || hadStartingChild || (managed.installed && managed.managed))
-        && port !== null
-      if (needPortLookup) {
-        const ownerPid = await findListeningPidOnPort(exec, port)
-        const verified = ownerPid > 0
-          && ownerPid !== process.pid
-          && await isVerifiedNapcatProcessPid(exec, ownerPid, managed.dir || this.managedRoot())
-        if (verified) {
-          const res = await this.runExec('taskkill.exe', ['/PID', String(ownerPid), '/T', '/F'], 15_000)
-          if (res.error) killFailed = true
-          else stopped = true
-        } else if (ownerPid > 0) {
-          this.log?.warn?.(`[avenlo-qq/napcat] skipped port-based taskkill for unverified PID ${ownerPid} on port ${port}`)
-        }
-      }
-      const portClosed = port === null
-        ? true
-        : (stopped ? await waitPortClosed(port, timeoutMs) : !(await isPortOpen(port, { timeoutMs: 400 })))
-      this.managedCache = null
-      if (!portClosed || (killFailed && childPid > 0 && childRef?.exitCode === null)) {
-        const msg = !portClosed
-          ? `NapCat 停止未完成：本机 WebUI 端口 ${port ?? ''} 仍在监听`
-          : '停止 NapCat 进程失败，请检查权限或手动关闭'
-        this.lastError = msg
-        return { ok: false, stopped: false, error: msg }
-      }
-      this.child = null
-      this.childPid = 0
-      this.startedAt = 0
-      this.verifiedRunning = false
-      this.childState.observedPort = 0
-      this.childState.observedQrUrl = ''
-      if (stopped) this.lastError = ''
-      return { ok: true, stopped }
-    } finally {
-      this.stopInFlight = false
     }
+    const childRef = this.child
+    const childPid = childRef && childRef.exitCode === null ? (childRef.pid ?? this.childPid) : 0
+    const wasOwned = this.startedAt > 0
+    const managed = await this.detectManaged({ force: true })
+    const ports = collectUniqueValidPorts([managed.webuiPort, this.childState.observedPort, preCancelObservedPort])
+    const exec = (cmd: string, args: readonly string[], ms: number, maxBuf?: number) => this.runExec(cmd, args, ms, maxBuf)
+    if (childPid > 0) {
+      const res = await this.runExec('taskkill.exe', ['/PID', String(childPid), '/T', '/F'], 15_000)
+      if (res.error) killFailed = true
+      else stopped = true
+    }
+    if (ports.length > 0 && (wasOwned || hadStartingChild || (managed.installed && managed.managed))) {
+      const portStop = await stopVerifiedNapcatOnPorts({
+        runExec: exec, ports, managedDir: managed.dir || this.managedRoot(), initialStopped: stopped, log: this.log,
+      })
+      stopped = portStop.stopped
+      killFailed = killFailed || portStop.killFailed
+    }
+    const openPort = await findRemainingOpenPort(ports, stopped, timeoutMs)
+    this.managedCache = null
+    const stillAliveChild = killFailed && (
+      (childPid > 0 && childRef?.exitCode === null)
+      || (hadStartingChild && startingChild?.exitCode === null)
+    )
+    if (openPort !== null || stillAliveChild) {
+      const msg = openPort !== null
+        ? `NapCat 停止未完成：本机 WebUI 端口 ${openPort} 仍在监听`
+        : '停止 NapCat 进程失败，请检查权限或手动关闭'
+      this.lastError = msg
+      return { ok: false, stopped: false, error: msg }
+    }
+    this.child = null
+    this.childPid = 0
+    this.startedAt = 0
+    this.verifiedRunning = false
+    this.lastStartTerminateFailed = false
+    this.childState.observedPort = 0
+    this.childState.observedQrUrl = ''
+    if (stopped) this.lastError = ''
+    return { ok: true, stopped }
   }
 
   /** Read NapCat's cached `qrcode.png` as a `data:image/png;base64,...` URI (IHDR `64..2048`, `>= 100B`).
@@ -888,7 +874,7 @@ export class NapCatProvisioner {
     if (this.startAbort && !this.startAbort.signal.aborted) this.startAbort.abort()
     this.qqCache = null
     this.managedCache = null
-    if (!this.stopInFlight) {
+    if (this.stopInFlightPromise === null) {
       this.child = null
       this.childPid = 0
       this.verifiedRunning = false

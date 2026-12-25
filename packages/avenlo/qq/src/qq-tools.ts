@@ -8,6 +8,7 @@
 import { randomUUID } from 'node:crypto'
 import { recordOutboundOwnerVideoLinks } from './media-preprocess.ts'
 import { MAX_MANUAL_TEXT_CHARS, type QqChatService } from './qq-chat-service.ts'
+import { isRecord } from './qq-shared-utils.ts'
 import { QQ_ID_RE, sliceUtf16Safe, type LoggerLike, type QqGatewayStatus } from './types.ts'
 import type { CompanionSurfLedger } from './video-surf.ts'
 
@@ -118,10 +119,6 @@ export interface QqDesktopToolsDeps {
   readonly log?: LoggerLike | undefined
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
 function isToolsRegistry(value: unknown): value is StructuralToolsRegistry {
   return isRecord(value) && typeof value.register === 'function'
 }
@@ -213,11 +210,52 @@ function createInvalidArgsError(detail: string): Error {
   return err
 }
 
-function assertAllowedKeys(raw: Record<string, unknown>, allowed: ReadonlySet<string>, toolName: string): void {
-  const extra = Object.keys(raw).filter(k => raw[k] !== undefined && !allowed.has(k))
+const FORBIDDEN_PROTO_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype'])
+const QQ_SEND_RAW_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  'target_type', 'targetType', 'target_id', 'targetId', 'text',
+])
+const QQ_SEND_CANONICAL_KEYS = ['target_type', 'target_id', 'text'] as const
+const QQ_SEND_CANONICAL_ALLOWED_KEYS: ReadonlySet<string> = new Set(QQ_SEND_CANONICAL_KEYS)
+
+function assertAllowedKeys(
+  raw: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  toolName: string,
+  displayAllowed: readonly string[] = [...allowed],
+): void {
+  const forbidden = [...FORBIDDEN_PROTO_KEYS].filter(k => Object.hasOwn(raw, k))
+  const extra = [
+    ...forbidden,
+    ...Object.keys(raw).filter(k => !FORBIDDEN_PROTO_KEYS.has(k) && raw[k] !== undefined && !allowed.has(k)),
+  ]
   if (extra.length > 0) {
-    throw createInvalidArgsError(`${toolName}: unsupported argument(s): ${extra.join(', ')}`)
+    const allowedList = displayAllowed.join(', ')
+    throw createInvalidArgsError(
+      `${toolName}: 不支持的参数：${extra.join(', ')}。仅允许传入：${allowedList}。`,
+    )
   }
+}
+
+function normalizeQqSendArgs(raw: Record<string, unknown>): Record<string, unknown> {
+  const hasOwnDefined = (key: string): boolean => Object.hasOwn(raw, key) && raw[key] !== undefined
+  if (hasOwnDefined('target_type') && hasOwnDefined('targetType')) {
+    throw createInvalidArgsError(
+      `${QQ_SEND_TOOL_NAME}: 不能同时传入 target_type 与 targetType，请仅使用规范字段 target_type（"private" 或 "group"）。`,
+    )
+  }
+  if (hasOwnDefined('target_id') && hasOwnDefined('targetId')) {
+    throw createInvalidArgsError(
+      `${QQ_SEND_TOOL_NAME}: 不能同时传入 target_id 与 targetId，请仅使用规范字段 target_id。`,
+    )
+  }
+  const normalized = Object.create(null) as Record<string, unknown>
+  for (const [key, value] of Object.entries(raw)) {
+    if (value === undefined) continue
+    if (key === 'targetType') normalized.target_type = value
+    else if (key === 'targetId') normalized.target_id = value
+    else normalized[key] = value
+  }
+  return normalized
 }
 
 /**
@@ -237,7 +275,8 @@ export function createQqDesktopToolDefinitions(
   const listContactsTool: QqDesktopToolDefinition = {
     name: QQ_LIST_CONTACTS_TOOL_NAME,
     description:
-      '列出已同步的 QQ 好友、QQ 群与近期 QQ 聊天会话列表（仅主人桌面主会话可用）。'
+      '仅用于通过已连接 QQ 收发聊天消息或查联系人；严禁用于发邮件/QQ邮箱/QQ音乐/QQ空间/查本地文件。'
+      + '列出已同步的 QQ 好友、QQ 群与近期 QQ 聊天会话列表（仅主人桌面主会话可用）。'
       + '支持按关键词搜索、按 private/group 筛选，并可在网关已连接时传 sync=true 实时刷新好友和群列表。',
     planAccess: 'read',
     timeoutMs: 10_000,
@@ -260,24 +299,24 @@ export function createQqDesktopToolDefinitions(
         return { result: JSON.stringify({ ok: false, reason: 'runtime_disposed', conversations: [] }) }
       }
       if (rawArgs !== undefined && !isRecord(rawArgs)) {
-        throw createInvalidArgsError(`${QQ_LIST_CONTACTS_TOOL_NAME}: arguments must be a JSON object.`)
+        throw createInvalidArgsError(`${QQ_LIST_CONTACTS_TOOL_NAME}: 参数必须为 JSON 对象（允许字段：query, type, sync, limit）。`)
       }
       const args: Record<string, unknown> = rawArgs ?? {}
       assertAllowedKeys(args, new Set(['query', 'type', 'sync', 'limit']), QQ_LIST_CONTACTS_TOOL_NAME)
       if (args.query !== undefined && typeof args.query !== 'string') {
-        throw createInvalidArgsError(`${QQ_LIST_CONTACTS_TOOL_NAME}: query must be a string.`)
+        throw createInvalidArgsError(`${QQ_LIST_CONTACTS_TOOL_NAME}: query 必须为字符串（按备注、昵称、群名或 QQ 号筛选）。`)
       }
       if (args.type !== undefined && args.type !== 'all' && args.type !== 'private' && args.type !== 'group') {
-        throw createInvalidArgsError(`${QQ_LIST_CONTACTS_TOOL_NAME}: type must be all, private, or group.`)
+        throw createInvalidArgsError(`${QQ_LIST_CONTACTS_TOOL_NAME}: type 必须为 "all"、"private" 或 "group"。`)
       }
       if (args.sync !== undefined && typeof args.sync !== 'boolean') {
-        throw createInvalidArgsError(`${QQ_LIST_CONTACTS_TOOL_NAME}: sync must be a boolean.`)
+        throw createInvalidArgsError(`${QQ_LIST_CONTACTS_TOOL_NAME}: sync 必须为布尔值（true/false）。`)
       }
       if (
         args.limit !== undefined
         && (typeof args.limit !== 'number' || !Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > 100)
       ) {
-        throw createInvalidArgsError(`${QQ_LIST_CONTACTS_TOOL_NAME}: limit must be an integer between 1 and 100.`)
+        throw createInvalidArgsError(`${QQ_LIST_CONTACTS_TOOL_NAME}: limit 必须为 1–100 之间的整数 (between 1 and 100)。`)
       }
 
       let syncNote: string | undefined
@@ -316,15 +355,22 @@ export function createQqDesktopToolDefinitions(
   const sendTool: QqDesktopToolDefinition = {
     name: QQ_SEND_TOOL_NAME,
     description:
-      '代表主人在桌面主会话中向指定 QQ 好友或 QQ 群发送一条消息（仅主人桌面主会话可用）。'
+      '仅用于通过已连接 QQ 收发聊天消息或查联系人；严禁用于发邮件/QQ邮箱/QQ音乐/QQ空间/查本地文件。'
+      + '代表主人在桌面主会话中向指定 QQ 好友或 QQ 群发送一条消息（仅主人桌面主会话可用）。'
       + '仅主人本人与已加入 QQ 白名单的联系人/群可直接发送；其他非白名单目标会弹出人工确认卡，无确认提供方时拦截。'
       + '发送前校验网关在线、非紧急静音、未屏蔽与频控，并写入 QQ 聊天记录（可先用 avenlo_qq_list_contacts 查询目标）。',
     parameters: {
       type: 'object',
       properties: {
         target_type: { type: 'string', enum: ['private', 'group'], description: '发送目标类型：private（私聊好友）或 group（群聊）。' },
-        target_id: { type: 'string', description: '目标 QQ 号或 QQ 群号。' },
-        text: { type: 'string', description: '要发送的文本消息内容（支持 [旺柴]、[狗头] 等常见 QQ 表情标签）。' },
+        target_id: {
+          type: 'string',
+          description: '目标 QQ 号或 QQ 群号（5–19 位纯数字且不能以 0 开头，或 6–64 位 [A-Za-z0-9_-] OpenID；可先调用 avenlo_qq_list_contacts 获取）。',
+        },
+        text: {
+          type: 'string',
+          description: `要发送的文本消息内容（非空，最多 ${MAX_MANUAL_TEXT_CHARS} 字；支持 [旺柴]、[狗头] 等常见 QQ 表情标签）。`,
+        },
       },
       required: ['target_type', 'target_id', 'text'],
       additionalProperties: false,
@@ -337,38 +383,39 @@ export function createQqDesktopToolDefinitions(
         return { result: JSON.stringify({ ok: false, code: 'UNAVAILABLE', message: 'QQ runtime is disposed.' }) }
       }
       if (!isRecord(rawArgs)) {
-        throw createInvalidArgsError(`${QQ_SEND_TOOL_NAME}: arguments must be a JSON object.`)
+        throw createInvalidArgsError(`${QQ_SEND_TOOL_NAME}: 参数必须为 JSON 对象（必填字段：target_type, target_id, text）。`)
       }
-      const args = rawArgs
-      assertAllowedKeys(args, new Set(['target_type', 'target_id', 'text']), QQ_SEND_TOOL_NAME)
+      assertAllowedKeys(rawArgs, QQ_SEND_RAW_ALLOWED_KEYS, QQ_SEND_TOOL_NAME, QQ_SEND_CANONICAL_KEYS)
+      const args = normalizeQqSendArgs(rawArgs)
+      assertAllowedKeys(args, QQ_SEND_CANONICAL_ALLOWED_KEYS, QQ_SEND_TOOL_NAME, QQ_SEND_CANONICAL_KEYS)
       const targetType = args.target_type
       const targetId = args.target_id
       const text = args.text
       if (targetType !== 'private' && targetType !== 'group') {
-        throw createInvalidArgsError(`${QQ_SEND_TOOL_NAME}: target_type must be "private" or "group".`)
+        throw createInvalidArgsError(`${QQ_SEND_TOOL_NAME}: target_type 必须为 "private"（私聊好友）或 "group"（QQ 群）。`)
       }
       if (typeof targetId !== 'string' || !targetId.trim()) {
-        throw createInvalidArgsError(`${QQ_SEND_TOOL_NAME}: target_id must be a non-empty QQ user or group id.`)
+        throw createInvalidArgsError(`${QQ_SEND_TOOL_NAME}: target_id 必须为非空 QQ 号、群号或 OpenID（可先调用 avenlo_qq_list_contacts 查询）。`)
       }
       if (typeof text !== 'string' || !text.trim()) {
-        throw createInvalidArgsError(`${QQ_SEND_TOOL_NAME}: text must be a non-empty string.`)
+        throw createInvalidArgsError(`${QQ_SEND_TOOL_NAME}: text 必须为非空字符串（最多 ${MAX_MANUAL_TEXT_CHARS} 字）。`)
       }
 
       const cleanTargetId = targetId.trim()
       const cleanText = text.trim()
       const fieldErrors: Record<string, string> = {}
       if (!QQ_ID_RE.test(cleanTargetId)) {
-        fieldErrors.targetId = 'Invalid QQ user or group identifier.'
+        fieldErrors.target_id = 'QQ 号或群号格式无效：需为 5–19 位纯数字（不以 0 开头）或 6–64 位 [A-Za-z0-9_-] OpenID；可先用 avenlo_qq_list_contacts 查询。'
       }
       if (cleanText.length > MAX_MANUAL_TEXT_CHARS) {
-        fieldErrors.text = `Message text must be at most ${MAX_MANUAL_TEXT_CHARS} characters.`
+        fieldErrors.text = `消息内容过长（当前 ${cleanText.length} 字），最多允许 ${MAX_MANUAL_TEXT_CHARS} 字；请精简或分条发送。`
       }
       if (Object.keys(fieldErrors).length > 0) {
         return {
           result: JSON.stringify({
             ok: false,
             code: 'VALIDATION_ERROR',
-            message: 'Invalid manual QQ message payload.',
+            message: '参数校验失败，请按 fieldErrors 中的格式提示修正后重试。',
             fieldErrors,
           }),
         }
@@ -399,8 +446,8 @@ export function createQqDesktopToolDefinitions(
           result: JSON.stringify({
             ok: false,
             code: 'VALIDATION_ERROR',
-            message: 'Target contact or group is blocked.',
-            fieldErrors: { targetId: 'Contact or group is blocked.' },
+            message: '目标联系人或群已被屏蔽，无法发送。',
+            fieldErrors: { target_id: '该联系人或群处于已屏蔽（blocked）状态，请先在 QQ 设置中解除屏蔽。' },
           }),
         }
       }
@@ -484,8 +531,8 @@ export function createQqDesktopToolDefinitions(
             result: JSON.stringify({
               ok: false,
               code: 'VALIDATION_ERROR',
-              message: 'Target contact or group is blocked.',
-              fieldErrors: { targetId: 'Contact or group is blocked.' },
+              message: '目标联系人或群已被屏蔽，无法发送。',
+              fieldErrors: { target_id: '该联系人或群处于已屏蔽（blocked）状态，请先在 QQ 设置中解除屏蔽。' },
             }),
           }
         }

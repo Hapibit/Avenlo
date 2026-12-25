@@ -9,8 +9,11 @@ import {
   CompanionSurfLedger,
   createAvenloQqRuntime,
   createBoundedBase64Cache,
+  createCompanionPromiseRecorder,
   createQqTurnPipeline,
   extractOwnerQqPromise,
+  fetchDouyinShareDigest,
+  looksLikeSecretText,
   preprocessBatchMedia,
   QqMemoryAdapter,
   QqStickerVault,
@@ -482,11 +485,20 @@ describe('Wave 2: QQ owner explicit promise capture (qq-promise-capture & turn-p
   it('extracts explicit owner promises, rejects questions/negations/secrets/short fragments, and isolates social scopes', async () => {
     const validPromises = [
       '我答应你周末带你去吃火锅',
+      '答应你周末带你去海边散步',
+      '答应你的小蛋糕周末买给你',
       '我保证明天早睡绝对不熬夜',
       '说好了周五晚上一起看电影',
       '拉钩下周一起去爬梧桐山',
       '明天一定陪你去公园散步',
       '周末一定把实验报告写完',
+      '大后天一定去帮你整理书架',
+      '周六一定会陪你逛书店',
+      '周日一定按时吃饭不熬夜',
+      '下礼拜一定完成这个新功能',
+      '以后一定早睡不熬夜啦',
+      '一定会按时吃饭不让你担心',
+      '我一定会早睡早起身体好',
       'I promise to finish the report tonight',
     ]
     for (const p of validPromises) {
@@ -505,6 +517,7 @@ describe('Wave 2: QQ owner explicit promise capture (qq-promise-capture & turn-p
       'I won\'t promise to join tomorrow',
       '我答应你 sk-1234567890abcdefghijklmnop',
       '我答应你 password：superSecret99',
+      '```ts\n// 我答应你周末带你去吃火锅\n```',
       '我答应你',
       '说好了',
       '今天午饭吃了牛肉面',
@@ -652,5 +665,142 @@ describe('Wave 2: QQ owner explicit promise capture (qq-promise-capture & turn-p
     pipeDb.close()
     runtime.dispose()
     raw.close()
+  })
+
+  it('enforces owner-promise-extract parity for secrets, retention refusals, non-action future statements, negations, code dumps, and removes recordVoicePromise fallback', () => {
+    const secretSamples = [
+      'github_pat_1234567890abcdef1234',
+      'glpat-abcdefghijklmnop1234',
+      'xoxb-1234567890-abcdef',
+      'AIzaSyD1234567890abcdefghijk',
+      'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123',
+      'token=abc123',
+      'ｔｏｋｅｎ＝abc123',
+      'password=1234',
+      '密码：1234',
+      '我的密码是abc',
+      '密钥为secret_val',
+      '口令=666',
+      '-----BEGIN RSA PRIVATE KEY-----',
+      'sk-12345678',
+      'ghp_1234567890abcdef',
+      'AKIA1234567890ABCDEF',
+      'Bearer abcd12',
+    ]
+    for (const secret of secretSamples) {
+      expect(looksLikeSecretText(secret), `expected secret match for: ${secret}`).toBe(true)
+    }
+
+    const rejectedParityInputs = [
+      // Chinese password / JWT / AIza / GitHub / GitLab / Slack / bare token / short password
+      '我答应你我的密码是1234',
+      '我答应你密钥：abcd',
+      '我答应你口令=8888',
+      '我答应你 token=abc123 别弄丢',
+      '我答应你 password=1234 记住',
+      '我答应你 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123',
+      '我答应你 AIzaSyD1234567890abcdefghijk',
+      '我答应你 github_pat_1234567890abcdef1234',
+      '我答应你 glpat-abcdefghijklmnop1234',
+      '我答应你 xoxb-1234567890-abcdef',
+      // Retention refusals
+      '我答应你明天去跑步，别记这件事',
+      '说好了周末去爬山，不要保存这条',
+      '我保证明天早睡，不许记下来',
+      'I promise to call you tomorrow, don\'t remember this',
+      'I promise to finish it tonight, do not save',
+      // Non-action statement after future-time 一定
+      '明天一定下雨呀',
+      '周末一定降温很多',
+      '今晚一定很热闹吧',
+      // Missing negations & third-party promises
+      '我不会保证明天准时到',
+      '我不会承诺周末一定去',
+      '我没承诺过明天去开会',
+      '我不发誓这种事情',
+      '我不会发誓一定早起',
+      '明天不一定陪你去公园',
+      '不是说好明天去爬山的',
+      'I will not promise to join tomorrow',
+      '他答应你明天去吃火锅',
+      // Stack trace, code syntax, HTML markup, and multiline code/kv dumps
+      'Error: boom\n    at run (/app/index.ts:12:4)\n我答应你明天修好',
+      'function promise() { return "我答应你周末去"; }',
+      '<div>我答应你周末去吃火锅</div>',
+      '我答应你周末去\nline2\nline3\nhost=127.0.0.1\nport=3000',
+    ]
+    for (const bad of rejectedParityInputs) {
+      expect(extractOwnerQqPromise(bad), `expected rejection for: ${bad}`).toBeNull()
+    }
+
+    // Non-newline control characters are sanitized cleanly on legitimate promises
+    expect(extractOwnerQqPromise('我答应你\u0007周末去吃火锅')).toBe('我答应你 周末去吃火锅')
+
+    // createCompanionPromiseRecorder invokes ONLY public recordVoiceCommitment, NEVER recordVoicePromise
+    const internalFallback = vi.fn(async () => true)
+    const recorderNoPublic = createCompanionPromiseRecorder(
+      () => ({ recordVoicePromise: internalFallback } as never),
+    )
+    recorderNoPublic({ text: '我答应你周末带你去吃火锅', nowMs: 1_000, messageId: 'm1' })
+    expect(internalFallback).not.toHaveBeenCalled()
+
+    const publicMethod = vi.fn(async () => true)
+    const recorderPublic = createCompanionPromiseRecorder(() => ({ recordVoiceCommitment: publicMethod }))
+    recorderPublic({ text: '我答应你周末带你去吃火锅', nowMs: 1_000, messageId: 'm2' })
+    expect(publicMethod).toHaveBeenCalledTimes(1)
+  })
+
+  it('logs expected network/offscreen failures in fetchDouyinShareDigest and rethrows programming and abort errors', async () => {
+    const resolvePublic = async (): Promise<readonly string[]> => ['93.184.216.34']
+    const shareUrl = 'https://www.iesdouyin.com/share/video/7123456789'
+    const warnings: string[] = []
+    const log = { warn: (msg: string) => { warnings.push(msg) } }
+
+    // 1. Expected network error logs warning and degrades cleanly to offscreenDriver; offscreen error also logs warning and returns null.
+    const resNull = await fetchDouyinShareDigest(shareUrl, {
+      resolveHostIps: resolvePublic,
+      fetchImpl: async () => { throw new Error('ECONNRESET') },
+      offscreenDriver: {
+        openIsolated: async () => { throw new Error('offscreen window crashed') },
+      },
+      log,
+    })
+    expect(resNull).toBeNull()
+    expect(warnings.some(w => w.includes('Douyin direct share fetch failed') && w.includes('ECONNRESET'))).toBe(true)
+    expect(warnings.some(w => w.includes('Douyin offscreen share fallback failed') && w.includes('offscreen window crashed'))).toBe(true)
+
+    // 2. Programming errors (TypeError, ReferenceError, SyntaxError) and AbortError are ALWAYS rethrown from direct fetch.
+    const fatalErrors: readonly Error[] = [
+      new TypeError('unexpected undefined property'),
+      new ReferenceError('missing symbol'),
+      new SyntaxError('broken syntax'),
+      new DOMException('request aborted', 'AbortError'),
+    ]
+    for (const err of fatalErrors) {
+      await expect(
+        fetchDouyinShareDigest(shareUrl, {
+          resolveHostIps: resolvePublic,
+          fetchImpl: async () => { throw err },
+          offscreenDriver: {
+            openIsolated: async () => { throw new Error('must not be reached on fatal/abort error') },
+          },
+          log,
+        }),
+      ).rejects.toBe(err)
+    }
+
+    // 3. Programming errors and AbortError are also rethrown from offscreenDriver fallback.
+    for (const err of fatalErrors) {
+      await expect(
+        fetchDouyinShareDigest(shareUrl, {
+          resolveHostIps: resolvePublic,
+          fetchImpl: async () => { throw new Error('HTTP 403') },
+          offscreenDriver: {
+            openIsolated: async () => { throw err },
+          },
+          log,
+        }),
+      ).rejects.toBe(err)
+    }
   })
 })

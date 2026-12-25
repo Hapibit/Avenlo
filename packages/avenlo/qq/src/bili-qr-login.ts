@@ -7,8 +7,10 @@
  */
 
 import { COMPANION_KV_DDL } from './config-store.ts'
+import { isRecord, maskIdentifier } from './qq-shared-utils.ts'
 import { renderQrSvgDataUrl } from './qr-svg.ts'
 import {
+  asSqlString,
   resolveSqlRunner,
   type AvenloSqlSource,
   type LoggerLike,
@@ -48,20 +50,6 @@ export type BiliQrPollResult =
   | { readonly ok: true; readonly phase: QqBiliLoginPhase; readonly message: string }
   | { readonly ok: false; readonly error: string }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function asStr(value: unknown): string {
-  return typeof value === 'string' ? value : (typeof value === 'number' ? String(value) : '')
-}
-
-function maskUid(raw: string): string {
-  const s = raw.trim()
-  if (!s) return ''
-  return s.length <= 4 ? '****' : `${s.slice(0, 2)}****${s.slice(-2)}`
-}
-
 function parsePersistedBiliAuth(rawJson: string): PersistedBiliAuth | null {
   let parsed: unknown
   try {
@@ -71,16 +59,16 @@ function parsePersistedBiliAuth(rawJson: string): PersistedBiliAuth | null {
     throw err
   }
   if (!isRecord(parsed)) return null
-  const sessdata = asStr(parsed.SESSDATA).trim()
+  const sessdata = asSqlString(parsed.SESSDATA).trim()
   if (!sessdata) return null
   return {
     SESSDATA: sessdata,
-    bili_jct: asStr(parsed.bili_jct).trim(),
-    buvid3: asStr(parsed.buvid3).trim(),
-    buvid4: asStr(parsed.buvid4).trim(),
-    DedeUserID: asStr(parsed.DedeUserID).trim(),
-    DedeUserID__ckMd5: asStr(parsed.DedeUserID__ckMd5).trim(),
-    uname: asStr(parsed.uname).trim(),
+    bili_jct: asSqlString(parsed.bili_jct).trim(),
+    buvid3: asSqlString(parsed.buvid3).trim(),
+    buvid4: asSqlString(parsed.buvid4).trim(),
+    DedeUserID: asSqlString(parsed.DedeUserID).trim(),
+    DedeUserID__ckMd5: asSqlString(parsed.DedeUserID__ckMd5).trim(),
+    uname: asSqlString(parsed.uname).trim(),
     savedAtMs: typeof parsed.savedAtMs === 'number' && Number.isFinite(parsed.savedAtMs) ? parsed.savedAtMs : 0,
   }
 }
@@ -197,12 +185,12 @@ export class BiliQrLoginService {
       })
       const json: unknown = await res.json()
       if (!isRecord(json) || json.code !== 0 || !isRecord(json.data)) {
-        const msg = isRecord(json) ? (asStr(json.message) || `code ${asStr(json.code)}`) : `HTTP ${res.status}`
+        const msg = isRecord(json) ? (asSqlString(json.message) || `code ${asSqlString(json.code)}`) : `HTTP ${res.status}`
         this.error = `获取 B 站二维码失败：${msg}`
         return { ok: false, error: this.error }
       }
-      const url = asStr(json.data.url).trim()
-      const key = asStr(json.data.qrcode_key).trim()
+      const url = asSqlString(json.data.url).trim()
+      const key = asSqlString(json.data.qrcode_key).trim()
       if (!url || !key) {
         this.error = 'B 站返回了空的二维码数据'
         return { ok: false, error: this.error }
@@ -242,15 +230,15 @@ export class BiliQrLoginService {
       )
       const json: unknown = await res.json()
       if (!isRecord(json) || json.code !== 0 || !isRecord(json.data)) {
-        const msg = isRecord(json) ? (asStr(json.message) || `code ${asStr(json.code)}`) : `HTTP ${res.status}`
+        const msg = isRecord(json) ? (asSqlString(json.message) || `code ${asSqlString(json.code)}`) : `HTTP ${res.status}`
         this.error = `轮询 B 站登录失败：${msg}`
         return { ok: false, error: this.error }
       }
       const d = json.data
       const code = Number(d.code)
-      const message = asStr(d.message)
+      const message = asSqlString(d.message)
       if (code === 0) {
-        const cookies = extractCookiesFromResponse(res, asStr(d.url))
+        const cookies = extractCookiesFromResponse(res, asSqlString(d.url))
         const existing = this.loadAuth()
         const draft: PersistedBiliAuth = {
           SESSDATA: cookies.SESSDATA || existing?.SESSDATA || '',
@@ -305,8 +293,8 @@ export class BiliQrLoginService {
       })
       const json: unknown = await res.json()
       if (isRecord(json) && json.code === 0 && isRecord(json.data)) {
-        const uname = asStr(json.data.uname).trim()
-        const mid = asStr(json.data.mid).trim()
+        const uname = asSqlString(json.data.uname).trim()
+        const mid = asSqlString(json.data.mid).trim()
         return {
           ...draft,
           uname: uname || draft.uname,
@@ -340,7 +328,7 @@ export class BiliQrLoginService {
     const loggedIn = Boolean(auth?.SESSDATA)
     return {
       loggedIn,
-      maskedUid: loggedIn && auth ? maskUid(auth.DedeUserID) : '',
+      maskedUid: loggedIn && auth ? maskIdentifier(auth.DedeUserID) : '',
       uname: loggedIn && auth ? auth.uname : '',
       phase: loggedIn ? 'ok' : this.phase,
       qrDataUrl: loggedIn ? '' : this.qrDataUrl,

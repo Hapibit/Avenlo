@@ -1,3 +1,4 @@
+import { isRecord } from './qq-shared-utils.ts'
 import {
   resolveSqlRunner,
   type AvenloSqlSource,
@@ -59,7 +60,7 @@ export interface PersistedQqSettings {
   readonly mirrorBase: string
 }
 
-/** Backwards-compatible save payload where login and behavior fields default when omitted by legacy callers. */
+/** Save payload for `QqConfigStore.save()` where optional login and behavior fields default when omitted. */
 export type PersistedQqSettingsInput = Omit<
   PersistedQqSettings,
   | 'lastNonSilentTarget'
@@ -112,9 +113,12 @@ export type PersistedQqSettingsInput = Omit<
 
 const VALID_TARGETS: ReadonlySet<QqDeliveryTarget> = new Set(['desktop_pet', 'qq_owner_dm', 'silent'])
 const VALID_BACKENDS: ReadonlySet<QqTtsBackend> = new Set(['edge-whale', 'breeze', 'bailian', 'doubao-seed-2'])
-const VALID_GROUP_REPLY_MODES: ReadonlySet<QqGroupReplyMode> = new Set(['mention', 'smart', 'all'])
-const VALID_VOICE_REPLY_MODES: ReadonlySet<QqVoiceReplyMode> = new Set(['text_only', 'rare', 'balanced', 'frequent', 'voice_first'])
-const VALID_OWNER_AGENT_MODES: ReadonlySet<QqOwnerAgentMode> = new Set(['off', 'explicit', 'auto'])
+/** Valid `QqGroupReplyMode` literals shared across config persistence and settings validation. */
+export const VALID_GROUP_REPLY_MODES: ReadonlySet<QqGroupReplyMode> = new Set(['mention', 'smart', 'all'])
+/** Valid `QqVoiceReplyMode` literals shared across config persistence and settings validation. */
+export const VALID_VOICE_REPLY_MODES: ReadonlySet<QqVoiceReplyMode> = new Set(['text_only', 'rare', 'balanced', 'frequent', 'voice_first'])
+/** Valid `QqOwnerAgentMode` literals shared across config persistence and settings validation. */
+export const VALID_OWNER_AGENT_MODES: ReadonlySet<QqOwnerAgentMode> = new Set(['off', 'explicit', 'auto'])
 
 function normalizeOwnerAgentSessionId(value: unknown): string | null {
   if (typeof value !== 'string') return null
@@ -123,10 +127,6 @@ function normalizeOwnerAgentSessionId(value: unknown): string | null {
     return null
   }
   return trimmed
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function asOptionalNullableString(value: unknown): string | null {

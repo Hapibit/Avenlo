@@ -9,7 +9,7 @@ import type { QqMemoryAdapter } from './memory-lens.ts'
 import type { QqOneBotClient } from './onebot-client.ts'
 import type { QqOutboundRateLimiter } from './qq-humanize.ts'
 import { buildOutboundMessageSegments } from './qq-onebot-codec.ts'
-import { maskIdentifier } from './remote-helpers.ts'
+import { maskIdentifier } from './qq-shared-utils.ts'
 import {
   asQqGroupId,
   asQqUserId,
@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS qq_chat_messages (
   created_at  INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_qq_chat_messages_scope ON qq_chat_messages (scope_key, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_qq_chat_messages_scope_dir_id ON qq_chat_messages (scope_key, direction, id DESC);
 CREATE TABLE IF NOT EXISTS qq_contacts_cache (
   scope_key    TEXT PRIMARY KEY,
   target_type  TEXT NOT NULL CHECK (target_type IN ('private', 'group')),
@@ -464,7 +465,15 @@ export class QqChatService {
            ON CONFLICT(scope_key) DO UPDATE SET
              target_type = excluded.target_type,
              target_id = excluded.target_id,
-             display_name = excluded.display_name,
+             display_name = CASE
+               WHEN excluded.target_id = qq_contacts_cache.target_id
+                 AND (TRIM(excluded.display_name) = ''
+                   OR (TRIM(excluded.display_name) = excluded.target_id
+                     AND TRIM(qq_contacts_cache.display_name) != ''
+                     AND TRIM(qq_contacts_cache.display_name) != qq_contacts_cache.target_id))
+                 THEN qq_contacts_cache.display_name
+               ELSE excluded.display_name
+             END,
              synced_at = excluded.synced_at`,
         )
         for (const friend of friends) {
@@ -576,11 +585,15 @@ export class QqChatService {
         createdAt: sentAt,
       })
       if (scopeKey.startsWith('social_dm:') || scopeKey.startsWith('social_group:')) {
+        const cachedDisplayName = this.#sql.read((prepare) => {
+          const row = prepare('SELECT display_name FROM qq_contacts_cache WHERE scope_key = ? LIMIT 1').get(scopeKey)
+          return asSqlString(row?.display_name).trim()
+        }, '')
         this.#deps.memory.upsertPeerProfile({
           scopeKey: scopeKey as `social_dm:qq:${string}` | `social_group:qq:${string}`,
           surface: input.targetType === 'group' ? 'group' : 'dm',
           externalId: input.targetType === 'group' ? asQqGroupId(targetId) : asQqUserId(targetId),
-          nicknameOrTitle: targetId,
+          nicknameOrTitle: cachedDisplayName || targetId,
           nowMs: sentAt,
         })
       }

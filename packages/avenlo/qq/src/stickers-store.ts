@@ -2,10 +2,9 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
+import { WINDOWS_DEVICE_PREFIX_RE } from './qq-shared-utils.ts'
 import { asSqlString, resolveSqlRunner, sliceUtf16Safe, type AvenloSqlSource, type SqlPrepareFn, type SqlRunner } from './types.ts'
 
-/** Built-in emotional tag presets for the QQ sticker vault. */
-export const DEFAULT_TAGS = ['开心', '卖萌', '生气', '委屈', '无语', '嘲讽', '疑惑', '早晚安'] as const
 /** Tag literal locking a sticker out of random selection (`pickForReply`). */
 export const NEVER_RANDOM = '不随机'
 /** Unified 16 MiB sticker byte ceiling (fixing dsh-aurabot-qq#500). */
@@ -92,7 +91,6 @@ CREATE TABLE IF NOT EXISTS qq_sticker_scopes (
 CREATE INDEX IF NOT EXISTS idx_qq_sticker_scopes_key ON qq_sticker_scopes (scope_key, sticker_id);`.trim()
 
 const SAFE_BLOB_FILENAME_RE = /^[0-9a-f]{64}\.(?:png|gif|webp|jpg)$/u
-const WINDOWS_DEVICE_PREFIX_RE = /^(?:[\\/]{2}[?.][\\/]|[\\/][?]{2}[\\/]|\\[?][\\/])/u
 
 const INJECTION_RE = new RegExp(
   [
@@ -467,19 +465,6 @@ export function pickForReply(
     unit = (x >>> 0) / 0x100000000
   }
   return cands[Math.floor(unit * cands.length) % cands.length] ?? null
-}
-
-/**
- * Select lowest-use `harvested` stickers for capacity eviction (`manual` and `mall` rows are never evicted).
- * @param rows - Current sticker catalog.
- * @param count - Number of rows to evict.
- * @returns Eviction candidates.
- */
-export function pickEvict(rows: readonly StickerRow[], count = 1): StickerRow[] {
-  return count <= 0 ? [] : rows
-    .filter(r => r.source_kind === 'harvested')
-    .sort((a, b) => a.use_count - b.use_count || a.last_used_at_ms - b.last_used_at_ms || a.id - b.id)
-    .slice(0, count)
 }
 
 /**

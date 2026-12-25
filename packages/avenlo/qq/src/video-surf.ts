@@ -1,6 +1,8 @@
 // Adapted from dsh-aurabot-qq/src/bili/{api.js,vision.js} and dsh-aurabot-qq-mods/modules/douyin (MIT).
 import { createHash } from 'node:crypto'
 import {
+  BILI_RISK_CODES,
+  extractBiliHttpRiskCode,
   extractDouyinRouterData,
   fetchDouyinShareDigest,
   frameTimes,
@@ -12,6 +14,7 @@ import {
   type VideoLinkDigest,
 } from './bili-frame-watcher.ts'
 import { isAllowedMediaHost, safeFetchMediaBuffer } from './media-guard.ts'
+import { BILI_API_MAX_BYTES, BILI_HOST_RE, DOUYIN_HOST_RE, isRecord } from './qq-shared-utils.ts'
 import {
   asSqlString,
   resolveSqlRunner,
@@ -40,13 +43,9 @@ export {
 export const PUBLIC_COMMENT_DISABLED = true as const
 /** 24-hour platform risk-control pause duration in milliseconds. */
 export const BILI_RISK_BACKOFF_MS = 24 * 60 * 60 * 1000
-const BILI_RISK_CODES = new Set([10031, 12051, 12015, -352, -412])
 const BILI_WBI_CACHE_TTL_MS = 6 * 60 * 60 * 1000
-const DOUYIN_HOST_RE = /^(?:[^.]+\.)*(?:ies)?douyin\.com$/iu
-const BILI_HOST_RE = /^(?:b23\.tv|(?:[^.]+\.)*bilibili\.com)$/iu
 const BILI_BV_RE = /\b(BV[0-9A-Za-z]{10})\b/u
 const BILI_AV_RE = /\bav(\d+)\b/iu
-const BILI_API_MAX_BYTES = 1_048_576
 
 const MIXIN_KEY_ENC_TAB = [
   46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
@@ -139,47 +138,6 @@ export function signBiliWbiParams(
   const sorted = Object.keys(working).sort().map(k => `${encodeURIComponent(k)}=${encodeURIComponent(working[k] ?? '')}`).join('&')
   const w_rid = createHash('md5').update(`${sorted}${deriveBiliMixinKey(imgKey, subKey)}`).digest('hex')
   return { query: `${sorted}&w_rid=${w_rid}`, w_rid, wts: wtsSec }
-}
-
-/** Candidate Bilibili DASH video stream entry. */
-export interface DashVideoStreamCandidate {
-  readonly id: number
-  readonly baseUrl: string
-  readonly codecs?: string | undefined
-  readonly bandwidth?: number | undefined
-}
-
-/**
- * Select the lowest-bandwidth AVC 360p/480p stream suitable for lightweight frame extraction.
- * @param streams - Available DASH video streams.
- * @returns Preferred stream candidate or `null`.
- */
-export function pickVideoStream(streams: readonly DashVideoStreamCandidate[]): DashVideoStreamCandidate | null {
-  if (!streams.length) return null
-  const avc = streams.filter(s => (s.codecs ?? '').toLowerCase().startsWith('avc'))
-  return [...(avc.length ? avc : streams)].sort((a, b) => {
-    const ap = a.id === 16 || a.id === 32 ? 0 : 1
-    const bp = b.id === 16 || b.id === 32 ? 0 : 1
-    return ap - bp || (a.bandwidth ?? Number.MAX_SAFE_INTEGER) - (b.bandwidth ?? Number.MAX_SAFE_INTEGER)
-  })[0] ?? null
-}
-
-/**
- * Partition a video's leading 6 minutes into progressive danmaku/subtitle inspection windows.
- * @param durationSec - Total video duration in seconds.
- * @returns Ordered `{ start, end }` windows in seconds.
- */
-export function progressiveWindows(durationSec: number): Array<{ start: number; end: number }> {
-  const total = Math.max(1, Math.floor(durationSec))
-  const edges = [0, 30, 90, 180, 360]
-  const out: Array<{ start: number; end: number }> = []
-  for (let i = 0; i + 1 < edges.length; i += 1) {
-    const start = edges[i] ?? 0
-    const nextEdge = edges[i + 1] ?? total
-    if (start >= total) break
-    out.push({ start, end: Math.min(total, nextEdge) })
-  }
-  return out
 }
 
 /**
@@ -539,10 +497,6 @@ function parseBiliVideoIdFromText(text: string): { bvid?: string; aid?: string }
   return null
 }
 
-function isRecord(val: unknown): val is Record<string, unknown> {
-  return typeof val === 'object' && val !== null && !Array.isArray(val)
-}
-
 async function fetchBiliJson(
   url: string,
   headers: Record<string, string>,
@@ -677,7 +631,9 @@ export async function fetchBiliVideoDigest(
       desc: sliceUtf16Safe(asSqlString(data.desc).trim(), 320),
       durationSec: Math.max(0, Math.round(Number(data.duration ?? 0) || 0)),
     }
-  } catch {
+  } catch (err) {
+    const riskCode = extractBiliHttpRiskCode(err)
+    if (riskCode !== undefined) opts?.surf?.recordRiskCode('bilibili', riskCode, nowMs)
     return null
   }
 }
@@ -697,6 +653,7 @@ export async function fetchVideoLinkDigest(
     readonly surf?: CompanionSurfLedger | undefined
     readonly nowMs?: number | undefined
     readonly getBiliCookie?: (() => string | null) | undefined
+    readonly log?: LoggerLike | undefined
   },
 ): Promise<VideoLinkDigest | null> {
   let parsed: URL
@@ -800,6 +757,10 @@ export async function runIdleSurfTick(input: {
         nowMs: input.nowMs,
         log: input.log,
       })
+      if (watched.riskCode !== undefined) {
+        input.surf.recordRiskCode('bilibili', watched.riskCode, input.nowMs)
+        return { surfed: false, reason: `bilibili_api_code:${watched.riskCode}` }
+      }
       const entryId = input.surf.recordSurfEntry({
         platform: 'bilibili',
         videoId,
@@ -833,6 +794,11 @@ export async function runIdleSurfTick(input: {
     }
     return { surfed: false, reason: 'no_unseen_popular_video' }
   } catch (err) {
+    const riskCode = extractBiliHttpRiskCode(err)
+    if (riskCode !== undefined) {
+      input.surf.recordRiskCode('bilibili', riskCode, input.nowMs)
+      return { surfed: false, reason: `bilibili_api_code:${riskCode}` }
+    }
     const msg = err instanceof Error ? err.message : String(err)
     return { surfed: false, reason: `fetch_error:${sliceUtf16Safe(msg, 80)}` }
   }

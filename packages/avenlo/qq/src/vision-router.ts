@@ -1,5 +1,11 @@
 // Adapted from dsh-aurabot-qq/src/core/llm.js (MIT) with provider-aware vision routing and fallback.
-import { sliceUtf16Safe, type DshAttachmentsServiceLike, type DshLlmServiceLike, type LoggerLike } from './types.ts'
+import {
+  sliceUtf16Safe,
+  type DshAttachmentsServiceLike,
+  type DshLlmServiceLike,
+  type DshLlmStreamChunk,
+  type LoggerLike,
+} from './types.ts'
 
 export { sliceUtf16Safe } from './types.ts'
 
@@ -504,22 +510,6 @@ export async function resolveVisionRoute(
 }
 
 /**
- * Sample evenly spaced frame indices for 2x2 animated GIF/WebP grid composition (NeoHotaru/dsh-read-animation#7).
- * @param totalFrames - Total frame count decoded from the animated image.
- * @param count - Target grid frame count (defaults to 4).
- * @returns Deduplicated sorted frame indices.
- */
-export function selectAnimationGridFrames(totalFrames: number, count = 4): number[] {
-  const total = Math.floor(totalFrames)
-  const target = Math.floor(count)
-  if (total <= 0 || target <= 0) return []
-  if (total === 1 || target === 1) return [0]
-  const seen = new Set<number>()
-  for (let i = 0; i < target; i += 1) seen.add(Math.floor((i * (total - 1)) / (target - 1)))
-  return [...seen]
-}
-
-/**
  * Select a supported reasoning effort level, preferring `'off'` or `'low'` when `preferred` is unsupported.
  * @param supported - Model's advertised reasoning efforts, if known.
  * @param preferred - Requested reasoning effort.
@@ -528,6 +518,75 @@ export function selectAnimationGridFrames(totalFrames: number, count = 4): numbe
 export function pickReasoningEffort(supported?: readonly string[], preferred?: string): string | undefined {
   if (!preferred || !supported?.length || supported.includes(preferred)) return preferred
   return supported.includes('off') ? 'off' : supported.includes('low') ? 'low' : supported[0]
+}
+
+/**
+ * Build a `prepareCall` `configure` callback applying `requestedEffort` only when advertised by `modelInfo`.
+ * When `fallbackOff` is true and `requestedEffort === 'off'`, falls back to `'none' | 'minimal' | 'low'` if supported.
+ */
+export function buildReasoningEffortConfigure(
+  requestedEffort: string | undefined,
+  options?: { readonly fallbackOff?: boolean | undefined },
+): (
+  controls: Record<string, unknown>,
+  modelInfo?: {
+    readonly supportedReasoningEfforts?: readonly string[] | undefined
+    readonly reasoning?: { readonly efforts?: ReadonlyArray<string | { readonly id: string }> | undefined } | undefined
+  },
+) => Record<string, unknown> {
+  return (controls, modelInfo) => {
+    if (requestedEffort === undefined) return controls
+    const efforts = extractSupportedReasoningEfforts(modelInfo)
+    if (!efforts || efforts.length === 0) return controls
+    if (efforts.includes(requestedEffort)) {
+      return { ...controls, reasoningEffort: requestedEffort }
+    }
+    if (options?.fallbackOff && requestedEffort === 'off') {
+      for (const fallback of ['none', 'minimal', 'low']) {
+        if (efforts.includes(fallback)) return { ...controls, reasoningEffort: fallback }
+      }
+    }
+    return controls
+  }
+}
+
+/** Consume an LLM stream iterable into aggregated text, optional finish reason, and reasoning token usage. */
+export async function consumeLlmTextStream(
+  stream: AsyncIterable<DshLlmStreamChunk>,
+  opts?: { readonly signal?: AbortSignal | undefined; readonly trim?: boolean | undefined },
+): Promise<{
+  readonly text: string
+  readonly finishReason?: string | undefined
+  readonly reasoningTokens: number
+}> {
+  let deltaText = ''
+  let blockEndText = ''
+  let finishReason: string | undefined
+  let reasoningTokens = 0
+  for await (const chunk of stream) {
+    opts?.signal?.throwIfAborted()
+    if ((chunk.type === 'text-delta' || chunk.type === 'text') && chunk.text) {
+      deltaText += chunk.text
+    } else if (chunk.type === 'block-end' && chunk.block?.type === 'text' && chunk.block.text) {
+      blockEndText += chunk.block.text
+    } else if (chunk.type === 'usage' && typeof chunk.usage?.reasoningTokens === 'number') {
+      reasoningTokens = chunk.usage.reasoningTokens
+    } else if (chunk.type === 'finish' && chunk.reason) {
+      finishReason = chunk.reason.kind
+      if (chunk.reason.failure) {
+        const failMsg = `${chunk.reason.failure.code ?? ''} ${chunk.reason.failure.message ?? 'stream failed'}`.trim()
+        throw new Error(failMsg)
+      }
+    }
+  }
+  const text = opts?.trim
+    ? (deltaText.trim().length > 0 ? deltaText : blockEndText).trim()
+    : (deltaText || blockEndText)
+  return {
+    text,
+    ...(finishReason !== undefined ? { finishReason } : {}),
+    reasoningTokens,
+  }
 }
 
 async function executeLlmVision(
@@ -558,16 +617,7 @@ async function executeLlmVision(
     ...(req.reasoningEffort !== undefined ? { reasoningEffort: req.reasoningEffort } : {}),
   }
   if (!llm.prepareCall && !llm.stream) throw new Error('ctx.llm missing generate/stream')
-  let chunks: AsyncIterable<{
-    readonly type: string
-    readonly text?: string | undefined
-    readonly block?: { readonly type: string; readonly text?: string | undefined } | undefined
-    readonly usage?: { readonly reasoningTokens?: number | undefined } | undefined
-    readonly reason?: {
-      readonly kind?: string | undefined
-      readonly failure?: { readonly code?: string | undefined; readonly message?: string | undefined } | undefined
-    } | undefined
-  }>
+  let chunks: AsyncIterable<DshLlmStreamChunk>
   if (llm.prepareCall) {
     const baseStreamReq = {
       provider: req.provider,
@@ -577,24 +627,10 @@ async function executeLlmVision(
       maxTokens: req.maxTokens,
       signal,
     }
-    const configure = (
-      controls: Record<string, unknown>,
-      modelInfo?: {
-        readonly supportedReasoningEfforts?: readonly string[] | undefined
-        readonly reasoning?: { readonly efforts?: ReadonlyArray<string | { readonly id: string }> | undefined } | undefined
-      },
-    ): Record<string, unknown> => {
-      if (req.reasoningEffort === undefined) return controls
-      const efforts = extractSupportedReasoningEfforts(modelInfo)
-      if (efforts?.includes(req.reasoningEffort)) {
-        return { ...controls, reasoningEffort: req.reasoningEffort }
-      }
-      return controls
-    }
     const prepared = await llm.prepareCall(
       { provider: req.provider, model: req.model, maxTokens: req.maxTokens },
       signal,
-      configure,
+      buildReasoningEffortConfigure(req.reasoningEffort),
     )
     chunks = prepared.stream({ ...baseStreamReq, ...prepared.config })
   } else if (llm.stream) {
@@ -602,30 +638,7 @@ async function executeLlmVision(
   } else {
     throw new Error('ctx.llm missing generate/stream')
   }
-  let deltaText = ''
-  let blockEndText = ''
-  let finishReason: string | undefined
-  let reasoningTokens = 0
-  for await (const chunk of chunks) {
-    if ((chunk.type === 'text-delta' || chunk.type === 'text') && chunk.text) {
-      deltaText += chunk.text
-    } else if (chunk.type === 'block-end' && chunk.block?.type === 'text' && chunk.block.text) {
-      blockEndText += chunk.block.text
-    } else if (chunk.type === 'usage' && typeof chunk.usage?.reasoningTokens === 'number') {
-      reasoningTokens = chunk.usage.reasoningTokens
-    } else if (chunk.type === 'finish' && chunk.reason) {
-      finishReason = chunk.reason.kind
-      if (chunk.reason.failure) {
-        const failMsg = `${chunk.reason.failure.code ?? ''} ${chunk.reason.failure.message ?? 'stream failed'}`.trim()
-        throw new Error(failMsg)
-      }
-    }
-  }
-  return {
-    text: deltaText || blockEndText,
-    ...(finishReason !== undefined ? { finishReason } : {}),
-    reasoningTokens,
-  }
+  return consumeLlmTextStream(chunks)
 }
 
 /**

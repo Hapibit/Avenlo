@@ -11,23 +11,20 @@ import { randomBytes } from 'node:crypto'
 import {
   closeSync,
   copyFileSync,
-  existsSync,
   lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
   readSync,
   realpathSync,
-  rmSync,
   statSync,
 } from 'node:fs'
-import { basename, isAbsolute, join, relative, resolve as resolvePath } from 'node:path'
+import { basename, isAbsolute, join, resolve as resolvePath } from 'node:path'
 import { extractZip, listZipEntries, type RunExecFn } from './napcat-installer.ts'
 import {
   assertInside,
   chmodBestEffort,
   ensureNapcatTokens,
-  errorMessageOf,
   locateNapcatDir,
   NapCatInstallError,
   safeVersionDirName,
@@ -42,8 +39,13 @@ import {
   MAX_LOCAL_COPY_FILES,
   MAX_LOCAL_UNCOMPRESSED_BYTES,
   verifyExtractedTreeSafe,
-  WINDOWS_RESERVED_DEVICE_RE,
 } from './napcat-zip-guard.ts'
+import {
+  isSameOrParentPath,
+  removeDirBestEffort,
+  stripOuterQuotes,
+  WINDOWS_RESERVED_DEVICE_RE,
+} from './qq-shared-utils.ts'
 
 export { inspectZipCentralDirectory, verifyExtractedTreeSafe } from './napcat-zip-guard.ts'
 
@@ -71,18 +73,6 @@ export interface NapCatLocalImportResult {
   readonly asset: string
 }
 
-function stripMatchingQuotes(raw: string): string {
-  const trimmed = raw.trim()
-  if (trimmed.length >= 2) {
-    const first = trimmed[0]
-    const last = trimmed[trimmed.length - 1]
-    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
-      return trimmed.slice(1, -1).trim()
-    }
-  }
-  return trimmed
-}
-
 /**
  * Validate and normalize a user-supplied local NapCat `.zip` or directory path.
  * Rejects empty input, control bytes, Windows NT/Win32 device prefixes (`\\?\`, `\\.\`, `\??\`, `/??/`),
@@ -104,7 +94,7 @@ export function validateLocalNapCatSourcePath(rawPath: string): string {
       code: 'LOCAL_PATH_UNSAFE',
     })
   }
-  const unquoted = stripMatchingQuotes(trimmed)
+  const unquoted = stripOuterQuotes(trimmed, 'shell')
   if (!unquoted) {
     throw new NapCatInstallError('请输入本地 NapCat 安装包（.zip）或解压目录路径', {
       stage: 'prepare',
@@ -163,16 +153,6 @@ export function validateLocalZipMagicStrict(filePath: string): void {
   }
 }
 
-function isSameOrParentPath(parent: string, child: string, platform: string): boolean {
-  const a = resolvePath(parent)
-  const b = resolvePath(child)
-  const normA = platform === 'win32' ? a.toLowerCase() : a
-  const normB = platform === 'win32' ? b.toLowerCase() : b
-  if (normA === normB) return true
-  const rel = relative(normA, normB)
-  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
-}
-
 function copyDirectorySafely(srcDir: string, destDir: string, destRoot: string): void {
   let copiedFiles = 0
   let copiedBytes = 0
@@ -228,14 +208,6 @@ function copyDirectorySafely(srcDir: string, destDir: string, destRoot: string):
     }
   }
   walk(srcDir, destDir, 0)
-}
-
-function cleanupDirBestEffort(dir: string): void {
-  try {
-    if (existsSync(dir)) rmSync(dir, { recursive: true, force: true })
-  } catch (err) {
-    console.warn(`[avenlo-qq/napcat] failed to clean failed local import dir: ${errorMessageOf(err)}`)
-  }
 }
 
 /**
@@ -369,7 +341,7 @@ export async function runNapcatLocalImport(input: NapCatLocalImportInput): Promi
       asset: sourceBase || 'local-napcat',
     }
   } catch (err) {
-    cleanupDirBestEffort(versionDir)
+    removeDirBestEffort(versionDir, '[avenlo-qq/napcat] failed to clean failed local import dir')
     throw err
   }
 }
