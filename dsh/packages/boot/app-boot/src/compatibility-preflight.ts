@@ -10,12 +10,108 @@ import { resolvePluginResource } from './package-meta.ts'
 import { barePackageName } from './profile-resolution/resolver.ts'
 import type {} from './profile-resolution/service.ts'
 import type {} from './profile-context.ts'
-import { evaluatePluginCompatibility, pluginCompatibilityWarning } from './plugin-compatibility.ts'
+import { evaluatePluginCompatibility, getDshRuntimeVersion, pluginCompatibilityWarning } from './plugin-compatibility.ts'
 import { readProfileCompatibility } from './profile-compatibility.ts'
 import { includeFilename } from './include-filename.ts'
 
-function readManifest(filename: string): object {
-  return JSON.parse(readFileSync(filename, 'utf8')) as object
+const BARE_SEARCH_SENTINEL = '__dsh_bare_lookup__'
+
+type MemoResult<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly error: unknown }
+
+/** Ephemeral caches scoped to a single synchronous `preflight()` invocation. */
+interface PreflightMemo {
+  readonly manifestByPath: Map<string, MemoResult<unknown>>
+  readonly ancestorManifestByDir: Map<string, MemoResult<unknown>>
+  readonly realpathByPath: Map<string, MemoResult<string>>
+  readonly manifestBySpecAndBase: Map<string, MemoResult<unknown>>
+  readonly denialByManifest: WeakMap<object, string | undefined>
+  readonly barePathsByParent: Map<string, readonly string[]>
+}
+
+function createPreflightMemo(): PreflightMemo {
+  return {
+    manifestByPath: new Map(),
+    ancestorManifestByDir: new Map(),
+    realpathByPath: new Map(),
+    manifestBySpecAndBase: new Map(),
+    denialByManifest: new WeakMap(),
+    barePathsByParent: new Map(),
+  }
+}
+
+function unwrap<T>(result: MemoResult<T>): T {
+  if (result.ok) return result.value
+  throw result.error
+}
+
+function memoizeResult<T>(cache: Map<string, MemoResult<T>>, key: string, compute: () => T): T {
+  const cached = cache.get(key)
+  if (cached !== undefined) return unwrap(cached)
+  try {
+    const value = compute()
+    cache.set(key, { ok: true, value })
+    return value
+  } catch (error) {
+    cache.set(key, { ok: false, error })
+    throw error
+  }
+}
+
+function isWeakMapKey(value: unknown): value is object {
+  return typeof value === 'object' && value !== null
+}
+
+function readManifest(filename: string, memo: PreflightMemo): unknown {
+  return memoizeResult(memo.manifestByPath, filename, (): unknown => JSON.parse(readFileSync(filename, 'utf8')))
+}
+
+function realpathCached(filename: string, memo: PreflightMemo): string {
+  return memoizeResult(memo.realpathByPath, filename, () => realpathSync(filename))
+}
+
+function bareSearchPaths(parentURL: string, memo: PreflightMemo): readonly string[] {
+  let paths = memo.barePathsByParent.get(parentURL)
+  if (paths === undefined) {
+    paths = createRequire(parentURL).resolve.paths(BARE_SEARCH_SENTINEL) ?? []
+    memo.barePathsByParent.set(parentURL, paths)
+  }
+  return paths
+}
+
+function findAncestorManifest(startDir: string, memo: PreflightMemo): unknown {
+  const existing = memo.ancestorManifestByDir.get(startDir)
+  if (existing !== undefined) return unwrap(existing)
+  const visited: string[] = []
+  let dir = startDir
+  while (true) {
+    visited.push(dir)
+    try {
+      const value = readManifest(join(dir, 'package.json'), memo)
+      const result: MemoResult<unknown> = { ok: true, value }
+      for (const entry of visited) memo.ancestorManifestByDir.set(entry, result)
+      return value
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        const result: MemoResult<unknown> = { ok: false, error }
+        for (const entry of visited) memo.ancestorManifestByDir.set(entry, result)
+        throw error
+      }
+      const parent = dirname(dir)
+      if (parent === dir) {
+        const result: MemoResult<unknown> = { ok: true, value: undefined }
+        for (const entry of visited) memo.ancestorManifestByDir.set(entry, result)
+        return undefined
+      }
+      const cached = memo.ancestorManifestByDir.get(parent)
+      if (cached !== undefined) {
+        for (const entry of visited) memo.ancestorManifestByDir.set(entry, cached)
+        return unwrap(cached)
+      }
+      dir = parent
+    }
+  }
 }
 
 /** Render the patch wording an Include would report, through the profile's logger. */
@@ -26,38 +122,34 @@ function patchWarning(ctx: Context): (message: string, ...args: unknown[]) => vo
   }
 }
 
-function manifestOf(ctx: Context, name: string, parentURL: string): object | undefined {
-  if (name.startsWith('cordis:')) return undefined
+function resolveManifest(ctx: Context, name: string, parentURL: string, memo: PreflightMemo): unknown {
   const specifier = name.startsWith('#') ? resolvePluginResource(name, parentURL) : name
   const packages = ctx.get('pluginPackages')
   const pkg = packages?.packageOf(specifier, parentURL)
-  if (pkg !== undefined) return readManifest(pkg.manifestPath)
+  if (pkg !== undefined) return readManifest(pkg.manifestPath, memo)
   const bare = barePackageName(specifier)
   if (bare !== undefined && packages === undefined) {
     // An embedder without the package service falls back to Node's own lookup, as `packageDirFromParent` does.
-    for (const path of createRequire(parentURL).resolve.paths(bare) as string[]) {
+    for (const path of bareSearchPaths(parentURL, memo)) {
       const filename = join(path, bare, 'package.json')
-      if (existsSync(filename)) return readManifest(filename)
+      if (existsSync(filename)) return readManifest(filename, memo)
     }
   }
   if (!isAbsolute(specifier) && !specifier.startsWith('.') && !specifier.startsWith('file:')) return undefined
   const url = isAbsolute(specifier) ? pathToFileURL(specifier) : new URL(specifier, parentURL)
   let dir: string
-  try { dir = dirname(realpathSync(fileURLToPath(url))) }
+  try { dir = dirname(realpathCached(fileURLToPath(url), memo)) }
   catch (error) {
     // A row this profile cannot resolve is the Loader's import failure to report, not a compatibility decision.
     if (['ENOENT', 'ENOTDIR', 'EISDIR'].includes(String((error as NodeJS.ErrnoException).code))) return undefined
     throw error
   }
-  while (true) {
-    try { return readManifest(join(dir, 'package.json')) }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-      const parent = dirname(dir)
-      if (parent === dir) return undefined
-      dir = parent
-    }
-  }
+  return findAncestorManifest(dir, memo)
+}
+
+function manifestOf(ctx: Context, name: string, parentURL: string, memo: PreflightMemo): unknown {
+  if (name.startsWith('cordis:')) return undefined
+  return memoizeResult(memo.manifestBySpecAndBase, `${parentURL}\0${name}`, () => resolveManifest(ctx, name, parentURL, memo))
 }
 
 /** Prepare profile or preset rows before the owning DSH caller passes them to Loader.
@@ -97,18 +189,35 @@ function preflight(
   const { exemptions, warnings } = readProfileCompatibility(profile.dir)
   for (const warning of warnings) process.stderr.write(`${warning}\n`)
   const includes = new Set<string>()
+  const memo = createPreflightMemo()
+  let runtimeVersion: string | undefined
+  const formatValidationError = (error: unknown): string => {
+    // Requirement metadata that cannot be read or validated is refused rather than silently admitted.
+    /* v8 ignore next -- every reader and parser used here rejects with an Error. */
+    const detail = error instanceof Error ? error.message : String(error)
+    return `its declared dsh requirements cannot be validated: ${detail}`
+  }
   /** Only a compatibility conflict denies a row; every other failure keeps the Loader's own diagnosis. */
   const denial = (row: EntryOptions, base: string): string | undefined => {
     try {
-      const manifest = manifestOf(ctx, row.name, base)
+      const manifest = manifestOf(ctx, row.name, base, memo)
       if (manifest === undefined) return undefined
-      const issue = evaluatePluginCompatibility(manifest, exemptions)
-      return issue === undefined || issue.exempted ? undefined : pluginCompatibilityWarning(issue)
+      if (!isWeakMapKey(manifest)) {
+        return formatValidationError('Plugin manifest must be an object')
+      }
+      if (memo.denialByManifest.has(manifest)) return memo.denialByManifest.get(manifest)
+      runtimeVersion ??= getDshRuntimeVersion()
+      let reason: string | undefined
+      try {
+        const issue = evaluatePluginCompatibility(manifest, exemptions, runtimeVersion)
+        reason = issue === undefined || issue.exempted ? undefined : pluginCompatibilityWarning(issue)
+      } catch (error) {
+        reason = formatValidationError(error)
+      }
+      memo.denialByManifest.set(manifest, reason)
+      return reason
     } catch (error) {
-      // Requirement metadata that cannot be read or validated is refused rather than silently admitted.
-      /* v8 ignore next -- every reader and parser used here rejects with an Error. */
-      const detail = error instanceof Error ? error.message : String(error)
-      return `its declared dsh requirements cannot be validated: ${detail}`
+      return formatValidationError(error)
     }
   }
   const deny = (row: EntryOptions, reason: string): void => {
@@ -146,7 +255,7 @@ function preflight(
       return undefined
     }
     const requested = includeFilename(config.path, base)
-    const filename = existsSync(requested) ? realpathSync(requested) : requested
+    const filename = existsSync(requested) ? realpathCached(requested, memo) : requested
     if (includes.has(filename)) return undefined
     includes.add(filename)
     try {

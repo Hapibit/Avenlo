@@ -6,11 +6,52 @@
 
 /* v8 ignore file -- built-bin acceptance exercises this self-executing dispatch. */
 
-import { getDshRuntimeVersion, loadLayeredEnv, StartupError } from '@deepseek-ai/dsh-app-boot'
-import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { parseDshArgs } from './args.ts'
-import { reportStartupFailure } from './startup-diagnostics.ts'
 import type { RunProfileOptions } from './profile-boot.ts'
+
+const SEMVER_NUMERIC = '(?:0|[1-9]\\d*)'
+const SEMVER_PRERELEASE_ID = `(?:${SEMVER_NUMERIC}|\\d*[A-Za-z-][0-9A-Za-z-]*)`
+const SEMVER_PATTERN = new RegExp(
+  `^${SEMVER_NUMERIC}\\.${SEMVER_NUMERIC}\\.${SEMVER_NUMERIC}`
+  + `(?:-(?:${SEMVER_PRERELEASE_ID})(?:\\.(?:${SEMVER_PRERELEASE_ID}))*)?`
+  + '(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$',
+  'u',
+)
+
+function isEnoent(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
+}
+
+function readCliPackageJson(): string {
+  // `src/bin.ts`, bundled `lib/bin.js`, and SEA resolve `../package.json`;
+  // compiled `lib/types/bin.js` (exposed via exports["./lib/*"]) resolves `../../package.json`.
+  const primaryPath = fileURLToPath(new URL('../package.json', import.meta.url))
+  try {
+    return readFileSync(primaryPath, 'utf8')
+  } catch (error) {
+    if (!isEnoent(error)) throw error
+    return readFileSync(fileURLToPath(new URL('../../package.json', import.meta.url)), 'utf8')
+  }
+}
+
+function readCliVersion(): string {
+  const parsed: unknown = JSON.parse(readCliPackageJson())
+  if (
+    typeof parsed === 'object'
+    && parsed !== null
+    && Object.hasOwn(parsed, 'version')
+    && 'version' in parsed
+    && typeof parsed.version === 'string'
+    && SEMVER_PATTERN.test(parsed.version)
+  ) {
+    return parsed.version
+  }
+  throw /* plain-error: CLI bootstrap version read runs before HarnessError is loaded */ new Error(
+    'dsh: unable to read valid semver CLI version from package.json',
+  )
+}
 
 /** Installation-owned dependencies supplied by a packaged CLI launcher. */
 export type RunCliOptions = Pick<RunProfileOptions, 'packageManager'> & {
@@ -24,7 +65,7 @@ export type RunCliOptions = Pick<RunProfileOptions, 'packageManager'> & {
  * @returns a promise that settles when the selected command mode finishes.
  */
 export async function runCli(options: RunCliOptions = {}): Promise<void> {
-  const version = getDshRuntimeVersion()
+  const version = readCliVersion()
   const { manageDesktopProfile, ...profileOptions } = options
   const invocation = parseDshArgs(process.argv.slice(2), version, manageDesktopProfile)
 
@@ -33,7 +74,13 @@ export async function runCli(options: RunCliOptions = {}): Promise<void> {
       process.exitCode = invocation.exitCode
       return
     case 'profile': {
-      const { runProfile } = await import('./profile-boot.ts')
+      const [
+        { getDshRuntimeVersion, loadLayeredEnv, StartupError },
+        { runProfile },
+      ] = await Promise.all([
+        import('@deepseek-ai/dsh-app-boot'),
+        import('./profile-boot.ts'),
+      ])
       try {
         await runProfile({
           environment: loadLayeredEnv('dsh'),
@@ -45,7 +92,15 @@ export async function runCli(options: RunCliOptions = {}): Promise<void> {
         })
       } catch (error) {
         if (!(error instanceof StartupError)) throw error
-        await reportStartupFailure(error, { home: resolveDshHome(), version, profile: invocation.profile })
+        const [{ resolveDshHome }, { reportStartupFailure }] = await Promise.all([
+          import('@deepseek-ai/dsh-home-paths'),
+          import('./startup-diagnostics.ts'),
+        ])
+        await reportStartupFailure(error, {
+          home: resolveDshHome(),
+          version: getDshRuntimeVersion(),
+          profile: invocation.profile,
+        })
         process.exit(1)
       }
       break

@@ -11,6 +11,15 @@ import type { RuntimeResolutionEntry, RuntimeResolution } from '../profile.ts'
 
 const WORKER_RESOLUTION_KEY = '@deepseek-ai/dsh-app-boot/profile-resolution'
 const EMPTY_ATTRIBUTES: ImportAttributes = Object.freeze({})
+const GENERATION_CACHE_LIMIT = 2048
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, limit = GENERATION_CACHE_LIMIT): void {
+  if (!map.has(key) && map.size >= limit) {
+    const oldest = map.keys().next()
+    if (!oldest.done) map.delete(oldest.value)
+  }
+  map.set(key, value)
+}
 
 interface CommonJsParent {
   filename?: string | null
@@ -96,6 +105,7 @@ interface ParentRoutes {
   readonly layer: InterceptionLayer
   readonly requests: Map<string, ResolutionRouteState>
   selfReferenceName?: string | false | null
+  localSearchPaths?: readonly string[]
 }
 
 type ResolutionRoutes = Map<string, ParentRoutes | false>
@@ -103,6 +113,11 @@ type ResolutionRoutes = Map<string, ParentRoutes | false>
 /** A published entry with the real directory its modules load from. */
 interface CompiledEntry extends RuntimeResolutionEntry {
   readonly realDir: string
+}
+
+interface CachedImportsManifest {
+  readonly imports: ResolvePackageManifest['imports']
+  readonly manifestPath: string
 }
 
 interface CompiledResolution {
@@ -117,6 +132,10 @@ interface CompiledResolution {
   readonly localPackageNames: ReadonlySet<string>
   readonly esmRoutes: ResolutionRoutes
   readonly cjsRoutes: ResolutionRoutes
+  readonly canonicalMemo: Map<string, string>
+  readonly selfRefByDir: Map<string, string | false | null>
+  readonly importsManifestByDir: Map<string, CachedImportsManifest | null>
+  readonly packageDirCache: Map<string, string>
 }
 
 /** A successor resolution the running process cannot adopt, such as a retained mapping in another directory; it waits for a restart. */
@@ -183,36 +202,73 @@ function realSpellings(path: string): string[] {
   }
 }
 
-function canonicalPath(path: string): string {
+function canonicalPath(path: string, memo?: Map<string, string>): string {
+  if (memo !== undefined) {
+    const cached = memo.get(path)
+    if (cached !== undefined) return cached
+  }
   try {
-    return realpathSync(path)
+    const resolved = realpathSync(path)
+    if (memo !== undefined) setBounded(memo, path, resolved)
+    return resolved
   } catch {
     // A runtime resolution may name a profile scope before that directory is materialized.
     return resolve(path)
   }
 }
 
-function prefixes(path: string): readonly string[] {
+function prefixesFrom(path: string, canonical: string): readonly string[] {
   const configured = resolve(path) + sep
-  const canonical = canonicalPath(path) + sep
-  return canonical === configured ? [configured] : [configured, canonical]
+  const canonicalPrefix = canonical + sep
+  return canonicalPrefix === configured ? [configured] : [configured, canonicalPrefix]
 }
 
-function compileResolution(resolution: RuntimeResolution): CompiledResolution {
+function prefixes(path: string, memo?: Map<string, string>): readonly string[] {
+  return prefixesFrom(path, canonicalPath(path, memo))
+}
+
+function compileResolution(
+  resolution: RuntimeResolution,
+  canonicalMemo: Map<string, string> = new Map(),
+): CompiledResolution {
+  const entries = new Map<string, CompiledEntry>()
+  const installationPathSet = new Set<string>()
+  const seenInstallationDirs = new Set<string>()
+  for (const entry of resolution.entries) {
+    const realDir = canonicalPath(entry.packageDir, canonicalMemo)
+    entries.set(entry.name, { ...entry, realDir })
+    if (entry.scope === 'installation' && !seenInstallationDirs.has(entry.packageDir)) {
+      seenInstallationDirs.add(entry.packageDir)
+      for (const prefix of prefixesFrom(entry.packageDir, realDir)) {
+        installationPathSet.add(prefix)
+      }
+    }
+  }
+  const linkedPathSet = new Set<string>()
+  const seenLinkedPaths = new Set<string>()
+  for (const root of resolution.linkedRoots) {
+    if (seenLinkedPaths.has(root.realPath)) continue
+    seenLinkedPaths.add(root.realPath)
+    for (const prefix of prefixes(root.realPath, canonicalMemo)) {
+      linkedPathSet.add(prefix)
+    }
+  }
   return {
-    entries: new Map(resolution.entries.map(entry => [entry.name, { ...entry, realDir: canonicalPath(entry.packageDir) }])),
+    entries,
     bundlePlugins: new Map((resolution.bundlePlugins ?? []).map(plugin => [plugin.name, plugin.bundleDir])),
     profilesDir: resolution.profilesDir,
     profileDir: resolution.profileDir,
-    profilePaths: prefixes(resolution.profilesDir),
-    profile: resolution.profileDir === undefined ? [] : prefixes(resolution.profileDir),
-    installationPaths: [...new Set(resolution.entries
-      .filter(entry => entry.scope === 'installation')
-      .flatMap(entry => prefixes(entry.packageDir)))],
-    linkedPaths: resolution.linkedRoots.flatMap(root => prefixes(root.realPath)),
+    profilePaths: prefixes(resolution.profilesDir, canonicalMemo),
+    profile: resolution.profileDir === undefined ? [] : prefixes(resolution.profileDir, canonicalMemo),
+    installationPaths: [...installationPathSet],
+    linkedPaths: [...linkedPathSet],
     localPackageNames: new Set(resolution.localPackageNames),
     esmRoutes: new Map(),
     cjsRoutes: new Map(),
+    canonicalMemo,
+    selfRefByDir: new Map(),
+    importsManifestByDir: new Map(),
+    packageDirCache: new Map(),
   }
 }
 
@@ -292,8 +348,17 @@ function localPackageCandidate(searchPath: string, name: string, flavor: 'esm' |
   return found ? candidate : undefined
 }
 
-function selfReferenceName(parent: string): string | false | null {
-  let current = dirname(parent)
+function selfReferenceName(
+  parent: string,
+  cache?: Map<string, string | false | null>,
+): string | false | null {
+  const startDir = dirname(parent)
+  if (cache !== undefined) {
+    const cached = cache.get(startDir)
+    if (cached !== undefined) return cached
+  }
+  let current = startDir
+  let result: string | false | null
   while (true) {
     const manifestPath = join(current, 'package.json')
     if (existsSync(manifestPath)) {
@@ -302,54 +367,84 @@ function selfReferenceName(parent: string): string | false | null {
         manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, unknown>
       } catch (_error) {
         // Only Node decides whether this request consumes an invalid package manifest.
-        return null
+        result = null
+        break
       }
-      return typeof manifest.name === 'string' && manifest.exports != null
+      result = typeof manifest.name === 'string' && manifest.exports != null
         ? manifest.name
         : false
+      break
     }
     /* v8 ignore next -- scoped module requests normally find an owning manifest before node_modules. */
-    if (basename(current) === 'node_modules') return false
+    if (basename(current) === 'node_modules') {
+      result = false
+      break
+    }
     const next = dirname(current)
-    if (next === current) return false
+    if (next === current) {
+      result = false
+      break
+    }
     current = next
   }
+  if (cache !== undefined) setBounded(cache, startDir, result)
+  return result
 }
 
-function packageImportsTarget(
-  parent: string, request: string, conditions: Iterable<string>,
-): { specifier: string; parentURL: string } | undefined {
-  let current = dirname(parent)
+function readImportsManifest(
+  parent: string,
+  cache?: Map<string, CachedImportsManifest | null>,
+): CachedImportsManifest | null {
+  const startDir = dirname(parent)
+  if (cache !== undefined) {
+    const cached = cache.get(startDir)
+    if (cached !== undefined) return cached
+  }
+  let current = startDir
+  let result: CachedImportsManifest | null = null
   while (true) {
     const manifestPath = join(current, 'package.json')
     if (existsSync(manifestPath)) {
-      let manifest: ResolvePackageManifest
       try {
-        manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as ResolvePackageManifest
+        const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as ResolvePackageManifest
+        result = { imports: manifest.imports, manifestPath }
       } catch (_error) {
         // The native resolver retains invalid package-target and manifest diagnostics.
         /* v8 ignore next -- native resolution cannot report MODULE_NOT_FOUND after an invalid scope manifest */
-        return undefined
+        result = null
       }
-      try {
-        const target = resolvePackageImports(manifest, request, {
-          conditions: [...conditions],
-          unsafe: true,
-        })?.[0]
-        return target !== undefined && barePackageName(target) !== undefined
-          ? { specifier: target, parentURL: pathToFileURL(manifestPath).href }
-          : undefined
-      } catch (_error) {
-        // The native resolver retains missing mappings and unmatched-condition diagnostics.
-        /* v8 ignore next -- native resolution cannot report MODULE_NOT_FOUND before selecting a valid mapping */
-        return undefined
-      }
+      break
     }
-    if (basename(current) === 'node_modules') return undefined
+    if (basename(current) === 'node_modules') break
     const next = dirname(current)
     /* v8 ignore next -- a MODULE_NOT_FOUND package-import target always has an owning package scope */
-    if (next === current) return undefined
+    if (next === current) break
     current = next
+  }
+  if (cache !== undefined) setBounded(cache, startDir, result)
+  return result
+}
+
+function packageImportsTarget(
+  parent: string,
+  request: string,
+  conditions: Iterable<string>,
+  cache?: Map<string, CachedImportsManifest | null>,
+): { specifier: string; parentURL: string } | undefined {
+  const found = readImportsManifest(parent, cache)
+  if (found === null || found.imports === undefined) return undefined
+  try {
+    const target = resolvePackageImports(found, request, {
+      conditions: [...conditions],
+      unsafe: true,
+    })?.[0]
+    return target !== undefined && barePackageName(target) !== undefined
+      ? { specifier: target, parentURL: pathToFileURL(found.manifestPath).href }
+      : undefined
+  } catch (_error) {
+    // The native resolver retains missing mappings and unmatched-condition diagnostics.
+    /* v8 ignore next -- native resolution cannot report MODULE_NOT_FOUND before selecting a valid mapping */
+    return undefined
   }
 }
 
@@ -365,10 +460,16 @@ function packageSearchPaths(
     : cjs._nodeModulePaths(dirname(entry.declarer))
 }
 
-function localCandidateOwnsResolution(candidate: string, resolved: string, request: string, name: string): boolean {
-  if (startsWithin(resolved, prefixes(candidate))) return true
-  if (sameResolution(candidate, resolved)) return true
-  if (['.js', '.json', '.node'].some(extension => sameResolution(candidate + extension, resolved))) return true
+function localCandidateOwnsResolution(
+  candidate: string,
+  resolved: string,
+  request: string,
+  name: string,
+  canonicalMemo?: Map<string, string>,
+): boolean {
+  if (startsWithin(resolved, prefixes(candidate, canonicalMemo))) return true
+  if (sameResolution(candidate, resolved, canonicalMemo)) return true
+  if (['.js', '.json', '.node'].some(extension => sameResolution(candidate + extension, resolved, canonicalMemo))) return true
   /* v8 ignore next -- a bounded native lookup can escape a candidate only through its root legacy main */
   if (request !== name) return false
   try {
@@ -376,7 +477,7 @@ function localCandidateOwnsResolution(candidate: string, resolved: string, reque
     /* v8 ignore next -- a bounded native lookup outside the package directory requires a legacy main */
     if (typeof manifest.main !== 'string') return false
     const main = createRequire(join(candidate, 'package.json')).resolve(resolve(candidate, manifest.main))
-    return sameResolution(main, resolved)
+    return sameResolution(main, resolved, canonicalMemo)
   } catch (_error) {
     // Native resolution already owns malformed manifests and missing legacy entries.
     /* v8 ignore next -- this helper runs only after the same native resolution succeeded */
@@ -389,9 +490,9 @@ function isUnselectedPackageMiss(error: unknown): boolean {
   return failure.code === 'MODULE_NOT_FOUND' && failure.path === undefined
 }
 
-function sameResolution(left: string, right: string): boolean {
+function sameResolution(left: string, right: string, memo?: Map<string, string>): boolean {
   if (left === right) return true
-  return canonicalPath(left) === canonicalPath(right)
+  return canonicalPath(left, memo) === canonicalPath(right, memo)
 }
 
 /** A directory as given and in its JavaScript and native real paths, each with a trailing separator. */
@@ -432,8 +533,14 @@ class MovedDirectories {
    * @param current The real directories the published resolution maps.
    */
   forget(current: readonly string[]): void {
+    if (this.targets.size === 0) return
     const active = new Set<string>()
-    for (const dir of current) for (const spelling of spellings(dir)) active.add(spelling)
+    const seen = new Set<string>()
+    for (const dir of current) {
+      if (seen.has(dir)) continue
+      seen.add(dir)
+      for (const spelling of spellings(dir)) active.add(spelling)
+    }
     for (const [key, value] of [...this.targets]) {
       if (active.has(key) || key === value) this.targets.delete(key)
     }
@@ -475,6 +582,7 @@ class ResolutionRouter {
       || successor.profileDir !== this.current.profileDir) {
       throw new Error('profile resolution: a successor cannot change its profile scope')
     }
+    const canonicalMemo = new Map<string, string>()
     const rejected: string[] = []
     const moves: [string, string][] = []
     for (const [name, current] of this.current.entries) {
@@ -482,13 +590,13 @@ class ResolutionRouter {
       if (next === undefined && current.scope === 'profile') continue
       if (next !== undefined && current.scope === 'profile' && next.scope === 'profile') {
         // Real directories are compared: a link keeps its path when its target changes.
-        if (current.realDir === canonicalPath(next.packageDir)) continue
+        if (current.realDir === canonicalPath(next.packageDir, canonicalMemo)) continue
         rejected.push(`profile resolution: replacing ${JSON.stringify(name)} requires a process restart`)
         continue
       }
       if (next === undefined
-        || !sameResolution(current.packageDir, next.packageDir)
-        || (current.scope === 'installation' && !sameResolution(current.declarer, next.declarer))
+        || !sameResolution(current.packageDir, next.packageDir, canonicalMemo)
+        || (current.scope === 'installation' && !sameResolution(current.declarer, next.declarer, canonicalMemo))
         || (current.scope === 'installation' && current.version !== next.version)
         || current.scope !== next.scope) {
         rejected.push(`profile resolution: replacing ${JSON.stringify(name)} requires a process restart`)
@@ -503,16 +611,17 @@ class ResolutionRouter {
     // A link name pointing elsewhere, or installed again as a directory, moves its package. Names whose link and mapping
     // are gone stay recorded, so the package that returns under the name is compared with its last target.
     const targets = new Map(this.linkedTargets)
+    const successorLinkedByName = new Map(successor.linkedRoots.map(root => [root.name, root]))
     for (const [name, previous] of this.linkedTargets) {
-      const root = successor.linkedRoots.find(candidate => candidate.name === name)
+      const root = successorLinkedByName.get(name)
       const entry = entries.get(name)
-      const target = root?.realPath ?? (entry?.scope === 'profile' ? canonicalPath(entry.packageDir) : undefined)
-      if (target === undefined || sameResolution(previous, target)) continue
+      const target = root?.realPath ?? (entry?.scope === 'profile' ? canonicalPath(entry.packageDir, canonicalMemo) : undefined)
+      if (target === undefined || sameResolution(previous, target, canonicalMemo)) continue
       moves.push([previous, target])
       targets.set(name, target)
     }
     if (rejected.length > 0) throw new ResolutionRestartRequired(rejected.join('; '))
-    const next = compileResolution(successor)
+    const next = compileResolution(successor, canonicalMemo)
     for (const { name, realPath } of successor.linkedRoots) targets.set(name, realPath)
     this.linkedTargets = targets
     for (const [from, to] of moves) this.moved.record(from, to)
@@ -543,9 +652,32 @@ class ResolutionRouter {
     return this.getOrCreateParentRoutesForUrl(parentURL) !== false
   }
 
+  importsManifestCacheForUrl(parentURL: string): Map<string, CachedImportsManifest | null> | undefined {
+    const parentRoutes = this.getOrCreateParentRoutesForUrl(parentURL)
+    return parentRoutes !== false && parentRoutes.layer.kind === 'profile'
+      ? this.current.importsManifestByDir
+      : undefined
+  }
+
+  importsManifestCacheForPath(parent: string): Map<string, CachedImportsManifest | null> | undefined {
+    const parentRoutes = this.getOrCreateParentRoutesForPath(parent)
+    return parentRoutes !== false && parentRoutes.layer.kind === 'profile'
+      ? this.current.importsManifestByDir
+      : undefined
+  }
+
   private createParentRoutes(parent: string, resolution: CompiledResolution): ParentRoutes | undefined {
     const layer = findInterceptionLayer(parent, resolution)
     return layer === undefined ? undefined : { parent, layer, requests: new Map() }
+  }
+
+  private getOrCreateParentRoutesForPath(parent: string): ParentRoutes | false {
+    const resolution = this.current
+    let parentRoutes = resolution.cjsRoutes.get(parent)
+    if (parentRoutes !== undefined) return parentRoutes
+    parentRoutes = this.createParentRoutes(parent, resolution) ?? false
+    resolution.cjsRoutes.set(parent, parentRoutes)
+    return parentRoutes
   }
 
   private getOrCreateParentRoutesForUrl(parentURL: string): ParentRoutes | false {
@@ -577,7 +709,10 @@ class ResolutionRouter {
     if (name === undefined) return undefined
 
     if (parentRoutes.selfReferenceName === undefined || !memo) {
-      parentRoutes.selfReferenceName = selfReferenceName(parent)
+      parentRoutes.selfReferenceName = selfReferenceName(
+        parent,
+        layer.kind === 'profile' ? resolution.selfRefByDir : undefined,
+      )
     }
     if (parentRoutes.selfReferenceName === name || parentRoutes.selfReferenceName === null) {
       const state = { route: { kind: 'native' as const } }
@@ -588,11 +723,19 @@ class ResolutionRouter {
     if (layer.kind === 'linked') return this.routeLinked(request, name, parent, resolution, flavor, cjs)
 
     const target = resolution.entries.get(name)
+    let localSearchPaths = parentRoutes.localSearchPaths
+    if (localSearchPaths === undefined) {
+      const searchBase = parent.endsWith(sep) || parent.endsWith('/') ? parent : dirname(parent)
+      const collected: string[] = []
+      for (const searchPath of this.nodeModulePaths(searchBase)) {
+        if (!searchPath.startsWith(layer.localPrefix)) break
+        collected.push(searchPath)
+      }
+      localSearchPaths = collected
+      parentRoutes.localSearchPaths = localSearchPaths
+    }
     const candidates: string[] = []
-    const localSearchPaths: string[] = []
-    for (const searchPath of createRequire(parent).resolve.paths(name) as string[]) {
-      if (!searchPath.startsWith(layer.localPrefix)) break
-      localSearchPaths.push(searchPath)
+    for (const searchPath of localSearchPaths) {
       const candidate = localPackageCandidate(searchPath, name, flavor)
       if (candidate !== undefined) candidates.push(candidate)
     }
@@ -601,7 +744,7 @@ class ResolutionRouter {
         try {
           const resolved = cjs.resolveNative(localSearchPaths)
           const selected = candidates.find(candidate => (
-            localCandidateOwnsResolution(candidate, resolved, request, name)
+            localCandidateOwnsResolution(candidate, resolved, request, name, resolution.canonicalMemo)
           ))
           if (selected !== undefined) {
             const state = {
@@ -702,7 +845,7 @@ class ResolutionRouter {
     if (bundleDir === undefined) return undefined
     // The row resolves again as an import of the bundle it is bound to. The importer is the bundle's real manifest:
     // the source launcher maps a workspace package to its sources only for an importer outside node_modules.
-    const bundle = join(canonicalPath(bundleDir), 'package.json')
+    const bundle = join(canonicalPath(bundleDir, resolution.canonicalMemo), 'package.json')
     const imported = this.routeUrl(request, pathToFileURL(bundle).href)
     // Where the bundle's own import continues natively, Node continues from the bundle, not from the profile directory.
     const state: ResolutionRouteState = imported === undefined || imported.route.kind === 'native'
@@ -712,10 +855,9 @@ class ResolutionRouter {
     return state
   }
 
-  routeUrl(request: string, parentURL: string): ResolutionRouteState | undefined {
-    const resolution = this.current
-    const parentRoutes = this.getOrCreateParentRoutesForUrl(parentURL)
-    if (parentRoutes === false) return undefined
+  private routeParentRoutesUrl(
+    request: string, parentRoutes: ParentRoutes, resolution: CompiledResolution,
+  ): ResolutionRouteState | undefined {
     const cached = parentRoutes.requests.get(request)
     if (cached !== undefined) return cached
     const plugin = this.routeBundlePlugin(request, parentRoutes, resolution)
@@ -725,28 +867,45 @@ class ResolutionRouter {
     return this.routeScoped(request, parentRoutes, resolution, 'esm')
   }
 
+  routeUrl(request: string, parentURL: string): ResolutionRouteState | undefined {
+    const resolution = this.current
+    const parentRoutes = this.getOrCreateParentRoutesForUrl(parentURL)
+    if (parentRoutes === false) return undefined
+    return this.routeParentRoutesUrl(request, parentRoutes, resolution)
+  }
+
   routePath(
     request: string, parent: string, cjs: CommonJsLookup,
   ): ResolutionRouteState | undefined {
     const resolution = this.current
-    let parentRoutes = resolution.cjsRoutes.get(parent)
+    const parentRoutes = this.getOrCreateParentRoutesForPath(parent)
     if (parentRoutes === false) return undefined
-    const cached = cjs.cacheable ? parentRoutes?.requests.get(request) : undefined
+    const cached = cjs.cacheable ? parentRoutes.requests.get(request) : undefined
     if (cached !== undefined) return cached
-    if (parentRoutes === undefined) {
-      parentRoutes = this.createParentRoutes(parent, resolution) ?? false
-      resolution.cjsRoutes.set(parent, parentRoutes)
-      if (parentRoutes === false) return undefined
-    }
     return this.routeScoped(request, parentRoutes, resolution, 'cjs', cjs)
   }
 
   packageDir(specifier: string, parentURL: string): string | undefined {
     const name = barePackageName(specifier)
     if (name === undefined) return undefined
-    const state = this.routeUrl(name, parentURL)
-    if (state?.route.kind === 'interception') return state.route.entry.packageDir
-    if (state?.packageDir !== undefined) return state.packageDir
+    const resolution = this.current
+    const parentRoutes = this.getOrCreateParentRoutesForUrl(parentURL)
+    const cacheKey = parentRoutes !== false && parentRoutes.layer.kind === 'profile'
+      ? `${parentURL}\0${name}`
+      : undefined
+    if (cacheKey !== undefined) {
+      const cached = resolution.packageDirCache.get(cacheKey)
+      if (cached !== undefined) return cached
+    }
+    const state = parentRoutes === false ? undefined : this.routeParentRoutesUrl(name, parentRoutes, resolution)
+    const cacheHit = (dir: string): string => {
+      if (cacheKey !== undefined && state?.route.kind !== 'native-after-interception') {
+        setBounded(resolution.packageDirCache, cacheKey, dir)
+      }
+      return dir
+    }
+    if (state?.route.kind === 'interception') return cacheHit(state.route.entry.packageDir)
+    if (state?.packageDir !== undefined) return cacheHit(state.packageDir)
     let parent: string
     try {
       parent = state?.route.kind === 'native-after-interception' ? state.route.parent : fileURLToPath(parentURL)
@@ -754,12 +913,18 @@ class ResolutionRouter {
       return undefined
     }
     const found = nativePackageDir(parent, name)
-    if (state !== undefined && found !== undefined) state.packageDir = found
-    return found
+    if (found !== undefined) {
+      if (state !== undefined) state.packageDir = found
+      return cacheHit(found)
+    }
+    return undefined
   }
 }
 
+let cachedInternalModules: InternalModules | undefined
+
 function internalModules(): InternalModules {
+  if (cachedInternalModules !== undefined) return cachedInternalModules
   const require = createRequire(import.meta.url)
   const addon = require('node-addon-require-builtin') as { requireBuiltin(moduleId: string): unknown }
   const esmModule = addon.requireBuiltin('internal/modules/esm/loader') as {
@@ -791,7 +956,7 @@ function internalModules(): InternalModules {
     throw new Error('profile resolution: unsupported Node module loader')
   }
   /* v8 ignore stop */
-  return {
+  cachedInternalModules = {
     esm,
     esmDefaultResolve: (specifier, context) => esmResolve.defaultResolve(specifier, context),
     esmConditions: esmUtils.getDefaultConditions(),
@@ -799,6 +964,7 @@ function internalModules(): InternalModules {
     cjsConditions: cjsHelpers.getCjsConditions(),
     modern,
   }
+  return cachedInternalModules
 }
 
 /**
@@ -873,7 +1039,9 @@ export function installRuntimeInterception(
       const state = router.routeUrl(request, parent)
       if (state === undefined) {
         const target = request[0] === '#'
-          ? packageImportsTarget(fileURLToPath(parent), request, esmConditions)
+          ? packageImportsTarget(
+            fileURLToPath(parent), request, esmConditions, router.importsManifestCacheForUrl(parent),
+          )
           : undefined
         if (target === undefined) return native(request, parent, attributes)
         const restoreImporter = (error: unknown): never => throwWithImporter(error, target.parentURL, parent)
@@ -1039,7 +1207,9 @@ export function installRuntimeInterception(
       const scoped = router.hasInterceptionLayerForPath(parentFilename)
       const conditions = options?.conditions ?? cjsConditions
       const target = request[0] === '#' && scoped
-        ? packageImportsTarget(parentFilename, request, conditions)
+        ? packageImportsTarget(
+          parentFilename, request, conditions, router.importsManifestCacheForPath(parentFilename),
+        )
         : undefined
       if (target === undefined) return originalFilename.call(cjs, request, parent, main, options)
       return resolvePackageImportCjs(target, conditions)

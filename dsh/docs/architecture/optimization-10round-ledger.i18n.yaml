@@ -1,0 +1,16 @@
+# Bilingual-pair consistency record for optimization-10round-ledger.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/architecture/optimization-10round-ledger.md
+/avenlo-10-round-optimization-ledger:
+  en: 46f76b52a73fcea3
+  zh: 3bcf9b857a3271b4
+/avenlo-10-round-optimization-ledger/methodology:
+  en: 38687b797458702a
+  zh: 4436fa7c293b40af
+/avenlo-10-round-optimization-ledger/10-round-summary:
+  en: 31c29ef1911284eb
+  zh: e1055cbfe13cea52
+/avenlo-10-round-optimization-ledger/opt-round-1-baseline-and-results:
+  en: bfce4556fc16aaa9
+  zh: dc3427b0832881e6
