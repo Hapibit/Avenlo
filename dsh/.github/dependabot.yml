@@ -4,35 +4,38 @@ updates:
   - package-ecosystem: "npm"
     directory: "/"
     exclude-paths:
+      # Vendored Cordis sources follow vendor/README.md instead of registry updates.
       - "vendor/**"
     schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "04:00"
+      interval: "cron"
+      cronjob: "0 4 * * *"
       timezone: "Asia/Shanghai"
-    open-pull-requests-limit: 3
-    groups:
-      npm-minor-and-patch:
-        patterns:
-          - "*"
-        update-types:
-          - "minor"
-          - "patch"
+    cooldown:
+      default-days: 30
     labels:
-      - "dependencies"
+      - "kind/dependency"
+      - "area/infra"
+
+  - package-ecosystem: "uv"
+    directory: "/python/sdk"
+    schedule:
+      interval: "cron"
+      cronjob: "0 4 * * *"
+      timezone: "Asia/Shanghai"
+    cooldown:
+      default-days: 30
+    labels:
+      - "kind/dependency"
+      - "area/infra"
 
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "04:00"
+      interval: "cron"
+      cronjob: "0 4 * * *"
       timezone: "Asia/Shanghai"
-    open-pull-requests-limit: 3
-    groups:
-      github-actions:
-        patterns:
-          - "*"
+    cooldown:
+      default-days: 30
     labels:
-      - "dependencies"
-      - "ci"
+      - "kind/dependency"
+      - "area/infra"

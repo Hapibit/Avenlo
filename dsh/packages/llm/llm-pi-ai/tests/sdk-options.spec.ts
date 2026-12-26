@@ -18,13 +18,13 @@ import { memoryAuth } from './auth-double.ts'
 afterEach(() => { streamSimple.mockReset() })
 
 /** A hand-declared OpenAI-compatible route with one fully described model. */
-function gatewayAdapter(modelMaxTokens = 1024): PiAiAdapter {
+function gatewayAdapter(): PiAiAdapter {
   return new PiAiAdapter({
     profiles: () => resolveProfiles({
       'local-gateway': {
         api: 'openai-completions',
         baseURL: 'http://127.0.0.1:9/v1',
-        models: [{ id: 'local-model', contextWindow: 8192, maxTokens: modelMaxTokens }],
+        models: [{ id: 'local-model', contextWindow: 8192, maxTokens: 1024 }],
       },
     }),
     resolveApiKey: () => Promise.resolve('test-key'),
@@ -32,13 +32,12 @@ function gatewayAdapter(modelMaxTokens = 1024): PiAiAdapter {
   })
 }
 
-async function drain(adapter: PiAiAdapter, maxTokens?: number): Promise<StreamChunk[]> {
+async function drain(adapter: PiAiAdapter): Promise<StreamChunk[]> {
   const chunks: StreamChunk[] = []
   for await (const chunk of adapter.stream({
     provider: 'local-gateway',
     model: 'local-model',
     messages: [],
-    ...maxTokens === undefined ? {} : { maxTokens },
   })) chunks.push(chunk)
   return chunks
 }
@@ -72,14 +71,5 @@ describe('pi-ai SDK retry boundary', () => {
       contextWindow: 8192,
       maxTokens: 1024,
     })
-  })
-
-  it('clamps requested maxTokens to the model capability when positive integer', async () => {
-    streamSimple.mockImplementation(() => { throw new Error('mock SDK boundary') })
-
-    await drain(gatewayAdapter(32_768), 65_536)
-
-    expect(streamSimple).toHaveBeenCalledOnce()
-    expect(streamSimple.mock.calls[0]?.[2]).toMatchObject({ maxTokens: 32_768 })
   })
 })

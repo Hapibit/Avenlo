@@ -15,20 +15,12 @@ export interface DirectoryPickerInternals {
 }
 
 /** The prompt every native chooser shows. */
-const DIALOG_TITLE = 'Select Workspace Directory'
+const DIALOG_TITLE = 'Select folder'
 
 /**
- * macOS panel source, run by the system JXA host (`osascript -l JavaScript`).
- *
- * A native panel resolves ⌘C/⌘V/⌘A/⌘X as main-menu key equivalents rather than
- * as focused-field behavior, so the script installs that menu before opening
- * `NSOpenPanel`; AppleScript's `choose folder` runs in a helper that has no
- * menu, which leaves every text field of its panel (Go to Folder, Search,
- * Tags) un-pastable. Menu items stay untargeted, so AppKit enables them
- * against the responder chain that owns the panel's field editor. The prompt
- * arrives as argv, never as executable source, and a cancel prints an empty
- * line instead of failing. A cancelled panel still reports its highlighted or
- * current directory in `URLs`, so only an OK response reads the selection.
+ * Install an untargeted Edit menu so AppKit routes keyboard shortcuts to the panel's field editor.
+ * Activate inside the modal loop. Pass prompts as arguments and read URLs only on OK because
+ * cancellation can still return a selection.
  */
 const MAC_PANEL = `
 ObjC.import('AppKit');
@@ -48,13 +40,15 @@ function run(argv) {
   editMenu.addItemWithTitleActionKeyEquivalent('Paste', 'paste:', 'v');
   editMenu.addItemWithTitleActionKeyEquivalent('Select All', 'selectAll:', 'a');
   app.mainMenu = mainMenu;
-  app.activateIgnoringOtherApps(true);
   var panel = $.NSOpenPanel.openPanel;
   panel.canChooseFiles = false;
   panel.canChooseDirectories = true;
   panel.canCreateDirectories = true;
   panel.allowsMultipleSelection = false;
   panel.message = argv[0];
+  $.NSOperationQueue.mainQueue.addOperationWithBlock(function() {
+    app.activateIgnoringOtherApps(true);
+  });
   if (panel.runModal !== $.NSModalResponseOK) return '';
   var urls = panel.URLs;
   if (urls.count < 1) return '';
@@ -102,7 +96,8 @@ export async function pickNativeDirectory(
     // The koffi-backed IFileOpenDialog child process — the modern picker with
     // per-monitor-v2 DPI and abort support. koffi is a packaged dependency
     // whose availability the install guarantees, so there is no fallback
-    // tier: any failure surfaces as-is (no PowerShell fallback tier).
+    // tier: any failure surfaces as-is (no PowerShell fallback tier; see
+    // .agents/notes/archived/simplification/2026-08-04-drop-windows-powershell-picker-fallback.md).
     const pickDialog = internals.pickWin32Dialog ?? pickWin32Directory
     return await pickDialog(signal)
   }

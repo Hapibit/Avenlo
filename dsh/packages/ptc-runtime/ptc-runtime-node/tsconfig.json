@@ -12,6 +12,9 @@
       "path": "../../core/session"
     },
     {
+      "path": "../../core/session-store"
+    },
+    {
       "path": "../../../vendor/cosmokit"
     },
     {
@@ -37,9 +40,6 @@
     },
     {
       "path": "../../sandbox/sandbox-policy"
-    },
-    {
-      "path": "../../plan/plan-mode"
     }
   ]
 }

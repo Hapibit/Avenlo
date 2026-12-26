@@ -33,9 +33,8 @@ describe('ambient proxy environment', () => {
   it('finds the configurations that declare a setup at all', () => {
     // Guards the discovery itself: a glob that stopped matching would make every case below vacuous.
     expect(declared.map(entry => entry.config)).toEqual([
-      'config/vitest/vitest.bench.config.ts', 'config/vitest/vitest.e2e.config.ts',
-      'config/vitest/vitest.expected.config.ts', 'config/vitest/vitest.snapshot.config.ts',
-      'vitest.config.ts',
+      'vitest.bench.config.ts', 'vitest.config.ts', 'vitest.e2e.config.ts', 'vitest.expected.config.ts',
+      'vitest.snapshot.config.ts',
     ])
   })
 

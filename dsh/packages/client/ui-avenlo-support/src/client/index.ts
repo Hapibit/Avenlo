@@ -3,15 +3,15 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
-import type {} from '@deepseek-ai/dsh-client-ui-slots'
-import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots'
+import type {} from '@deepseek-ai/dsh-client-ui-slots/client'
+import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { en, zh, type SupportKey } from './locales.ts'
 import { SupportMenu, type SupportMenuInjected } from './SupportMenu.tsx'
 
 export type { SupportKey } from './locales.ts'
 export type { SupportMenuInjected, SupportMenuProps } from './SupportMenu.tsx'
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap { 'avenlo.support': SupportKey }
 }
 

@@ -1,7 +1,7 @@
 /**
  * Owns subagent startup, message admission, cold resume, and execution lifetimes.
  * One child lock orders input acceptance and closure; one activation map owns
- * capacity, parent relationships, and resource release across all providers.
+ * capacity, runtime ownership, and resource release across all providers.
  *
  * @module @deepseek-ai/dsh-subagent/manager
  */
@@ -9,138 +9,107 @@
 import { randomUUID } from 'node:crypto'
 import { isAbsolute, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import type {} from '@deepseek-ai/dsh-session-data'
 import type {} from '@deepseek-ai/dsh-working-directory'
-import type {} from '@deepseek-ai/dsh-plan-mode'
-import type {} from '@deepseek-ai/dsh-agent-preset-registry'
-import type { Context } from '@deepseek-ai/cordis'
-import type { Agent, AgentOptions, CreateAgentOptions } from '@deepseek-ai/dsh-agent'
+import { FiberState, type Context } from '@deepseek-ai/cordis'
+import type { Agent, AgentHandle, AgentOptions, CreateAgentOptions, ModelSelection } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { ReasoningEffortId, contentHasImage, createUserMessage, errorChain } from '@deepseek-ai/dsh-llm'
+import { contentHasImage, createUserMessage, errorChain } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, MessageId, MessageSource } from '@deepseek-ai/dsh-llm'
-import { SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
-import type { SessionId, SessionEvent, UserMessage } from '@deepseek-ai/dsh-session'
+import { SessionLogOffset } from '@deepseek-ai/dsh-session'
+import type { Session, SessionId, UserMessage } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import type { SessionObservation, SessionQueryEngine } from '@deepseek-ai/dsh-session-query'
-import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import {
-  appendDelegatedPolicyOverrides, applyChildComposition, captureDelegatedPolicyOverrides,
+  appendDelegatedPolicyOverrides, applyChildComposition, assertExecHostsInheritable, captureDelegatedPolicyOverrides,
   childSessionMeta, resolveChildAgentOptions, resolveChildDepth,
 } from './child-agent.ts'
 import type { ChildComposition, DelegatedPolicyOverrides } from './child-agent.ts'
-import { createAgentMessage, withContinuableReturnGuidance, createSettlementMessage } from './continuation-messages.ts'
-import { assertSubagentMaxDepth } from './depth.ts'
+import {
+  createAgentMessage, createSettlementMessage, withResultDeliveryGuidance,
+} from './continuation-messages.ts'
+import { installSubagentArchiveAdmission } from './archive-admission.ts'
 import { foldSubagentDescriptor, snapshotSubagentDescriptor } from './descriptor.ts'
 import type { SubagentDescriptorData } from './descriptor.ts'
-import { establishCatalogChild, establishExternalCatalogChild } from './catalog.ts'
+import { catalogNames, establishCatalogChild, establishExternalCatalogChild } from './catalog.ts'
 import { SubagentError } from './error.ts'
-import {
-  assertSubagentMaxIdenticalToolRepeats,
-  assertSubagentMaxSteps,
-  attachSubagentGuardrail,
-  type SubagentGuardOptions,
-  type SubagentGuardrailAttachment,
-} from './guardrails.ts'
-import { isAdjacentAgentSendMessageTool } from './internal.ts'
-import type { ActivationObserver } from './lifecycle.ts'
+import { requireInitialModel, restorationOptions } from './model-selection.ts'
+import type { LifecycleEmitter } from './lifecycle.ts'
+import { ROOT_AGENT_NAME, SiblingNameReservations, agentAddress, joinAgentPath, parentAgentPath } from './names.ts'
+import type { SiblingNameReservation } from './names.ts'
+import type { SubagentCatalogEntry, SubagentIdentityProjection } from './projection-types.ts'
+import type { SubagentRunId } from './types.ts'
 import type {
-  ContinuableCreateRequest, ContinuableCreateSpec, SubagentInterruptAuthority,
-  SubagentActivationSpec, SubagentActivation, SubagentProvider, SubagentStartRequest, SubagentRun,
-  SubagentSendMessageOptions, SubagentResult, ResolvedSubagentStartRequest,
+  SubagentInterruptAuthority, SubagentCapacity, SubagentProvider,
+  SubagentActivationSpec, SubagentActivation, SubagentMemberNames, SubagentStartRequest, SubagentRun,
+  SubagentSendMessageOptions, SubagentResult, SubagentRunInfo, ResolvedSubagentStartRequest,
 } from './types.ts'
-import { attachStructuredRuntime } from './structured.ts'
-import type { StructuredAttachment } from './structured.ts'
 import type { SubagentDelivery } from './control-types.ts'
-import { ActivationPool, ChildLock, activationAgent, captureLocalResult, observeLocalFailure, requireLocalActivation } from './activation.ts'
+import { ActivationPool, ChildLock, activationAgent, captureLocalResult, foldLocalResult, observeLocalFailure, requireLocalActivation } from './activation.ts'
+import { AssistantOutputFold } from './assistant-output.ts'
 import type { Activation, ActivationResource, LocalActivation } from './activation.ts'
 
 /** Inputs shared by model steering and human prompt delivery. */
-type ChildDeliveryOptions =
-  | {
-    readonly delivery: 'steer'
-    /**
-     * A provided host source is preserved on the user message; omission attributes
-     * an adjacent-Agent message to the parent.
-     */
-    readonly source?: MessageSource
-    readonly signal: AbortSignal
-  }
-  | { readonly delivery: 'queue'; readonly source: MessageSource; readonly signal: AbortSignal }
-
-/** Package-private external provider reference bound at admission. */
-export interface BoundExternalProvider {
-  /** Registered provider name checked at the dispatch critical point. */
-  readonly name: string
-  /** Exact provider instance validated at admission. */
-  readonly provider: SubagentProvider
-  /** Exact start method reference captured at admission. */
-  readonly start: NonNullable<SubagentProvider['start']>
-}
-
-/** Package-private local provider reference bound at admission. */
-export interface BoundLocalProvider {
-  /** Registered provider name checked at the dispatch critical point. */
-  readonly name: string
-  /** Exact provider instance validated at admission. */
-  readonly provider: SubagentProvider
-  /** Exact continuable-preparation method reference captured at admission. */
-  readonly prepareContinuable: NonNullable<SubagentProvider['prepareContinuable']>
+type ChildDeliveryOptions = {
+  readonly delivery: SubagentDelivery
+  readonly source: MessageSource
+  readonly signal: AbortSignal
+  /** Recheck the original model caller at final inbox admission. */
+  readonly authorize?: () => void
+  /** Record successful inbox admission before another asynchronous operation can intervene. */
+  readonly onAccepted?: () => void
 }
 
 /** Package-private hooks supplied by the owning service. */
 interface SubagentHost {
-  startExternal(
-    bound: BoundExternalProvider,
-    request: ResolvedSubagentStartRequest,
-    planning: () => boolean,
-  ): Promise<SubagentRun>
-  /** Resolve one provider's detached continuable-creation contribution. */
-  prepareContinuable(
-    bound: BoundLocalProvider,
-    request: ContinuableCreateRequest,
-    planning: () => boolean,
-  ): Promise<ContinuableCreateSpec>
-  /** Build the lifecycle observer for one Activation residency epoch. */
-  observeActivation(provider: string, childId: SessionId, parent: Agent): ActivationObserver
+  /** Read the current descriptor identity through the service-owned projection. */
+  identityOf(session: Session): SubagentIdentityProjection | undefined
+  /** Read a live Session's direct-child catalog through the service-owned projection. */
+  catalogOf(session: Session): readonly SubagentCatalogEntry[]
+  /** Publish lifecycle events through the owning service's scoped dispatcher. */
+  readonly emitLifecycle: LifecycleEmitter
 }
 
 /** Inputs shared by fresh and resumed Activation materialization. */
 interface MaterializeBase {
-  childId: SessionId
   provider: string
-  parent: Agent
+  root: Agent
+  ancestors: readonly SessionId[]
+  /** Slash-separated names from the root, undefined when any link is unnamed. */
+  path: string | undefined
   signal: AbortSignal
   delivery?: 'parent' | 'caller' | undefined
-  /** Monotonic startup policy captured by the trusted service entry. */
-  planning?: (() => boolean) | undefined
-  /** Enclosing admitted operation handing off to this materialization. */
-  operation: TrackedOperation
 }
 
 /** Creation inputs for a local residency or one external backend execution. */
 type MaterializeInputs = MaterializeBase & (
   | {
     kind: 'local'
+    childId: SessionId
     /**
      * Creation inputs; absent for a cold resume, which loads the persisted
      * session — including the delegation policy events a fresh creation seeded,
      * so a resume never re-captures the parent's policy.
      */
     create?: {
-      /** Absolute initial directory captured before provider preparation. */
+      /** Live creator used only while establishing the child. */
+      parent: Agent
+      /** Absolute initial directory captured before selecting the fork point. */
       cwd: string
-      seed: readonly SessionEvent[] | undefined
+      /** Exclusive parent log offset captured at admission; undefined for a fresh child. */
+      forkAsOf: SessionLogOffset | undefined
       meta: NonNullable<CreateAgentOptions['meta']>
-      /** Exact parent-log prefix length inside {@link seed}. */
-      inheritedEventCount: SessionLogOffset
       /** Policy captured at delegation: the parent's sandbox override plus the approval pin. */
       delegatedPolicies: DelegatedPolicyOverrides
       /** Child-owned composition record appended after the inherited marker. */
       descriptor: SubagentDescriptorData
+      /** Complete model choice captured at delegation. */
+      initialModel: ModelSelection
     }
     agentOptions: AgentOptions
     composition: ChildComposition
-    outputSchema?: ObjectJsonSchema | undefined
-    guardrails?: SubagentGuardOptions | undefined
+    /** Restore only to record durable state; see {@link Activation.maintenance}. */
+    maintenance?: boolean
   }
   | { kind: 'external'; start: (signal: AbortSignal) => Promise<SubagentRun> }
 )
@@ -151,26 +120,9 @@ type MaterializeInputs = MaterializeBase & (
  * keep waiting even if an intermediate Agent leaves the registry meanwhile.
  */
 interface Materialization {
-  childId: SessionId
-  readonly lineage: readonly Agent[]
-  readonly ownerLineage: readonly Agent[]
+  readonly root: Agent
   readonly settled: Promise<void>
   readonly controller: AbortController
-}
-
-/** Admitted start or delivery operation tracked from preparation through settlement. */
-interface TrackedOperation extends Materialization {
-  readonly kind: 'start' | 'delivery'
-  handedOff: boolean
-}
-
-/** One explicit stop transaction, extended only by another explicit stop. */
-interface ManagedStopScope {
-  members: Map<Agent, LocalActivation | undefined>
-  done: Promise<void>
-  waits: Promise<unknown>[]
-  failures: unknown[]
-  refreshing: boolean
 }
 
 /** Residency state observed by the natural-settlement watcher. */
@@ -186,132 +138,76 @@ function failureMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'unknown teardown failure'
 }
 
-/** Observe immediately while retaining the rejection for the stop's later join. */
-function observeStopWait<T>(wait: Promise<T>): Promise<T> {
-  void wait.catch(() => undefined)
-  return wait
-}
-
 /** Own subagent requests and the resources of every live activation. */
 export class SubagentManager {
-  private readonly feedbackDeliveries = new Map<UserMessage, {
-    agent: Agent
-    nextSeq: number
-    pending: { 'next-turn': UserMessage[]; 'next-step': UserMessage[] }
-    firstInsertion: UserMessage | undefined
-    canceled: boolean
-  }>()
-
-  /**
-   * Query the exact producer's synchronous delivery.
-   * @param agent - live recipient.
-   * @param message - original message.
-   * @returns whether this manager is delivering real work.
-   */
-  isDeliveringWorkFeedback(agent: Agent, message: UserMessage): boolean {
-    if (this.ctx.get('agents')?.get(agent.id) !== agent) return false
-    for (const [original, window] of this.feedbackDeliveries) {
-      if (window.agent !== agent) continue
-      if (original === message) return true
-      if (message.id !== original.id) continue
-      // Session append detaches the message; advance incrementally over committed splices via eventAt.
-      const currentSeq = agent.session.seq
-      for (let seq = window.nextSeq; seq < currentSeq; seq += 1) {
-        // oxlint-disable-next-line typescript/no-deprecated -- map the producer window to the durable insertion identity.
-        const event = agent.session.eventAt(SessionSeq(seq))
-        if (event?.type !== 'agent/inbox/spliced') continue
-        const splice = event.data
-        const removed = window.pending[splice.target].splice(
-          splice.start,
-          splice.removedCount ?? 0,
-          ...splice.inserted,
-        )
-        if (
-          window.firstInsertion !== undefined
-          && removed.includes(window.firstInsertion)
-          && splice.outcome === 'canceled'
-        ) {
-          window.canceled = true
-        }
-        window.firstInsertion ??= splice.inserted.find(
-          item => item.id === original.id && isDeepStrictEqual(item, original),
-        )
-      }
-      window.nextSeq = currentSeq
-      if (window.firstInsertion === message && !window.canceled) return true
-    }
-    return false
-  }
-
-  private deliverFeedback(parent: Agent, message: UserMessage, deliver: () => void): void {
-    this.feedbackDeliveries.set(message, {
-      agent: parent,
-      nextSeq: parent.session.seq,
-      pending: { 'next-turn': [...parent.inbox.nextTurn], 'next-step': [...parent.inbox.nextStep] },
-      firstInsertion: undefined,
-      canceled: false,
-    })
-    try { deliver() } finally { this.feedbackDeliveries.delete(message) }
-  }
-
   /** Child session id → its live Activation. Process-local, never durable. */
   private readonly resident = new Map<SessionId, Activation>()
   /** Root identities retain their pool across child settlement without retaining dead roots. */
   private readonly rootPools = new WeakMap<Agent, ActivationPool>()
   /** Materializations admitted before drain, tracked through publication or rollback. */
   private readonly materializations = new Set<Materialization>()
-  /** Starts and deliveries tracked from admission, including provider preparation. */
-  private readonly operations = new Set<TrackedOperation>()
   /** Per-child serializer shared by delivery, release, and disposal. */
   private readonly locks = new ChildLock()
   /** Structural Cordis owner of every Activation handle. */
   private readonly ownerCtx: Context
-  /**
-   * Exact roots whose host teardown has begun, with the live lineage members
-   * observed under each root. Entries remain until that exact root leaves the
-   * Agent registry, closing admission throughout its host's teardown without
-   * poisoning a later same-id replacement.
-   */
-  private readonly closingScopes = new Map<Agent, Set<Agent>>()
-  /** Reversible admission cutoffs for explicit user-requested stops. */
-  private readonly stoppingScopes = new Map<Agent, ManagedStopScope>()
+  /** Exact subagent tree roots whose host teardown has closed admission. */
+  private readonly closingRoots = new Set<Agent>()
+  /** Sibling names held by creations that have not committed their catalog entry. */
+  private readonly names = new SiblingNameReservations()
   private draining = false
 
   /**
    * Build one manager inside the service's Agent-injected context.
    * @param ctx - context providing Agents, Sessions, and teardown ownership.
-   * @param host - provider dispatch and lifecycle observation owned by the service.
+   * @param host - descriptor reads and lifecycle publication owned by the service.
    * @param maxActiveSubagents - the current configured child capacity.
-   * @param guardDefaults - optional default step/loop guardrail limits for local activations.
    */
   constructor(
     private readonly ctx: Context,
     private readonly host: SubagentHost,
     private readonly maxActiveSubagents: () => number,
-    private readonly guardDefaults?: () => SubagentGuardOptions,
   ) {
-    // Ordinary Cordis owner effects unwind in reverse registration order, which
-    // cannot express the dynamic child graph. Register the private scope's
-    // structural disposer FIRST and the drain SECOND, so reverse unwind invokes
-    // the drain before releasing the scope; a cleanup effect on the same scope
-    // as the Agent handles would let structural handle disposal bypass
-    // child-first ordering.
+    // Drain managed instances before Cordis releases their owning scope.
     const scope = ctx.plugin(function activationOwner() {})
     this.ownerCtx = scope.ctx
+    // This scope outlives every activation, including one whose child was
+    // disposed by another owner and has already released its own listeners.
+    // Global, because a child may run under a scope this manager is not in.
+    scope.ctx.on('session/event', (session, event) => {
+      const activation = this.resident.get(session.id)
+      if (activation?.kind === 'local' && activation.handle.agent.session === session) foldLocalResult(activation, event)
+    }, { global: true })
+    installSubagentArchiveAdmission(ctx, (agent) => {
+      const activation = this.resident.get(agent.id)
+      return activation !== undefined && activationAgent(activation) === agent ? activation.ancestors : undefined
+    }, session => host.identityOf(session))
     ctx.on('agent/disposed', ({ agent }) => {
-      this.closingScopes.delete(agent)
-      this.stoppingScopes.delete(agent)
+      this.closingRoots.delete(agent)
+      const activation = this.resident.get(agent.id)
+      if (activation?.kind === 'local' && activation.handle.agent === agent) {
+        void this.close(activation, () => this.finishDisposal(activation, false)).catch((error: unknown) => {
+          this.reportTeardownFailure(activation, error)
+        })
+      }
     })
     ctx.effect(function* (this: SubagentManager) {
       yield scope.dispose
-      yield () => this.drain()
+      // A rejected drain skips the disposers yielded before it, which would
+      // leave the scope's global listener on the session/event dispatch.
+      yield async () => {
+        try {
+          await this.drain()
+        } finally {
+          await scope.dispose()
+        }
+      }
     }.bind(this), 'subagents.manager()')
   }
 
   /**
    * Interrupt one live continuable child's current turn under the supplied authority.
    * @param targetSessionId - the durable child session id to interrupt.
-   * @param authority - the human parent address or exact live ancestor Agent.
+   * @param authority - a trusted user operation or exact live ancestor Agent.
    */
   interrupt(
     targetSessionId: SessionId,
@@ -334,14 +230,8 @@ export class SubagentManager {
     }
     const activation = this.resident.get(targetSessionId)
     if (activation === undefined) return
-    if (authority.kind === 'user') {
-      if (activation.parent.id !== authority.parentSessionId) {
-        throw new SubagentError(
-          `subagent "${targetSessionId}" belongs to another parent session`,
-          'UNAUTHORIZED',
-        )
-      }
-    } else if (!activation.ancestry.has(authority.agent)) {
+    if (authority.kind === 'ancestor'
+      && (this.rootOf(authority.agent) !== activation.root || !activation.ancestors.includes(authority.agent.id))) {
       throw new SubagentError(
         `subagent "${targetSessionId}" is not a live descendant of agent "${authority.agent.id}"`,
         'UNAUTHORIZED',
@@ -361,94 +251,27 @@ export class SubagentManager {
   }
 
   /**
-   * Resolve a live local child only under its exact Activation and runtime owner.
-   * @param childId - Requested child Session identity.
-   * @param parentId - Claimed direct parent Session identity.
-   * @returns The exact live child Agent, or `undefined` when ownership cannot be established.
-   */
-  ownedChildForStop(childId: SessionId, parentId: SessionId): Agent | undefined {
-    const activation = this.resident.get(childId)
-    if (activation?.kind !== 'local' || activation.closing !== undefined || activation.parent.id !== parentId) return undefined
-    const child = activation.handle.agent
-    return this.ctx.agents.get(childId) === child && this.ctx.agents.isOwnedBy(childId, activation.parent)
-      ? child
-      : undefined
-  }
-
-  /**
-   * Count actively progressing descendant subagent activations and in-flight
-   * materializations owned by `parent`, excluding idle parked continuable children.
-   *
-   * @param parent - Exact live parent Agent whose background subagent activity is inspected.
-   * @returns Non-negative count of active owned subagents.
-   */
-  activeDescendantCount(parent: Agent): number {
-    if (this.ctx.agents.get(parent.id) !== parent) return 0
-    let count = 0
-    for (const item of this.resident.values()) {
-      if (activationAgent(item) === parent || !item.ownerAncestry.has(parent)) continue
-      if (item.kind === 'external' || item.closing !== undefined || !item.announced) {
-        count += 1
-        continue
-      }
-      if (item.handle.agent.status !== 'idle') {
-        count += 1
-        continue
-      }
-      if (item.ownedChildren.size > 0) {
-        count += 1
-        continue
-      }
-      const inbox = item.handle.agent.inbox
-      if (item.failureAt === undefined && (inbox.nextTurn.length > 0 || inbox.nextStep.length > 0)) {
-        continue
-      }
-      count += 1
-    }
-    const countedPendingIds = new Set<SessionId>()
-    for (const pending of this.materializations) {
-      if (!pending.ownerLineage.includes(parent)) continue
-      if (this.resident.has(pending.childId)) continue
-      countedPendingIds.add(pending.childId)
-      count += 1
-    }
-    for (const operation of this.operations) {
-      if (operation.handedOff || !operation.ownerLineage.includes(parent)) continue
-      if (this.resident.has(operation.childId) || countedPendingIds.has(operation.childId)) continue
-      countedPendingIds.add(operation.childId)
-      count += 1
-    }
-    return count
-  }
-
-  /**
    * Close admission, await every already-admitted materialization through
-   * publication or rollback, then dispose the stable live Activation graph
-   * child-first.
+   * publication or rollback, then dispose every agent in the subagent tree.
    */
   async drain(): Promise<void> {
     this.draining = true
-    const pending = [...this.pendingPreparations(), ...this.materializations]
-    for (const item of pending) item.controller.abort()
-    await Promise.all(pending.map(item => item.settled))
-    const owned = new Set<SessionId>()
-    for (const activation of this.resident.values()) {
-      for (const child of activation.ownedChildren) owned.add(child)
-    }
-    const roots = [...this.resident.values()].filter(activation => !owned.has(activation.childId))
-    await this.disposeRoots(roots, 'activation(s)')
+    for (const pending of this.materializations) pending.controller.abort()
+    await Promise.all([...this.materializations].map(materialization => materialization.settled))
+    await this.disposeRoots([...this.resident.values()], 'activation(s)')
   }
 
   /**
-   * Join progressing child work, leaving idle parked inboxes resident.
-   * @param parent - exact live parent whose descendants are observed.
-   * @returns whether work was joined and the host must recheck parent completion.
+   * Join progressing subagent tree work for its root, leaving idle parked inboxes resident.
+   * @param root - exact live subagent tree root; ordinary members return false.
+   * @returns whether work was joined and the host must recheck root completion.
    */
-  async waitForChildren(parent: Agent): Promise<boolean> {
+  async waitForTreeWork(root: Agent): Promise<boolean> {
+    if (this.rootOf(root) !== root) return false
     let observed = false
     while (true) {
-      const pending = [...this.operations, ...this.materializations].filter(item => item.lineage.includes(parent))
-      const children = [...this.resident.values()].filter(item => activationAgent(item) !== parent && item.ancestry.has(parent))
+      const pending = [...this.materializations].filter(item => item.root === root)
+      const children = [...this.resident.values()].filter(item => item.root === root)
       observed ||= children.some(item => item.kind === 'local' && item.handle.agent.status !== 'idle')
       await Promise.all(children.flatMap(item => item.kind === 'local' ? [item.handle.agent.whenIdle()] : []))
       const waits: Promise<unknown>[] = pending.map(item => item.settled)
@@ -461,12 +284,6 @@ export class SubagentManager {
           waits.push(item.handle.agent.whenIdle())
           continue
         }
-        if (item.ownedChildren.size > 0) {
-          // Published descendants are observed separately; preparation holds
-          // keep the owner pending until publication or rollback wakes it.
-          if ([...item.ownedChildren].some(id => !this.resident.has(id))) waits.push(item.poke.promise)
-          continue
-        }
         const inbox = item.handle.agent.inbox
         if (item.failureAt === undefined && (inbox.nextTurn.length > 0 || inbox.nextStep.length > 0)) continue
         waits.push(Promise.race([item.result.promise.catch(() => undefined), item.poke.promise]))
@@ -477,313 +294,107 @@ export class SubagentManager {
         continue
       }
       // A descendant can be published while whenIdle follows another child.
-      if ([...this.operations, ...this.materializations].some(item => item.lineage.includes(parent) && !pending.includes(item))
-        || [...this.resident.values()].some(item => activationAgent(item) !== parent
-          && item.ancestry.has(parent) && !children.includes(item))) continue
+      if ([...this.materializations].some(item => item.root === root && !pending.includes(item))
+        || [...this.resident.values()].some(item => item.root === root && !children.includes(item))) continue
       return observed
     }
   }
 
   /**
-   * Stop the managed descendants of exact live host-owned parents.
-   * @param parents - exact live roots whose managed descendants must stop.
+   * Stop every member of the selected subagent trees; ordinary members do not close a subagent tree.
+   * @param parents - exact live subagent tree roots whose instances must stop.
    */
   async drainDescendants(parents: readonly Agent[]): Promise<void> {
-    const roots = new Set(parents.filter(parent => this.ctx.agents.get(parent.id) === parent))
-    if (roots.size === 0) return
-
-    for (const root of roots) {
-      this.closingMembers(root).add(root)
-    }
-
-    const targets: Activation[] = []
-    for (const activation of this.resident.values()) {
-      const child = activationAgent(activation)
-      const lineage = this.liveLineage(child ?? activation.parent)
-      const owners = [...roots].filter(root => child !== root
-        && activation.ancestry.has(root))
-      if (owners.length === 0) continue
-      targets.push(activation)
-      for (const owner of owners) {
-        const members = this.closingMembers(owner)
-        if (child !== undefined) members.add(child)
-        for (const agent of lineage) members.add(agent)
-      }
-    }
-    const pending = [...this.pendingPreparations(), ...this.materializations].filter((item) => {
-      const owners = [...roots].filter(root => item.lineage.includes(root))
-      for (const owner of owners) {
-        const members = this.closingMembers(owner)
-        for (const agent of item.lineage) members.add(agent)
-      }
-      if (owners.length > 0) item.controller.abort()
-      return owners.length > 0
-    })
-
-    const ownedTargets = new Set<SessionId>()
-    for (const activation of targets) {
-      for (const child of activation.ownedChildren) ownedTargets.add(child)
-    }
-    const targetRoots = targets.filter(activation => !ownedTargets.has(activation.childId))
-
-    for (const activation of targets) {
-      const disposal = this.dispose(activation)
-      void disposal.catch(() => undefined)
-    }
-
-    await Promise.all(pending.map(item => item.settled))
-    await this.disposeRoots(targetRoots, 'scoped activation(s)')
-  }
-
-  /**
-   * Release selected resident direct children of one exact live parent.
-   * @param parent - exact live direct parent authorizing the selected release.
-   * @param childIds - durable direct-child ids to release when resident.
-   */
-  async drainChildren(parent: Agent, childIds: readonly SessionId[]): Promise<void> {
-    if (this.ctx.agents.get(parent.id) !== parent) {
-      throw new SubagentError('selected child teardown requires the exact live parent agent', 'UNAUTHORIZED')
-    }
-    const targets: Activation[] = []
-    for (const childId of new Set(childIds)) {
-      const activation = this.resident.get(childId)
-      if (activation === undefined) continue
-      if (activation.parent.id !== parent.id || !activation.ancestry.has(parent)) {
-        throw new SubagentError(
-          `subagent "${childId}" is not a direct child of agent "${parent.id}"`,
-          'UNAUTHORIZED',
-        )
-      }
-      targets.push(activation)
-    }
-
-    for (const activation of targets) {
-      const disposal = this.dispose(activation)
-      void disposal.catch(() => undefined)
-    }
-    await this.disposeRoots(targets, 'selected activation(s)')
-  }
-
-  /**
-   * Stop a live parent's managed work without discarding parked child input.
-   * @param parent - Exact live owning parent Agent.
-   * @param onAgent - Optional callback invoked for each live local child before cancellation.
-   * @param rootIdle - Optional promise awaited alongside descendant quiescence.
-   * @returns Promise settling once cancellation and closing activations finish.
-   */
-  stopDescendants(parent: Agent, onAgent?: (agent: Agent) => void, rootIdle?: Promise<void>): Promise<void> {
-    if (this.ctx.agents.get(parent.id) !== parent) {
-      throw new SubagentError('session stop requires the exact live parent agent', 'UNAUTHORIZED')
-    }
-    const previous = this.stoppingScopes.get(parent)
-    if (previous !== undefined) {
-      if (previous.refreshing) return previous.done
-      previous.refreshing = true
-      try {
-        if (rootIdle !== undefined) previous.waits.push(observeStopWait(rootIdle))
-        for (const [member, activation] of previous.members) {
-          if (member === parent) continue
-          if (this.ctx.agents.get(member.id) === member) {
-            try { onAgent?.(member) } catch (error) { previous.failures.push(error) }
-            if (this.ctx.agents.get(member.id) === member) {
-              try {
-                previous.waits.push(observeStopWait(member.whenIdle()))
-                member.cancel({ kind: 'parent' }, { keepInbox: true })
-              } catch (error) { previous.failures.push(error) }
-            }
-          }
-          const live = this.ctx.agents.get(member.id)
-          const closing = activation?.closing
-          if (live !== member && (live !== undefined || closing === undefined)) {
-            previous.failures.push(new Error(`session "${member.id}" changed while stopping`))
-          }
-          if (closing !== undefined) previous.waits.push(observeStopWait(closing))
-        }
-      } finally { previous.refreshing = false }
-      return previous.done
-    }
-    const completion = Promise.withResolvers<void>()
-    const scope: ManagedStopScope = {
-      members: new Map<Agent, LocalActivation | undefined>([[parent, undefined]]), done: completion.promise,
-      waits: [], failures: [], refreshing: true,
-    }
-    this.stoppingScopes.set(parent, scope)
-    const targets = [...this.resident.values()].filter(activation =>
-      activationAgent(activation) !== parent && activation.ownerAncestry.has(parent))
-    for (const activation of targets) {
-      if (activation.kind === 'local') scope.members.set(activation.handle.agent, activation)
-      activation.stoppedByParent = true
-    }
-    const failures = scope.failures
-    // Expose every proven local owner before any abort or cancellation can
-    // synchronously register new work in another child; skip children whose
-    // handle disposal already unregistered them while late settlement finishes.
-    for (const activation of targets) {
-      if (activation.kind !== 'local') continue
-      const child = activation.handle.agent
-      if (this.ctx.agents.get(child.id) !== child) continue
-      try { onAgent?.(child) } catch (error) { failures.push(error) }
-    }
-    const operations = [...this.operations, ...this.materializations]
-      .filter(operation => operation.ownerLineage.includes(parent))
-    for (const operation of operations) operation.controller.abort(new Error('parent session stopped'))
-
-    const waits = scope.waits
-    waits.push(...operations.map(operation => observeStopWait(operation.settled)))
-    if (rootIdle !== undefined) waits.push(observeStopWait(rootIdle))
-    for (const activation of targets) {
-      if (activation.kind === 'external') {
-        waits.push(observeStopWait(this.dispose(activation)))
-        continue
-      }
-      const child = activation.handle.agent
-      if (this.ctx.agents.get(child.id) === child) {
-        let idle: Promise<void>
-        try {
-          idle = child.whenIdle()
-        } catch (error) {
-          failures.push(error)
-          idle = Promise.reject(error instanceof Error ? error : new Error('Subagent idle wait failed', { cause: error }))
-        }
-        try {
-          child.cancel({ kind: 'parent' }, { keepInbox: true })
-        } catch (error) {
-          failures.push(error)
-        }
-        waits.push(observeStopWait(idle))
-      }
-      const live = this.ctx.agents.get(child.id)
-      const closing = activation.closing
-      if (live !== child && (live !== undefined || closing === undefined)) {
-        failures.push(new Error(`session "${child.id}" changed while stopping`))
-      }
-      if (closing !== undefined) waits.push(observeStopWait(closing))
-    }
-    scope.refreshing = false
-    void (async (): Promise<void> => {
-      try {
-        const results: PromiseSettledResult<unknown>[] = []
-        let joined = 0
-        while (true) {
-          while (joined < waits.length) {
-            const batch = waits.slice(joined)
-            joined = waits.length
-            results.push(...await Promise.allSettled(batch))
-          }
-          // An idle child may have begun disposal since the last stop refresh.
-          for (const activation of scope.members.values()) {
-            const closing = activation?.closing
-            if (closing !== undefined && !waits.includes(closing)) waits.push(observeStopWait(closing))
-          }
-          if (joined === waits.length) break
-        }
-        for (const result of results) if (result.status === 'rejected') failures.push(result.reason)
-        // A different Agent may have claimed the id after the last refresh.
-        for (const member of scope.members.keys()) {
-          if (member === parent) continue
-          const live = this.ctx.agents.get(member.id)
-          if (live !== undefined && live !== member) {
-            failures.push(new Error(`session "${member.id}" changed while stopping`))
-          }
-        }
-        if (failures.length > 0) {
-          completion.reject(new AggregateError(failures, 'session descendant stop did not settle cleanly'))
-        } else {
-          completion.resolve()
-        }
-      } finally {
-        if (this.stoppingScopes.get(parent) === scope) this.stoppingScopes.delete(parent)
-      }
-    })().catch(completion.reject)
-    return completion.promise
+    const roots = new Set(parents.filter(root => this.ctx.agents.get(root.id) === root && this.rootOf(root) === root))
+    for (const root of roots) this.closingRoots.add(root)
+    const pending = [...this.materializations].filter(item => roots.has(item.root))
+    for (const item of pending) item.controller.abort()
+    const targets = [...this.resident.values()].filter(item => roots.has(item.root))
+    const disposal = this.disposeRoots(targets, 'scoped activation(s)')
+    const [disposed] = await Promise.allSettled([disposal, ...pending.map(item => item.settled)])
+    if (disposed.status === 'rejected') throw disposed.reason
   }
 
   /**
    * Start one continuable background child and resolve at initial inbox acceptance.
    * Every earlier failure disposes any created handle and rolls back Activation
-   * and parent ownership without returning either id.
+   * and its capacity slot without returning either id.
    * @param spec - provider, delegation request, and caller cancellation.
-   * @param bound - exact validated provider instance and preparation hook.
-   * @param planning - monotonic startup policy probe evaluated across preparation boundaries.
+   * @param currentProvider - returns the bound provider for its history declaration;
+   *   throws `PROVIDER_CHANGED` once that provider was removed or replaced.
    * @returns the durable child id and accepted initial prompt message id.
    */
   async startLocal(
     spec: SubagentActivationSpec,
-    bound: BoundLocalProvider,
-    planning: () => boolean,
+    currentProvider: () => SubagentProvider,
   ): Promise<SubagentActivation & { messageId: MessageId }> {
-    const childId = spec.childId ?? brandString<SessionId>(randomUUID())
-    return this.trackOperation('start', spec.request.parent, childId, spec.signal, (signal, operation) =>
-      this.startLocalTracked({ ...spec, signal }, childId, bound, planning, operation))
+    const parent = spec.parent
+    this.assertAdmitting(parent)
+    const ancestry = this.ancestryForChild(parent)
+    const reservation = this.reserveName(parent, spec.name)
+    const path = joinAgentPath(this.pathOf(parent, ancestry.root), reservation.name)
+    try {
+      return await this.startLocalNamed(spec, currentProvider, ancestry, reservation, path)
+    } finally {
+      reservation.release()
+    }
   }
 
-  private async startLocalTracked(
+  /** Create one local child under a name reserved before any await. */
+  private startLocalNamed(
     spec: SubagentActivationSpec,
-    childId: SessionId,
-    bound: BoundLocalProvider,
-    planning: () => boolean,
-    operation: TrackedOperation,
+    currentProvider: () => SubagentProvider,
+    ancestry: Pick<MaterializeBase, 'root' | 'ancestors'>,
+    reservation: SiblingNameReservation,
+    path: string | undefined,
   ): Promise<SubagentActivation & { messageId: MessageId }> {
-    const request = spec.request
-    const parent = request.parent
-    this.assertAdmitting(parent)
-    const persistence = spec.delivery === 'caller' ? this.ctx.get('sessionPersistence') : this.requirePersistence()
-    assertSubagentMaxDepth(request.maxDepth)
-    assertSubagentMaxSteps(request.maxSteps)
-    assertSubagentMaxIdenticalToolRepeats(request.maxIdenticalToolRepeats)
-    const defaultGuard = this.guardDefaults?.()
-    const maxSteps = request.maxSteps ?? defaultGuard?.maxSteps
-    const maxIdenticalToolRepeats = request.maxIdenticalToolRepeats ?? defaultGuard?.maxIdenticalToolRepeats
-    const guardrails: SubagentGuardOptions = {
-      ...maxSteps === undefined ? {} : { maxSteps },
-      ...maxIdenticalToolRepeats === undefined ? {} : { maxIdenticalToolRepeats },
-    }
-    this.assertChildIdAvailable(childId)
-    const childDepth = resolveChildDepth(parent, request.maxDepth)
-    // Snapshot before any await: invalid descriptor JSON rejects the call
-    // before a child exists, and the detached value is what reaches the log.
-    const agentOptions = resolveChildAgentOptions(parent, request.agentOptions, childDepth)
-    const agentProvider = agentOptions.provider
-    const agentModel = agentOptions.model
-    const agentReasoningEffort = agentOptions.reasoningEffort
-    const descriptor = snapshotSubagentDescriptor({
-      mode: 'continuable',
-      provider: spec.provider,
-      label: spec.label,
-      ...agentProvider !== undefined ? { agentProvider } : {},
-      ...agentModel !== undefined ? { agentModel } : {},
-      ...agentReasoningEffort !== undefined ? { agentReasoningEffort } : {},
-    })
-    // Capture before the first await: a later parent switch belongs to the
-    // parent's future, not to this child.
-    const delegatedPolicies = captureDelegatedPolicyOverrides(parent)
+    const parent = spec.parent
+    return this.trackStartup(ancestry.root, spec.signal, async (signal) => {
+      const persistence = spec.delivery === 'caller' ? this.ctx.get('sessionPersistence') : this.requirePersistence()
+      const childId = spec.childId ?? brandString<SessionId>(randomUUID())
+      this.assertChildIdAvailable(childId)
+      const childDepth = resolveChildDepth(parent, spec.maxDepth)
+      const agentOptions = resolveChildAgentOptions(parent, spec.agentOptions, childDepth)
+      const initialModel = requireInitialModel(agentOptions)
+      const descriptor = snapshotSubagentDescriptor({
+        mode: 'continuable',
+        provider: spec.provider,
+        label: spec.label,
+      })
+      // Capture before the first await: a later parent switch belongs to the
+      // parent's future, not to this child.
+      const delegatedPolicies = captureDelegatedPolicyOverrides(parent)
 
-    // An idle continuation-managed parent must not settle while a caller is
-    // still creating its child. A turn-scoped delegation does not need this,
-    // but the service is also callable outside a turn.
-    const releaseHold = this.holdOwnership(parent, childId)
-    try {
-      const cwd = await this.resolveDirectory(request, spec.signal)
-      const prepared = await this.host.prepareContinuable(bound, {
-        sessionId: childId,
-        cwd,
-        parent,
-        signal: spec.signal,
-      }, planning)
-      planning()
-      spec.signal.throwIfAborted()
+      if (spec.agentOptions?.provider !== undefined || spec.agentOptions?.model !== undefined
+        || spec.agentOptions?.reasoningEffort !== undefined) {
+        await this.validateModelSelection(parent.ctx, initialModel, signal)
+      }
+      const cwd = await this.resolveDirectory(spec, signal)
+      // `cwd` names a local directory, and a child that starts on its parent's execution host starts where its parent is.
+      const host = delegatedPolicies.execHosts?.host
+      if (spec.cwd !== undefined && host !== undefined && host !== null) {
+        const directory = this.ctx.workingDirectory.get(parent.session)
+        if (resolve(cwd) !== resolve(directory)) {
+          throw new SubagentError(
+            `the child cannot start in ${JSON.stringify(cwd)}: a child that starts on its parent's execution host starts only in its parent's directory ${JSON.stringify(directory)}`,
+            'EXEC_HOST_CWD_UNSUPPORTED',
+          )
+        }
+      }
+      const forkAsOf = currentProvider().inheritsParentContext
+        ? parent.session.seq
+        : undefined
+      signal.throwIfAborted()
       this.assertAdmitting(parent)
 
-      const inheritedEventCount = SessionLogOffset(prepared.seed?.length ?? 0)
-      const seed = prepared.seed
       let established!: Activation
       const messageId = await this.locks.run(childId, async () => {
-        spec.signal.throwIfAborted()
+        signal.throwIfAborted()
         this.assertAdmitting(parent)
         this.assertChildIdAvailable(childId)
         if (spec.childId !== undefined) {
-          const persisted = await persistence?.stat(childId, { signal: spec.signal })
-          spec.signal.throwIfAborted()
+          const persisted = await persistence?.stat(childId, { signal: signal })
+          signal.throwIfAborted()
           this.assertAdmitting(parent)
           this.assertChildIdAvailable(childId)
           if (persisted !== undefined) {
@@ -794,116 +405,112 @@ export class SubagentManager {
           kind: 'local',
           childId,
           provider: spec.provider,
-          parent,
+          ...ancestry,
+          path,
           create: {
+            parent,
             cwd,
-            seed,
-            meta: childSessionMeta(parent, childDepth, prepared.seed !== undefined, request.agentPreset),
-            inheritedEventCount,
+            forkAsOf,
+            meta: childSessionMeta(parent, childDepth, spec.agentPreset),
             delegatedPolicies,
             descriptor,
+            initialModel,
           },
           agentOptions,
-          composition: { agentPreset: request.agentPreset },
-          signal: spec.signal,
+          composition: { agentPreset: spec.agentPreset },
+          signal,
           delivery: spec.delivery,
-          outputSchema: spec.request.outputSchema,
-          guardrails,
-          planning,
-          operation,
         })
         established = activation
         const child = requireLocalActivation(activation).handle.agent
-        try {
-          if (planning()) this.requirePlanning(parent, child)
-        } catch (error) {
-          await this.dispose(activation)
-          throw error
-        }
         const childHeader = child.session.header
+        const task = createAgentMessage(parent, agentAddress(this.pathOf(parent, ancestry.root), parent.id), spec.prompt)
         return await this.submitMaterialized(
           activation,
-          spec.delivery !== 'caller' && isAdjacentAgentSendMessageTool(this.ctx.get('tools')?.get('send_message', child))
-            ? withContinuableReturnGuidance(parent.id, request.prompt)
-            : request.prompt,
-          { source: { kind: 'user' }, signal: spec.signal, delivery: 'queue' },
-          parent,
+          spec.delivery !== 'caller'
+            ? withResultDeliveryGuidance([...task.content])
+            : [...task.content],
+          { source: task.source, signal, delivery: 'queue', authorize: () => { this.assertAdmitting(parent) } },
+          ancestry.root,
           () => {
-            establishCatalogChild(parent.session, childHeader, descriptor)
+            this.assertAdmitting(parent)
+            establishCatalogChild(parent.session, childHeader, descriptor, reservation.name)
           },
         )
       })
       return { ...this.receipt(established), childId, messageId }
-    } catch (error: unknown) {
-      releaseHold()
-      throw error
-    }
+    })
   }
 
   /**
    * Start an external backend under activation ownership.
    * @param spec - task, provider, cancellation, and delivery policy.
-   * @param bound - exact validated provider instance and start method.
-   * @param planning - monotonic startup policy probe evaluated before activation publication.
+   * @param start - execution bound to the checked provider.
    * @returns the accepted activation and its result/disposal capabilities.
    */
   async startExternal(
     spec: SubagentActivationSpec,
-    bound: BoundExternalProvider,
-    planning: () => boolean,
+    start: (request: ResolvedSubagentStartRequest) => Promise<SubagentRun>,
   ): Promise<SubagentActivation> {
-    const pendingId = brandString<SessionId>(randomUUID())
-    return this.trackOperation('start', spec.request.parent, pendingId, spec.signal, (signal, operation) =>
-      this.startExternalTracked({ ...spec, signal }, pendingId, bound, planning, operation))
+    const { delivery, name: requestedName, parent } = spec
+    this.assertAdmitting(parent)
+    const ancestry = this.ancestryForChild(parent)
+    if (delivery === 'caller' && requestedName !== undefined) {
+      throw new SubagentError('agent names require a cataloged child; caller-delivered external runs are not cataloged', 'UNSUPPORTED_CAPABILITY')
+    }
+    // Only parent-delivered external runs enter the catalog, so only they hold a name.
+    const reservation = delivery === 'parent' ? this.reserveName(parent, requestedName) : undefined
+    const path = joinAgentPath(this.pathOf(parent, ancestry.root), reservation?.name)
+    try {
+      return await this.startExternalNamed(spec, start, ancestry, reservation, path)
+    } finally {
+      reservation?.release()
+    }
   }
 
-  private async startExternalTracked(
+  /** Start one external execution, cataloging parent-delivered runs under their reserved name. */
+  private startExternalNamed(
     spec: SubagentActivationSpec,
-    pendingId: SessionId,
-    bound: BoundExternalProvider,
-    planning: () => boolean,
-    operation: TrackedOperation,
+    start: (request: ResolvedSubagentStartRequest) => Promise<SubagentRun>,
+    ancestry: Pick<MaterializeBase, 'root' | 'ancestors'>,
+    reservation: SiblingNameReservation | undefined,
+    path: string | undefined,
   ): Promise<SubagentActivation> {
-    const parent = spec.request.parent
-    this.assertAdmitting(parent)
-    const releaseHold = this.holdOwnership(parent, pendingId)
-    let activation: Activation | undefined
-    try {
-      const cwd = await this.resolveDirectory(spec.request, spec.signal)
-      activation = await this.materialize({
-        kind: 'external',
-        childId: pendingId,
-        provider: spec.provider,
-        parent,
-        signal: spec.signal,
-        delivery: spec.delivery,
-        planning,
-        operation,
-        start: signal => this.host.startExternal(bound, {
-          ...spec.request, cwd, label: spec.label, signal,
-        }, planning),
-      })
-      planning()
-      this.assertAdmitting(parent)
-      this.assertLiveParent(parent, activation.childId)
-      spec.signal.throwIfAborted()
-      if (spec.delivery === 'parent') {
-        establishExternalCatalogChild(parent.session, activation.childId, spec.label)
-      }
-      this.announce(activation)
-      return this.receipt(activation)
-    } catch (error: unknown) {
-      if (activation !== undefined) {
-        try {
-          await this.dispose(activation)
-        } catch (cleanupError: unknown) {
-          this.ctx.logger.warn(`subagent "${activation.childId}" admission rollback failed: ${failureMessage(cleanupError)}`)
+    const { provider, delivery, childId: _childId, name: _name, ...request } = spec
+    const parent = request.parent
+    return this.trackStartup(ancestry.root, spec.signal, async (signal) => {
+      let activation: Activation | undefined
+      try {
+        const cwd = await this.resolveDirectory(spec, signal)
+        activation = await this.materialize({
+          kind: 'external',
+          provider,
+          ...ancestry,
+          path,
+          signal,
+          delivery,
+          start: signal => start({
+            ...request, cwd, signal,
+          }),
+        })
+        this.assertAdmitting(parent)
+        signal.throwIfAborted()
+        if (reservation !== undefined) {
+          establishExternalCatalogChild(parent.session, activation.childId, spec.label, reservation.name)
         }
+        this.accept(activation)
+        return this.receipt(activation)
+      } catch (error: unknown) {
+        if (activation !== undefined) {
+          try {
+            await this.dispose(activation)
+          } catch (cleanupError: unknown) {
+            this.ctx.logger.warn(`subagent "${activation.childId}" admission rollback failed: ${failureMessage(cleanupError)}`)
+          }
+        }
+        throw error
       }
-      throw error
-    } finally {
-      releaseHold()
-    }
+    })
   }
 
   /** Capture the explicit or inherited directory while the parent still owns startup. */
@@ -916,98 +523,313 @@ export class SubagentManager {
   }
 
   /**
-   * Deliver one model-authored message to a direct continuable child or to the
-   * sender's direct parent. A missing direct child cold-resumes through the
-   * ordinary continuation lifecycle.
-   * @param sender - exact live Agent authorizing and originating the message.
-   * @param targetId - durable direct-parent or direct-child session id.
-   * @param content - model-authored content to deliver.
-   * @param options - caller cancellation before acceptance.
-   * @returns the accepted message's inbox id.
+   * Resolve the live subagent tree root from runtime ownership, independent of creator residency.
+   * @param caller - exact live Agent selecting the subagent tree.
+   * @returns the live subagent tree root.
+   * @throws when the caller has no active runtime owner.
    */
-  async sendMessage(
-    sender: Agent,
-    targetId: SessionId,
-    content: ContentBlock[],
-    options: SubagentSendMessageOptions,
-  ): Promise<MessageId> {
-    if (this.ctx.agents.get(sender.id) !== sender) {
-      throw new SubagentError(
-        'message delivery requires the exact live sender agent',
-        'UNAUTHORIZED',
-      )
+  rootOf(caller: Agent): Agent {
+    if (this.ctx.agents.get(caller.id) !== caller) {
+      throw new SubagentError('subagent tree access requires the exact live caller', 'UNAUTHORIZED')
     }
+    const identity = this.host.identityOf(caller.session)
+    const delegated = caller.session.header.origin === 'subagent' || identity != null && caller.session.isOwnSeq(identity.seq)
+    const activation = this.resident.get(caller.id)
+    if (activation !== undefined && activationAgent(activation) === caller
+      && this.ctx.agents.get(activation.root.id) === activation.root) return activation.root
+    if (delegated || activation !== undefined) {
+      throw new SubagentError('agent has no active runtime owner', 'UNAUTHORIZED')
+    }
+    return caller
+  }
+
+  /** Capture creation ancestry separately from the root that owns the new instance. */
+  private ancestryForChild(creator: Agent): Pick<MaterializeBase, 'root' | 'ancestors'> {
+    const root = this.rootOf(creator)
+    const ancestors = this.resident.get(creator.id)?.ancestors ?? []
+    return { root, ancestors: [...ancestors, creator.id] }
+  }
+
+  /** Claim a sibling name against the creator's committed catalog and in-flight siblings. */
+  private reserveName(parent: Agent, requested: string | undefined): SiblingNameReservation {
+    return this.names.reserve(parent, catalogNames(this.host.catalogOf(parent.session)), requested)
+  }
+
+  /** Path of an exact live tree member: `''` for the root, undefined for unnamed history. */
+  private pathOf(member: Agent, root: Agent): string | undefined {
+    return member === root ? '' : this.resident.get(member.id)?.path
+  }
+
+  /**
+   * Report the model-facing names of a live member and its direct creator.
+   * @param agent - exact live root or resident tree member.
+   * @returns `lead` for the root, otherwise the member's and creator's names or Session ids.
+   * @throws when the caller has no active runtime owner.
+   */
+  namesOf(agent: Agent): SubagentMemberNames {
+    const root = this.rootOf(agent)
+    if (root === agent) return { self: ROOT_AGENT_NAME }
+    // rootOf returns another root only for the caller's own resident Activation.
+    const activation = this.resident.get(agent.id) as Activation
+    const parentId = activation.ancestors.at(-1) as SessionId
+    const parentPath = activation.path === undefined
+      ? parentId === root.id ? '' : this.resident.get(parentId)?.path
+      : parentAgentPath(activation.path)
+    return { self: agentAddress(activation.path, agent.id), parent: agentAddress(parentPath, parentId) }
+  }
+
+  /**
+   * Deliver to another agent in the subagent tree, restoring only the target when absent.
+   * @param sender - exact live root or resident continuable Agent.
+   * @param targetId - another member's durable Session id.
+   * @param content - model-authored message blocks.
+   * @param options - cancellation before inbox acceptance.
+   * @returns the accepted inbox message id.
+   */
+  async sendMessage(sender: Agent, targetId: SessionId, content: ContentBlock[], options: SubagentSendMessageOptions): Promise<MessageId> {
+    options.signal.throwIfAborted()
+    const root = this.rootOf(sender)
+    if (sender.id === targetId) throw new SubagentError('send_message requires another agent in the subagent tree', 'UNAUTHORIZED')
     this.assertAdmitting(sender)
-    const senderActivation = this.resident.get(sender.id)
-    if (senderActivation !== undefined
-      && senderActivation.kind === 'local'
-      && senderActivation.handle.agent === sender
-      && senderActivation.parent.id === targetId) {
-      options.signal.throwIfAborted()
-      return this.sendToParent(senderActivation, sender, content)
-    }
-    if (sender.session.header.parentSession === targetId) {
-      throw new SubagentError(
-        `agent "${sender.id}" is not a resident continuable child and cannot send to parent "${targetId}"`,
-        'UNAUTHORIZED',
-      )
-    }
-    return this.deliverToChild(sender, targetId, content, {
-      signal: options.signal,
-      delivery: 'steer',
+    const message = createAgentMessage(sender, agentAddress(this.pathOf(sender, root), sender.id), content)
+    const activation = this.resident.get(sender.id)
+    return this.deliverToMember(root, targetId, [...message.content], {
+      signal: options.signal, delivery: 'steer', source: message.source,
+      authorize: () => { this.assertAdmitting(sender) },
+      onAccepted: () => {
+        if (activation?.kind === 'local' && activation.ancestors.at(-1) === targetId) {
+          activation.omitClosingText = true
+        }
+      },
     })
   }
 
-  /**
-   * Queue one human-authored prompt as a distinct direct-child turn.
-   * @param parent - exact live direct parent authorizing delivery.
-   * @param childId - durable direct-child session id.
-   * @param content - model-visible prompt blocks.
-   * @param source - durable attribution for the human prompt.
-   * @param signal - caller cancellation before inbox acceptance.
-   * @returns the accepted durable message id.
-   */
-  async queuePrompt(
-    parent: Agent,
-    childId: SessionId,
-    content: ContentBlock[],
-    source: MessageSource,
-    signal: AbortSignal,
-  ): Promise<MessageId> {
-    return this.deliverToChild(parent, childId, content, { source, signal, delivery: 'queue' })
+  /** Resolve the live owner through verified creation edges without activating ancestors. */
+  private async resolveCreationAncestry(
+    source: SessionObservation, signal: AbortSignal, root?: Agent,
+  ): Promise<Pick<MaterializeBase, 'root' | 'ancestors' | 'path'>> {
+    const ancestors: SessionId[] = []
+    const names: (string | undefined)[] = []
+    const seen = new Set<SessionId>([source.header.id])
+    let { header, projections, inheritedEventCount } = source
+    const pathFromRoot = (): string | undefined => names.reduce<string | undefined>(joinAgentPath, '')
+    while (true) {
+      signal.throwIfAborted()
+      const parentId = header.parentSession
+      const identity = projections?.values.subagent
+      if (parentId === undefined || identity == null || identity.seq < inheritedEventCount) break
+      if (seen.has(parentId)) throw new SubagentError('cyclic subagent creation ancestry', 'UNAUTHORIZED')
+      seen.add(parentId)
+      using parent = await this.observeContinuation(parentId, signal)
+      const entry = parent.projections?.values.subagentCatalog?.find(entry => entry.id === header.id)
+      if (entry === undefined) {
+        throw new SubagentError('subagent is absent from its creator catalog', 'UNAUTHORIZED')
+      }
+      ancestors.unshift(parentId)
+      names.unshift('name' in entry ? entry.name : undefined)
+      if (parentId === root?.id) return { root, ancestors, path: pathFromRoot() }
+      ;({ header, projections, inheritedEventCount } = parent)
+    }
+    if (root === undefined && ancestors.length > 0 && header.origin !== 'subagent') {
+      const owner = this.ctx.agents.get(header.id)
+      if (owner === undefined || this.rootOf(owner) !== owner) {
+        throw new SubagentError('subagent tree root is not live', 'CONTINUATION_UNAVAILABLE')
+      }
+      return { root: owner, ancestors, path: pathFromRoot() }
+    }
+    throw new SubagentError(`agent "${source.header.id}" is not a member of this subagent tree`, 'UNAUTHORIZED')
   }
 
   /**
-   * Steer one host-authored prompt to a direct continuable child.
-   * @param parent - exact live direct parent authorizing delivery.
-   * @param childId - durable direct-child session id.
+   * Deliver one host-authored prompt through the target's live subagent tree root.
+   * Remote callers must be authorized for the target Session before invoking this operation.
+   * @param childId - durable continuable subagent session id.
    * @param content - model-visible prompt blocks.
-   * @param source - durable attribution for the host prompt.
-   * @param signal - caller cancellation before inbox acceptance.
+   * @param options - inbox destination, durable attribution, and cancellation before acceptance.
    * @returns the accepted durable message id.
    */
-  async steerPrompt(
-    parent: Agent,
+  async deliverPrompt(
     childId: SessionId,
     content: ContentBlock[],
-    source: MessageSource,
-    signal: AbortSignal,
+    options: Pick<ChildDeliveryOptions, 'delivery' | 'source' | 'signal'>,
   ): Promise<MessageId> {
-    return this.deliverToChild(parent, childId, content, { source, signal, delivery: 'steer' })
+    options.signal.throwIfAborted()
+    let root = this.resident.get(childId)?.root
+    if (root === undefined) {
+      using source = await this.observeContinuation(childId, options.signal)
+      ;({ root } = await this.resolveCreationAncestry(source, options.signal))
+    }
+    return this.deliverToMember(root, childId, content, options)
+  }
+
+  /**
+   * Record a child's next selection without running it or changing user defaults.
+   * A cold child is restored for maintenance only: it holds no capacity slot,
+   * publishes no lifecycle events, admits no input, and closes before return.
+   * @param childId - durable continuable child Session id.
+   * @param selection - complete selection; omitted effort follows adapter defaults.
+   * @param authority - trusted user operation or exact live creation ancestor.
+   * @param signal - cancellation before selection is recorded.
+   * @returns the recorded selection after its durability barrier completes.
+   */
+  async selectModel(
+    childId: SessionId,
+    selection: Readonly<ModelSelection>,
+    authority: SubagentInterruptAuthority,
+    signal: AbortSignal,
+  ): Promise<ModelSelection> {
+    signal.throwIfAborted()
+    const selected = { ...selection }
+    const ancestry = this.resident.get(childId)
+    let root: Agent
+    let ancestors: readonly SessionId[]
+    if (ancestry !== undefined) {
+      ;({ root, ancestors } = ancestry)
+    } else {
+      using source = await this.observeContinuation(childId, signal)
+      ;({ root, ancestors } = await this.resolveCreationAncestry(source, signal))
+    }
+    this.authorizeSelection(childId, root, ancestors, authority)
+    return this.trackStartup(root, signal, async (signal) => {
+      while (true) {
+        const result = await this.locks.run(childId, async () => {
+          signal.throwIfAborted()
+          this.authorizeSelection(childId, root, ancestors, authority)
+          const activation = this.resident.get(childId)
+          if (activation === undefined) {
+            await this.validateModelSelection(this.ctx, selected, signal)
+            const restored = await this.restoreTarget(root, childId, signal, selected)
+            await this.selectWhileMaintained(restored, selected, root, authority)
+            return { selected }
+          }
+          if (activation.root !== root) throw new SubagentError('target belongs to another subagent tree', 'UNAUTHORIZED')
+          const { handle } = requireLocalActivation(activation)
+          await this.validateModelSelection(this.ctx, selected, signal)
+          signal.throwIfAborted()
+          this.authorizeSelection(childId, root, activation.ancestors, authority)
+          if (activation.closing !== undefined) return { closing: activation.closing }
+          await this.recordSelection(handle.agent, selected)
+          return { selected }
+        })
+        if ('selected' in result) return result.selected
+        await Promise.allSettled([result.closing])
+      }
+    })
+  }
+
+  /** Recheck exact caller identities after asynchronous validation and storage work. */
+  private authorizeSelection(
+    childId: SessionId, root: Agent, ancestors: readonly SessionId[], authority: SubagentInterruptAuthority,
+  ): void {
+    this.assertAdmitting(root)
+    if (authority.kind === 'user') return
+    const caller = authority.agent
+    if (caller.id === childId || this.rootOf(caller) !== root || !ancestors.includes(caller.id)) {
+      throw new SubagentError(`subagent "${childId}" is not a descendant of the selecting agent`, 'UNAUTHORIZED')
+    }
+    this.assertAdmitting(caller)
+  }
+
+  /** Validate a choice without persisting adapter-defaulted controls; LLM failures keep their class and code. */
+  private async validateModelSelection(ctx: Context, selection: ModelSelection, signal: AbortSignal): Promise<void> {
+    const llm = ctx.get('llm')
+    if (llm === undefined) {
+      throw new SubagentError('cannot validate the selected subagent model because the LLM service is unavailable', 'MODEL_UNAVAILABLE')
+    }
+    try {
+      await llm.resolveCallConfig(selection, signal)
+    } catch (error: unknown) {
+      signal.throwIfAborted()
+      throw error
+    }
+  }
+
+  /**
+   * Record a choice through a maintenance restoration and begin its release
+   * from the idle phase it owns. Input that reaches the Agent meanwhile cannot
+   * start a turn, and the release cancels it. A restored Agent that an
+   * `agent/created` listener already woke rejects the choice with
+   * `CONTINUATION_UNAVAILABLE`, and the release cancels the started turn.
+   */
+  private async selectWhileMaintained(
+    activation: Activation, selection: ModelSelection, root: Agent, authority: SubagentInterruptAuthority,
+  ): Promise<void> {
+    let closed: Promise<void> | undefined
+    const close = (): Promise<void> => closed ??= this.close(activation, () => this.finishDisposal(activation, false))
+    try {
+      const { agent } = requireLocalActivation(activation).handle
+      let maintained: Promise<void>
+      try {
+        maintained = agent.runMaintenance(async () => {
+          try {
+            this.authorizeSelection(activation.childId, root, activation.ancestors, authority)
+            await this.recordSelection(agent, selection)
+          } finally {
+            // Begin release while this task owns the idle phase; the outer finally observes its outcome.
+            void close().catch(() => undefined)
+          }
+        })
+      } catch (error: unknown) {
+        // Restoration ends its own maintenance first, so a wake requested during `agent/created` starts a turn.
+        throw new SubagentError(
+          `subagent "${activation.childId}" received input while restored for model selection; continue it before changing its model`,
+          'CONTINUATION_UNAVAILABLE',
+          { cause: error },
+        )
+      }
+      await maintained
+    } finally {
+      try {
+        await close()
+      } catch (error: unknown) {
+        // The selection outcome is already settled; release failure is reported separately.
+        this.reportTeardownFailure(activation, error)
+      }
+    }
+  }
+
+  /** Append a choice through the child's live Session and confirm it in the durable log. */
+  private async recordSelection(agent: Agent, selection: ModelSelection): Promise<void> {
+    const persistence = this.requirePersistence()
+    const session = agent.session
+    const before = session.seq
+    try {
+      agent.model.select(selection)
+      const appended = session.seq > before
+      const recordedSeq = appended ? before : session.seq - 1
+      if (!await agent.ctx.sessions.flush(session)) {
+        throw new Error('no Session durability listener participated')
+      }
+      await using stored = await persistence.open(agent.id, 'read')
+      const { events } = await stored.read(recordedSeq, 1)
+      const event = events[0]
+      if (!isDeepStrictEqual(stored.header, session.header) || event?.seq !== recordedSeq
+        || (appended && (event.type !== 'model/selection' || !isDeepStrictEqual(event.data, selection)))) {
+        throw new Error('the recorded selection is not present in the durable child log')
+      }
+    } catch (error: unknown) {
+      throw this.selectionPersistenceFailure(agent.id, error)
+    }
+  }
+
+  /** Preserve an uncertain durable outcome instead of reporting that no change occurred. */
+  private selectionPersistenceFailure(childId: SessionId, error: unknown): SubagentError {
+    return new SubagentError(
+      `model selection for subagent "${childId}" may have changed, but persistence could not be confirmed; reload its state before retrying`,
+      'PERSISTENCE_UNCONFIRMED',
+      { cause: error },
+    )
   }
 
   /** Admit local input synchronously before any teardown can begin. */
   private deliver(activation: Activation, message: UserMessage, delivery: SubagentDelivery): void {
-    if (activation.closing !== undefined) {
+    if (activation.closing !== undefined || activation.maintenance) {
       throw new SubagentError(
         'subagent activation is being disposed; the message was not accepted',
         'ACTIVATION_CLOSING',
       )
     }
     const local = requireLocalActivation(activation)
-    if (local.structured?.acceptsInput() === false) {
-      throw new SubagentError('subagent is submitting or has submitted its structured result; the message was not accepted', 'INPUT_CLOSED')
-    }
     if (delivery === 'steer') local.handle.agent.steer(message)
     else local.handle.agent.followup(message)
   }
@@ -1019,38 +841,6 @@ export class SubagentManager {
   private assertChildIdAvailable(childId: SessionId): void {
     if (this.resident.has(childId) || this.ctx.agents.get(childId) !== undefined || this.ctx.get('sessions')?.get(childId) !== undefined) {
       throw new SubagentError(`subagent "${childId}" already exists`, 'DUPLICATE_CHILD')
-    }
-  }
-
-  /**
-   * Pre-register `childId` in a continuation-managed parent's owned set so the
-   * parent cannot settle while a caller is still establishing or resuming that
-   * child. Returns a releaser for the failure path; it removes only a hold
-   * this call added, and leaves ownership in place once a live Activation for
-   * the child exists.
-   * @param parent - the live direct parent the operation is admitted under.
-   * @param childId - the durable child the operation addresses.
-   * @returns the failure-path releaser; a no-op when nothing was added.
-   */
-  private holdOwnership(parent: Agent, childId: SessionId): () => void {
-    const parentActivation = this.resident.get(parent.id)
-    if (parentActivation === undefined || activationAgent(parentActivation) !== parent) return () => {}
-    if (parentActivation.closing !== undefined) {
-      throw new SubagentError(
-        `subagent parent "${parent.id}" is being disposed; the child was not established`,
-        'ACTIVATION_CLOSING',
-      )
-    }
-    if (parentActivation.ownedChildren.has(childId)) return () => {}
-    parentActivation.ownedChildren.add(childId)
-    return () => {
-      const live = this.resident.get(childId)
-      /* v8 ignore next 4 -- reaching this arm needs another delivery to establish the child
-       * between this operation's failure and its releaser running, which no test can schedule
-       * deterministically: the ownership edge then belongs to that live Activation, so the
-       * conservative keep leaves it for finishDisposal's releaseOwnership. */
-      if (live !== undefined && live.closing === undefined) return
-      if (parentActivation.ownedChildren.delete(childId)) this.wake(parentActivation)
     }
   }
 
@@ -1075,80 +865,23 @@ export class SubagentManager {
   }
 
   /**
-   * Reject new admission once the manager or this exact parent tree began draining.
-   * @param agent - exact live Agent whose lineage determines admission.
+   * Reject new work from closing members or subagent trees.
+   * @param agent - exact live caller whose instance and subagent tree must admit work.
    */
   private assertAdmitting(agent: Agent): void {
     const closing = this.closingTeardownFor(agent)
-    if (closing === undefined) return
+    if (closing === undefined) {
+      if (this.resident.get(agent.id)?.closing !== undefined) {
+        throw new SubagentError(`subagent "${agent.id}" is closing`, 'ACTIVATION_CLOSING')
+      }
+      return
+    }
     throw new SubagentError(
       closing === 'manager'
         ? 'subagents are draining; the operation was not admitted'
-        : `subagents below parent "${closing.id}" are draining; the operation was not admitted`,
+        : `subagent tree "${closing.id}" is draining; the operation was not admitted`,
       'DRAINING',
     )
-  }
-
-  /** Return admitted operations still in preparation, not yet handed off or resident. */
-  private pendingPreparations(): TrackedOperation[] {
-    return [...this.operations].filter(operation => !operation.handedOff && !this.resident.has(operation.childId))
-  }
-
-  /** Track the entire asynchronous admission, including work before materialization. */
-  private async trackOperation<T>(
-    kind: TrackedOperation['kind'],
-    parent: Agent,
-    childId: SessionId,
-    signal: AbortSignal,
-    run: (signal: AbortSignal, operation: TrackedOperation) => Promise<T>,
-  ): Promise<T> {
-    this.assertAdmitting(parent)
-    signal.throwIfAborted()
-    const controller = new AbortController()
-    const settled = Promise.withResolvers<void>()
-    const operation: TrackedOperation = {
-      kind,
-      childId,
-      handedOff: false,
-      lineage: this.liveLineage(parent),
-      ownerLineage: this.ownerLineage(parent),
-      controller,
-      settled: settled.promise,
-    }
-    this.operations.add(operation)
-    try {
-      return await run(AbortSignal.any([signal, controller.signal]), operation)
-    } finally {
-      this.operations.delete(operation)
-      settled.resolve()
-    }
-  }
-
-  /**
-   * Authorize one operation against the durable direct-parent lineage.
-   * @param parent - exact live Agent claiming direct-parent authority.
-   * @param childId - durable child session id addressed by the operation.
-   * @param parentSession - durable direct-parent id recorded by the child.
-   */
-  private authorizeLineage(
-    parent: Agent,
-    childId: SessionId,
-    parentSession: SessionId | undefined,
-  ): void {
-    this.assertLiveParent(parent, childId)
-    if (parentSession !== parent.id) {
-      throw new SubagentError(`subagent "${childId}" belongs to another parent session`, 'UNAUTHORIZED')
-    }
-  }
-
-  /** Reject parent authority after the live registry entry changes. */
-  private assertLiveParent(parent: Agent, childId: SessionId): void {
-    if (this.ctx.agents.get(parent.id) !== parent) {
-      throw new SubagentError(
-        `subagent "${childId}" delivery requires the exact live parent agent`,
-        'UNAUTHORIZED',
-      )
-    }
   }
 
   /**
@@ -1157,33 +890,28 @@ export class SubagentManager {
    * @returns the published process-local Activation.
    */
   private materialize(inputs: MaterializeInputs): Promise<Activation> {
-    this.assertAdmitting(inputs.parent)
+    this.assertAdmitting(inputs.root)
     inputs.signal.throwIfAborted()
-    const lineage = this.liveLineage(inputs.parent)
-    const ownerLineage = this.ownerLineage(inputs.parent)
-    const pool = this.resident.get(inputs.parent.id)?.pool ?? this.rootPool(inputs.parent)
-    const releaseSlot = pool.reserve(this.maxActiveSubagents())
+    // Maintenance runs no work, so it does not compete for execution capacity.
+    const releaseSlot = inputs.kind === 'local' && inputs.maintenance === true
+      ? () => {}
+      : this.rootPool(inputs.root).reserve(this.maxActiveSubagents())
+    return this.materializeTracked(inputs, releaseSlot).catch((error: unknown) => {
+      releaseSlot()
+      throw error
+    })
+  }
+
+  /** Keep subagent tree shutdown and host waits joined to preparation, publication, and rollback. */
+  private trackStartup<T>(root: Agent, signal: AbortSignal, start: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    this.assertAdmitting(root)
+    signal.throwIfAborted()
     const settled = Promise.withResolvers<void>()
     const controller = new AbortController()
-    const materialization: Materialization = {
-      childId: inputs.childId,
-      lineage,
-      ownerLineage,
-      settled: settled.promise,
-      controller,
-    }
+    const materialization: Materialization = { root, settled: settled.promise, controller }
     this.materializations.add(materialization)
-    inputs.operation.handedOff = true
-    return this.materializeTracked(
-      { ...inputs, signal: AbortSignal.any([inputs.signal, controller.signal]) },
-      materialization,
-      lineage,
-      ownerLineage,
-      pool,
-      releaseSlot,
-    ).catch((error: unknown) => {
-      releaseSlot()
-      if (error instanceof Error && error.name === 'AbortError') this.assertAdmitting(inputs.parent)
+    return start(AbortSignal.any([signal, controller.signal])).catch((error: unknown) => {
+      if (error instanceof Error && error.name === 'AbortError') this.assertAdmitting(root)
       throw error
     }).finally(() => {
       this.materializations.delete(materialization)
@@ -1212,7 +940,7 @@ export class SubagentManager {
   /** Dispose independent roots and report every branch failure after all settle. */
   private async disposeRoots(
     roots: readonly Activation[],
-    failureSubject: 'activation(s)' | 'scoped activation(s)' | 'selected activation(s)',
+    failureSubject: 'activation(s)' | 'scoped activation(s)',
   ): Promise<void> {
     const failures = await Promise.all(roots.map(async (activation) => {
       try {
@@ -1232,60 +960,26 @@ export class SubagentManager {
     }
   }
 
-  /** Return the retained member set for one exact scoped-teardown root. */
-  private closingMembers(root: Agent): Set<Agent> {
-    const existing = this.closingScopes.get(root)
-    if (existing !== undefined) return existing
-    const members = new Set<Agent>()
-    this.closingScopes.set(root, members)
-    return members
-  }
-
-  /** Return the exact currently resolvable ancestry from `agent` upward. */
-  private liveLineage(agent: Agent): Agent[] {
-    const lineage = [agent]
-    const seen = new Set<SessionId>([agent.id])
-    let parentSession = agent.session.header.parentSession
-    while (parentSession !== undefined) {
-      const parent = this.ctx.agents.get(parentSession)
-      if (parent === undefined || seen.has(parent.id)) break
-      lineage.push(parent)
-      seen.add(parent.id)
-      parentSession = parent.session.header.parentSession
-    }
-    return lineage
-  }
-
-  /** Runtime ownership, unlike durable fork lineage, cannot include another root. */
-  private ownerLineage(agent: Agent): Agent[] {
-    const lineage = [agent]
-    const seen = new Set<SessionId>([agent.id])
-    let child = agent
-    while (child.session.header.parentSession !== undefined) {
-      const parent = this.ctx.agents.get(child.session.header.parentSession)
-      if (parent === undefined || seen.has(parent.id) || !this.ctx.agents.isOwnedBy(child.id, parent)) break
-      lineage.push(parent)
-      seen.add(parent.id)
-      child = parent
-    }
-    return lineage
-  }
-
-  /** Return the teardown that closed continuable admission for this agent's lineage. */
+  /** Return the subagent tree teardown that closed admission for this exact Agent. */
   private closingTeardownFor(agent: Agent): Agent | 'manager' | undefined {
     if (this.draining) return 'manager'
-    const lineage = this.liveLineage(agent)
-    for (const [root, members] of this.closingScopes) {
-      if (members.has(agent) || lineage.includes(root)) return root
-    }
-    const owners = this.ownerLineage(agent)
-    for (const [root, scope] of this.stoppingScopes) {
-      if (scope.members.has(agent) || owners.includes(root)) return root
-    }
-    return undefined
+    const root = this.rootOf(agent)
+    return this.closingRoots.has(root) ? root : undefined
   }
 
-  /** Resolve a root's pool once; descendants inherit their resident parent's pool directly. */
+  /**
+   * Observe the shared capacity of a live tree member.
+   * @param caller - exact live root or resident child selecting the tree.
+   * @returns occupied slots and the current configured limit, without reserving capacity.
+   */
+  capacityOf(caller: Agent): SubagentCapacity {
+    return {
+      running: this.rootPools.get(this.rootOf(caller))?.size ?? 0,
+      limit: this.maxActiveSubagents(),
+    }
+  }
+
+  /** Share one capacity pool across every instance in a subagent tree. */
   private rootPool(parent: Agent): ActivationPool {
     let pool = this.rootPools.get(parent)
     if (pool === undefined) {
@@ -1298,15 +992,9 @@ export class SubagentManager {
   /** Perform one tracked materialization through publication or rollback. */
   private async materializeTracked(
     inputs: MaterializeInputs,
-    materialization: Materialization,
-    parentLineage: readonly Agent[],
-    ownerLineage: readonly Agent[],
-    pool: ActivationPool,
     releaseSlot: () => void,
   ): Promise<Activation> {
-    const { provider, parent } = inputs
-    let childId = inputs.childId
-    if (inputs.kind === 'local') inputs.planning?.()
+    const { provider, root } = inputs
     inputs.signal.throwIfAborted()
     let resource: ActivationResource
     if (inputs.kind === 'external') {
@@ -1317,110 +1005,112 @@ export class SubagentManager {
         const run = await inputs.start(controller.signal)
         resource = { kind: 'external', run, controller }
         void run.result.catch(() => undefined)
-        childId = run.id
-        try { this.assertChildIdAvailable(childId) } catch (error: unknown) {
+        try { this.assertChildIdAvailable(run.id) } catch (error: unknown) {
           await run.dispose()
           throw error
         }
-        materialization.childId = childId
-        inputs.operation.childId = childId
       } finally {
         inputs.signal.removeEventListener('abort', cancelStartup)
       }
     } else {
-      const { create } = inputs
-      let structured: StructuredAttachment | undefined
-      let guardrail: SubagentGuardrailAttachment | undefined
+      const { create, childId } = inputs
+      const forkEvents = create?.forkAsOf === undefined
+        ? undefined
+        : await create.parent.session.readEvents(SessionLogOffset(0), create.forkAsOf)
+      const forkAt = forkEvents?.findLast(event => event.type === 'turn/end')?.seq
+      inputs.signal.throwIfAborted()
       const setup = async (childCtx: Context, child: Agent): Promise<void> => {
-        const restricted = inputs.planning?.() === true || this.parentIsPlanning(parent)
-        if (restricted && inputs.composition.agentPreset !== undefined) {
-          throw new SubagentError('planning cannot mount an independent child preset', 'PLAN_RESTRICTED')
-        }
         // Only fresh creation appends the descriptor and delegated policy after
         // the inherited marker; a cold resume replays those persisted events.
         if (inputs.composition.agentPreset !== undefined) {
-          await applyChildComposition(childCtx, parent, inputs.composition)
+          await applyChildComposition(childCtx, create?.parent, inputs.composition)
         }
         if (create !== undefined) {
+          assertExecHostsInheritable(childCtx, create.delegatedPolicies)
           if (inputs.composition.agentPreset !== undefined) {
             child.session.append('agent-preset/selected', { agentPreset: inputs.composition.agentPreset })
           }
           child.session.append('subagent/descriptor', create.descriptor)
-          appendDelegatedPolicyOverrides(child.session, create.delegatedPolicies)
+          child.session.append('model/selection', create.initialModel)
+          appendDelegatedPolicyOverrides(childCtx, child.session, create.delegatedPolicies)
           const workingDirectory = childCtx.get('workingDirectory')
-          if (workingDirectory === undefined) throw new Error('local subagents require the working-directory service')
-          await workingDirectory.set(child, create.cwd, inputs.signal)
+          if (workingDirectory === undefined) {
+            throw new SubagentError('local subagents require the working-directory service', 'WORKING_DIRECTORY_UNAVAILABLE')
+          }
+          await workingDirectory.set(child, create.cwd, inputs.signal, create.delegatedPolicies.execHosts?.host)
         }
-        if (inputs.composition.agentPreset === undefined) await applyChildComposition(childCtx, parent, inputs.composition)
-        if (inputs.planning?.() === true && !this.parentIsPlanning(parent)) {
-          throw new SubagentError('planning changed during delegation; retry under the current policy', 'PLAN_RESTRICTED')
-        }
-        if (inputs.outputSchema !== undefined) {
-          structured = attachStructuredRuntime(childCtx, inputs.outputSchema, () =>
-            this.resident.get(childId)?.ownedChildren.size === 0
-            && child.inbox.nextStep.length === 0
-            && child.inbox.nextTurn.length === 0,
-          )
-        }
-        guardrail = attachSubagentGuardrail(childCtx, child, inputs.guardrails)
+        if (inputs.composition.agentPreset === undefined) await applyChildComposition(childCtx, create?.parent, inputs.composition)
       }
-      const handle = create === undefined
-        ? await this.ownerCtx.agents.resume({
-          resumeSessionId: childId,
-          parentAgent: parent,
-          agentOptions: inputs.agentOptions,
-          signal: inputs.signal,
-          setup,
-        })
-        : await this.ownerCtx.agents.create({
-          sessionId: childId,
-          parentAgent: parent,
+      const agents = this.ownerCtx.agents
+      const options = { agentOptions: inputs.agentOptions, signal: inputs.signal, setup }
+      let handle: AgentHandle
+      if (create === undefined) {
+        handle = await agents.resume({ ...options, resumeSessionId: childId })
+      } else if (forkAt === undefined) {
+        handle = await agents.create({ ...options, sessionId: childId, meta: create.meta })
+      } else {
+        const data = await create.parent.session.readonlyView().fork(childId, {
+          at: forkAt,
           meta: create.meta,
-          ...(create.seed === undefined ? {} : { seed: create.seed }),
-          inheritedEventCount: create.inheritedEventCount,
-          agentOptions: inputs.agentOptions,
           signal: inputs.signal,
-          setup,
         })
+        handle = await agents.createFromData(data, options)
+      }
 
-      resource = { kind: 'local', handle, outputStart: handle.agent.session.seq, structured, guardrail, failureAt: undefined, poke: Promise.withResolvers<void>() }
+      resource = {
+        kind: 'local',
+        handle,
+        output: new AssistantOutputFold(),
+        work: undefined,
+        outputFailure: undefined,
+        workFailure: undefined,
+        failureAt: undefined,
+        poke: Promise.withResolvers<void>(),
+        omitClosingText: false,
+      }
     }
-    const observer = this.host.observeActivation(provider, childId, parent)
-
+    const childId = resource.kind === 'local' ? resource.handle.agent.id : resource.run.id
     const activation: Activation = {
-      pool,
       releaseSlot,
       childId,
+      runId: brandString<SubagentRunId>(randomUUID()),
+      provider,
       ...resource,
-      parent,
+      root,
+      ancestors: inputs.ancestors,
+      path: inputs.path,
       delivery: inputs.delivery ?? 'parent',
       result: Promise.withResolvers<SubagentResult>(),
       closing: undefined,
-      stoppedByParent: false,
-      ancestry: new WeakSet(resource.kind === 'external' ? parentLineage : [resource.handle.agent, ...parentLineage]),
-      ownerAncestry: new WeakSet(resource.kind === 'external' ? ownerLineage : [resource.handle.agent, ...ownerLineage]),
-      ownedChildren: new Set(),
-      observer,
-      announced: false,
+      accepted: false,
+      maintenance: inputs.kind === 'local' && inputs.maintenance === true,
     }
     void activation.result.promise.catch(() => undefined)
     this.resident.set(childId, activation)
     try {
-      this.assertAdmitting(parent)
+      this.assertAdmitting(root)
       inputs.signal.throwIfAborted()
-      if (this.ctx.agents.get(parent.id) !== parent) throw new SubagentError('subagent parent is no longer live', 'UNAUTHORIZED')
-      if (activation.kind === 'local' && (inputs.planning?.() === true || this.parentIsPlanning(parent))) {
-        this.requirePlanning(parent, activation.handle.agent)
-      }
-      this.acquireOwnership(parent, childId)
       const wakeSettlement = (): void => { this.wake(activation) }
       if (activation.kind === 'local') {
         observeLocalFailure(activation, wakeSettlement)
         activation.handle.agent.ctx.on('agent/inbox/inserted', wakeSettlement)
-        activation.handle.agent.ctx.on('agent/inbox/claimed', wakeSettlement)
+        activation.handle.agent.ctx.on('agent/inbox/claimed', () => {
+          // Claimed input means the closing text may report work the child's
+          // last message to its parent did not.
+          activation.omitClosingText = false
+          wakeSettlement()
+        })
         activation.handle.agent.ctx.on('agent/inbox/discarded', wakeSettlement)
+        // A tool call logged after the message also voids it; logged calls
+        // cannot be skipped by tool policy. `send_message` is not concurrency
+        // safe, so a later call in its step is logged after it executes.
+        activation.handle.agent.ctx.on('session/event', (_session, event) => {
+          if (event.type === 'tool/call') activation.omitClosingText = false
+        })
       }
-      observer.start(activationAgent(activation))
+      // Listeners may read the resident Agent or drain it immediately. Publish
+      // after residency and inbox listeners, as the last rollback-protected step.
+      if (!activation.maintenance) this.host.emitLifecycle('subagent/start', this.runInfo(activation), root)
     } catch (error: unknown) {
       /* v8 ignore next -- rollback failure must not mask the admission failure
        * that prevented this operation from returning an accepted message id. */
@@ -1430,13 +1120,20 @@ export class SubagentManager {
     return activation
   }
 
-  /**
-   * Begin settlement observation after initial acceptance is recorded.
-   * @param activation - accepted activation to observe.
-   */
-  private announce(activation: Activation): void {
-    if (activation.announced) return
-    activation.announced = true
+  /** Identity shared by one residency epoch's start/end pair, including cold resumes. */
+  private runInfo(activation: Activation): SubagentRunInfo {
+    return {
+      runId: activation.runId,
+      provider: activation.provider,
+      parentSessionId: activation.ancestors.at(-1) as SessionId,
+      id: activation.childId,
+      local: activation.kind === 'local',
+    }
+  }
+
+  /** Record acceptance and begin settlement observation before returning the receipt. */
+  private accept(activation: Activation): void {
+    activation.accepted = true
     if (activation.kind === 'local') {
       this.watchLocalSettlement(activation)
     } else {
@@ -1453,31 +1150,9 @@ export class SubagentManager {
       } finally {
         this.resident.delete(activation.childId)
         activation.releaseSlot()
-        this.releaseOwnership(activation.childId)
         activation.result.reject(error)
       }
     })
-  }
-
-  /** Register the child in a continuation-managed parent's owned set. */
-  private acquireOwnership(parent: Agent, childId: SessionId): void {
-    const parentActivation = this.resident.get(parent.id)
-    if (parentActivation === undefined) return
-    if (parentActivation.closing !== undefined) {
-      throw new SubagentError(
-        `subagent parent "${parent.id}" is being disposed; the child was not established`,
-        'ACTIVATION_CLOSING',
-      )
-    }
-    parentActivation.ownedChildren.add(childId)
-    this.wake(parentActivation)
-  }
-
-  /** Remove one child from its live owner's set and let that owner re-check settlement. */
-  private releaseOwnership(childId: SessionId): void {
-    for (const candidate of this.resident.values()) {
-      if (candidate.ownedChildren.delete(childId)) this.wake(candidate)
-    }
   }
 
   /** Let a settlement watcher re-check residency after relevant state changes. */
@@ -1544,7 +1219,7 @@ export class SubagentManager {
     this.ctx.logger.warn(`subagent "${activation.childId}" activation teardown failed: ${failureMessage(error)}`)
   }
 
-  /** Check pending input and owned children before closing admission. */
+  /** Check pending input before closing admission. */
   private settlementState(
     activation: LocalActivation,
     observation: PromiseWithResolvers<void>,
@@ -1552,12 +1227,11 @@ export class SubagentManager {
     if (activation.closing !== undefined) return 'closed'
     if (activation.poke !== observation) return 'retry'
     const inbox = activation.handle.agent.inbox
-    if (activation.ownedChildren.size > 0) return 'wait'
     if (activation.failureAt === undefined && (inbox.nextTurn.length > 0 || inbox.nextStep.length > 0)) return 'wait'
     return 'ready'
   }
 
-  /** Propagate stop synchronously and await descendant startup rollback before release. */
+  /** Stop and release one instance without affecting its creation descendants. */
   private async finishDisposal(activation: Activation, stop: boolean): Promise<void> {
     this.wake(activation)
     const { childId } = activation
@@ -1582,29 +1256,6 @@ export class SubagentManager {
         if (stop) {
           activation.handle.agent.cancel({ kind: 'parent' })
           const idle = activation.handle.agent.whenIdle()
-          const children = [...activation.ownedChildren]
-            .map(child => this.resident.get(child))
-            .filter((child): child is Activation => child !== undefined)
-          const pending = [...this.pendingPreparations(), ...this.materializations]
-            .filter(item => item.lineage.includes(activation.handle.agent))
-          const childDisposals = children.map(child => this.dispose(child))
-          for (const item of pending) item.controller.abort()
-          childDisposals.push(...pending.map(item => item.settled))
-          const childFailures = await Promise.all(childDisposals.map(async (disposal) => {
-            try {
-              await disposal
-              return undefined
-            } catch (error: unknown) {
-              return error
-            }
-          }))
-          const reasons = childFailures.filter(reason => reason !== undefined)
-          if (reasons.length > 0) {
-            failures.push(new SubagentError(
-              `subagent "${childId}" child teardown failed: ${reasons.map(reason => failureMessage(reason)).join('; ')}`,
-              'ACTIVATION_TEARDOWN_FAILED',
-            ))
-          }
           await idle
           await this.flushFinalState(activation)
         }
@@ -1640,15 +1291,23 @@ export class SubagentManager {
         { cause: new AggregateError(failures) },
       )
     }
+    if (failure !== undefined && result.stopReason === 'completed' && child !== undefined
+      && (child.inbox.nextStep.length > 0 || child.inbox.nextTurn.length > 0)) {
+      result = { ...result, stopReason: 'error' }
+    }
     this.resident.delete(childId)
     activation.releaseSlot()
     const terminal: SubagentResult = failure === undefined ? result : { output: [], stopReason: 'error' }
-    this.notifySettlement(activation, failure === undefined ? result : {
-      ...result,
-      diagnostic: [result.diagnostic, 'Cleanup failed; resource release is unconfirmed.'].filter(Boolean).join('\n'),
-    })
-    this.releaseOwnership(childId)
-    activation.observer.settle(terminal)
+    this.notifySettlement(activation, result)
+    // The sole end publication follows resource release and parent notification,
+    // before result delivery.
+    if (!activation.maintenance) {
+      this.host.emitLifecycle('subagent/end', {
+        ...this.runInfo(activation),
+        stopReason: terminal.stopReason,
+        ...terminal.output.length === 0 ? {} : { lastAssistantMessage: terminal.output },
+      }, activation.root)
+    }
     if (resultFailure === undefined) activation.result.resolve(result)
     else activation.result.reject(resultFailure.error)
     if (failure !== undefined) throw failure
@@ -1656,20 +1315,21 @@ export class SubagentManager {
 
   /** Deliver the captured execution result to the durable direct parent after cleanup. */
   private notifySettlement(activation: Activation, terminal: SubagentResult): void {
-    if (!activation.announced || activation.delivery === 'caller' || activation.stoppedByParent) return
+    if (!activation.accepted || activation.delivery === 'caller') return
     try {
-      const parent = this.ctx.agents.get(activation.parent.id)
-      if (parent !== activation.parent) return
+      const parentId = activation.ancestors.at(-1) as SessionId
+      const parent = this.ctx.agents.get(parentId)
+      if (parent === undefined || parent.ctx.fiber.state !== FiberState.ACTIVE
+        || this.rootOf(parent) !== activation.root) return
       const message = createSettlementMessage(
-        activation.childId, terminal, activationAgent(activation) !== undefined,
+        activation.childId, agentAddress(activation.path, activation.childId), terminal,
+        activation.kind === 'local', activation.kind === 'local' && activation.omitClosingText,
       )
       if (this.closingTeardownFor(parent) !== undefined) {
         parent.inject(message)
         return
       }
-      this.deliverFeedback(parent, message, () => {
-        this.sendWaking(parent, message, parent.status === 'idle' ? 'queue' : 'steer')
-      })
+      this.sendWaking(parent, message, parent.status === 'idle' ? 'queue' : 'steer')
     } catch (error: unknown) {
       this.ctx.logger.warn(
         `subagent "${activation.childId}" settlement notice was not delivered to its parent: `
@@ -1694,186 +1354,135 @@ export class SubagentManager {
   private receipt(activation: Activation): SubagentActivation {
     return {
       childId: activation.childId,
+      name: agentAddress(activation.path, activation.childId),
       result: activation.result.promise,
       dispose: () => this.dispose(activation),
     }
   }
 
-  /** Route one parent-originated delivery through residency and cold resume. */
-  private async deliverToChild(
-    parent: Agent,
-    childId: SessionId,
-    content: ContentBlock[],
-    options: ChildDeliveryOptions,
-  ): Promise<MessageId> {
-    return this.trackOperation('delivery', parent, childId, options.signal, (signal, operation) =>
-      this.deliverToChildTracked(parent, childId, content, { ...options, signal }, operation))
-  }
-
-  private async deliverToChildTracked(
-    parent: Agent,
-    childId: SessionId,
-    content: ContentBlock[],
-    options: ChildDeliveryOptions,
-    operation: TrackedOperation,
-  ): Promise<MessageId> {
-    this.assertAdmitting(parent)
-    const releaseHold = this.holdOwnership(parent, childId)
-    try {
-      return await this.deliverFollowup(parent, childId, content, options, operation)
-    } catch (error: unknown) {
-      releaseHold()
-      throw error
-    }
-  }
-
-  /** The delivery loop behind {@link deliverToChild}, run under the parent hold. */
-  private async deliverFollowup(
-    parent: Agent,
-    childId: SessionId,
-    content: ContentBlock[],
-    options: ChildDeliveryOptions,
-    operation: TrackedOperation,
+  /** Serialize target restoration and inbox admission; closure is awaited outside the lock. */
+  private async deliverToMember(
+    root: Agent, childId: SessionId, content: ContentBlock[], options: ChildDeliveryOptions,
   ): Promise<MessageId> {
     while (true) {
-      const live = await this.locks.run(childId, async () => {
-        const activation = this.resident.get(childId)
-        if (activation === undefined) return this.coldResume(parent, childId, content, options, operation)
-        requireLocalActivation(activation)
-        const disposal = activation.closing
-        /* v8 ignore next 3 -- the send-versus-dispose cutoff needs a delivery to
-         * observe the transaction inside the same critical section that opened it. */
-        if (disposal !== undefined) {
-          return disposal.then(() => undefined, () => undefined)
-        }
-        if (contentHasImage(content)) {
-          await this.assertImageCapable(requireLocalActivation(activation).handle.agent, options.signal)
-          if (activation.closing !== undefined) {
-            await Promise.allSettled([activation.closing])
-            return undefined
-          }
-        }
-        const messageId = this.submitAdmitted(activation, content, options, parent)
-        this.announce(activation)
-        return messageId
-      })
-      /* v8 ignore start -- only a delivery that lost the disposal cutoff retries. */
-      if (live !== undefined) return live
-      this.assertAdmitting(parent)
+      this.assertAdmitting(root)
       options.signal.throwIfAborted()
-      /* v8 ignore stop */
+      const result = await this.locks.run(childId, async () => {
+        if (childId === root.id) {
+          if (contentHasImage(content)) await this.assertImageCapable(root, options.signal)
+          options.signal.throwIfAborted()
+          options.authorize?.()
+          this.assertAdmitting(root)
+          const message = createUserMessage({ content, source: options.source })
+          this.sendWaking(root, message, options.delivery)
+          options.onAccepted?.()
+          return { messageId: message.id }
+        }
+        const activation = this.resident.get(childId)
+        if (activation === undefined) {
+          const restored = await this.restoreTarget(root, childId, options.signal)
+          return { messageId: await this.submitMaterialized(restored, content, options, root) }
+        }
+        if (activation.root !== root) throw new SubagentError('target belongs to another subagent tree', 'UNAUTHORIZED')
+        requireLocalActivation(activation)
+        if (activation.closing === undefined && contentHasImage(content)) {
+          await this.assertImageCapable(requireLocalActivation(activation).handle.agent, options.signal)
+        }
+        if (activation.closing !== undefined) return { closing: activation.closing }
+        const messageId = this.submitAdmitted(activation, content, options, root)
+        return { messageId }
+      })
+      if ('messageId' in result) return result.messageId
+      await Promise.allSettled([result.closing])
     }
   }
 
-  /** Deliver one resident continuable child's message to its live direct parent. */
-  private sendToParent(
-    activation: Activation,
-    sender: Agent,
-    content: ContentBlock[],
-  ): MessageId {
-    /* v8 ignore next 6 -- only synchronous re-entrant teardown can open this
-     * transaction between exact-agent authorization and this no-await span. */
-    if (activation.closing !== undefined) {
-      throw new SubagentError(
-        `subagent "${sender.id}" activation is being disposed; the message was not delivered`,
-        'ACTIVATION_CLOSING',
-      )
-    }
-    const parent = this.ctx.agents.get(activation.parent.id)
-    if (parent !== activation.parent) {
-      throw new SubagentError(
-        'direct parent is not live; the message was not delivered',
-        'PARENT_UNAVAILABLE',
-      )
-    }
-    const message = createAgentMessage(sender, content)
-    if (activation.stoppedByParent || this.closingTeardownFor(parent) !== undefined) parent.inject(message)
-    else this.deliverFeedback(parent, message, () => { this.sendAgentMessage(parent, message) })
-    return message.id
-  }
-
-  /** Send one Agent message while translating only the target's own rejection. */
-  private sendAgentMessage(
-    parent: Agent,
-    message: ReturnType<typeof createUserMessage>,
-  ): void {
+  /** Read continuation history, preserving cancellation and reporting unavailable storage. */
+  private async observeContinuation(childId: SessionId, signal: AbortSignal): Promise<SessionObservation> {
+    const query = this.requireSessionQuery()
     try {
-      this.sendWaking(parent, message, 'steer')
+      return await query.observeSession(childId, { signal })
     } catch (error: unknown) {
-      throw new SubagentError(
-        'direct parent is not live; the message was not delivered',
-        'PARENT_UNAVAILABLE',
-        { cause: error },
-      )
+      signal.throwIfAborted()
+      throw new SubagentError(`subagent "${childId}" is unavailable`, 'NOT_RESUMABLE', { cause: error })
     }
   }
 
   /**
-   * Cold-resume a persisted child and submit the waiting turn. The descriptor
-   * supplies every reconstruction input; no subagent provider is dispatched.
+   * Reconstruct only the target under its subagent tree root; the caller owns
+   * acceptance or rollback. A selection restores it for maintenance instead.
+   * @param root - exact live subagent tree root that owns the child.
+   * @param childId - durable continuable child Session id.
+   * @param signal - cancellation through publication.
+   * @param maintenanceSelection - choice being recorded; it also supplies the route of a child that has none.
+   * @returns the published Activation.
    */
-  private async coldResume(
-    parent: Agent,
-    childId: SessionId,
-    content: ContentBlock[],
-    options: ChildDeliveryOptions,
-    operation: TrackedOperation,
-  ): Promise<MessageId> {
-    const query = this.requireSessionQuery()
-    let observation: SessionObservation
-    try {
-      observation = await query.observeSession(childId, {
-        signal: options.signal,
-      })
-    } catch (error: unknown) {
-      options.signal.throwIfAborted()
-      throw new SubagentError(`subagent "${childId}" is unavailable`, 'NOT_RESUMABLE', { cause: error })
-    }
-    using source = observation
-    this.assertAdmitting(parent)
-    this.authorizeLineage(parent, childId, source.header.parentSession)
-    const ownEvents = source.events.slice(source.inheritedEventCount)
-    const descriptor = foldSubagentDescriptor(ownEvents)
-    if (descriptor === undefined || descriptor.mode !== 'continuable') {
-      throw new SubagentError(
-        `subagent "${childId}" has no supported continuation state and cannot be resumed; choose a different target`,
-        'NOT_RESUMABLE',
-      )
-    }
-    let activation: Activation
-    try {
-      const independentlySelected = hasIndependentPresetSelection(ownEvents)
-      const agentPreset = independentlySelected ? source.projections?.values.agentPreset : undefined
-      if (this.parentIsPlanning(parent) && independentlySelected) {
-        throw new SubagentError('planning cannot resume an independently selected child preset', 'PLAN_RESTRICTED')
+  private async restoreTarget(
+    root: Agent, childId: SessionId, signal: AbortSignal, maintenanceSelection?: ModelSelection,
+  ): Promise<Activation> {
+    return this.trackStartup(root, signal, async (signal) => {
+      using source = await this.observeContinuation(childId, signal)
+      this.assertAdmitting(root)
+      // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
+      const ownEvents = source.events.slice(source.inheritedEventCount)
+      let descriptor: ReturnType<typeof foldSubagentDescriptor>
+      try {
+        descriptor = foldSubagentDescriptor(ownEvents)
+      } catch (error: unknown) {
+        throw new SubagentError(
+          `subagent "${childId}" has a corrupt continuation descriptor and cannot be resumed; choose a different target`,
+          'NOT_RESUMABLE',
+          { cause: error },
+        )
       }
-      if (independentlySelected && typeof agentPreset !== 'string') {
-        throw new SubagentError(`subagent "${childId}" has no agent preset projection for restoration`, 'NOT_RESUMABLE')
+      if (descriptor === undefined || descriptor.mode !== 'continuable') {
+        throw new SubagentError(
+          `subagent "${childId}" has no supported continuation state and cannot be resumed; choose a different target`,
+          'NOT_RESUMABLE',
+        )
       }
-      const defaultGuard = this.guardDefaults?.()
-      activation = await this.materialize({
-        kind: 'local',
-        childId,
-        provider: descriptor.provider,
-        parent,
-        agentOptions: {
-          ...descriptor.agentProvider !== undefined ? { provider: descriptor.agentProvider } : {},
-          ...descriptor.agentModel !== undefined ? { model: descriptor.agentModel } : {},
-          ...descriptor.agentReasoningEffort !== undefined
-            ? { reasoningEffort: ReasoningEffortId(descriptor.agentReasoningEffort) }
-            : {},
-        },
-        composition: { agentPreset: agentPreset ?? undefined, persona: descriptor.persona, toolFilter: descriptor.toolFilter },
-        ...defaultGuard === undefined ? {} : { guardrails: defaultGuard },
-        signal: options.signal,
-        operation,
-      })
-    } catch (error: unknown) {
-      options.signal.throwIfAborted()
-      if (error instanceof SubagentError) throw error
-      throw new SubagentError(`subagent "${childId}" is unavailable`, 'NOT_RESUMABLE', { cause: error })
-    }
-    return await this.submitMaterialized(activation, content, options, parent)
+      const { ancestors, path } = await this.resolveCreationAncestry(source, signal, root)
+      // Releasing a maintenance restoration cancels queued input, so leave pending input to an execution.
+      const pending = source.projections?.values.inbox
+      if (maintenanceSelection !== undefined && pending !== undefined
+        && pending['next-turn'].length + pending['next-step'].length > 0) {
+        throw new SubagentError(
+          `subagent "${childId}" has pending input; continue it before changing its model`,
+          'CONTINUATION_UNAVAILABLE',
+        )
+      }
+      const agentOptions = restorationOptions(descriptor, source.projections?.values.modelSelection?.next, maintenanceSelection)
+      let activation: Activation
+      try {
+        const projectedPreset = source.projections?.values.agentPreset
+        // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
+        if (projectedPreset === undefined && source.events.some(event => event.type === 'agent-preset/selected')) {
+          throw new SubagentError(`subagent "${childId}" has no agent preset projection for restoration`, 'NOT_RESUMABLE')
+        }
+        const agentPreset = projectedPreset ?? source.header.agentPreset
+        activation = await this.materialize({
+          kind: 'local',
+          childId,
+          provider: descriptor.provider,
+          root,
+          ancestors,
+          path,
+          agentOptions,
+          composition: {
+            agentPreset: agentPreset ?? undefined,
+            persona: descriptor.persona,
+            toolFilter: descriptor.toolFilter,
+          },
+          signal,
+          maintenance: maintenanceSelection !== undefined,
+        })
+      } catch (error: unknown) {
+        signal.throwIfAborted()
+        if (error instanceof SubagentError) throw error
+        throw new SubagentError(`subagent "${childId}" is unavailable`, 'NOT_RESUMABLE', { cause: error })
+      }
+      return activation
+    })
   }
 
   /** Admit a materialized child, commit its creation fact, and release it on failure. */
@@ -1893,7 +1502,7 @@ export class SubagentManager {
       }
       const messageId = this.submitAdmitted(activation, content, options, parent)
       commit?.()
-      this.announce(activation)
+      this.accept(activation)
       return messageId
     } catch (error: unknown) {
       try {
@@ -1914,59 +1523,27 @@ export class SubagentManager {
     options: ChildDeliveryOptions,
     parent: Agent,
   ): MessageId {
-    const message = options.source === undefined
-      ? createAgentMessage(parent, content)
-      : createUserMessage({ content, source: options.source })
+    const message = createUserMessage({ content, source: options.source })
     options.signal.throwIfAborted()
+    options.authorize?.()
     this.assertAdmitting(parent)
-    this.authorizeLineage(parent, activation.childId, activation.parent.id)
-    if (this.parentIsPlanning(parent)) this.requirePlanning(parent, requireLocalActivation(activation).handle.agent)
-    this.acquireOwnership(parent, activation.childId)
-    activation.stoppedByParent = false
     try {
       this.deliver(activation, message, options.delivery)
     } finally {
       this.wake(activation)
     }
+    options.onAccepted?.()
     return message.id
   }
 
-  /**
-   * Read planning restriction across `parent` and each exact live owner's effective preset.
-   * @param parent - Live parent Agent whose planning restriction is checked.
-   * @returns `true` when `parent` or any live owner restricts execution to planning.
-   * @internal
-   */
-  parentIsPlanning(parent: Agent): boolean {
-    const agents = this.ctx.agents
-    const seen = new Set<Agent>()
-    let current: Agent | undefined = parent
-    while (current !== undefined && !seen.has(current)) {
-      if (agents.get(current.id) !== current) return false
-      seen.add(current)
-      const presets = current.ctx.get('agentPresets')
-      const plan = presets?.serviceFor(current, 'planMode') ?? current.ctx.get('planMode')
-      if (plan?.isRestricted(parent) === true) return true
-      const childId: Agent['id'] = current.id
-      current = agents.list().find(owner => agents.isOwnedBy(childId, owner))
-    }
-    return false
-  }
-
-  private requirePlanning(parent: Agent, child: Agent): void {
-    if (this.ctx.agents.get(parent.id) !== parent || this.ctx.agents.get(child.id) !== child
-      || !this.ctx.agents.isOwnedBy(child.id, parent) || !this.parentIsPlanning(parent) || !this.parentIsPlanning(child)) {
-      throw new SubagentError('planning changed or child ownership could not be verified; retry delegation', 'PLAN_RESTRICTED')
-    }
-  }
-
-  /** Refuse image content for a child whose fixed model accepts text only. */
+  /** Refuse image content for the selection held through inbox admission. */
   private async assertImageCapable(
     agent: Agent,
     signal: AbortSignal,
   ): Promise<void> {
-    const { provider, model } = agent.options
-    if (provider === undefined || model === undefined) return
+    const selection = agent.model.current()
+    if (selection === undefined) return
+    const { provider, model } = selection
     const llm = this.ctx.get('llm')
     /* v8 ignore next -- without an LLM registry, delivery defers to projection. */
     if (llm === undefined) return
@@ -2005,13 +1582,3 @@ export class SubagentManager {
 }
 
 export default SubagentManager
-
-/** Creation-time selection precedes the own descriptor; historical forks can select after it. */
-function hasIndependentPresetSelection(events: readonly SessionEvent[]): boolean {
-  for (const event of events) {
-    if (event.type === 'subagent/descriptor') return false
-    if (event.type === 'agent-preset/selected') return true
-  }
-  /* v8 ignore next -- coldResume rejects logs without a supported own descriptor before this lookup. */
-  return false
-}

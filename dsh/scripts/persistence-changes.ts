@@ -4,19 +4,25 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { basename, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { JSON_SCHEMA, load } from 'js-yaml'
-import { canonicalizeSchema, reachableSchemaTypes, schemaDigest } from './persistence-schema-model.ts'
+import {
+  canonicalizeSchema, encodePersistenceSnapshot, schemaDigest,
+} from './persistence-schema-model.ts'
 import { matchingSourceCompatibility, sourceKindGroups, validSourceCompatibility } from './persistence-source-policy.ts'
-import type { CanonicalSchema, PersistenceRoot, PersistenceSchemaInventory, SchemaNode, SchemaTupleElement } from './persistence-schema-model.ts'
+import type {
+  CanonicalSchema, PersistenceRoot, PersistenceSchemaInventory, SchemaNode, SchemaTupleElement,
+} from './persistence-schema-model.ts'
 import { extractPersistenceSchema } from './persistence-schema.ts'
 import { persistenceCatalogArtifacts } from './gen-persistence-catalog.ts'
 import { renderPersistencePair } from './persistence-artifacts.ts'
 import { loadPersistenceFinalization } from './persistence-finalization.ts'
 import type { PersistenceArtifact } from './persistence-artifacts.ts'
+import { parsePersistenceSnapshot, snapshotReaders } from './persistence-snapshot.ts'
+export { parseHistoricalPersistenceSnapshot, parsePersistenceSnapshot } from './persistence-snapshot.ts'
 
+const { record, keys, array, textValue, bool, digest } = snapshotReaders
 const HISTORY_DIRECTORY = 'docs/persistence-changes'
 const CURRENT_SCHEMA = 'docs/persistence-schema.json'
 const ID_PATTERN = /^\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*$/u
-const DIGEST_PATTERN = /^[a-f0-9]{64}$/u
 const EXPLANATION_PLACEHOLDER = 'TODO: explain this change.'
 const EVIDENCE_PLACEHOLDER = 'TODO: record validation evidence.'
 
@@ -131,224 +137,10 @@ export interface PersistenceHistory {
   readonly tips: ReadonlyMap<string, Tip>
 }
 
-function record(value: unknown, label: string): Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${label} must be an object`)
-  return value as Record<string, unknown>
-}
-
-function keys(value: Record<string, unknown>, expected: readonly string[], label: string, optional: readonly string[] = []): void {
-  const missing = expected.find(key => !Object.hasOwn(value, key))
-  const unexpected = Object.keys(value).find(key => !expected.includes(key) && !optional.includes(key))
-  if (missing !== undefined || unexpected !== undefined) throw new Error(`${label}: ${missing === undefined ? `unknown field ${unexpected}` : `missing field ${missing}`}`)
-}
-
-function array(value: unknown, label: string): unknown[] {
-  if (!Array.isArray(value)) throw new Error(`${label} must be an array`)
-  return value
-}
-
-function textValue(value: unknown, label: string): string {
-  if (typeof value !== 'string' || value.length === 0) throw new Error(`${label} must be a non-empty string`)
-  return value
-}
-
-function bool(value: unknown, label: string): boolean {
-  if (typeof value !== 'boolean') throw new Error(`${label} must be boolean`)
-  return value
-}
-
 function identifier(value: unknown, label: string): string {
   const id = textValue(value, label)
   if (!ID_PATTERN.test(id)) throw new Error(`${label} must be YYYY-MM-DD-slug`)
   return id
-}
-
-function digest(value: unknown, label: string): string {
-  const result = textValue(value, label)
-  if (!DIGEST_PATTERN.test(result)) throw new Error(`${label} must be a SHA-256 digest`)
-  return result
-}
-
-function reference(value: unknown, count: number, label: string): number {
-  if (!Number.isSafeInteger(value) || (value as number) < 0 || (value as number) >= count) throw new Error(`${label} references an unknown schema node`)
-  return value as number
-}
-
-function parseSchema(value: unknown, label: string, formatVersion: 1 | 2): CanonicalSchema {
-  const input = record(value, label)
-  keys(input, ['root', 'nodes'], label)
-  if (input.root !== 0) throw new Error(`${label}.root must be zero`)
-  const nodes = array(input.nodes, `${label}.nodes`)
-  if (nodes.length === 0) throw new Error(`${label}.nodes must not be empty`)
-  const ref = (value: unknown): number => reference(value, nodes.length, label)
-  for (const [index, raw] of nodes.entries()) {
-    const node = record(raw, `${label}.nodes[${index}]`)
-    switch (node.kind) {
-      case 'primitive':
-        keys(node, ['kind', 'type'], label)
-        if (!['null', 'boolean', 'number', 'string', 'never'].includes(String(node.type))) throw new Error(`${label}: invalid primitive`)
-        break
-      case 'literal':
-        keys(node, ['kind', 'value'], label)
-        if (!['string', 'boolean', 'number'].includes(typeof node.value)
-          || typeof node.value === 'number' && !Number.isFinite(node.value)) throw new Error(`${label}: invalid literal`)
-        break
-      case 'opaque':
-        keys(node, ['kind', 'reason'], label)
-        if (!['any', 'unknown'].includes(String(node.reason))) throw new Error(`${label}: invalid opaque reason`)
-        break
-      case 'array':
-        keys(node, ['kind', 'element'], label)
-        ref(node.element)
-        break
-      case 'tuple':
-        keys(node, ['kind', 'elements'], label)
-        for (const rawElement of array(node.elements, label)) {
-          const element = record(rawElement, label)
-          keys(element, ['type', 'optional', 'rest'], label)
-          ref(element.type)
-          bool(element.optional, label)
-          bool(element.rest, label)
-        }
-        break
-      case 'object': {
-        keys(node, ['kind', 'properties', 'indices'], label)
-        const names = new Set<string>()
-        for (const rawProperty of array(node.properties, label)) {
-          const property = record(rawProperty, label)
-          keys(property, ['name', 'type', 'optional'], label, formatVersion === 2 ? ['compatibility'] : [])
-          if (property.compatibility !== undefined) {
-            const policy = record(property.compatibility, `${label} source compatibility`)
-            keys(policy, ['version', 'policy', 'binding', 'discriminator', 'unknownKinds', 'attributionKinds'], label)
-            if (policy.version !== 1 || policy.policy !== 'session-source-attribution'
-              || !['session.user-message.source', 'session.developer-message.source'].includes(String(policy.binding))
-              || policy.discriminator !== 'kind' || policy.unknownKinds !== 'preserve') {
-              throw new Error(`${label}: unsupported source compatibility policy`)
-            }
-            for (const kind of array(policy.attributionKinds, label)) textValue(kind, label)
-          }
-          if (typeof property.name !== 'string') throw new Error(`${label}: property name must be a string`)
-          const name = property.name
-          if (names.has(name)) throw new Error(`${label}: duplicate property ${name}`)
-          names.add(name)
-          ref(property.type)
-          bool(property.optional, label)
-        }
-        for (const rawIndex of array(node.indices, label)) {
-          const entry = record(rawIndex, label)
-          keys(entry, ['key', 'value'], label)
-          ref(entry.key)
-          ref(entry.value)
-        }
-        break
-      }
-      case 'union':
-        keys(node, ['kind', 'types'], label)
-        if (array(node.types, label).length === 0) throw new Error(`${label}: empty union`)
-        for (const item of node.types as unknown[]) ref(item)
-        break
-      default:
-        throw new Error(`${label}: unknown schema node kind ${String(node.kind)}`)
-    }
-  }
-  const schema = input as unknown as CanonicalSchema
-  for (const node of schema.nodes) {
-    if (node.kind !== 'object') continue
-    for (const property of node.properties) {
-      if (property.compatibility !== undefined && !validSourceCompatibility(schema.nodes, node, property)) {
-        throw new Error(`${label}: invalid source compatibility binding or attribution kinds`)
-      }
-    }
-  }
-  const canonical = canonicalizeSchema(schema.nodes, schema.root)
-  if (JSON.stringify(canonical) !== JSON.stringify(schema)) throw new Error(`${label}: schema is not canonical`)
-  return schema
-}
-
-/** Parse full or compact inventories, restoring type graphs and rejecting invalid digests.
- * @param value - JSON read from the current inventory or an enforced acknowledgement snapshot.
- * @returns the validated inventory.
- */
-export function parsePersistenceSnapshot(value: unknown): PersistenceSchemaInventory {
-  return parseSnapshot(value, false)
-}
-
-/** Parse a historical inventory with path-only source references and optional surface operations.
- * @param value - JSON captured from a historical source tree.
- * @returns the validated inventory; current acknowledgements use the strict parser.
- */
-export function parseHistoricalPersistenceSnapshot(value: unknown): PersistenceSchemaInventory {
-  return parseSnapshot(value, true)
-}
-
-function parseSnapshot(value: unknown, historical: boolean): PersistenceSchemaInventory {
-  const input = record(value, 'schema inventory')
-  keys(input, ['formatVersion', 'roots', 'types'], 'schema inventory')
-  const formatVersion = input.formatVersion
-  if (formatVersion !== 1 && formatVersion !== 2) throw new Error('unsupported persistence schema normalization version')
-  const names = new Set<string>()
-  const schemas: CanonicalSchema[] = []
-  for (const rawRoot of array(input.roots, 'schema roots')) {
-    const root = record(rawRoot, 'schema root')
-    keys(root, ['key', 'kind', 'digest', 'schema'], 'schema root', ['event', 'surface'])
-    const key = textValue(root.key, 'root key')
-    if (names.has(key)) throw new Error(`duplicate schema root ${key}`)
-    names.add(key)
-    if (root.kind === 'event') {
-      if (key !== `event:${textValue(root.event, 'event name')}`) throw new Error(`invalid event root key ${key}`)
-      bool(root.surface, 'event surface membership')
-    } else if ((root.kind !== 'header' || !['SessionHeader', 'JsonlHeaderLine'].includes(key))
-      && (root.kind !== 'envelope' || key !== 'SessionEventEnvelope')) throw new Error(`invalid schema root ${key}`)
-    if (root.kind !== 'event' && (root.event !== undefined || root.surface !== undefined)) throw new Error(`${key}: non-event metadata`)
-    const schema = parseSchema(root.schema, key, formatVersion)
-    if (root.kind === 'event') validateEventMetadata(schema, String(root.event), root.surface === true, historical)
-    if (digest(root.digest, `${key} digest`) !== schemaDigest(schema)) throw new Error(`${key}: schema digest mismatch`)
-    schemas.push(schema)
-  }
-  let reachable: Map<string, CanonicalSchema> | undefined
-  const types = array(input.types, 'schema types').map((rawType) => {
-    const type = record(rawType, 'schema type')
-    keys(type, ['digest', 'names', 'sources'], 'schema type', ['schema'])
-    const typeDigest = digest(type.digest, 'shared digest')
-    let schema: CanonicalSchema
-    if ('schema' in type) {
-      schema = parseSchema(type.schema, 'shared schema', formatVersion)
-      if (typeDigest !== schemaDigest(schema)) throw new Error('shared schema digest mismatch')
-    } else {
-      reachable ??= reachableSchemaTypes(schemas)
-      const found = reachable.get(typeDigest)
-      if (found === undefined) throw new Error(`shared schema digest ${typeDigest} is not reachable from roots`)
-      schema = found
-    }
-    const typeNames = array(type.names, 'type names').map(name => textValue(name, 'type name'))
-    const sources = array(type.sources, 'type sources').map((source) => {
-      const location = textValue(source, 'type source')
-      if (historical && /:\d+(?::\d+)?$|#L\d+(?:-L\d+)?$/u.test(location)) {
-        throw new Error('historical schema sources must omit line numbers')
-      }
-      return location
-    })
-    return { digest: typeDigest, schema, names: typeNames, sources }
-  })
-  return { ...input as unknown as PersistenceSchemaInventory, types }
-}
-
-function validateEventMetadata(schema: CanonicalSchema, event: string, surface: boolean, historical: boolean): void {
-  const pending = [0]
-  const visited = new Set<number>()
-  while (pending.length > 0) {
-    const index = pending.pop() as number
-    if (visited.has(index)) continue
-    visited.add(index)
-    const node = schema.nodes[index] as SchemaNode
-    if (node.kind === 'union') { pending.push(...node.types); continue }
-    if (node.kind !== 'object') throw new Error(`${event}: event schema must be an object`)
-    const tag = node.properties.find(property => property.name === 'type')
-    const value = tag === undefined ? undefined : schema.nodes[tag.type]
-    if (tag?.optional !== false || value?.kind !== 'literal' || value.value !== event) throw new Error(`${event}: event schema type does not match its root`)
-    const operation = node.properties.find(property => property.name === 'surfaceOp')
-    if (surface ? operation === undefined || !historical && operation.optional : operation !== undefined) throw new Error(`${event}: surface metadata does not match its schema`)
-  }
 }
 
 function subDigest(schema: CanonicalSchema, node: number): string {
@@ -654,7 +446,7 @@ function readPersistenceEntries(root: string, allowIncompleteId?: string): Persi
     const change = parseDocument(source, filename, allowIncomplete)
     const snapshotName = `${change.id}.schema.json`
     if (!snapshots.delete(snapshotName)) throw new Error(`${filename}: missing schema snapshot ${snapshotName}`)
-    const snapshot = parsePersistenceSnapshot(JSON.parse(readFileSync(join(directory, snapshotName), 'utf8')))
+    const snapshot = parsePersistenceSnapshot(readFileSync(join(directory, snapshotName), 'utf8').replaceAll('\r\n', '\n'))
     const translatedName = `${change.id}.zh.md`
     if (!files.includes(translatedName)) throw new Error(`${filename}: missing Chinese counterpart`)
     const translated = readFileSync(join(directory, translatedName), 'utf8').replaceAll('\r\n', '\n')
@@ -705,8 +497,7 @@ export function verifyPersistenceChanges(root: string, current: PersistenceSchem
   if (!existsSync(committedPath)) {
     throw new PersistenceChangeFailure(`${CURRENT_SCHEMA} is missing; regenerate the persistence catalog`, 'generated-artifact-missing', differences, transitions)
   }
-  const committed = parsePersistenceSnapshot(JSON.parse(readFileSync(committedPath, 'utf8')))
-  if (JSON.stringify(committed) !== JSON.stringify(current)) {
+  if (readFileSync(committedPath, 'utf8') !== encodePersistenceSnapshot(current)) {
     throw new PersistenceChangeFailure(`${CURRENT_SCHEMA} is stale; regenerate the persistence catalog`, 'stale-artifacts', differences, transitions)
   }
   if (differences.length !== 0) {
@@ -812,7 +603,7 @@ function executeCommand(
   const operation = commandOperation(args)
   if (operation === 'check' && values.prose !== undefined) throw new Error('--prose requires --baseline, --record, or --update')
   const prose = values.prose === undefined ? undefined : parsePersistenceProse(JSON.parse(readFileSync(resolve(root, values.prose), 'utf8')))
-  const current = parsePersistenceSnapshot(extract(root))
+  const current = parsePersistenceSnapshot(encodePersistenceSnapshot(extract(root)))
   if (operation === 'check') {
     const history = verifyPersistenceChanges(root, current)
     return { schemaVersion: 1, ok: true, operation,
@@ -867,7 +658,7 @@ function executeCommand(
   parseDocument(chinese, `${id}.md`, prose === undefined && existing === undefined)
   const recordFiles = [
     ...renderPersistencePair(root, `${HISTORY_DIRECTORY}/${id}.md`, english, chinese),
-    { path: `${HISTORY_DIRECTORY}/${id}.schema.json`, content: JSON.stringify(snapshot, null, 2) + '\n' },
+    { path: `${HISTORY_DIRECTORY}/${id}.schema.json`, content: encodePersistenceSnapshot(snapshot) },
   ]
   if (!update && recordFiles.some(file => existsSync(join(root, file.path)))) throw new Error(`${id}: acknowledgement file already exists`)
   const outputs = [...artifacts(root, current), ...recordFiles]

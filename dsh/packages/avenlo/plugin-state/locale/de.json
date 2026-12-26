@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Plugin-Status",
+    "description": "Projiziert den vom Fiber gehaltenen aktuellen Domänenzustand in den Laufzeitkontext des logischen Modells."
+  }
+}

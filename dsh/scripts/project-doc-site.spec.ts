@@ -487,7 +487,6 @@ describe('docsPages locale routes', () => {
   })
 
   it('projects reviewed generated counterparts into root locale routes', () => {
-    // module-graph, event-producer-consumer, and graph-atlas are paired but intentionally unpublished.
     const routes = [
       'reference/capability-seams.md',
       'reference/agent-lifecycle.md',
@@ -778,7 +777,7 @@ describe('raw Markdown projection of the published manifest', () => {
     for (const route of ['index.md', 'en/index.md']) {
       const home = new TextDecoder().decode(readFileSync(join(mirror, route)))
       expect(home.startsWith('---'), route).toBe(false)
-      expect(home, route).toMatch(/^# Avenlo ?[(（]DeepSeek Harness[)）]/m)
+      expect(home, route).toContain('# DeepSeek Harness')
     }
   })
 

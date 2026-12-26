@@ -1,44 +1,36 @@
 /**
- * Web question plugin, browser half: QuestionComposer registered as a
- * selector-routed entry of the conversation-declared composer chain, plus the
- * `question` dictionaries. The selector narrows the owner's currency to the
- * question carrier (matched prop), and the whole behavior surface rides the
- * carrier (domain encoding in contract/slots.ts PendingQuestion); copy rides
- * the standard locale seat. Export discipline: packages/client/AGENTS.md.
- *
- * One entry, two presentations: the composer renders a request with a
- * `plan-review` intent as the plan decision card and every other request as
- * the generic question flow. Both use the same carrier and composer seat.
+ * Registers one composer for generic questions and plan decisions. Both presentations read the same
+ * pending request and use the same answer channel.
+ * @see [The plan-review card](../../README.md#the-plan-review-card)
  */
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type { InboxWireState } from '@deepseek-ai/dsh-agent/types'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-chat/client'
 import type { ComposerChainProps } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { PendingInteractionPublisher } from '@deepseek-ai/dsh-client-ui-session/client'
 import type { TypertClientEventListener } from '@deepseek-ai/dsh-typert-protocol'
-import type { AskUserQuestionItem, PendingUserQuestion, UserQuestionProjectionView } from '@deepseek-ai/dsh-user-questions/types'
+import type { AskUserQuestionItem, PendingUserQuestion, QuestionTimeoutId, UserQuestionProjectionView } from '@deepseek-ai/dsh-user-questions/types'
 // Type-only: pulls the locale plugin's Context merge (ctx.locale).
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type { UserQuestionPanels, UserQuestionRecord } from '@deepseek-ai/dsh-client-ui-tool/client'
 import type { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { createWaterfallRequest, isControlSession, PendingQuestion, type QuestionRpcChannel } from './contract/slots.ts'
+import { createWaterfallRequest, PendingQuestion, type QuestionRpcChannel } from './contract/slots.ts'
 import { createQuestionDraftStore } from './draft-store.ts'
-import { ControllerQuestion, QuestionComposer } from './QuestionComposer.tsx'
-import { questionReplyDefinition } from './question-reply.ts'
+import { QuestionComposer } from './QuestionComposer.tsx'
+import { answeredQuestionDefinition, questionReplyDefinition } from './question-reply.ts'
 import { QuestionReplyView } from './QuestionReplyView.tsx'
-import { en, zh, type QuestionKey } from './locales.ts'
+import { en, ja, es, fr, de, ru, pt, zh, type QuestionKey } from './locales.ts'
 
 export type {
   PendingQuestion, PlanReview, QuestionAnswer, QuestionComposerProps, QuestionWait,
 } from './contract/slots.ts'
 export type { QuestionKey } from './locales.ts'
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     /** The question composer's copy. */
     question: QuestionKey
@@ -48,22 +40,13 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 /** Dictionary namespace owned by this plugin. */
 const NS = 'question'
 
-/** The control plugin owns this optional, read-only source, including its retention lifetime. */
-function controlSession(ctx: ClientContext): HostObservable<SessionId | undefined> | undefined {
-  return ctx.get('avenloSkydiveSession') as HostObservable<SessionId | undefined> | undefined
-}
-
-function hasRiskPreview(questions: readonly AskUserQuestionItem[]): boolean {
-  return questions.some(item => item.id === 'avenlo-control-r2-consent' && /\[r2-preview:[^\]]+\]/u.test(item.detail ?? ''))
-}
-
 type QuestionListener = TypertClientEventListener<'user-questions/request'>
 type ClientQuestionRequest = Parameters<QuestionListener>[0]
 type ClientQuestionNext = Parameters<QuestionListener>[1]
 type ClientQuestionAnswer = Awaited<ReturnType<QuestionListener>>
 
 /** Required services: Agent scopes, Remote Events, Session UI, Slot registry, conversation nodes, and copy. */
-export const inject = ['sessions', 'remote', 'remote.userQuestions', 'uiSession', 'slots', 'locale', 'uiConversation']
+export const inject = ['sessions', 'remote', 'remote:userQuestions', 'uiSession', 'slots', 'locale', 'uiConversation']
 
 /** One card and the composer seat it moves in and out of. */
 interface QuestionCard {
@@ -214,6 +197,60 @@ class QuestionCards {
   }
 }
 
+/** Observe a blocking deadline without claiming the wait or settling the answer locally. */
+async function watchTimeout(ctx: ClientContext, pending: PendingQuestion, id: QuestionTimeoutId, signal: AbortSignal): Promise<void> {
+  const { sessionId } = pending
+  let holding = false
+  const release = (): void => { holding = false }
+  // Set once the stream has failed and can no longer broadcast a hold.
+  let confirmHold: (() => void) | undefined
+  const hold = (): void => {
+    if (holding || signal.aborted) return
+    holding = true
+    // The stream confirms a hold while it lives. A failed RPC leaves the next gesture free to retry.
+    void ctx.remote.userQuestions.holdTimeout(sessionId, id).then((result) => {
+      release()
+      if (result.ok && result.value) confirmHold?.()
+    }, release)
+  }
+
+  const visible = (): boolean => (ctx.sessions.list.getSnapshot().byId[sessionId]?.retainedBy.mainView ?? 0) > 0
+  let wasVisible = visible()
+  const unsubscribe = ctx.sessions.list.subscribe(() => {
+    const active = visible()
+    if (active && !wasVisible) hold()
+    wasVisible = active
+  })
+
+  let timer: ReturnType<typeof setInterval> | undefined
+  try {
+    for await (const frame of ctx.remote.userQuestions.watchTimeout(sessionId, id, signal)) {
+      if ('held' in frame || signal.aborted) return
+      const deadline = Date.now() + frame.remainingMs
+      const tick = (): void => {
+        const remainingMs = Math.max(0, deadline - Date.now())
+        if (remainingMs === 0) clearInterval(timer)
+        pending.setAutoReject({ remainingMs, hold })
+      }
+      clearInterval(timer)
+      timer = setInterval(tick, 1000)
+      tick()
+    }
+  } catch (error) {
+    if (signal.aborted) return
+    ctx.logger.warn('question countdown stream failed: %s', error)
+    // An observed deadline never moves, so the countdown and its hold stay valid without the stream.
+    const ended = Promise.withResolvers<void>()
+    confirmHold = ended.resolve
+    signal.addEventListener('abort', () => { ended.resolve() }, { once: true })
+    await ended.promise
+  } finally {
+    clearInterval(timer)
+    unsubscribe()
+    pending.setAutoReject(undefined)
+  }
+}
+
 /** Present one forwarded request through its card until the waterfall settles. */
 async function answerQuestion(
   ctx: ClientContext,
@@ -224,7 +261,6 @@ async function answerQuestion(
 ): Promise<ClientQuestionAnswer> {
   const sessionId = ctx.sessions.scopeOf(owner)
   if (sessionId === undefined) return next()
-  if (isControlSession(sessionId) && (sessionId !== controlSession(ctx)?.getSnapshot() || hasRiskPreview(request.questions))) return next()
   const callId = request.wait?.callId
   const card = cards.ensure(sessionId, request.questions, callId)
   const claimLifetime = new AbortController()
@@ -244,6 +280,7 @@ async function answerQuestion(
       }
     }, 'ui-user-questions: foreground claim')
     : undefined
+  const observation = request.timeout === undefined ? undefined : watchTimeout(ctx, card.pending, request.timeout.id, claimSignal)
   const completed = Promise.withResolvers<void>()
   const finishRequest = card.trackRequest(completed.promise)
   try {
@@ -253,7 +290,7 @@ async function answerQuestion(
     const waterfall = createWaterfallRequest(
       opening === undefined ? undefined : Date.now() + opening.value.remainingMs,
       claimSignal,
-      (channel) => { card.pending.detachWaterfall(channel) },
+      (channel, withdrawn) => { card.pending.detachWaterfall(channel, withdrawn) },
     )
     // Cancellation may win between the first claim frame and this continuation.
     // The request has already settled, so its channel must never reach the card.
@@ -263,6 +300,8 @@ async function answerQuestion(
     if (iterator !== undefined) {
       claimEnded = (async () => {
         await iterator.next()
+        // The Host stopped waiting before this Client settled the request.
+        card.pending.detachWaterfall(waterfall.channel, true)
         throw new Error('the foreground question wait ended')
       })()
     }
@@ -270,14 +309,17 @@ async function answerQuestion(
       return await (claimEnded === undefined ? waterfall.result : Promise.race([waterfall.result, claimEnded]))
     } catch (error) {
       if (waterfall.isDelegation(error)) {
+        if (observation !== undefined) claimLifetime.abort()
         await releaseClaim?.()
         return await next()
       }
       throw error
     }
   } finally {
-    if (releaseClaim === undefined) claimLifetime.abort()
-    else if (claimEnded === undefined) await releaseClaim()
+    if (releaseClaim === undefined) {
+      claimLifetime.abort()
+      if (observation !== undefined) await observation
+    } else if (claimEnded === undefined) await releaseClaim()
     else {
       // The Host closes the claim after accepting the waterfall outcome.
       // A local return precedes transmission and cannot release that claim.
@@ -287,7 +329,6 @@ async function answerQuestion(
     if (callId === undefined) card.remove()
     completed.resolve()
     finishRequest()
-    if (isControlSession(sessionId) && !card.hasRequest() && card.pending.snapshot().state === 'open') card.remove()
   }
 }
 
@@ -298,7 +339,6 @@ async function answerQuestion(
 function publishContinuedQuestions(ctx: ClientContext, cards: QuestionCards): () => void {
   const sessions = ctx.sessions
   const stopProjections = new Map<SessionId, () => void>()
-  let controller: SessionId | undefined
 
   const unwrap = <T>(result: { ok: true; value: T } | { ok: false; error: { message: string } }): T => {
     if (!result.ok) throw new Error(result.error.message)
@@ -314,10 +354,6 @@ function publishContinuedQuestions(ctx: ClientContext, cards: QuestionCards): ()
       const binding = sessions.binding(summary.id)
       return binding === undefined ? [] : [[summary.id, binding] as const]
     }))
-    if (controller) {
-      const binding = sessions.binding(controller)
-      if (binding) bound.set(controller, binding)
-    }
     for (const [sessionId, stop] of stopProjections) {
       if (bound.has(sessionId)) continue
       stop()
@@ -342,7 +378,6 @@ function publishContinuedQuestions(ctx: ClientContext, cards: QuestionCards): ()
         if (source.kind === 'user-question-reply' && typeof source.callId === 'string') queued.add(source.callId)
       }
       for (const row of projected?.active ?? []) {
-        if (sessionId === controller && hasRiskPreview(row.questions)) continue
         if (row.state === 'continued' && queued.has(row.callId)) continue
         rows.set(PendingQuestion.keyOf(sessionId, row.callId), { sessionId, row })
       }
@@ -368,48 +403,6 @@ function publishContinuedQuestions(ctx: ClientContext, cards: QuestionCards): ()
   }
 
   reconcile()
-  void ctx.inject(['avenloSkydiveSession'], (child) => {
-    const source = controlSession(child)
-    if (!source) return
-    const sync = () => {
-      const previous = controller
-      controller = source.getSnapshot()
-      if (previous && previous !== controller) {
-        for (const card of cards.values()) {
-          if (card.pending.sessionId !== previous) continue
-          card.pending.delegate()
-          card.remove()
-        }
-      }
-      reconcile()
-    }
-    const stop = source.subscribe(sync)
-    sync()
-    child.effect(() => () => {
-      stop()
-      controller = undefined
-      reconcile()
-    })
-    child.slots.inject('shell.overlay', () => child.slots.register({
-      name: 'shell.overlay', id: 'question.skydive', locale: NS,
-      store: createQuestionDraftStore(false),
-      inject: () => ({
-        hooks: { controllerQuestion: {
-          getSnapshot: () => {
-            const id = source.getSnapshot()
-            const value = id && child.uiSession.sessionStatus.getSnapshot().get(id)?.pendingInteraction
-            return value instanceof PendingQuestion && value.sessionId === id && !hasRiskPreview(value.questions) ? value : null
-          },
-          subscribe: (notify: () => void) => {
-            const off = child.uiSession.sessionStatus.subscribe(notify)
-            const unbind = source.subscribe(notify)
-            return () => { off(); unbind() }
-          },
-        } },
-        keyedHooks: { questionCard: (key: string) => cards.source(key) },
-      }),
-    }, ControllerQuestion))
-  })
   const stopList = sessions.list.subscribe(reconcile)
   return () => {
     stopList()
@@ -426,7 +419,7 @@ function publishContinuedQuestions(ctx: ClientContext, cards: QuestionCards): ()
  * @param ctx - client root context.
  */
 export function apply(ctx: ClientContext): void {
-  ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'ui-user-questions: dictionaries')
+  ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'ui-user-questions: dictionaries')
   const questionDraftStore = createQuestionDraftStore()
   const registerPendingInteraction = ctx.uiSession.registerPendingInteraction<PendingQuestion>(
     pending => pending.kind === 'plan-review' ? 2 : 1,
@@ -446,12 +439,20 @@ export function apply(ctx: ClientContext): void {
         pendingInteraction instanceof PendingQuestion ? pendingInteraction : null,
       locale: NS,
       store: questionDraftStore,
-      inject: () => ({ keyedHooks: { questionCard: (key: string) => cards.source(key) } }),
+      inject: (sessionId: SessionId) => ({
+        keyedHooks: { questionCard: (key: string) => cards.source(key) },
+        appendToDraft: (text: string): void => {
+          const binding = ctx.sessions.binding(sessionId)
+          if (binding === undefined) return
+          binding.ctx.get('conversation')?.input.requestDraftInitialization(binding, { prompt: text, whenDraftExists: 'append' })
+        },
+      }),
       children: { 'conversation.plan-review.actions': { kind: 'list', scope: 'session' } },
     },
     QuestionComposer,
   ))
   ctx.uiConversation.events.register(questionReplyDefinition)
+  ctx.uiConversation.events.register(answeredQuestionDefinition)
   ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({
     name: 'conversation.chat.node',
     key: 'question-reply',

@@ -1,60 +1,44 @@
 /**
- * ui-workspace contracts. Two registrations share this package:
- *
- * - WorkspaceBrowser fills the sidebar shell's `sidebar.workspaces` hole —
- *   the whole browsing region (section header, search, grouped/flat session
- *   list, workspace dialogs). It registers this package's viewing store and
- *   consumes the shell's two-fact owner share (wide / expandSidebar).
- * - WorkspacePicker fills the conversation empty-state hole (menu + error
- *   dialog shared with the browser).
- *
- * Both registrations declare a **directory-flow hole** (`single` kind): the
- * slot a composed picker package's client half fills with its
- * picking interaction — a renderless native-chooser driver or an in-app
- * browsing dialog. ui-workspace owns the trigger (the "Add workspace…"
- * entry, present only while the hole is occupied) and the adoption
- * semantics (`createWorkspace({ path })`, the retryable error dialog,
- * Choose again); the occupant owns everything between `open` and the picked path,
- * including creating a new directory to hand back. That occupant-owned
- * creation is why adding a workspace has a single route: an unoccupied hole
- * leaves the surface with no add affordance at all.
- * Two holes exist because the two menu surfaces are independent slot entries
- * and a hole has exactly one declaring entry — they carry the same owner
- * contract and the same occupant.
- *
- * WorkspaceBrowser also declares the two **Session row action lists**: every
- * row of a Session's "..." menu is an entry of
- * `sidebar.workspaces.session.menu.item`, and every hover button at the row's
- * end is an entry of `sidebar.workspaces.session.row.action`. The shipped
- * actions — pin, rename, fork, archive, copy ID — are ordinary entries
- * registered from `apply`, each carrying its own behavior in its own inject
- * face and reading its own Host state through hooks that face injects, so a
- * client plugin's action lands beside them by `order` and needs nothing from
- * the browser beyond the row identity.
- *
- * The browser entry additionally declares two `list` seats per Session row
- * (`sidebar.session.row.leading` / `sidebar.session.row.hover`) for ambient
- * row decorations. Both take the row's Session identity and nothing else: a
- * session-scoped seat would force a Session binding, which would activate and
- * retain every listed Session.
+ * Declares the browser, picker, reusable picker factory and the Edit workspace dialog entry. Each owns a
+ * separate directory flow with the same picker interface. Row extensions receive only Session identity
+ * because binding every listed Session would activate and retain it.
+ * @see [The directory-flow hole](../../../README.md#the-directory-flow-hole)
  */
+import type {} from '@deepseek-ai/dsh-client-ui-context-menu/client'
 import type {
-  HostObservable, InjectFace, PropsHooks, PropsLocale, PropsRenderSlots, PropsRuntime, PropsStore, SlotHookFactory,
-} from '@deepseek-ai/dsh-client-ui-slots'
+  FactoryComponentPropsOf, HostObservable, InjectFace, PropsHooks, PropsLocale, PropsRenderFactories, PropsRenderSlots,
+  PropsRuntime, PropsStore, SlotHookFactory,
+} from '@deepseek-ai/dsh-client-ui-slots/client'
 // Type-only: pull the owner SlotMap merges into programs that resolve the
 // runtime shares below.
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
-import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type { EmptyWorkspaceOwnerProps } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { SessionSearchResultItem } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { RemoteHostFacts } from '@deepseek-ai/dsh-api-remotes/client'
-import type { SessionActivity, WorkspaceId, WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
+import type {
+  EnvironmentResource, EnvironmentView, SessionActivity, WorkspaceId, WorkspaceView,
+} from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { ShortcutCatalogEntry } from '@deepseek-ai/dsh-client-shortcuts/client'
 import type { WorkspaceShortcutState } from '../shortcuts.ts'
 import type { StartSessionOptions } from '../navigation.ts'
 import type {} from './toast.ts'
 import type { createWorkspaceViewStore } from '../stores.ts'
+
+declare module '@deepseek-ai/dsh-client-ui-context-menu/client' {
+  interface ContextMenuTargetMap {
+    /** Registered Workspace header; path and title belong to the clicked row. */
+    workspace: { readonly workspaceId: WorkspaceId; readonly path: string; readonly displayTitle: string }
+  }
+}
+
+/** One request for the Workspace delete dialog. */
+export type WorkspaceActionRequest = {
+  readonly action: 'delete'
+  readonly workspaceId: WorkspaceId
+  readonly displayTitle: string
+}
 
 /**
  * Owner share of the directory-flow holes: the complete conversation between
@@ -74,6 +58,26 @@ export interface DirectoryFlowOwnerProps {
   onError: (message: string) => void
 }
 
+/** Owner share of one action in the header of the sidebar's browsing region. */
+export interface WorkspaceHeaderActionOwnerProps {
+  /**
+   * True while the region's directory flow is open or a directory is being adopted. The action disables its control
+   * meanwhile, so one interaction that adds a workspace runs at a time.
+   */
+  busy: boolean
+  /**
+   * Add a workspace for an existing directory of this machine the action obtained by its own means (absolute host
+   * path), as the region does for a directory its own picker returns: the Workspace is created, or found when the
+   * directory already is one, and a new Session opens in it. `busy` is true until the Host answers. One interaction
+   * adds a workspace at a time, so a call is refused while the region's directory flow is open or a directory is
+   * being adopted, whether or not `busy` has reached the action yet.
+   * @returns true once the Workspace was added and its Session requested. False in two cases: the Host refused the
+   *   directory, which the region's folder-error dialog shows without a retry; or the call was refused and changed
+   *   nothing, because another interaction is in progress or the region is not rendered. The promise never rejects.
+   */
+  addWorkspace: (path: string) => Promise<boolean>
+}
+
 /** Owner share of one Session row action occurrence: the row the action belongs to. */
 export interface SessionRowOwnerProps {
   /** Session the row shows. */
@@ -81,6 +85,12 @@ export interface SessionRowOwnerProps {
   /** Row display title: persisted title, or empty when the Session has none. */
   displayTitle: string
 }
+
+/**
+ * Drag data type a Session row sets to its Session id. The drag allows `copy`, and `move` while the row can be reordered;
+ * a drop target outside the list that accepts the Session sets `dropEffect` to `copy`, which discards the pending reorder.
+ */
+export type SessionDragType = 'application/x-dsh-session'
 
 /** The row menu's open state as its owner holds it: the `useState` pair. */
 export type MenuOpenState = readonly [open: boolean, setOpen: (open: boolean) => void]
@@ -113,14 +123,77 @@ export interface SessionRowScheduleOwnerProps {
   readonly sessionId: SessionId
 }
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+/** Owner share of the trailing icon list; rendering does not bind the Session. */
+export interface SessionRowTrailingOwnerProps {
+  /** Session this row shows. */
+  readonly sessionId: SessionId
+}
+
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface SlotMap {
     /** Directory-flow hole under the conversation empty-state picker (declared by the WorkspacePicker entry). */
     'conversation.hero.workspace.directoryFlow': { kind: 'single'; scope: 'root'; owner: DirectoryFlowOwnerProps }
     /** Directory-flow hole under the sidebar browsing region (declared by the WorkspaceBrowser entry). */
     'sidebar.workspaces.directoryFlow': { kind: 'single'; scope: 'root'; owner: DirectoryFlowOwnerProps }
-    /** Optional directory-picker occurrence for extensions in the Session header. */
-    'conversation.session.header.directoryFlow': { kind: 'single'; scope: 'root'; owner: DirectoryFlowOwnerProps }
+    /**
+     * Actions in the header of the sidebar's browsing region, immediately after its "Add workspace" button: one
+     * more way to add a workspace, such as a folder that is not picked on this machine. An entry owns its control
+     * and every dialog it opens, and adds a workspace through `addWorkspace` of its owner props. It renders one
+     * button and nothing else in the header: the shared `Button` holding a 16px icon, with an `aria-label`, inside
+     * the shared `Tooltip` (`side="bottom"`, `delayMs={500}`, `portal`), disabled while `busy`. The header gives
+     * the button the size, color, hover fill, and focus ring of its own buttons. An entry's dialogs leave the
+     * header through a portal. An entry does not create a Workspace or open a Session by another route, which
+     * would skip the region's busy state and error dialog.
+     *
+     * The header has room for one action: beside it the section's label keeps the 45% of the header it is limited
+     * to. Each further action takes 32px from the label, which shortens to an ellipsis. At the narrowest sidebar,
+     * 264px, two actions leave the label 76px, three 44px, and four 12px; a fifth does not fit the header.
+     *
+     * The wide sidebar renders the list, and hides it with the header's own buttons while the search is expanded;
+     * the collapsed rail does not render it. While no entry is registered the header's markup is the one it has
+     * without this list, and while no entry renders content the header is laid out as it is without the list.
+     * @example
+     * return {
+     *   inject: ['slots'],
+     *   apply(ctx) {
+     *     // import { Button, IconFolderOpenOutlineRegular, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives/client'
+     *     const label = 'Add a shared folder' // Localize in the contributing package.
+     *     ctx.slots.inject('sidebar.workspaces.header.action', () => ctx.slots.register(
+     *       { name: 'sidebar.workspaces.header.action', id: 'add-shared-folder', order: 100 },
+     *       ({ busy, addWorkspace }) => React.createElement(
+     *         Tooltip,
+     *         { label, side: 'bottom', delayMs: 500, portal: true },
+     *         React.createElement(
+     *           Button,
+     *           {
+     *             'aria-label': label,
+     *             'disabled': busy,
+     *             'onClick': () => { void addWorkspace('/srv/shared') },
+     *           },
+     *           React.createElement(IconFolderOpenOutlineRegular, { size: 16 }),
+     *         ),
+     *       ),
+     *     ))
+     *   },
+     * }
+     */
+    'sidebar.workspaces.header.action': { kind: 'list'; scope: 'root'; owner: WorkspaceHeaderActionOwnerProps }
+    /**
+     * Directory-flow hole under every `workspace.picker` Factory occurrence
+     * (declared by the Factory definition). A directory-picker package
+     * registers the same occupant here as in the other two directory-flow
+     * holes; while this hole is empty, Factory occurrences offer no
+     * "Add workspace…" entry.
+     */
+    'workspace.picker.directoryFlow': { kind: 'single'; scope: 'root'; owner: DirectoryFlowOwnerProps }
+    /**
+     * Directory-flow hole under the Edit workspace dialog (declared by that
+     * `shell.overlay` entry): the dialog's "Add folder" opens it. A
+     * directory-picker package registers the same occupant here as in the
+     * other directory-flow holes; while this hole is empty, the dialog offers
+     * no way to add a folder.
+     */
+    'workspace.dialogs.directoryFlow': { kind: 'single'; scope: 'root'; owner: DirectoryFlowOwnerProps }
     /**
      * Leading decoration of one Session row, in the 16px cell before the title
      * that the row's own state dot otherwise occupies. A higher-priority state
@@ -130,24 +203,28 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
      * An archived row keeps that cell blank — neither its status dot nor this
      * seat renders there, and its live status appears on the hover card only.
      */
-    'sidebar.session.row.leading': { kind: 'list'; scope: 'root'; owner: SessionRowScheduleOwnerProps }
+    'sidebar.session.row.leading': { kind: 'list'; scope: 'root'; inline: true; owner: SessionRowScheduleOwnerProps }
+    /**
+     * Non-interactive icons after the row's time label, before its pin marker,
+     * in ascending `order`. On hover-capable devices, hidden while the row is
+     * hovered, has keyboard focus on itself or its actions, or has an open menu.
+     * Hoverless devices keep the icons beside the menu trigger. Blank Sessions
+     * omit the slot. Occupants address their own data by Session id; they must not
+     * bind or retain the Session.
+     */
+    'sidebar.session.row.trailing': { kind: 'list'; scope: 'root'; inline: true; owner: SessionRowTrailingOwnerProps }
     /**
      * Section of the Session row's hover card between its relative time and
      * its trailing status line. Mounted only while that card is open.
      */
     'sidebar.session.row.hover': { kind: 'list'; scope: 'root'; owner: SessionRowScheduleOwnerProps }
     /**
-     * The rows of one Session's "..." menu, in ascending `order`. ui-workspace
-     * registers the shipped rows here — `pin` (100), `rename` (200), `fork`
-     * (300), `archive` (400), and `session-id` (450) — so a plugin row is placed
-     * by its own `order` among them. Use a package-namespaced `id`; reusing a shipped id at
-     * another `priority` shadows that row. Each entry renders one
-     * `role="menuitem"` `<button>` (the shipped rows use ui-primitives'
-     * `MenuItemButton`, which adds the host styling and `separatorBefore`),
-     * decides its own visibility from its own state, and dismisses the menu
-     * through the injected `useMenuOpenState` hook after acting; the list's
-     * keyboard walk and focus return read the DOM, so any such button joins
-     * them. Labels come from the contributing package's locale namespace.
+     * Legacy external Session menu rows, in ascending `order`, rendered
+     * together before the built-in Archive action. Built-in actions use
+     * ctx.contextMenus; Slot priority cannot replace them. Each entry renders a
+     * `role="menuitem"` button, owns its visibility and localized label,
+     * and dismisses through `useMenuOpenState`. The shared menu supplies
+     * keyboard navigation and focus return.
      * @example
      * return {
      *   inject: ['slots'],
@@ -186,19 +263,39 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
      * `pin` (200) here. An entry renders one icon button (or nothing, when its
      * action does not apply to the row) and owns the action it performs. Clicks
      * inside the strip stay in the strip, so the button needs no propagation
-     * handling to keep the row from opening.
+     * handling to keep the row from opening. Hoverless devices hide this slot;
+     * contribute the action to the menu list as well for touch access.
      */
     'sidebar.workspaces.session.row.action': { kind: 'list'; scope: 'root'; owner: SessionRowOwnerProps }
   }
+
+  interface SlotFactoryMap {
+    /**
+     * The blank-session hero's Workspace picker for another plugin's surface:
+     * a menu of the existing Workspaces plus "Add workspace…", which runs the
+     * `workspace.picker.directoryFlow` occupant, creates a Workspace from the
+     * picked path, and reports it through `onPick`. The caller owns the anchor
+     * control, its open state, and what a pick means.
+     */
+    'workspace.picker': {
+      scope: 'root'
+      props: WorkspacePickerInput
+      inject: WorkspacePickerInjected
+      locale: 'workspace'
+      children: { 'workspace.picker.directoryFlow': { kind: 'single'; scope: 'root' } }
+    }
+  }
 }
 
-/** The two directory-flow holes; a flow package's client half registers its one component into both. */
+/** The directory-flow holes; a flow package's client half registers its one component into each. */
 export type DirectoryFlowSlotName =
   | 'conversation.hero.workspace.directoryFlow'
   | 'sidebar.workspaces.directoryFlow'
+  | 'workspace.picker.directoryFlow'
+  | 'workspace.dialogs.directoryFlow'
 
 /**
- * Directory-picking share both trigger surfaces consume. Occupancy rides the
+ * Directory-picking share every trigger surface consumes. Occupancy rides the
  * inject face's reserved `hooks` compartment: the renderer binds the source
  * into the `useDirectoryFlow` selector hook, so an empty hole hides the
  * "Add workspace…" entry reactively and the surface withdraws an open
@@ -220,7 +317,14 @@ export type DirectoryPickingHooks = PropsHooks<DirectoryPickingInjected['hooks']
  * browsing region drives.
  */
 export type WorkspaceBrowserInjected = {
+  /** Dismiss the settled Workspace dialog. */
+  settleWorkspaceAction: () => void
   hooks: DirectoryPickingInjected['hooks'] & {
+    /** Number of entries in the header's action list; the header renders the list only while it holds one. */
+    headerActionCount: HostObservable<number>
+    workspaceActionRequest: HostObservable<WorkspaceActionRequest | null>
+    /** Instance id of the element that opened the shared context menu. */
+    contextMenuOpener: HostObservable<string | null>
     /**
      * Fixed Host facts, reached through a hook rather than injected as values:
      * the renderer memoizes an entry's inject result for the registration's
@@ -261,8 +365,6 @@ export type WorkspaceBrowserInjected = {
   requestSessionRename: (sessionId: SessionId, currentTitle: string) => void
   /** Tell the user an archived row cannot be opened (a click on it). */
   notifyArchivedNotOpenable: () => void
-  /** Rename a Host Workspace (rejects on name conflict; resolves on durability). */
-  renameWorkspace: (workspaceId: WorkspaceId, title: string) => Promise<void>
   /** Delete only a Host Workspace registration; directory and Session logs remain. */
   deleteWorkspace: (workspaceId: WorkspaceId) => Promise<void>
   /**
@@ -279,7 +381,7 @@ export type WorkspaceBrowserInjected = {
 /** The browser's declared viewing store handle, shared with the row actions that write view state. */
 export type WorkspaceViewStoreHandle = ReturnType<typeof createWorkspaceViewStore>
 
-/** Props of one shipped row-menu entry: owner share + locale seat + the entry's own injected share. */
+/** Props of one legacy row-menu entry: owner share + locale seat + the entry's own injected share. */
 export type SessionMenuItemProps<Injected extends object = object> =
   PropsRuntime<'sidebar.workspaces.session.menu.item'>
   & PropsLocale<'workspace'>
@@ -293,8 +395,15 @@ export type SessionRowActionProps<Injected extends object = object> =
 
 /** One transient Workspace notice rendered by the overlay toast entry. */
 export type RowToast =
-  | { kind: 'archived'; sessionId: SessionId }
-  | { kind: 'stoppedAndArchived'; sessionId: SessionId }
+  | { kind: 'archived'; sessionId: SessionId; message?: string; tone?: 'success' | 'warning' }
+  | { kind: 'stoppedAndArchived'; sessionId: SessionId; message?: string; tone?: 'success' | 'warning' }
+  /** A Workspace's Sessions were archived together; `count` is how many this action archived. */
+  | { kind: 'workspaceSessionsArchived'; count: number }
+  /** Archiving a Workspace's Sessions was refused because `count` of them still run work. */
+  | { kind: 'workspaceSessionsActive'; count: number }
+  /** Archiving a Workspace's Sessions failed for any other reason. */
+  | { kind: 'workspaceSessionsArchiveFailed' }
+  | { kind: 'readingFailed' }
   | { kind: 'sessionIdCopied' }
   | { kind: 'sessionIdCopyFailed' }
   | { kind: 'pinFailed' }
@@ -469,10 +578,12 @@ export type RowToastProps =
 /** Full browser props: shell owner share + viewing store + injected actions + the locale seat. */
 export type WorkspaceBrowserProps =
   PropsRuntime<'sidebar.workspaces'>
+  & PropsRenderFactories
   & PropsRenderSlots<
     | 'sidebar.workspaces.directoryFlow'
-    | 'sidebar.workspaces.session.menu.item'
+    | 'sidebar.workspaces.header.action'
     | 'sidebar.workspaces.session.row.action'
+    | 'sidebar.session.row.trailing'
     | 'sidebar.session.row.leading'
     | 'sidebar.session.row.hover'
   >
@@ -492,6 +603,48 @@ export type WorkspacePickerInjected = DirectoryPickingInjected & {
 }
 
 /**
+ * Edit workspace dialog share: the pending request, its settlement, and the
+ * write the dialog confirms with.
+ */
+export type EditProjectDialogInjected = {
+  hooks: DirectoryPickingInjected['hooks'] & {
+    /** The Workspace whose dialog is asked for, until the entry settles the request. */
+    editProjectRequest: HostObservable<WorkspaceId | null>
+    /** Environments the Host delivered; a Workspace's folders are the resources of the one its `defaultEnvironmentId` names. */
+    environments: HostObservable<readonly EnvironmentView[]>
+    /** Fixed Host facts; the dialog abbreviates folders under the account home. */
+    hostInfo: HostObservable<RemoteHostFacts>
+    /** Paths of the folders the Host last reported unavailable: missing, or not a folder. */
+    unavailableDirectories: HostObservable<ReadonlySet<string>>
+  }
+  /** Consume or cancel the pending request. */
+  settleEditProject: () => void
+  /**
+   * Ask the Host which of the given folders are unavailable now. The answer arrives through the
+   * `unavailableDirectories` hook; a check the Host does not answer changes nothing.
+   */
+  checkFolders: (resources: readonly EnvironmentResource[]) => void
+  /**
+   * Save a Workspace's new name, the new resource list of its environment, or
+   * both; an omitted field stays. `resources` is the complete list, the main
+   * folder first. Resolves after the Host accepted every write and the local
+   * lists reflect them, and rejects with the failure the dialog shows.
+   */
+  saveProject: (
+    project: Pick<WorkspaceView, 'workspaceId' | 'defaultEnvironmentId'>,
+    change: { readonly title?: string; readonly resources?: readonly EnvironmentResource[] },
+  ) => Promise<void>
+}
+
+/** Props of the Edit workspace dialog entry in `shell.overlay`. */
+export type EditProjectDialogProps =
+  PropsRuntime<'shell.overlay'>
+  & PropsRenderSlots<'workspace.dialogs.directoryFlow'>
+  & PropsLocale<'workspace'>
+  & Omit<EditProjectDialogInjected, 'hooks'>
+  & PropsHooks<EditProjectDialogInjected['hooks']>
+
+/**
  * Full picker props: the owner share plus the creation callback and the
  * locale seat. The two picker holes (blank-session hero / New-Session view)
  * share one owner currency, so one composed type serves both registrations.
@@ -502,3 +655,19 @@ export type WorkspacePickerProps =
   & Omit<WorkspacePickerInjected, 'hooks'>
   & PropsHooks<WorkspacePickerInjected['hooks']>
   & PropsLocale<'workspace'>
+
+/**
+ * Caller input of one `workspace.picker` occurrence: the hero picker's owner
+ * props, so both surfaces take the same values. `open` is caller-held menu
+ * visibility; the menu portals to the document body and positions against
+ * `anchorRef`, and stays hidden without an anchor element. `selectedId`
+ * marks one row. `onPick` receives an existing Workspace the user chose or
+ * the Workspace created from a picked directory; the caller closes the menu
+ * there. `onClose` fires on outside press, Escape, and before the directory
+ * flow opens. Once the list is ready with no Workspaces, an open request
+ * raises the directory flow directly and calls `onClose`.
+ */
+export type WorkspacePickerInput = EmptyWorkspaceOwnerProps
+
+/** Complete props of the `workspace.picker` Factory definition. */
+export type WorkspacePickerFactoryProps = FactoryComponentPropsOf<'workspace.picker'>

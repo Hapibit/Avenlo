@@ -2,7 +2,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
-import type { GlobalStandardProps } from '@deepseek-ai/dsh-client-ui-slots'
+import type { GlobalStandardProps } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as nodeSupportPlugin from '../src/index.ts'
@@ -45,7 +45,7 @@ function renderMenu(
 
 describe('@deepseek-ai/dsh-client-ui-avenlo-support', () => {
   beforeEach(() => {
-    vi.stubEnv('DSH_CLIENT_VERSION', '0.2.1-test')
+    vi.stubEnv('DSH_CLIENT_VERSION', '0.4.0-test')
     vi.stubGlobal('screen', { width: 1440, height: 900 })
     vi.stubGlobal('devicePixelRatio', 2)
   })
@@ -134,7 +134,6 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-support', () => {
     fireEvent.click(trigger)
     expect(trigger.getAttribute('aria-expanded')).toBe('true')
     const items = screen.getAllByRole('menuitem')
-    // Avenlo: API key shortcut removed from the launcher menu (configured under Settings -> Models).
     expect(items.map(item => item.textContent)).toEqual([
       `${zh.settings}Ctrl,`,
       zh.help,
@@ -232,7 +231,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-support', () => {
     })
     const copied = writeText.mock.calls[0]?.[0] ?? ''
     expect(copied).toContain('输入框快捷键偶发失效')
-    expect(copied).toContain('0.2.1-test')
+    expect(copied).toContain('0.4.0-test')
     expect(copied).toContain('AvenloTestBrowser/1.0')
     expect(copied).toContain('1440x900@2')
     expect(copied).toContain('zh-CN')
@@ -257,12 +256,10 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-support', () => {
     expect(fetchSpy).not.toHaveBeenCalled()
     expect(openSpy).not.toHaveBeenCalled()
 
-    // Empty draft with diagnostics disabled disables Copy; cancelling restores focus to trigger.
     fireEvent.change(screen.getByRole('textbox', { name: zh.feedbackTextareaAria }), { target: { value: '   ' } })
     const copyButton = screen.getByRole('button', { name: zh.feedbackCopy }) as HTMLButtonElement
     expect(copyButton.disabled).toBe(true)
 
-    // Diagnostics-only copy (empty draft + checkbox checked) uses explicit diagnostics-only label & toast.
     fireEvent.click(screen.getByRole('checkbox', { name: zh.feedbackIncludeDiagnostics }))
     const diagnosticsOnlyButton = screen.getByRole('button', { name: zh.feedbackCopyDiagnosticsOnly }) as HTMLButtonElement
     expect(diagnosticsOnlyButton.disabled).toBe(false)
@@ -271,12 +268,11 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-support', () => {
       expect(writeText).toHaveBeenCalledTimes(3)
     })
     expect(writeText.mock.calls[2]?.[0]).not.toContain(zh.feedbackBodyHeading)
-    expect(writeText.mock.calls[2]?.[0]).toContain('0.2.1-test')
+    expect(writeText.mock.calls[2]?.[0]).toContain('0.4.0-test')
     expect(screen.getByRole('alert').textContent).toContain(zh.feedbackDiagnosticsCopied)
     const trigger = screen.getByRole('button', { name: zh.trigger })
     expect(document.activeElement).toBe(trigger)
 
-    // In-flight clipboard lock and cancel/reopen cancellation guard.
     let resolveClipboard: (() => void) | undefined
     writeText.mockImplementationOnce(() => new Promise<void>((resolve) => { resolveClipboard = resolve }))
     fireEvent.click(trigger)
@@ -305,7 +301,6 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-support', () => {
     expect(screen.getByRole('dialog', { name: zh.feedbackTitle })).toBeTruthy()
     expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: zh.feedbackTextareaAria }).value).toBe('新草稿保留')
 
-    // Unavailable clipboard API path surfaces failure toast safely.
     vi.stubGlobal('navigator', { userAgent: 'AvenloTestBrowser/1.0', language: 'zh-CN' })
     fireEvent.click(screen.getByRole('button', { name: zh.feedbackCopy }))
     await waitFor(() => {
@@ -333,21 +328,20 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-support', () => {
     expect(document.activeElement).toBe(trigger)
 
     cleanup()
-    vi.stubEnv('DSH_CLIENT_VERSION', '0.2.1-test')
+    vi.stubEnv('DSH_CLIENT_VERSION', '0.4.0-test')
     vi.stubEnv('DSH_CLIENT_COMMIT_HASH', 'abc1234')
     vi.stubEnv('DSH_CLIENT_GIT_DIRTY', 'true')
     renderMenu({}, zh)
     fireEvent.click(screen.getByRole('button', { name: zh.trigger }))
     fireEvent.click(screen.getByRole('menuitem', { name: zh.about }))
     const zhDialog = screen.getByRole('dialog', { name: zh.aboutTitle })
-    expect(zhDialog.textContent).toContain(`${zh.diagnosticsVersion}: 0.2.1-test-abc1234-dirty`)
+    expect(zhDialog.textContent).toContain(`${zh.diagnosticsVersion}: 0.4.0-test-abc1234-dirty`)
     expect(zhDialog.textContent).toContain('基于 DeepSeek Harness（MIT 许可）二次开发')
 
-    // Feedback diagnostics still includes formatted version metadata for bug reports.
     fireEvent.click(screen.getAllByRole('button', { name: zh.close })[0]!)
     fireEvent.click(screen.getByRole('button', { name: zh.trigger }))
     fireEvent.click(screen.getByRole('menuitem', { name: zh.feedback }))
-    expect(screen.getByRole('dialog', { name: zh.feedbackTitle }).textContent).toContain('0.2.1-test-abc1234-dirty')
+    expect(screen.getByRole('dialog', { name: zh.feedbackTitle }).textContent).toContain('0.4.0-test-abc1234-dirty')
   })
 
   it('prefers active app locale (hook and <html lang>) over raw navigator.language in diagnostics', async () => {
@@ -358,7 +352,6 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-support', () => {
       clipboard: { writeText },
     })
 
-    // 1. Injected useActiveLocale hook overrides navigator.language
     renderMenu({
       useActiveLocale: <S,>(selector: (snapshot: string | undefined) => S) => selector('en'),
     }, en)
@@ -374,7 +367,6 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-support', () => {
     })
     expect(writeText.mock.calls[0]?.[0]).toContain(`${en.diagnosticsLocale}: en`)
 
-    // 2. document.documentElement.lang also takes precedence over navigator.language when hook is omitted
     cleanup()
     document.documentElement.lang = 'en-GB'
     renderMenu({}, en)

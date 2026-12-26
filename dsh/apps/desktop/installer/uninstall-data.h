@@ -5,6 +5,12 @@
 #include <vector>
 
 namespace uninstall_data {
+struct Failure { std::wstring path; DWORD error; };
+using Failures = std::vector<Failure>;
+inline DWORD Record(Failures* failures, const std::wstring& path, DWORD error) {
+    if (error && failures) failures->push_back({path, error});
+    return error;
+}
 struct Handles {
     std::vector<HANDLE> values;
     Handles() = default;
@@ -39,6 +45,29 @@ inline bool Normalize(LPCWSTR input, std::wstring& result) {
     return true;
 }
 
+// DSH_HOME accepts Node's tilde and separator spellings; relative roots remain
+// unverifiable because the application's working directory is not available here.
+inline bool NormalizeHome(LPCWSTR input, std::wstring& result) {
+    std::wstring value = input ? input : L"";
+    if (value.find_first_not_of(L" \t\r\n") == std::wstring::npos) value = L"~/.dsh";
+    if (value == L"~" || value.compare(0, 2, L"~/") == 0 || value.compare(0, 2, L"~\\") == 0) {
+        WCHAR buffer[32768];
+        DWORD length = GetEnvironmentVariableW(L"USERPROFILE", buffer, ARRAYSIZE(buffer));
+        std::wstring profile;
+        if (length && length < ARRAYSIZE(buffer)) profile.assign(buffer, length);
+        else {
+            if (length) return false;
+            PWSTR folder = nullptr;
+            if (FAILED(SHGetKnownFolderPath(FOLDERID_Profile, KF_FLAG_DONT_VERIFY, nullptr, &folder))) return false;
+            profile = folder;
+            CoTaskMemFree(folder);
+        }
+        value = profile + (value.size() > 1 ? L"\\" + value.substr(2) : L"");
+    }
+    for (auto& character : value) if (character == L'/') character = L'\\';
+    return Normalize(value.c_str(), result);
+}
+
 // Listing access takes part in share checks, so the open handle refuses the DELETE access a rename or removal needs.
 inline DWORD Pin(const std::wstring& path, Handles& handles) {
     HANDLE handle = CreateFileW((L"\\\\?\\" + path).c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
@@ -60,111 +89,50 @@ inline DWORD Unlink(const std::wstring& extended, DWORD attributes) {
     return removed ? ERROR_SUCCESS : GetLastError();
 }
 
-inline bool IsDirectory(DWORD attributes) {
-    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)
-        && !(attributes & FILE_ATTRIBUTE_REPARSE_POINT);
-}
-
-inline bool IsMarkerFile(const std::wstring& path) {
-    const DWORD attributes = GetFileAttributesW((L"\\\\?\\" + path).c_str());
-    return attributes != INVALID_FILE_ATTRIBUTES
-        && !(attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
-}
-
-// initProfile writes both files under profiles/<name>. Check their types without opening their contents.
-inline bool IsHarnessHome(const std::wstring& path) {
-    const std::wstring profiles = path + L"\\profiles";
-    Handles pinnedProfiles;
-    if (Pin(profiles, pinnedProfiles) != ERROR_SUCCESS) return false;
-    WIN32_FIND_DATAW entry{};
-    HANDLE search = FindFirstFileW((L"\\\\?\\" + profiles + L"\\*").c_str(), &entry);
-    if (search == INVALID_HANDLE_VALUE) return false;
-    bool found = false;
-    do {
-        if (!IsDirectory(entry.dwFileAttributes) || wcscmp(entry.cFileName, L".") == 0 || wcscmp(entry.cFileName, L"..") == 0) continue;
-        const std::wstring profile = profiles + L"\\" + entry.cFileName;
-        Handles pinnedProfile;
-        if (Pin(profile, pinnedProfile) == ERROR_SUCCESS && IsMarkerFile(profile + L"\\package.json")
-            && IsMarkerFile(profile + L"\\cordis.patch.yml")) {
-            found = true;
-            break;
-        }
-    } while (FindNextFileW(search, &entry));
-    FindClose(search);
-    return found;
-}
-
-// Refuse the entire cleanup candidate before deleting any siblings of a retained home.
-inline DWORD CheckForHarnessHome(const std::wstring& path) {
-    Handles pinned;
-    DWORD error = Pin(path, pinned);
-    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return ERROR_SUCCESS;
-    if (error) return error;
-    if (IsHarnessHome(path)) return ERROR_ACCESS_DENIED;
-    WIN32_FIND_DATAW entry{};
-    HANDLE search = FindFirstFileW((L"\\\\?\\" + path + L"\\*").c_str(), &entry);
-    if (search == INVALID_HANDLE_VALUE) {
-        error = GetLastError();
-        return error == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : error;
-    }
-    do {
-        if (!IsDirectory(entry.dwFileAttributes) || wcscmp(entry.cFileName, L".") == 0 || wcscmp(entry.cFileName, L"..") == 0) continue;
-        error = CheckForHarnessHome(path + L"\\" + entry.cFileName);
-        if (error) break;
-    } while (FindNextFileW(search, &entry));
-    if (!error) {
-        const DWORD enumerationError = GetLastError();
-        if (enumerationError != ERROR_NO_MORE_FILES) error = enumerationError;
-    }
-    FindClose(search);
-    return error;
-}
-
 // Every sibling is attempted; the first error is returned after the whole tree has been visited.
-inline DWORD RemoveTree(const std::wstring& path) {
+inline DWORD RemoveTree(const std::wstring& path, Failures* failures = nullptr) {
     const std::wstring extended = L"\\\\?\\" + path;
     DWORD attributes = GetFileAttributesW(extended.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES) {
         DWORD error = GetLastError();
-        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ERROR_SUCCESS : error;
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ERROR_SUCCESS : Record(failures, path, error);
     }
     DWORD first = ERROR_SUCCESS;
     if ((attributes & FILE_ATTRIBUTE_DIRECTORY) && !(attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
         Handles pinned;
         DWORD error = Pin(path, pinned);
-        if (error) return error;
-        if (IsHarnessHome(path)) return ERROR_ACCESS_DENIED;
+        if (error) return Record(failures, path, error);
         WIN32_FIND_DATAW entry{};
         HANDLE search = FindFirstFileW((extended + L"\\*").c_str(), &entry);
         if (search == INVALID_HANDLE_VALUE) {
             error = GetLastError();
-            if (error != ERROR_FILE_NOT_FOUND) return error;
+            if (error != ERROR_FILE_NOT_FOUND) return Record(failures, path, error);
         } else {
             do {
                 if (wcscmp(entry.cFileName, L".") == 0 || wcscmp(entry.cFileName, L"..") == 0) continue;
-                error = RemoveTree(path + L"\\" + entry.cFileName);
+                error = RemoveTree(path + L"\\" + entry.cFileName, failures);
                 if (error && !first) first = error;
             } while (FindNextFileW(search, &entry));
             error = GetLastError();
             FindClose(search);
-            if (error != ERROR_NO_MORE_FILES && !first) first = error;
+            if (error != ERROR_NO_MORE_FILES && !first) first = Record(failures, path, error);
         }
     }
-    DWORD error = Unlink(extended, attributes);
+    DWORD error = Record(failures, path, Unlink(extended, attributes));
     return first ? first : error;
 }
 
 // Never select a shell folder, its ancestor, Windows/Program Files descendants,
 // a path overlapping the installation, or a path overlapping the protected root
 // (the configured Harness home). Linked descendants are unlinked only.
-inline DWORD Remove(LPCWSTR input, LPCWSTR installation, LPCWSTR protectedRoot) {
+inline DWORD Remove(LPCWSTR input, LPCWSTR installation, LPCWSTR protectedRoot, Failures* failures = nullptr) {
     std::wstring path, install;
     if (!Normalize(input, path) || !Normalize(installation, install)) return ERROR_INVALID_NAME;
     if (Contains(path, install) || Contains(install, path)) return ERROR_ACCESS_DENIED;
     if (protectedRoot && *protectedRoot) {
         std::wstring home;
         // An unusable protected root cannot establish separation from retained data.
-        if (!Normalize(protectedRoot, home)) return ERROR_INVALID_NAME;
+        if (!NormalizeHome(protectedRoot, home)) return ERROR_INVALID_NAME;
         if (Contains(path, home) || Contains(home, path)) return ERROR_ACCESS_DENIED;
     }
     struct ComScope {
@@ -183,7 +151,6 @@ inline DWORD Remove(LPCWSTR input, LPCWSTR installation, LPCWSTR protectedRoot) 
         &FOLDERID_LocalAppData, &FOLDERID_Desktop, &FOLDERID_Documents, &FOLDERID_Downloads,
         &FOLDERID_Pictures, &FOLDERID_Music, &FOLDERID_Videos, &FOLDERID_Public, &FOLDERID_ProgramData,
         &FOLDERID_Windows, &FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86};
-    size_t markerBoundary = 3;
     for (const KNOWNFOLDERID* id : protectedFolders) {
         PWSTR value = nullptr;
         HRESULT result = SHGetKnownFolderPath(*id, KF_FLAG_DONT_VERIFY, nullptr, &value);
@@ -192,22 +159,23 @@ inline DWORD Remove(LPCWSTR input, LPCWSTR installation, LPCWSTR protectedRoot) 
         const std::wstring folder(value);
         CoTaskMemFree(value);
         if (Contains(path, folder)) return ERROR_ACCESS_DENIED;
-        if (Contains(folder, path) && folder.size() > markerBoundary) markerBoundary = folder.size();
         if ((id == &FOLDERID_Windows || id == &FOLDERID_ProgramFiles || id == &FOLDERID_ProgramFilesX86)
             && Contains(folder, path)) return ERROR_ACCESS_DENIED;
     }
     Handles parents;
     for (size_t end = path.find(L'\\', 3); end != std::wstring::npos; end = path.find(L'\\', end + 1)) {
-        const std::wstring ancestor = path.substr(0, end);
-        DWORD error = Pin(ancestor, parents);
+        DWORD error = Pin(path.substr(0, end), parents);
         if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return ERROR_SUCCESS;
         if (error) return error;
-        // A marker in a shell namespace root cannot identify one application-data tree.
-        if (end > markerBoundary && IsHarnessHome(ancestor)) return ERROR_ACCESS_DENIED;
     }
-    const DWORD error = CheckForHarnessHome(path);
-    if (error) return error;
-    return RemoveTree(path);
+    // A selected root must be a real directory, even though links inside it may be removed.
+    {
+        Handles root;
+        DWORD error = Pin(path, root);
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return ERROR_SUCCESS;
+        if (error) return error;
+    }
+    return RemoveTree(path, failures);
 }
 
 // Remove the ordinary, empty directories between a removed path and its stop ancestor.

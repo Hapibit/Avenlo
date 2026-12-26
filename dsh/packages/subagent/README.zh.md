@@ -40,8 +40,6 @@ subagent 包家族让 agent（智能体）将任务委派给子 agent、继续�
 ## 相关文档
 
 - [Subagent 子系统](../../docs/subsystems/subagent.zh.md)——服务约定、提供方约定与终态结果语义。
-- 历史Subagent 能力 seam——委派能力家族的设计记录。
-- 可继续的 subagent——接受后续轮次的持久子级。
 - [tool-subagent-control README](tool-subagent-control/README.zh.md)——后续消息、中断与列举接口。
 
 <a id="dev-note"></a>

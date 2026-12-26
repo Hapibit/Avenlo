@@ -1,6 +1,6 @@
 /**
  * Integration tests: the REAL local subprocess service plus the PACKAGED
- * ripgrep binary (`@vscode/ripgrep`), exercised through `ctx.tools.execute()`.
+ * ripgrep binary (`@vscode/ripgrep`), exercised through `executeToolFixture()`.
  * These verify the WORLD — actual files on disk are discovered and grepped,
  * hostile patterns stay inert (they are plain argv elements; there is no
  * shell layer to escape), and real `rg` stderr classifies into the
@@ -8,15 +8,20 @@
  * suite runs on every platform without a system `rg` install; the
  * fake-service suite (tools.spec.ts) carries the coverage gate.
  */
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { executeModelToolFixture, executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { TOOL_ABORTED_BEFORE_DISPATCH } from '@deepseek-ai/dsh-tools'
 import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
@@ -29,9 +34,9 @@ let ctx: Context
 
 let callCounter = 0
 function call(name: string, args: unknown, agentObj?: object) {
-  return ctx.tools.execute({
+  return executeToolFixture(ctx, {
     signal: testToolSignal,
-    callId: ToolCallId(`it-${++callCounter}`),
+    callId: brandString<ToolCallId>(`it-${++callCounter}`),
     name,
     arguments: args,
     ...agentObj ? { agent: agentObj as never } : {},
@@ -64,17 +69,94 @@ describe('search tools over the real subprocess service + the packaged rg', () =
     ctx = new Context()
 
     provideWorkingDirectoryFixture(ctx)
+    await ctx.plugin(PersistedSessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(LocalSubprocessRuntime)
     await ctx.plugin(ToolFsSearch, { sampleOverCapGlobResults: true })
   })
 
   afterEach(async () => {
+    vi.restoreAllMocks()
+    await ctx.fiber.dispose()
     await rm(dir, { recursive: true, force: true })
   })
 
   describe('glob', () => {
+    it('prunes unrelated directories and preserves workspace-relative results', async () => {
+      await mkdir(join(dir, 'packages', 'core', 'src', 'nested'), { recursive: true })
+      await writeFile(join(dir, 'packages', 'core', 'src', 'old.ts'), '')
+      await writeFile(join(dir, 'packages', 'core', 'src', '.hidden.ts'), '')
+      await writeFile(join(dir, 'packages', 'core', 'src', 'nested', 'other.ts'), '')
+      await mkdir(join(dir, 'packages', 'src', 'core'), { recursive: true })
+      await writeFile(join(dir, 'packages', 'src', 'core', 'other.ts'), '')
+      await writeFile(join(dir, '.gitignore'), 'packages/\n')
+      await utimes(join(dir, 'packages', 'core', 'src', 'old.ts'), new Date(2000, 0, 1), new Date(2000, 0, 1))
+      const spawn = vi.spyOn(ctx.subprocess, 'spawn')
+      const ensure = vi.spyOn(ctx.workingDirectory, 'ensure')
+      const result = await call('glob', { pattern: 'packages/core/src/*.ts' }, agent())
+      expect(ensure).toHaveBeenCalledTimes(1)
+      expect(result.isError).toBe(false)
+      if (result.isError) throw new Error('expected glob success')
+      expect(result.value).toEqual({ root: '.', paths: [
+        join('packages', 'core', 'src', 'old.ts'),
+        join('packages', 'core', 'src', '.hidden.ts'),
+      ] })
+      expect(spawn.mock.calls[0]?.[0].argv.slice(3, 6)).toEqual([
+        '--glob=!**', '--glob={packages,core,src}/', '--glob=packages/core/src/*.ts',
+      ])
+      expect(spawn.mock.calls[0]?.[0].argv).not.toContain('--')
+    })
+
+    it.each(['*.ts', '**/*.ts', 'src/**/*.ts', '!src/*.ts', './src/*.ts', 'src/../src/*.ts', '.git/*.ts'])(
+      'keeps the original traversal for %s', async (pattern) => {
+        const spawn = vi.spyOn(ctx.subprocess, 'spawn')
+        const result = await call('glob', { pattern }, agent())
+        expect(result.isError).toBe(false)
+        expect(spawn.mock.calls[0]?.[0].argv).not.toContain('--glob=!**')
+      },
+    )
+
+    it.each(['missing/*.ts', 'notes.md/*.ts', 'src/alpha.ts/*.ts'])('reports no matches when a literal prefix names a missing directory or file: %s', async (pattern) => {
+      const result = await call('glob', { pattern }, agent())
+      expect(result.isError).toBe(false)
+      expect(text(result)).toBe('No files found')
+    })
+
+    it.each([[1, 8170, 8192], [1, 8171, 0], [1500, 1, 23], [16, 240, 262]])('keeps %i directories of length %i searchable through Native execution', async (depth, length, pruningBytes) => {
+      const pattern = `${Array.from({ length: depth }, () => 'a'.repeat(length)).join('/')}/*.ts`
+      const spawn = vi.spyOn(ctx.subprocess, 'spawn')
+      const result = await executeModelToolFixture(ctx, {
+        signal: testToolSignal,
+        callId: brandString<ToolCallId>(`deep-glob-${++callCounter}`),
+        name: 'glob',
+        arguments: { pattern },
+        agent: agent() as never,
+      })
+      expect(result.isError).toBe(false)
+      expect(text(result)).toBe('No files found')
+      const argv = spawn.mock.calls[0]?.[0].argv ?? []
+      const pruning = argv.slice(3, argv.indexOf(`--glob=${pattern}`))
+      expect(pruning.reduce((bytes, arg) => bytes + Buffer.byteLength(arg) + 1, 0)).toBe(pruningBytes)
+    })
+
+    it('preserves case-sensitive matching while pruning directories', async () => {
+      const spawn = vi.spyOn(ctx.subprocess, 'spawn')
+      expect(text(await call('glob', { pattern: 'SRC/*.ts' }, agent()))).toBe('No files found')
+      expect(spawn.mock.calls[0]?.[0].argv).toContain('--glob={SRC}/')
+    })
+
+    it('prunes without adding a search root or following a directory link', async () => {
+      await mkdir(join(dir, 'src', 'nested'))
+      await writeFile(join(dir, 'src', 'nested', 'file.ts'), '')
+      await symlink(join(dir, 'src'), join(dir, 'linked'), 'junction')
+      const spawn = vi.spyOn(ctx.subprocess, 'spawn')
+      expect(text(await call('glob', { pattern: 'linked/nested/*.ts' }, agent()))).toBe('No files found')
+      expect(spawn.mock.calls[0]?.[0].argv).not.toContain('--')
+    })
+
     it('discovers files by pattern, sorted by modification time, hidden included, .git excluded', async () => {
       const result = await call('glob', { pattern: '**/*.ts' }, agent())
       expect(result.isError).toBe(false)
@@ -89,6 +171,27 @@ describe('search tools over the real subprocess service + the packaged rg', () =
     it('scopes to a directory search root (path arg)', async () => {
       const result = await call('glob', { pattern: '*.ts', path: 'src' }, agent())
       expect(text(result).split('\n').sort()).toEqual([join('src', 'alpha.ts'), join('src', 'beta.ts')])
+    })
+
+    it('keeps an explicit path as the only search root when the pattern has a literal prefix', async () => {
+      const spawn = vi.spyOn(ctx.subprocess, 'spawn')
+      const result = await call('glob', { pattern: 'src/*.ts', path: '.' }, agent())
+      expect(result.isError).toBe(false)
+      expect(text(result).split('\n')).toEqual(['alpha.ts', 'beta.ts'].map(name => `.${sep}${join('src', name)}`))
+      const argv = spawn.mock.calls[0]?.[0].argv
+      expect(argv?.filter(part => part === '--')).toHaveLength(1)
+      expect(argv?.slice(-2)).toEqual(['--', '.'])
+      expect(argv).not.toContain('--glob=!**')
+    })
+
+    it('discovers files in a directory named dash without treating it as stdin', async () => {
+      await mkdir(join(dir, '-'))
+      await writeFile(join(dir, '-', 'file.ts'), '')
+      const spawn = vi.spyOn(ctx.subprocess, 'spawn')
+      const result = await call('glob', { pattern: '-/*.ts' }, agent())
+      expect(result.isError).toBe(false)
+      expect(text(result)).toBe(join('-', 'file.ts'))
+      expect(spawn.mock.calls[0]?.[0].argv).not.toContain('--')
     })
 
     it('reports zero discoveries as No files found', async () => {
@@ -106,62 +209,11 @@ describe('search tools over the real subprocess service + the packaged rg', () =
       expect(result.isError).toBe(true)
       expect(result.error).toMatchObject({ info: { name: 'SearchError', code: 'SEARCH_INVALID_PATTERN' } })
     })
-
-    it('excludes node_modules, dist, and .dsh-build by default while keeping vendor and bin, and allows explicit target overrides', async () => {
-      await mkdir(join(dir, 'node_modules', 'pkg'), { recursive: true })
-      await mkdir(join(dir, 'dist'), { recursive: true })
-      await mkdir(join(dir, '.dsh-build'), { recursive: true })
-      await mkdir(join(dir, 'vendor'), { recursive: true })
-      await mkdir(join(dir, 'bin'), { recursive: true })
-      await writeFile(join(dir, 'node_modules', 'pkg', 'dep.ts'), 'export const dep = 1\n')
-      await writeFile(join(dir, 'dist', 'bundle.ts'), 'export const bundle = 1\n')
-      await writeFile(join(dir, '.dsh-build', 'gen.ts'), 'export const gen = 1\n')
-      await writeFile(join(dir, 'vendor', 'vendored.ts'), 'export const vendored = 1\n')
-      await writeFile(join(dir, 'bin', 'cli.ts'), 'export const cli = 1\n')
-
-      const defaultResult = await call('glob', { pattern: '**/*.ts' }, agent())
-      expect(defaultResult.isError).toBe(false)
-      const defaultPaths = text(defaultResult).split('\n')
-      expect(defaultPaths).toContain(join('src', 'alpha.ts'))
-      expect(defaultPaths).toContain(join('vendor', 'vendored.ts'))
-      expect(defaultPaths).toContain(join('bin', 'cli.ts'))
-      expect(defaultPaths).not.toContain(join('node_modules', 'pkg', 'dep.ts'))
-      expect(defaultPaths).not.toContain(join('dist', 'bundle.ts'))
-      expect(defaultPaths).not.toContain(join('.dsh-build', 'gen.ts'))
-
-      const distResult = await call('glob', { pattern: '**/*.ts', path: 'dist' }, agent())
-      expect(text(distResult).split('\n')).toEqual([join('dist', 'bundle.ts')])
-
-      const dshBuildResult = await call('glob', { pattern: '.dsh-build/**/*.ts' }, agent())
-      expect(text(dshBuildResult).split('\n')).toEqual([join('.dsh-build', 'gen.ts')])
-
-      // Traversal segments that cancel out node_modules must NOT disable its exclusion.
-      await mkdir(join(dir, 'src', 'node_modules'), { recursive: true })
-      await writeFile(join(dir, 'src', 'node_modules', 'leak.ts'), 'export const leak = 1\n')
-      for (const args of [
-        { pattern: '**/*', path: 'node_modules/../src' },
-        { pattern: '**/*', path: 'src/node_modules/..' },
-        { pattern: '{node_modules/../src,src}/**' },
-      ]) {
-        const res = await call('glob', args, agent())
-        expect(res.isError).toBe(false)
-        const paths = text(res).split('\n')
-        expect(paths).not.toContain(join('src', 'node_modules', 'leak.ts'))
-      }
-
-      // Leading .. that still targets node_modules must allow it.
-      const subDir = join(dir, 'src')
-      const parentRes = await call('glob', { pattern: '**/*', path: '../node_modules' }, {
-        session: { header: { id: 'session-int', cwd: subDir } },
-      })
-      expect(parentRes.isError).toBe(false)
-      expect(text(parentRes)).toContain('dep.ts')
-    })
   })
 
   describe('grep', () => {
-    it('greps a directory tree with grouped, line-numbered output', async () => {
-      const result = await call('grep', { pattern: 'alpha' }, agent())
+    it.each([undefined, ''])('greps without a file filter when include is %j', async (include) => {
+      const result = await call('grep', { pattern: 'alpha', ...include !== undefined ? { include } : {} }, agent())
       expect(result.isError).toBe(false)
       const output = text(result)
       expect(output).toContain('Found 3 matches')
@@ -212,39 +264,27 @@ describe('search tools over the real subprocess service + the packaged rg', () =
       expect(result.error).toMatchObject({ info: { code: 'SEARCH_FAILED' } })
     })
 
-    it('supports files_with_matches, count, case_insensitive, fixed_strings, and context_lines against real rg', async () => {
-      await writeFile(join(dir, 'context.txt'), 'line 1\nhit one\nline 3\nline 4\nline 5\nline 6\nhit two\nline 8\nliteral a.b(c)\n')
-
-      const filesRes = await call('grep', { pattern: 'ALPHA', case_insensitive: true, output_mode: 'files_with_matches' }, agent())
-      expect(filesRes.isError).toBe(false)
-      const filesOut = text(filesRes)
-      expect(filesOut).toContain('Found 2 files')
-      expect(filesOut).toContain(join('src', 'alpha.ts'))
-      expect(filesOut).toContain('notes.md')
-
-      const countRes = await call('grep', { pattern: 'alpha', output_mode: 'count', path: join('src', 'alpha.ts') }, agent())
-      expect(countRes.isError).toBe(false)
-      expect(text(countRes)).toBe(`Found 2 matches across 1 file\n\n${join('src', 'alpha.ts')}: 2`)
-
-      const fixedRes = await call('grep', { pattern: 'a.b(c)', fixed_strings: true, path: 'context.txt' }, agent())
-      expect(fixedRes.isError).toBe(false)
-      expect(text(fixedRes)).toBe('Found 1 match\n\ncontext.txt\nLine 9: literal a.b(c)')
-
-      const ctxRes = await call('grep', { pattern: 'hit', context_lines: 1, path: 'context.txt' }, agent())
-      expect(ctxRes.isError).toBe(false)
-      expect(text(ctxRes)).toBe([
-        'Found 2 matches',
-        '',
-        'context.txt',
-        'Line 1- line 1',
-        'Line 2: hit one',
-        'Line 3- line 3',
-        '--',
-        'Line 6- line 6',
-        'Line 7: hit two',
-        'Line 8- line 8',
-      ].join('\n'))
-    })
+    it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+      'keeps the matches ripgrep found when an unreadable file makes it exit 2',
+      async () => {
+        await writeFile(join(dir, 'readable.txt'), 'needle in the readable file\n')
+        const unreadable = join(dir, 'unreadable.txt')
+        await writeFile(unreadable, 'needle in the unreadable file\n')
+        await chmod(unreadable, 0o000)
+        try {
+          const result = await call('grep', { pattern: 'needle' }, agent())
+          expect(result.isError).toBe(false)
+          if (result.isError) throw new Error('expected a partial grep success')
+          expect(result.value).toMatchObject({ matches: [{ path: 'readable.txt', lineNumber: 1 }] })
+          const output = text(result)
+          expect(output).toContain('readable.txt\nLine 1: needle in the readable file')
+          expect(output.endsWith('(Incomplete result: ripgrep reported an error for part of this search, so some results are missing.)')).toBe(true)
+          expect(output).toContain('Permission denied')
+        } finally {
+          await chmod(unreadable, 0o644)
+        }
+      },
+    )
   })
 
   describe('per-session cwd', () => {
@@ -267,8 +307,8 @@ describe('search tools over the real subprocess service + the packaged rg', () =
     it('a pre-aborted registry call is ABORTED_BEFORE_DISPATCH', async () => {
       const controller = new AbortController()
       controller.abort()
-      const result = await ctx.tools.execute({
-        callId: ToolCallId(`it-${++callCounter}`),
+      const result = await executeToolFixture(ctx, {
+        callId: brandString<ToolCallId>(`it-${++callCounter}`),
         name: 'grep',
         arguments: { pattern: 'x' },
         signal: controller.signal,
@@ -277,9 +317,9 @@ describe('search tools over the real subprocess service + the packaged rg', () =
       expect(result.error).toMatchObject({ info: { name: 'AbortError', code: TOOL_ABORTED_BEFORE_DISPATCH } })
     })
 
-    it('an unusable session cwd provider rejection is SEARCH_FAILED', async () => {
+    it.each(['*', 'src/*.ts'])('an unusable session cwd provider rejection is SEARCH_FAILED for %s', async (pattern) => {
       const gone = join(dir, 'deleted-session-dir')
-      const result = await call('glob', { pattern: '*' }, { session: { header: { id: 'session-int', cwd: gone } } })
+      const result = await call('glob', { pattern }, { session: { header: { id: 'session-int', cwd: gone } } })
       expect(result.isError).toBe(true)
       expect(result.error).toMatchObject({ info: { name: 'SearchError', code: 'SEARCH_FAILED' } })
       expect(text(result)).toContain('subprocess failed before reporting an outcome')

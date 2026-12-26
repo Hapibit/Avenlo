@@ -20,7 +20,9 @@ export type SettingsWriteOutcome =
    * The message stays for callers that report the Host diagnostic as it is.
    */
   | { readonly kind: 'conflict'; readonly message: string }
-  /** Any other refusal, with the Host's own diagnostic. */
+  /** The gateway did not confirm whether the Host committed the change. */
+  | { readonly kind: 'unconfirmed'; readonly message: string }
+  /** The Host refused the mutation. */
   | { readonly kind: 'refused'; readonly message: string }
 
 /** What one endpoint interrogation answered. */
@@ -30,22 +32,8 @@ export type ModelDiscoveryOutcome =
   /** The interrogation was refused, with the Host's own diagnostic. */
   | { readonly kind: 'refused'; readonly message: string }
 
-/** Default model selection forwarded to `session.setDefaultModel`. */
-export interface DefaultModelSelection {
-  /** Registered provider route id. */
-  readonly provider: string
-  /** Provider-owned model id. */
-  readonly model: string
-}
-
 /** The Host operations the Models page and its cards invoke. */
 export interface ModelsOperations {
-  /**
-   * Persist the default model selection when the Host exposes `session.setDefaultModel`.
-   * @param selection - provider route id and model id to persist.
-   * @returns the refusal message, or undefined once saved or unavailable on an older remote.
-   */
-  setDefaultModel?(selection: DefaultModelSelection): Promise<string | undefined>
   /**
    * Store one credential literal under its reference.
    * @param ref - credential reference name.
@@ -83,17 +71,12 @@ export interface ModelsOperations {
 
 /**
  * Bind the page's Host operations to the plugin's own Remote namespaces.
- * @param ctx - the page plugin's context, which declares `remote.credentials`,
- * `remote.llm`, and `remote.settings` in its own `inject`.
+ * @param ctx - the page plugin's context, which declares `remote:credentials`,
+ * `remote:llm`, and `remote:settings` in its own `inject`.
  * @returns the callbacks the section and its cards are injected with.
  */
 export function createModelsOperations(ctx: ClientContext): ModelsOperations {
   return {
-    setDefaultModel: async (selection) => {
-      if (typeof ctx.remote.session.setDefaultModel !== 'function') return undefined
-      const response = await ctx.remote.session.setDefaultModel(selection)
-      return response.ok ? undefined : response.error.message
-    },
     storeCredential: async (ref, value) => {
       const response = await ctx.remote.credentials.set(ref, value)
       return response.ok ? undefined : response.error.message
@@ -106,7 +89,9 @@ export function createModelsOperations(ctx: ClientContext): ModelsOperations {
       const response = await ctx.remote.settings.mutate(ns, ops, expectedRevision)
       if (response.ok) return { kind: 'written', view: response.value }
       const { code, message } = response.error
-      return code === 'settings/conflict' ? { kind: 'conflict', message } : { kind: 'refused', message }
+      if (code === 'settings/conflict') return { kind: 'conflict', message }
+      if (code === 'settings/rejected') return { kind: 'refused', message }
+      return { kind: 'unconfirmed', message }
     },
     discoverModels: async (settingsNs, request) => {
       const response = await ctx.remote.llm.discoverModels(settingsNs, request)

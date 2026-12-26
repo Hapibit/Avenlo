@@ -1,12 +1,16 @@
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { load } from 'js-yaml'
 import { afterEach, describe, expect, it } from 'vitest'
+import { DESKTOP_HOST_PROTOCOL_VERSION } from '../src/host-protocol.ts'
+import { createRuntimeProjectMetadata } from '../src/project-manager.ts'
 import {
   DESKTOP_PACKAGES_DIR,
   DESKTOP_PACKAGE_SET_FILE,
   desktopCorePackageOverrides,
+  desktopDshPackageSpec,
   parseDesktopCorePackageSet,
   verifyDesktopCoreLockfile,
   verifyDesktopCorePackageSet,
@@ -59,11 +63,21 @@ describe('desktop core package set', () => {
   it('pins the direct dsh dependency and every internal package to local tarballs', () => {
     const { root } = packageSetProject()
     const packageSet = verifyDesktopCorePackageSet(root, '1.2.3')
+    expect(desktopDshPackageSpec(packageSet)).toBe('file:./desktop-packages/dsh.tgz')
     expect(desktopCorePackageOverrides(packageSet)).toEqual({
       '@deepseek-ai/dsh': 'file:./desktop-packages/dsh.tgz',
       '@deepseek-ai/dsh-base': 'file:./desktop-packages/dsh-base.tgz',
       '@deepseek-ai/dsh-desktop-host': 'file:./desktop-packages/dsh-desktop-host.tgz',
     })
+  })
+
+  it('disables the Koffi install script when preparing the runtime', () => {
+    const { root, dsh } = packageSetProject()
+    createRuntimeProjectMetadata(root, {
+      schemaVersion: 1, version: dsh.version, hostProtocolVersion: DESKTOP_HOST_PROTOCOL_VERSION,
+      nodeVersion: '24.22.3', pnpmVersion: '11.28.5',
+    })
+    expect(load(readFileSync(join(root, 'pnpm-workspace.yaml'), 'utf8'))).toHaveProperty('allowBuilds.koffi', false)
   })
 
   it('rejects version drift, descriptor disorder, corruption, and extra files', () => {

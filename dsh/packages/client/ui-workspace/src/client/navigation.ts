@@ -1,6 +1,7 @@
 /** Workspace archive and directory UI capability. */
 
 import { Service, type Context } from '@deepseek-ai/cordis'
+import type { AccessEffect, RemoteEndpoint } from '@deepseek-ai/dsh-api-remote-access/client'
 import type { ClientRemote, DirectoryListing, RemoteFailure } from '@deepseek-ai/dsh-api-remotes/client'
 import type {
   ISessions,
@@ -12,7 +13,8 @@ import type {
 } from '@deepseek-ai/dsh-api-session-controller/client'
 // Type-only: pulls the `agentPreset` Session projection value into this program.
 import type {} from '@deepseek-ai/dsh-agent-preset-registry/types'
-import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
+import type {} from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import type {
   IWorkspaces, WorkspaceId, WorkspaceSnapshot, WorkspaceView,
@@ -22,6 +24,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { DraftInitializationOptions } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { RowToast } from './contract/slots.ts'
 import { pinOrderAccounts, pinOrderSource } from './pin-order.ts'
+import { RecentSessionViews } from './recent-views.ts'
 import type { WorkspaceViewStoreActions } from './stores.ts'
 
 interface MainSelection {
@@ -58,21 +61,27 @@ export interface UiWorkspace {
     options?: Pick<StartSessionOptions, 'agentPreset'>,
   ): Promise<void>
   /**
+   * Open the Edit workspace dialog of one Workspace: its name and its folders.
+   * @param workspaceId - Workspace to edit; one the current Peer may not rename opens nothing.
+   */
+  editProject(workspaceId: WorkspaceId): void
+  /**
    * Fork a Session without changing the current selection.
    * @param sessionId - source Session.
    * @param onCreated - observer before the optional child-title update.
-   * @param options - optional permission to start source migration; omission preserves the Host default.
+   * @param options - optional migration permission (omission keeps the Host default) and inclusive event cut.
    * @returns the child SessionId after creation and inherited-title increment.
    */
   forkSession(
     sessionId: SessionId,
     onCreated?: (childId: SessionId) => void,
-    options?: Pick<Parameters<ISessions['fork']>[0], 'allowMigration'>,
+    options?: Pick<Parameters<ISessions['fork']>[0], 'allowMigration' | 'atSeq'>,
   ): Promise<SessionId>
   /**
-   * Resolve the Session for a new conversation in a Workspace: navigation names the first
-   * reusable blank member, skipping blanks that list a preset other than a requested one, and
-   * the Host reuses it under the requested preset or its default, or creates another Session.
+   * Resolve the Session for a new conversation in a Workspace: navigation names the first reusable
+   * blank member — listed in the Workspace, not archived, and listing no preset or the requested one —
+   * and the Host reuses it under the requested preset or its default, creating another Session when it
+   * reuses none. Concurrent calls for the same Workspace and preset share one attempt.
    * @param workspaceId - target Workspace.
    * @param options - choices for the created or reused Session.
    * @returns a Session already addressable through the Session Controller.
@@ -112,6 +121,13 @@ export interface UiWorkspace {
    */
   unpinSession(sessionId: SessionId): Promise<void>
   /**
+   * Archive every unarchived Session of one Workspace and clear the current
+   * selection when it is among them. Archives nothing while any of them runs.
+   * @param workspaceId - Workspace whose Sessions are archived.
+   * @returns the Sessions this call archived, in Workspace order.
+   */
+  archiveAllSessions(workspaceId: WorkspaceId): Promise<readonly SessionId[]>
+  /**
    * Open the Host-native directory picker.
    * @returns the selected directory, or null when cancelled.
    */
@@ -130,6 +146,17 @@ export interface UiWorkspace {
    * @returns created absolute path.
    */
   createDirectory(path: string, name: string): Promise<string>
+  /**
+   * Keep `callback`'s effects installed while the current Peer may call
+   * `action` on one Workspace resource, with the semantics of
+   * `ctx.remoteAccess.whenAccess`: `useWorkspaceAccess` answers the same
+   * question during render.
+   * @param workspaceId - the Workspace resource the guarded effects depend on.
+   * @param action - endpoint action the guarded effects depend on.
+   * @param callback - creates one disposer or an iterable of disposers.
+   * @returns idempotent disposer owned by the caller's Cordis fiber.
+   */
+  whenAccess(workspaceId: WorkspaceId, action: RemoteEndpoint, callback: () => AccessEffect): () => void
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -161,9 +188,8 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     {}, { persist: { name: 'dsh.sessions.current' } },
   )
   private mainReference: SessionReference | undefined
-  private blockedArchivedIds = new Set<SessionId>()
-  private blockedArchivedReason: string | undefined
-  private observedArchivedIds = new Set<SessionId>()
+  private readonly recentViews: RecentSessionViews
+  private restorationNavigation: AbortSignal | undefined
 
   /**
    * @param ctx - Client root Context.
@@ -172,33 +198,70 @@ class UiWorkspaceService extends Service implements UiWorkspace {
    * @param sessions - pure Session Controller.
    * @param view - the browser's viewing-store write set (one instance shared with its registration).
    * @param notify - show one notice through the Workspace notice channel.
+   * @param recentViewLimit - Host-synced count of recently viewed Sessions needing no attention kept
+   * besides the main-view Session; absent until a value arrives, and followed while it changes.
+   * @param openEditProject - ask the plugin's dialog entry for one Workspace's Edit workspace dialog.
    */
   constructor(
     ctx: Context,
     private readonly directoryPicker: ClientRemote['directoryPicker'],
     private readonly workspaces: IWorkspaces,
     private readonly sessions: ISessions,
-    private readonly view: Pick<WorkspaceViewStoreActions, 'pinSessionOrder'>,
+    private readonly view: Pick<WorkspaceViewStoreActions, 'pinSessionOrder' | 'placeForkOrder'>,
     private readonly notify: (toast: RowToast) => void,
+    recentViewLimit: ObservableSnapshot<number | undefined>,
+    private readonly openEditProject: (workspaceId: WorkspaceId) => void,
   ) {
     super(ctx, 'uiWorkspace')
+    this.recentViews = new RecentSessionViews(sessions, workspaces, ctx.uiSession.sessionStatus, recentViewLimit)
     ctx.effect(() => {
       const stop = this.watchNavigation()
+      const stopRecentViews = this.recentViews.start()
       return () => {
         stop()
         this.lifetime.abort()
         const reference = this.mainReference
         this.mainReference = undefined
         reference?.release()
+        stopRecentViews()
       }
     }, 'ui-workspace: Workspace navigation policy')
-    ctx.inject(['conversation'], () => {
-      this.syncArchivedComposerBlocks(this.workspaces.list.getSnapshot().archivedSessionIds)
-    })
   }
 
   connectWorkspace(workspaceId: WorkspaceId, options: Pick<StartSessionOptions, 'agentPreset'> = {}): Promise<SessionId> {
     return this.connectBlank(workspaceId, options)
+  }
+
+  editProject(workspaceId: WorkspaceId): void {
+    this.openEditProject(workspaceId)
+  }
+
+  /**
+   * Keep the New Session page in a Workspace's main folder after its folder list changed. A blank
+   * Session's directory is fixed when it is created, so while the main view shows a blank member of the
+   * Workspace that was created in another directory, the page opens the Workspace's blank Session for
+   * the main folder, under the preset listed for the Session it replaces.
+   * @param workspaceId - Workspace whose environment got another folder list.
+   */
+  realignBlank(workspaceId: WorkspaceId): void {
+    const current = this.mainReference?.sessionId
+    const summary = current === undefined ? undefined : this.sessions.list.getSnapshot().byId[current]
+    const workspace = this.workspaces.list.getSnapshot().items.find(item => item.workspaceId === workspaceId)
+    if (summary === undefined || !summary.blank || workspace?.sessionIds.includes(summary.id) !== true) return
+    if (summary.cwd === this.mainFolder(workspace)) return
+    const listed = summary.projectionValues?.agentPreset
+    void this.openWorkspace(workspaceId, undefined, typeof listed === 'string' ? { agentPreset: listed } : {})
+      .catch((reason: unknown) => { console.warn('new session realignment failed:', reason) })
+  }
+
+  /**
+   * @returns the directory a new Session of the Workspace starts in: the main folder of its environment
+   * as the environment list holds it, which a folder change reaches before the Workspace row does, or
+   * the Workspace row's path while that list does not hold the environment.
+   */
+  private mainFolder(workspace: WorkspaceView): string {
+    const environment = this.workspaces.environments.getSnapshot().find(row => row.environmentId === workspace.defaultEnvironmentId)
+    return environment?.resources[0]?.path ?? workspace.path
   }
 
   /**
@@ -223,14 +286,18 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     return attempt
   }
 
-  /** Name the first reusable member blank; a requested preset also skips blanks listing another preset. */
+  /**
+   * Name the first reusable member blank created in the Workspace's main folder; a requested preset also
+   * skips blanks listing another preset.
+   */
   private createInWorkspace(workspace: WorkspaceView, options: Pick<StartSessionOptions, 'agentPreset'>): Promise<SessionId> {
     const archived = this.workspaces.list.getSnapshot().archivedSessionIds
     const sessions = this.sessions.list.getSnapshot()
+    const start = this.mainFolder(workspace)
     const blank = sessions.ids.find((id) => {
       const summary = sessions.byId[id]
       const listed = summary?.projectionValues?.agentPreset
-      return summary !== undefined && summary.blank && summary.cwd === workspace.path
+      return summary !== undefined && summary.blank && summary.cwd === start
         && workspace.sessionIds.includes(id) && !archived.includes(id)
         && (options.agentPreset === undefined || typeof listed !== 'string' || listed === options.agentPreset)
     })
@@ -283,7 +350,6 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   }
 
   openSession(target: SessionTarget): void {
-    this.syncArchivedComposerBlocks(this.workspaces.list.getSnapshot().archivedSessionIds)
     this.replaceMain(target, this.lifetime.signal, 'reveal')
   }
 
@@ -317,14 +383,34 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   async forkSession(
     sessionId: SessionId,
     onCreated?: (childId: SessionId) => void,
-    options?: Pick<Parameters<ISessions['fork']>[0], 'allowMigration'>,
+    options?: Pick<Parameters<ISessions['fork']>[0], 'allowMigration' | 'atSeq'>,
   ): Promise<SessionId> {
     return this.sessions.fork({
       sessionId,
       increaseTitle: true,
-      ...onCreated === undefined ? {} : { onCreated },
+      onCreated: (childId) => {
+        onCreated?.(childId)
+        this.placeFork(childId, sessionId)
+      },
       ...options?.allowMigration === undefined ? {} : { allowMigration: options.allowMigration },
+      ...options?.atSeq === undefined ? {} : { atSeq: options.atSeq },
     })
+  }
+
+  /**
+   * Save a Manual fork child directly above its source in each order that lists the source:
+   * the source's group or Ungrouped, and the flat list. An order that already saves the child keeps
+   * its position. Owner disposal or a pending Workspace list suppresses the write.
+   */
+  private placeFork(childId: SessionId, sourceId: SessionId): void {
+    const { items, pinnedSessionIds, archivedSessionIds, phase } = this.workspaces.list.getSnapshot()
+    if (this.lifetime.signal.aborted || phase !== 'ready') return
+    this.view.placeForkOrder(
+      childId,
+      sourceId,
+      pinOrderAccounts(items, sourceId),
+      pinOrderSource(items, this.sessions.list.getSnapshot(), { pinnedSessionIds, archivedSessionIds }),
+    )
   }
 
   startSession(workspaceId?: WorkspaceId, options?: StartSessionOptions): void {
@@ -381,6 +467,13 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     await this.workspaces.unarchiveSession(sessionId)
   }
 
+  async archiveAllSessions(workspaceId: WorkspaceId): Promise<readonly SessionId[]> {
+    const archived = await this.workspaces.archiveAllSessions(workspaceId)
+    const current = this.mainReference?.sessionId
+    if (current !== undefined && archived.includes(current)) this.clearMain()
+    return archived
+  }
+
   async pinSession(sessionId: SessionId): Promise<void> {
     await this.workspaces.pinSession(sessionId)
     const { items, pinnedSessionIds, archivedSessionIds } = this.workspaces.list.getSnapshot()
@@ -413,47 +506,20 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     return result.value
   }
 
-  private syncArchivedComposerBlocks(archivedIds: readonly SessionId[]): void {
-    const blocks = this.ctx.get('conversation')?.blocks
-    if (blocks === undefined) return
-    const locale = this.ctx.get('locale')
-    if (locale === undefined) return
-    const next = new Set(archivedIds)
-    const reason = locale.bind('workspace')('archived.readOnlyComposer')
-    const reasonChanged = this.blockedArchivedReason !== reason
-    for (const id of next) {
-      if (reasonChanged || !this.blockedArchivedIds.has(id)) {
-        blocks.set(id, { reason })
-        this.blockedArchivedIds.add(id)
-      }
-    }
-    this.blockedArchivedReason = reason
-    for (const id of [...this.blockedArchivedIds]) {
-      if (!next.has(id)) {
-        blocks.set(id, undefined)
-        this.blockedArchivedIds.delete(id)
-      }
-    }
-  }
-
-  private clearAllArchivedComposerBlocks(): void {
-    const blocks = this.ctx.get('conversation')?.blocks
-    if (blocks !== undefined) {
-      for (const id of this.blockedArchivedIds) blocks.set(id, undefined)
-    }
-    this.blockedArchivedIds.clear()
-    this.blockedArchivedReason = undefined
+  whenAccess(workspaceId: WorkspaceId, action: RemoteEndpoint, callback: () => AccessEffect): () => void {
+    // `ctx.get` traces the service to the caller's Context, which then owns the controller.
+    const access = this.ctx.get('remoteAccess')
+    /* v8 ignore next -- this plugin injects remoteAccess, so the service is active while uiWorkspace is reachable. */
+    if (access === undefined) throw new Error('ui-workspace: whenAccess requires the remoteAccess service')
+    return access.whenResourceAccess('workspace', workspaceId, action, callback)
   }
 
   private watchNavigation(): () => void {
     let initial: 'waiting' | 'connecting' | 'done' = 'waiting'
-    this.observedArchivedIds = new Set(this.workspaces.list.getSnapshot().archivedSessionIds)
     const reconcile = (): void => {
       if (this.lifetime.signal.aborted) return
-      const currentArchived = this.workspaces.list.getSnapshot().archivedSessionIds
-      this.syncArchivedComposerBlocks(currentArchived)
-      if (this.clearNewlyArchivedCurrent(currentArchived)) return
-      if (initial !== 'waiting') return
+      if (this.clearArchivedCurrent()) return
+      if (initial !== 'waiting' || this.restorationNavigation?.aborted === true) return
       const workspace = this.workspaces.list.getSnapshot()
       const sessions = this.sessions.list.getSnapshot()
       if (workspace.phase !== 'ready' || sessions.phase !== 'ready') return
@@ -477,7 +543,6 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     reconcile()
     return () => {
       this.lifetime.abort()
-      this.clearAllArchivedComposerBlocks()
       disposeSessions()
       disposeWorkspaces()
     }
@@ -497,8 +562,9 @@ class UiWorkspaceService extends Service implements UiWorkspace {
       return
     }
     const navigation = AbortSignal.any([this.ctx.layout.beginNavigation(), this.lifetime.signal])
+    this.restorationNavigation = navigation
     let sessionId: SessionId | undefined
-    if (summary !== undefined && workspace !== undefined && summary.cwd === workspace.path
+    if (summary !== undefined && workspace !== undefined && summary.cwd === this.mainFolder(workspace)
       && !workspaces.archivedSessionIds.includes(summary.id)) {
       sessionId = await this.restoreBlank(workspace.workspaceId, summary.id)
     }
@@ -523,20 +589,11 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     }
   }
 
-  /**
-   * Clear the current view only when a previously active selection transitions
-   * into the archived set. An already-archived session opened explicitly for
-   * read-only inspection stays open.
-   * @returns true when a newly archived current selection was cleared.
-   */
-  private clearNewlyArchivedCurrent(archivedIds: readonly SessionId[]): boolean {
-    const nextArchived = new Set(archivedIds)
+  /** @returns true when an archived current selection was cleared. */
+  private clearArchivedCurrent(): boolean {
     const current = this.mainReference?.sessionId
-    const newlyArchived = current !== undefined
-      && nextArchived.has(current)
-      && !this.observedArchivedIds.has(current)
-    this.observedArchivedIds = nextArchived
-    if (!newlyArchived) return false
+    if (current === undefined
+      || !this.workspaces.list.getSnapshot().archivedSessionIds.includes(current)) return false
     this.clearMain()
     return true
   }
@@ -545,6 +602,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     const previous = this.mainReference
     this.mainReference = undefined
     this.selection.set({})
+    this.recentViews.show(undefined)
     previous?.release()
     this.ctx.layout.selectPanel(null)
   }
@@ -556,7 +614,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     beforeOpen?: (sessionId: SessionId) => void,
   ): void {
     signal.throwIfAborted()
-    const reference = this.sessions.retain(target, { source: 'mainView' })
+    const reference = this.sessions.retain(target, { source: 'mainView', facets: { conversation: true } })
     try {
       signal.throwIfAborted()
       beforeOpen?.(reference.sessionId)
@@ -577,6 +635,8 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     }
     const previous = this.mainReference
     this.mainReference = reference
+    // Both main references are held here, so the previous Session moves to the recent views without a gap.
+    this.recentViews.show(reference.sessionId)
     previous?.release()
     if (panel === 'reveal') this.ctx.layout.selectPanel(null)
   }

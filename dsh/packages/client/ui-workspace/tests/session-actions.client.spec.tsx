@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { contextMenuHook, responsiveHooks, themeHooks } from '@deepseek-ai/dsh-client-test-runtime'
 /**
  * The shipped Session row actions rendered directly with hand-built props:
  * the menu rows, hover buttons, dialogs, and global notices. Every action
@@ -10,11 +11,11 @@
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { SessionListState, SessionSummary } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { WorkspaceId, WorkspaceSnapshot } from '@deepseek-ai/dsh-api-workspace-controller/client'
-import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session/client'
+import type { EnvironmentId, WorkspaceId, WorkspaceSnapshot } from '@deepseek-ai/dsh-api-workspace-controller/client'
+import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
-import type { GlobalStandardProps, PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { GlobalStandardProps, PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { allowAllAccess, bindSnapshotSelector, makeTranslate, SlotTestRuntime } from '@deepseek-ai/dsh-client-test-runtime'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { registerToasts } from '../src/client/toast/register.ts'
@@ -23,21 +24,17 @@ import type { ArchiveToastEntryProps } from '../src/client/contract/toast.ts'
 import { en as commonEn } from '@deepseek-ai/dsh-client-locale/src/locales/en.ts'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 import type {
-  MenuOpenState, RowToast, RowToastState, SessionArchiveConfirmInjected, SessionArchiveConfirmRequest,
+  RowToast, RowToastState, SessionArchiveConfirmInjected, SessionArchiveConfirmRequest,
   SessionRenameDialogInjected, SessionRenameTarget,
 } from '../src/client/contract/slots.ts'
 import {
-  ArchiveSessionMenuItem, ArchiveSessionRowButton, SessionArchiveConfirmDialog,
+  ArchiveSessionRowButton, SessionArchiveConfirmDialog,
 } from '../src/client/session-actions/ArchiveSession.tsx'
-import { ForkSessionMenuItem } from '../src/client/session-actions/ForkSession.tsx'
-import { PinSessionMenuItem, PinSessionRowButton } from '../src/client/session-actions/PinSession.tsx'
-import { RenameSessionMenuItem, SessionRenameDialog } from '../src/client/session-actions/RenameSession.tsx'
+import { PinSessionRowButton } from '../src/client/session-actions/PinSession.tsx'
+import { SessionRenameDialog } from '../src/client/session-actions/RenameSession.tsx'
 import { RowActionToast } from '../src/client/session-actions/RowActionToast.tsx'
-import { SessionIdMenuItem } from '../src/client/session-actions/SessionId.tsx'
 import { createWorkspaceViewStore } from '../src/client/stores.ts'
 import { en, zh } from '../src/client/locales.ts'
-import { ShortcutRegistry } from '../../shortcuts/src/client/registry.ts'
-import type { ShortcutCommandId } from '@deepseek-ai/dsh-client-shortcuts/client'
 
 afterEach(cleanup)
 
@@ -66,7 +63,7 @@ const sessions: SessionListState = {
 // arrives through its injected Set hooks, never through this seat.
 const workspaces: WorkspaceSnapshot = {
   items: [{
-    workspaceId: 'alpha' as WorkspaceId, path: '/projects/alpha', title: 'alpha', sessionIds: [one.id],
+    workspaceId: 'alpha' as WorkspaceId, defaultEnvironmentId: 'env-alpha' as EnvironmentId, path: '/projects/alpha', title: 'alpha', sessionIds: [one.id],
     createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
   }],
   archivedSessionIds: [], pinnedSessionIds: [], state: 'idle', phase: 'ready', error: null,
@@ -82,19 +79,13 @@ const standard: GlobalStandardProps = {
   useSessionStatus: hook(noStatus),
   useSessionRetainInfo: () => undefined,
   usePanelInfo,
-  useResource,
+  useContextMenu: contextMenuHook(), ...responsiveHooks(), ...themeHooks(), useResource,
   useWorkspaces: hook(workspaces),
   ...allowAllAccess,
 }
 
-type MenuRowProps = PropsRuntime<'sidebar.workspaces.session.menu.item'> & PropsLocale<'workspace'>
 type ActionRowProps = PropsRuntime<'sidebar.workspaces.session.row.action'> & PropsLocale<'workspace'>
 type OverlayProps = PropsRuntime<'shell.overlay'> & PropsLocale<'workspace'>
-
-/** Owner share, standard seat, locale seat, and the bound open-state hook of one menu row. */
-function menuRow(menu: MenuOpenState): MenuRowProps {
-  return { ...ROW, useMenuOpenState: () => menu, useShortcuts: hook([]), t, ...standard }
-}
 
 /** Owner share, standard seat, and locale seat of one hover button. */
 const actionRow: ActionRowProps = { ...ROW, t, ...standard }
@@ -102,30 +93,10 @@ const actionRow: ActionRowProps = { ...ROW, t, ...standard }
 /** Standard and locale seats of a `shell.overlay` entry (no owner share). */
 const overlay: OverlayProps = { t, ...standard }
 
-/** An open menu whose setter records the entries' dismissal. */
-function openMenu() {
-  const setMenuOpen = vi.fn()
-  const state: MenuOpenState = [true, setMenuOpen]
-  return { state, setMenuOpen }
-}
-
 /** Position of a mock's `nth` call in the global call sequence (a call that never happened sorts last). */
 function callOrder(fn: { mock: { invocationCallOrder: readonly number[] } }, nth = 0): number {
   return fn.mock.invocationCallOrder[nth] ?? Number.POSITIVE_INFINITY
 }
-
-describe('Session ID action', () => {
-  it.each([t, tEn])('dismisses the menu before copying the complete row ID', (translate) => {
-    const { state, setMenuOpen } = openMenu()
-    const sessionId = sid('session-c4421b66-252e-44c0-80ed-6e320abeba25')
-    const copySessionId = vi.fn(async () => {})
-    render(<SessionIdMenuItem {...menuRow(state)} sessionId={sessionId} t={translate} copySessionId={copySessionId} />)
-    fireEvent.click(screen.getByRole('menuitem', { name: translate('menu.sessionId') }))
-    expect(setMenuOpen).toHaveBeenCalledWith(false)
-    expect(copySessionId).toHaveBeenCalledExactlyOnceWith(sessionId)
-    expect(callOrder(setMenuOpen)).toBeLessThan(callOrder(copySessionId))
-  })
-})
 
 describe('pin action', () => {
   /** The pin share over fixed membership: the bound Set hooks and the two callbacks the entries call. */
@@ -134,28 +105,6 @@ describe('pin action', () => {
     useArchived: hook(idSet(...archived)),
     pinSession: vi.fn(),
     unpinSession: vi.fn(),
-  })
-
-  it('menu row closes the menu, then pins an unpinned Session', () => {
-    const { state, setMenuOpen } = openMenu()
-    const pin = pinShare()
-    render(<PinSessionMenuItem {...menuRow(state)} {...pin} />)
-    fireEvent.click(screen.getByRole('menuitem', { name: '置顶会话' }))
-    expect(pin.pinSession).toHaveBeenCalledWith(sid('one'))
-    expect(pin.unpinSession).not.toHaveBeenCalled()
-    expect(setMenuOpen).toHaveBeenCalledWith(false)
-    expect(callOrder(setMenuOpen)).toBeLessThan(callOrder(pin.pinSession))
-  })
-
-  it('menu row closes the menu, then unpins a pinned Session', () => {
-    const { state, setMenuOpen } = openMenu()
-    const pin = pinShare(['one'])
-    render(<PinSessionMenuItem {...menuRow(state)} {...pin} />)
-    fireEvent.click(screen.getByRole('menuitem', { name: '取消置顶' }))
-    expect(pin.unpinSession).toHaveBeenCalledWith(sid('one'))
-    expect(pin.pinSession).not.toHaveBeenCalled()
-    expect(setMenuOpen).toHaveBeenCalledWith(false)
-    expect(callOrder(setMenuOpen)).toBeLessThan(callOrder(pin.unpinSession))
   })
 
   it('row button toggles the pin', () => {
@@ -171,48 +120,37 @@ describe('pin action', () => {
     expect(pin.pinSession).toHaveBeenCalledOnce()
   })
 
+  it('offers neither toggle while the access snapshot excludes it for this Session', () => {
+    const useSessionAccess = vi.fn((_id: SessionId, endpoint: string) => endpoint !== 'workspace/pinSession')
+    const button = render(<PinSessionRowButton {...actionRow} {...pinShare()} useSessionAccess={useSessionAccess} />)
+    expect(button.container.innerHTML).toBe('')
+    button.unmount()
+    // A pinned row asks for its unpin endpoint instead.
+    const pinned = render(<PinSessionRowButton {...actionRow} {...pinShare(['one'])} useSessionAccess={useSessionAccess} />)
+    expect(useSessionAccess).toHaveBeenLastCalledWith(sid('one'), 'workspace/unpinSession')
+    expect(pinned.getByRole('button', { name: '取消置顶' })).toBeTruthy()
+  })
+
   it('offers nothing on an archived Session', () => {
-    const { state } = openMenu()
     const pin = pinShare(['one'], ['one'])
-    const menu = render(<PinSessionMenuItem {...menuRow(state)} {...pin} />)
-    expect(menu.container.childElementCount).toBe(0)
     const button = render(<PinSessionRowButton {...actionRow} {...pin} />)
-    expect(button.container.childElementCount).toBe(0)
-    expect(screen.queryByRole('button')).toBeNull()
+    expect(button.container.innerHTML).toBe('')
   })
 })
 
 describe('archive action', () => {
-  /** The archive share over fixed membership: the bound Set hook and the two callbacks the entries call. */
   const archiveShare = (archived: readonly string[] = []) => ({
-    useArchived: hook(idSet(...archived)),
-    archiveSession: vi.fn(),
-    unarchiveSession: vi.fn(),
+    useArchived: hook(idSet(...archived)), archiveSession: vi.fn(), unarchiveSession: vi.fn(),
   })
 
-  it('menu row closes the menu, then archives', () => {
-    const { state, setMenuOpen } = openMenu()
-    const archive = archiveShare()
-    render(<ArchiveSessionMenuItem {...menuRow(state)} {...archive} />)
-    const row = screen.getByRole('menuitem', { name: '归档会话' })
-    // Archive is not destructive (log and accounting slot remain): no danger styling.
-    expect(row.className).not.toMatch(/danger/)
-    fireEvent.click(row)
-    expect(archive.archiveSession).toHaveBeenCalledWith(sid('one'))
-    expect(archive.unarchiveSession).not.toHaveBeenCalled()
-    expect(setMenuOpen).toHaveBeenCalledWith(false)
-    expect(callOrder(setMenuOpen)).toBeLessThan(callOrder(archive.archiveSession))
-  })
-
-  it('menu row closes the menu, then restores an archived Session', () => {
-    const { state, setMenuOpen } = openMenu()
-    const archive = archiveShare(['one'])
-    render(<ArchiveSessionMenuItem {...menuRow(state)} {...archive} />)
-    fireEvent.click(screen.getByRole('menuitem', { name: '取消归档' }))
-    expect(archive.unarchiveSession).toHaveBeenCalledWith(sid('one'))
-    expect(archive.archiveSession).not.toHaveBeenCalled()
-    expect(setMenuOpen).toHaveBeenCalledWith(false)
-    expect(callOrder(setMenuOpen)).toBeLessThan(callOrder(archive.unarchiveSession))
+  it('offers no archive button without access but checks restore separately', () => {
+    const useSessionAccess = vi.fn((_id: SessionId, endpoint: string) => endpoint !== 'workspace/archiveSession')
+    const button = render(<ArchiveSessionRowButton {...actionRow} {...archiveShare()} useSessionAccess={useSessionAccess} />)
+    expect(button.container.innerHTML).toBe('')
+    button.unmount()
+    const archived = render(<ArchiveSessionRowButton {...actionRow} {...archiveShare(['one'])} useSessionAccess={useSessionAccess} />)
+    expect(useSessionAccess).toHaveBeenLastCalledWith(sid('one'), 'workspace/unarchiveSession')
+    expect(archived.getByRole('button')).toBeTruthy()
   })
 
   it('row button archives and restores', () => {
@@ -224,38 +162,6 @@ describe('archive action', () => {
     fireEvent.click(screen.getByRole('button', { name: '取消归档' }))
     expect(archive.unarchiveSession).toHaveBeenCalledWith(sid('one'))
     expect(archive.archiveSession).toHaveBeenCalledOnce()
-  })
-})
-
-describe('fork and rename rows', () => {
-  it('fork closes the menu, then forks the Session', () => {
-    const { state, setMenuOpen } = openMenu()
-    const forkSession = vi.fn()
-    render(<ForkSessionMenuItem {...menuRow(state)} forkSession={forkSession} />)
-    fireEvent.click(screen.getByRole('menuitem', { name: '分支会话' }))
-    expect(forkSession).toHaveBeenCalledWith(sid('one'))
-    expect(setMenuOpen).toHaveBeenCalledWith(false)
-    expect(callOrder(setMenuOpen)).toBeLessThan(callOrder(forkSession))
-  })
-
-  it('omits the fork row when the access snapshot excludes session/fork for this Session', () => {
-    const { state } = openMenu()
-    const useSessionAccess = vi.fn(() => false)
-    const { container } = render(
-      <ForkSessionMenuItem {...menuRow(state)} useSessionAccess={useSessionAccess} forkSession={vi.fn()} />,
-    )
-    expect(container.innerHTML).toBe('')
-    expect(useSessionAccess).toHaveBeenCalledWith(sid('one'), 'session/fork')
-  })
-
-  it('rename closes the menu, then asks for the dialog with the row title', () => {
-    const { state, setMenuOpen } = openMenu()
-    const requestSessionRename = vi.fn()
-    render(<RenameSessionMenuItem {...menuRow(state)} requestSessionRename={requestSessionRename} />)
-    fireEvent.click(screen.getByRole('menuitem', { name: '重命名' }))
-    expect(requestSessionRename).toHaveBeenCalledWith(sid('one'), 'Session title')
-    expect(setMenuOpen).toHaveBeenCalledWith(false)
-    expect(callOrder(setMenuOpen)).toBeLessThan(callOrder(requestSessionRename))
   })
 })
 
@@ -442,7 +348,7 @@ describe('SessionArchiveConfirmDialog', () => {
       '进行中的回合',
       '2 个运行中的子智能体：reviewer、child-2',
       '1 个后台任务：pnpm run build',
-      '1 条定时任务：check the build',
+      '1 条定时提醒：check the build',
     ])
     fireEvent.click(screen.getByRole('button', { name: '停止并归档' }))
     expect(stopAndArchiveSession).toHaveBeenCalledWith(sid('one'))
@@ -615,14 +521,8 @@ describe('RowActionToast', () => {
     ['en', tEn, 'Open the original session to complete migration before creating a branch.', 'Open original session'],
   ] as const)('keeps the %s fork notice after menu unmount and opens only on its action', async (_locale, translate, message, action) => {
     const { dismissToast, openForkSource, notify } = await toastSurface(undefined, translate)
-    const { state, setMenuOpen } = openMenu()
     const forkSession = vi.fn((sessionId: SessionId) => { notify({ kind: 'forkRequiresOpen', sessionId }) })
-    const menu = render(<ForkSessionMenuItem {...menuRow(state)} t={translate} forkSession={forkSession} />)
-
-    fireEvent.click(screen.getByRole('menuitem', { name: translate('menu.fork') }))
-    expect(setMenuOpen).toHaveBeenCalledWith(false)
-    expect(callOrder(setMenuOpen)).toBeLessThan(callOrder(forkSession))
-    menu.unmount()
+    forkSession(ROW.sessionId)
 
     expect(screen.queryByRole('menuitem')).toBeNull()
     expect(screen.getByRole('alert').textContent).toContain(message)
@@ -634,6 +534,12 @@ describe('RowActionToast', () => {
     expect(callOrder(dismissToast)).toBeLessThan(callOrder(openForkSource))
     expect(forkSession).toHaveBeenCalledOnce()
     expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it.each([t, tEn])('reports an unknown reading write outcome', async (translate) => {
+    const { notify } = await toastSurface(undefined, translate)
+    notify({ kind: 'readingFailed' })
+    expect(screen.getByRole('alert').textContent).toBe(translate('toast.readingFailed'))
   })
 
   it.each([t, tEn])('reports clipboard success and failure through the global toast', async (translate) => {
@@ -701,6 +607,18 @@ describe('RowActionToast', () => {
     expect(screen.queryByRole('alert')).toBeNull()
   })
 
+
+  it.each(['archived', 'stoppedAndArchived'] as const)('renders a %s follow-up in the same toast with undo', async (kind) => {
+    const { notify, undoArchive } = await toastSurface()
+    notify({ kind, sessionId: sid('one'), message: '已归档，工作树将被清理', tone: 'success' })
+    expect(screen.getAllByRole('alert')).toHaveLength(1)
+    expect(screen.getByRole('alert').textContent).toContain('已归档，工作树将被清理')
+    notify({ kind, sessionId: sid('one'), message: '已归档，工作树清理失败', tone: 'warning' })
+    expect(screen.getAllByRole('alert')).toHaveLength(1)
+    fireEvent.click(screen.getByRole('button', { name: '撤销' }))
+    expect(undoArchive).toHaveBeenCalledWith(sid('one'))
+  })
+
   it('the archived notice takes itself down, then undoes the archive or shows the archived rows', async () => {
     const { dismissToast, undoArchive, showArchived, notify } = await toastSurface()
     notify({ kind: 'archived', sessionId: sid('one') })
@@ -721,6 +639,41 @@ describe('RowActionToast', () => {
     expect(screen.queryByRole('alert')).toBeNull()
   })
 
+  it('reports a Workspace archive count with the filter action and no undo', async () => {
+    const { dismissToast, showArchived, notify } = await toastSurface()
+    notify({ kind: 'workspaceSessionsArchived', count: 3 })
+    expect(screen.getByRole('alert').textContent).toBe('已归档 3 个会话，可筛选已归档会话')
+    expect(screen.queryByRole('button', { name: '撤销' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '筛选已归档会话' }))
+    expect(dismissToast).toHaveBeenCalledOnce()
+    expect(showArchived).toHaveBeenCalledOnce()
+  })
+
+  it('treats a view without a persisted filter as hidden for the Workspace archive notice', async () => {
+    const { notify } = await toastSurface({})
+    notify({ kind: 'workspaceSessionsArchived', count: 2 })
+    expect(screen.getByRole('alert').textContent).toBe('已归档 2 个会话，可筛选已归档会话')
+  })
+
+  it.each(['show', 'only'] as const)('omits the Workspace archive filter action while the %s filter shows archived rows', async (archivedFilter) => {
+    const { notify } = await toastSurface({ archivedFilter })
+    notify({ kind: 'workspaceSessionsArchived', count: 2 })
+    expect(screen.getByRole('alert').textContent).toBe('已归档 2 个会话')
+    expect(screen.queryByRole('button')).toBeNull()
+  })
+
+  it.each([
+    [{ kind: 'workspaceSessionsArchived', count: 1 } as const, 'Archived 1 session. You can filter archived sessions'],
+    [{ kind: 'workspaceSessionsArchived', count: 2 } as const, 'Archived 2 sessions. You can filter archived sessions'],
+    [{ kind: 'workspaceSessionsActive', count: 1 } as const, '1 session is still running. Stop it and try again.'],
+    [{ kind: 'workspaceSessionsActive', count: 2 } as const, '2 sessions are still running. Stop them and try again.'],
+    [{ kind: 'workspaceSessionsArchiveFailed' } as const, 'Archive failed. Try again later.'],
+  ])('renders the Workspace archive notice %o in English', async (notice, text) => {
+    const { notify } = await toastSurface(undefined, tEn)
+    notify(notice)
+    expect(screen.getByRole('alert').textContent).toBe(text)
+  })
+
   it('treats a view without a persisted filter as the hidden default and keeps the filter action', async () => {
     const { notify } = await toastSurface({})
     notify({ kind: 'archived', sessionId: sid('one') })
@@ -738,7 +691,7 @@ describe('RowActionToast', () => {
   it.each([
     ['pinFailed', '置顶失败，请稍后重试'],
     ['unpinFailed', '取消置顶失败，请稍后重试'],
-    ['archivedNotOpenable', '已归档会话暂时无法查看，请取消归档后查看'],
+    ['archivedNotOpenable', '已归档对话暂时无法查看，请取消归档后查看'],
     ['defaultWorkspaceFailed', '无法创建默认工作区，请通过“选择工作区”选择文件夹'],
   ] as const)('shows the %s warning and takes it down when its hold ends', async (kind, text) => {
     const { dismissToast, notify } = await toastSurface()
@@ -791,34 +744,4 @@ describe('RowActionToast', () => {
       vi.useRealTimers()
     }
   })
-})
-
-it('shows effective Session shortcuts while menu clicks keep the row target', () => {
-  const shortcuts = new ShortcutRegistry('desktop', 'macos')
-  for (const [action, code] of [['rename', 'KeyR'], ['fork', 'KeyF'], ['archive', 'KeyA']] as const) {
-    shortcuts.register({ id: `session.${action}` as ShortcutCommandId, label: () => action, aliases: [],
-      defaults: {
-        'desktop:macos': { code, modifiers: ['primary', action === 'archive' ? 'shift' : 'alt'] },
-        'desktop:windows': { code, modifiers: ['primary', action === 'archive' ? 'shift' : 'alt'] },
-        'desktop:linux': { code, modifiers: ['primary', action === 'archive' ? 'shift' : 'alt'] },
-      },
-      regions: ['page'], modals: [], resolve: () => ({ status: 'pass' }) })
-  }
-  const requestSessionRename = vi.fn()
-  const forkSession = vi.fn()
-  const archiveSession = vi.fn()
-  const props = { ...menuRow([true, vi.fn()]), useShortcuts: hook(shortcuts.catalog.getSnapshot()) }
-  render(<>
-    <RenameSessionMenuItem {...props} requestSessionRename={requestSessionRename} />
-    <ForkSessionMenuItem {...props} forkSession={forkSession} />
-    <ArchiveSessionMenuItem {...props} useArchived={hook(idSet())} archiveSession={archiveSession} unarchiveSession={vi.fn()} />
-  </>)
-  expect(screen.getAllByRole('menuitem').map(item => item.getAttribute('aria-keyshortcuts')))
-    .toEqual(['Alt+Meta+R', 'Alt+Meta+F', 'Shift+Meta+A'])
-  fireEvent.click(screen.getByRole('menuitem', { name: '重命名' }))
-  fireEvent.click(screen.getByRole('menuitem', { name: '分支会话' }))
-  fireEvent.click(screen.getByRole('menuitem', { name: '归档会话' }))
-  expect(requestSessionRename).toHaveBeenCalledWith(ROW.sessionId, ROW.displayTitle)
-  expect(forkSession).toHaveBeenCalledWith(ROW.sessionId)
-  expect(archiveSession).toHaveBeenCalledWith(ROW.sessionId)
 })

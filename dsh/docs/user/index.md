@@ -6,6 +6,6 @@ head:
       content: 0; url=./guide/quickstart
 ---
 
-# Avenlo (DeepSeek Harness)
+# DeepSeek Harness
 
 English | [中文](index.zh.md)

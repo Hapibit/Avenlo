@@ -1,14 +1,22 @@
 /**
- * Enforce Avenlo architectural, security, isolation, and lock invariants via TypeScript AST and
- * repository checks, replacing unstructured prose rules with executable CI verification.
+ * Enforce Avenlo architectural, security, isolation, ledger, and lock invariants via TypeScript
+ * AST and repository checks, replacing unstructured prose rules with executable CI verification.
+ *
+ * Supports wave-staged verification via `--wave=<0|1|2|3>` (defaults to `3` when omitted):
+ * - `--wave=0`: clean 0.4 baseline (`!existsSync('dsh/.git')`, upstream lock, 3-end privacy locks,
+ *   Wave 0 `avenlo.patch.yml` mounts, `base-mod-ledger` clean baseline, AST checks on present files).
+ * - `--wave=1`: adds full `base-mod-ledger` + `portability-lock` linkage.
+ * - `--wave=2`: enables Wave 2 host/UI wiring, AST, `@Remote`, and prompt-sync checks.
+ * - `--wave=3`: zero exemptions, full repository verification.
  *
  * Modular rule owners live under `scripts/avenlo-gates/`:
- * - `corpus.ts`: single source of truth for governed paths and protected zones
+ * - `base-mod-ledger.ts`: fail-closed `docs/architecture/avenlo-base-modifications.md` parser/validator
+ * - `corpus.ts`: single source of truth for governed paths and ledger-verified protected zones
  * - `remote-auth.ts`: `@Remote` owner-auth guard enforcement (no exemption contagion)
  * - `type-and-catch.ts`: comment hygiene, type-escape blocking, silent catches, dual-cap ratchet
  * - `boundaries.ts`: alias-aware service guards, dominance-checked `planMode`, tool contracts
- * - `skydive-parity.ts`: frame atomicity, 5-file fast-action parity, destructive reflex key ban
- * - `repo-wiring.ts`: fail-closed upstream lock, YAML DeepSeek disabled locks, Freefall license
+ * - `skydive-parity.ts`: frame atomicity, fast-action parity, destructive reflex key ban
+ * - `repo-wiring.ts`: fail-closed upstream lock, 3-end YAML privacy locks, static tool-freeze, Freefall license
  * - `portability-lock.ts`: fail-closed core/ui-primitives/tsdown/deep-src portability freezes
  *
  * @module scripts/verify-avenlo-invariants
@@ -17,6 +25,18 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import ts from 'typescript'
+import {
+  BASE_MOD_LEDGER_REL_PATH,
+  findBaseModLedgerViolations,
+  GOVERNED_BASE_MOD_EXACT_PATHS,
+  GOVERNED_BASE_MOD_PREFIXES,
+  isGovernedBaseModPath,
+  loadBaseModLedger,
+  parseBaseModLedger,
+  type BaseModLedgerCheckOptions,
+  type BaseModLedgerEntry,
+  type LoadedBaseModLedger,
+} from './avenlo-gates/base-mod-ledger.ts'
 import {
   ALLOWED_PLUGIN_STATE_DOMAINS,
   findCompanionBoundaryViolations,
@@ -41,9 +61,11 @@ import {
   isProtectedChange,
   isScannedByVerifyInvariants,
   isStrictAvenloSource,
+  LEDGER_GOVERNED_CORE_PREFIXES,
   PROTECTED_EXACT_PATHS,
   PROTECTED_PRESERVE_PREFIXES,
   PROTECTED_STRICT_PREFIXES,
+  type ProtectedChangeOptions,
 } from './avenlo-gates/corpus.ts'
 import {
   findCoreAvenloCouplingViolations,
@@ -56,6 +78,7 @@ import {
   PINNED_DEEP_SRC_IMPORT_CEILINGS,
   PINNED_TSDOWN_CLIENT_AVENLO_INLINE_SAFE,
   PINNED_UI_PRIMITIVES_AVENLO_COMMENT_CEILINGS,
+  type CorePortabilityOptions,
 } from './avenlo-gates/portability-lock.ts'
 import {
   findRemoteAuthViolations,
@@ -66,11 +89,21 @@ import {
   findBundlePrivacyLockViolationsFromYaml,
   findBundleWiringViolations,
   findCoreBaselineViolations,
+  findNestedDshGitViolations,
   findOuterMarkdownLinkViolations,
   PINNED_DSH_UPSTREAM_LOCK,
   PINNED_FREEFALL_LICENSE_SHA256,
   REQUIRED_DISABLED_BASE_ROWS,
+  REQUIRED_DISABLED_DESKTOP_HOST_ROWS,
+  REQUIRED_DISABLED_PACKAGE_NAMES,
+  REQUIRED_DISABLED_SDK_MINIMAL_ROWS,
   REQUIRED_DISABLED_WEB_APP_ROWS,
+  REQUIRED_WAVE0_HOST_PACKAGES,
+  REQUIRED_WAVE0_UI_PACKAGES,
+  REQUIRED_WAVE2_HOST_PACKAGES,
+  REQUIRED_WAVE2_UI_PACKAGES,
+  REQUIRED_WEB_APP_HOST_PACKAGES,
+  REQUIRED_WEB_APP_UI_PACKAGES,
 } from './avenlo-gates/repo-wiring.ts'
 import {
   findObservationFrameAtomicityViolations,
@@ -102,12 +135,19 @@ import {
   findWorkaroundCommentViolationsFromAst,
   loadFileSizeRatchet,
 } from './avenlo-gates/type-and-catch.ts'
-import { collectStringConstants, type AvenloInvariantViolation, type FileSizeRatchetConfig } from './avenlo-gates/types.ts'
+import {
+  collectStringConstants,
+  type AvenloInvariantViolation,
+  type AvenloUpgradeWave,
+  type FileSizeRatchetConfig,
+} from './avenlo-gates/types.ts'
 import { findPresetPromptSyncViolations } from './sync-preset-prompts.ts'
 
 export {
   ALLOWED_PLUGIN_STATE_DOMAINS,
+  BASE_MOD_LEDGER_REL_PATH,
   classifyAvenloFile,
+  findBaseModLedgerViolations,
   findBundlePrivacyLockViolationsFromYaml,
   findBundleWiringViolations,
   findCompanionBoundaryViolations,
@@ -123,6 +163,7 @@ export {
   findFileSizeRatchetViolations,
   findIncompleteWindowsDeviceRegexViolations,
   findLocalLeakViolations,
+  findNestedDshGitViolations,
   findObservationFrameAtomicityViolations,
   findOuterMarkdownLinkViolations,
   findPluginStateViolations,
@@ -146,12 +187,18 @@ export {
   findUnsafeTypeEscapeViolationsFromAst,
   findWorkaroundCommentViolations,
   findWorkaroundCommentViolationsFromAst,
+  GOVERNED_BASE_MOD_EXACT_PATHS,
+  GOVERNED_BASE_MOD_PREFIXES,
   isAvenloGovernedScript,
   isAvenloSourceFile,
+  isGovernedBaseModPath,
   isProtectedChange,
   isScannedByVerifyInvariants,
   isStrictAvenloSource,
+  LEDGER_GOVERNED_CORE_PREFIXES,
+  loadBaseModLedger,
   loadFileSizeRatchet,
+  parseBaseModLedger,
   PINNED_CORE_AVENLO_HIT_CEILINGS,
   PINNED_CORE_AVENLO_LEGACY_PACKAGES,
   PINNED_DEEP_SRC_IMPORT_CEILINGS,
@@ -164,9 +211,27 @@ export {
   PROTECTED_STRICT_PREFIXES,
   REMOTE_AUTH_EXEMPT_MARKER,
   REQUIRED_DISABLED_BASE_ROWS,
+  REQUIRED_DISABLED_DESKTOP_HOST_ROWS,
+  REQUIRED_DISABLED_PACKAGE_NAMES,
+  REQUIRED_DISABLED_SDK_MINIMAL_ROWS,
   REQUIRED_DISABLED_WEB_APP_ROWS,
+  REQUIRED_WAVE0_HOST_PACKAGES,
+  REQUIRED_WAVE0_UI_PACKAGES,
+  REQUIRED_WAVE2_HOST_PACKAGES,
+  REQUIRED_WAVE2_UI_PACKAGES,
+  REQUIRED_WEB_APP_HOST_PACKAGES,
+  REQUIRED_WEB_APP_UI_PACKAGES,
 }
-export type { AvenloInvariantViolation, FileSizeRatchetConfig }
+export type {
+  AvenloInvariantViolation,
+  AvenloUpgradeWave,
+  BaseModLedgerCheckOptions,
+  BaseModLedgerEntry,
+  CorePortabilityOptions,
+  FileSizeRatchetConfig,
+  LoadedBaseModLedger,
+  ProtectedChangeOptions,
+}
 
 const defaultDshRoot = resolve(import.meta.dirname, '..')
 
@@ -177,25 +242,98 @@ function silentCatchAllowance(ratchet: FileSizeRatchetConfig, file: string): num
 }
 
 /**
- * Run all executable Avenlo invariants against a `dsh` workspace root.
+ * Parse `--wave=<0|1|2|3>` (or `--wave <0|1|2|3>`) from CLI arguments.
+ * Defaults to `3` when omitted; throws on malformed or out-of-range wave values.
+ */
+export function parseWaveFlag(argv: readonly string[]): AvenloUpgradeWave {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]
+    if (arg === undefined) continue
+    let raw: string | undefined
+    if (arg.startsWith('--wave=')) {
+      raw = arg.slice('--wave='.length)
+    } else if (arg === '--wave') {
+      raw = argv[i + 1]
+    }
+    if (raw !== undefined || arg === '--wave') {
+      if (raw === '0') return 0
+      if (raw === '1') return 1
+      if (raw === '2') return 2
+      if (raw === '3') return 3
+      throw new Error(`verify-avenlo-invariants: invalid --wave value "${raw ?? ''}" (expected 0, 1, 2, or 3).`)
+    }
+  }
+  return 3
+}
+
+/**
+ * Parse `--modified-paths=<comma-separated-list>` (or `--modified-paths <list>`) from CLI arguments.
+ * Returns `undefined` when omitted; throws if the flag is provided with no value.
+ */
+export function parseModifiedPathsFlag(argv: readonly string[]): string[] | undefined {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]
+    if (arg === undefined) continue
+    let raw: string | undefined
+    if (arg.startsWith('--modified-paths=')) {
+      raw = arg.slice('--modified-paths='.length)
+    } else if (arg === '--modified-paths') {
+      const next = argv[i + 1]
+      if (next === undefined || next.startsWith('--')) {
+        throw new Error('verify-avenlo-invariants: missing value for --modified-paths (expected comma-separated paths).')
+      }
+      raw = next
+    }
+    if (raw !== undefined || arg === '--modified-paths') {
+      if (raw === undefined) {
+        throw new Error('verify-avenlo-invariants: missing value for --modified-paths (expected comma-separated paths).')
+      }
+      return raw
+        .split(',')
+        .map(part => part.trim())
+        .filter(part => part.length > 0)
+    }
+  }
+  return undefined
+}
+
+/** Options controlling `scanRepository`. */
+export interface ScanRepositoryOptions {
+  /** Active upgrade wave (defaults to `3`: zero exemptions). */
+  readonly wave?: AvenloUpgradeWave
+  /** Override whether outer repository Markdown links are checked (defaults to `wave === 3`). */
+  readonly checkOuterDocs?: boolean
+  /** Optional list of modified repository-relative paths validated against `base-mod-ledger`. */
+  readonly modifiedPaths?: readonly string[]
+}
+
+/**
+ * Run all executable Avenlo invariants against a `dsh` workspace root according to the wave matrix.
  */
 export function scanRepository(
   dshRoot: string = defaultDshRoot,
-  options: { readonly checkOuterDocs?: boolean } = {},
+  options: ScanRepositoryOptions = {},
 ): {
+  readonly wave: AvenloUpgradeWave
   readonly checkedFiles: number
   readonly remoteClasses: number
   readonly remoteMethods: number
   readonly violations: AvenloInvariantViolation[]
 } {
+  const wave: AvenloUpgradeWave = options.wave ?? 3
   const { hostFiles, uiFiles, desktopFiles, controllerFiles, avenloScriptFiles } = collectRepositoryCorpus(dshRoot)
   const sizeRatchet = loadFileSizeRatchet(dshRoot)
 
   const hostPackages = new Set(hostFiles.map(f => f.split('/')[2]).filter(Boolean))
   const uiPackages = new Set(uiFiles.map(f => f.split('/')[2]).filter(Boolean))
-  if (hostPackages.size < 9 || uiPackages.size < 7) {
+  if (wave === 3 && (hostPackages.size < 9 || uiPackages.size < 7)) {
     throw new Error(
-      `verify-avenlo-invariants: unexpected corpus size (${String(hostPackages.size)} host packages, ${String(uiPackages.size)} UI packages).`,
+      `verify-avenlo-invariants: unexpected Wave 3 corpus size (${String(hostPackages.size)} host packages, ${String(uiPackages.size)} UI packages).`,
+    )
+  }
+  if (wave === 2 && (hostPackages.size < 5 || uiPackages.size < 6)) {
+    throw new Error(
+      `verify-avenlo-invariants: unexpected Wave 2 corpus size (${String(hostPackages.size)} host packages, ${String(uiPackages.size)} UI packages).`,
     )
   }
 
@@ -261,8 +399,11 @@ export function scanRepository(
     violations.push(...findPotetoBoundaryViolationsFromAst(file, sf))
   }
 
-  if (remoteClasses < 7) {
-    throw new Error(`verify-avenlo-invariants: expected >= 7 @Remote classes, found ${String(remoteClasses)}.`)
+  if (wave === 3 && remoteClasses < 7) {
+    throw new Error(`verify-avenlo-invariants: expected >= 7 @Remote classes in Wave 3, found ${String(remoteClasses)}.`)
+  }
+  if (wave === 2 && remoteClasses < 4) {
+    throw new Error(`verify-avenlo-invariants: expected >= 4 @Remote classes in Wave 2, found ${String(remoteClasses)}.`)
   }
 
   for (const file of uiFiles) {
@@ -287,7 +428,9 @@ export function scanRepository(
     violations.push(...findFileSizeRatchetViolations(file, src, sizeRatchet, sf))
   }
 
-  for (const file of desktopFiles) {
+  // apps/desktop remains unmodified upstream 0.4 until Wave 3.
+  const scannedDesktopFiles = wave >= 3 ? desktopFiles : []
+  for (const file of scannedDesktopFiles) {
     const src = readFileSync(resolve(dshRoot, file), 'utf8')
     const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true)
     const remoteRes = findRemoteAuthViolationsFromAst(file, sf, src)
@@ -325,18 +468,28 @@ export function scanRepository(
     violations.push(...findFileSizeRatchetViolations(file, src, sizeRatchet, sf))
   }
 
-  violations.push(...findCoreBaselineViolations(dshRoot))
-  violations.push(...findPortabilityLockViolations(dshRoot))
-  violations.push(...findBundleWiringViolations(dshRoot))
-  violations.push(...findPresetPromptSyncViolations(dshRoot))
-  violations.push(...findSkydiveFastActionParityViolations(
-    dshRoot,
-    new Map(hostEntries.map(entry => [entry.file, entry.src])),
-  ))
+  violations.push(...findCoreBaselineViolations(dshRoot, { wave }))
+  violations.push(...findBaseModLedgerViolations(dshRoot, {
+    wave,
+    ...(options.modifiedPaths !== undefined ? { modifiedPaths: options.modifiedPaths } : {}),
+  }))
+  violations.push(...findPortabilityLockViolations(dshRoot, { wave }))
+  violations.push(...findBundleWiringViolations(dshRoot, { wave }))
+
+  if (wave >= 2) {
+    violations.push(...findPresetPromptSyncViolations(dshRoot))
+  }
+  if (wave >= 3) {
+    violations.push(...findSkydiveFastActionParityViolations(
+      dshRoot,
+      new Map(hostEntries.map(entry => [entry.file, entry.src])),
+    ))
+  }
 
   const outerRoot = resolve(dshRoot, '..')
+  const checkOuterDocs = options.checkOuterDocs ?? (wave === 3)
   if (
-    options.checkOuterDocs !== false
+    checkOuterDocs
     && (
       existsSync(resolve(outerRoot, 'README.md'))
       || existsSync(resolve(outerRoot, 'AGENTS.md'))
@@ -347,7 +500,8 @@ export function scanRepository(
   }
 
   return {
-    checkedFiles: hostFiles.length + uiFiles.length + desktopFiles.length + avenloScriptFiles.length,
+    wave,
+    checkedFiles: hostFiles.length + uiFiles.length + scannedDesktopFiles.length + avenloScriptFiles.length,
     remoteClasses,
     remoteMethods,
     violations,
@@ -355,15 +509,22 @@ export function scanRepository(
 }
 
 function main(): void {
-  const codeOnly = process.argv.includes('--code-only')
-  const result = scanRepository(defaultDshRoot, { checkOuterDocs: !codeOnly })
+  const argv = process.argv.slice(2)
+  const wave = parseWaveFlag(argv)
+  const codeOnly = argv.includes('--code-only')
+  const modifiedPaths = parseModifiedPathsFlag(argv)
+  const result = scanRepository(defaultDshRoot, {
+    wave,
+    ...(codeOnly ? { checkOuterDocs: false } : {}),
+    ...(modifiedPaths !== undefined ? { modifiedPaths } : {}),
+  })
   if (result.violations.length === 0) {
     console.log(
-      `verify-avenlo-invariants: PASS (${String(result.checkedFiles)} Avenlo source files, ${String(result.remoteClasses)} @Remote classes / ${String(result.remoteMethods)} methods verified).`,
+      `verify-avenlo-invariants [wave=${String(result.wave)}]: PASS (${String(result.checkedFiles)} Avenlo source files, ${String(result.remoteClasses)} @Remote classes / ${String(result.remoteMethods)} methods verified).`,
     )
     return
   }
-  console.error(`verify-avenlo-invariants: FAIL (${String(result.violations.length)} violation(s)):\n`)
+  console.error(`verify-avenlo-invariants [wave=${String(result.wave)}]: FAIL (${String(result.violations.length)} violation(s)):\n`)
   for (const v of result.violations) {
     console.error(`  ${v.file}:${String(v.line)} [${v.rule}] ${v.what}`)
   }

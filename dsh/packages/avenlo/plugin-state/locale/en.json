@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Plugin state",
+    "description": "Projects fiber-owned current domain state into logical-model runtime context."
+  }
+}

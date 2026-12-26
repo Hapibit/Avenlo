@@ -47,13 +47,15 @@ Run `dsh --profile my-profile "your task"` and you get a working agent with mode
 
 ### What you get
 
-Out of the box, every profile built on this core provides: a DeepSeek model connection (the provider and model are configurable, and you can enable extra providers from your settings), the full tool set — file editing, shell commands, web search, public HTTP(S) fetch, subagents, task and goal tracking — durable sessions that survive restarts, and the default permission policy that confines file writes to your workspace and asks before risky actions. Web fetch runs without per-call approval; its provider rejects non-public destinations. Feedback stays in the Session log. In this workspace, `session-log-deepseek`, `deepseek-account`, `session-telemetry-otel`, and `llm-deepseek-account` are declared with `disabled: true` by default (API-key only, with no outbound telemetry). When re-enabled in a later patch layer, [OTel session upload](../../session/session-telemetry-otel/README.md) defaults to `FEEDBACK_ONLY` for all users (including `deepseek-official`) — releasing the complete canonical prefix through each new text feedback, rating, edit, or withdrawal, while `DISABLED` prevents capture — and the [DeepSeek session-log contributor](../../session/session-log-deepseek/README.md) runs on a separate request path.
+Out of the box, every profile built on this core provides: a DeepSeek model connection (the provider and model are configurable, and you can enable extra providers from your settings), the full tool set — file editing, shell commands, web search, HTTP(S) fetch, subagents, task and goal tracking — durable sessions that survive restarts, and the default permission policy that confines file writes to your workspace and asks before risky actions. Web fetch runs without per-call approval and can reach loopback and private-network hosts. Feedback stays in the Session log. [OTel session upload](../../session/session-telemetry-otel/README.md) defaults to `FEEDBACK_ONLY` for all users, including `deepseek-official`: new text feedback, message ratings, edits, and withdrawals release the complete canonical prefix through that event, including context. Later records wait for the next explicit feedback; sending an authorized batch needs no further interaction or model call. `DISABLED` prevents OTel capture. The default-on [DeepSeek session-log contributor](../../session/session-log-deepseek/README.md) remains a separate request path.
 
-The base layer also enables `plugin-state` (`@deepseek-ai/dsh-plugin-state`), `teaching-policy` (`@deepseek-ai/dsh-system-prompt/teaching-policy`), `costTierRouting: true` on `tool-subagent`, proactive aged-image offloading on `image-offload` (`maxRetainedImages: 6`, `protectRecentUserTurns: 2`) alongside reactive `IMAGE_OFFLOAD_REQUIRED` recovery, and extended loop guardrails on `repeat-tool-reminder` (`thresholds: [3, 5, 8]`, `crossToolErrorThresholds: [3, 5, 8]`, `fileEditThresholds: [4, 7]`, `preCompletionVerify: true`, `contextPressureMeter: true`, `argumentsPreviewChars: 500`).
+Both `subagent` and `subagent_fork` create managed children and return the child's name immediately. Use `send_message` to steer active children or continue their conversations after completion. [Delegation-tool behavior](../../subagent/tool-subagent/README.md) describes result delivery and backend capabilities.
 
-Both `subagent` and `subagent_fork` create managed children and return a child id immediately. Use `send_message` to steer active children or continue their conversations after completion. [Delegation-tool behavior](../../subagent/tool-subagent/README.md) describes result delivery and backend capabilities.
+The bundle also mounts [Agent Teams](../../team/agent-team/README.md) and its task tools. Team mode defaults off per root Session; the root conversation’s **Use Agent Teams** menu switch enables collaboration for that tree without changing the profile.
 
-The built-in `working_directory` tool changes the directory for subsequent operations while existing processes and write permissions remain independent. Current directory information appears in user context. Default file editing uses `read`, `write`, and `edit`. The `str_replace_editor` tool remains available as an explicit opt-in. To add it to a base-backed profile, put this entry in the profile, home, or invocation patch:
+The `tool-subagent-control` row sets `interrupt: false`, so ordinary subagents and Team mode omit `interrupt_agent`. Set `config.interrupt: true` on that row in a later patch to enable it. The plugin itself still defaults to `true`.
+
+Current directory information appears in user context; Host operations such as worktree creation move the directory, and the model has no tool that does. Default file editing uses `read`, `write`, and `edit`. The `str_replace_editor` tool remains available as an explicit opt-in. To add it to a base-backed profile, put this entry in the profile, home, or invocation patch:
 
 ```yaml
 - insert:
@@ -71,6 +73,8 @@ On macOS and Linux you get the bash shell tools; on Windows you get the PowerShe
 
 ### Changing the defaults
 
+The base bundle supplies one [auxiliary model](../../llm/auxiliary-model/README.md) default and four independent task rows. These preferences remain available when the corresponding task plugin is disabled.
+
 To change what a profile built on this core provides — a different default model, a stricter permission mode, extra or fewer tools — edit your profile's `cordis.patch.yml` or add a later bundle. Each patch entry replaces the target's whole configuration, so restate every setting you want to keep. Keep the sandboxed filesystem provider as the single file-write path: adding the plain filesystem provider on top of it makes the profile fail to load.
 
 -----
@@ -85,7 +89,7 @@ The bundle is a static patch document: one `insert` list applied over the empty 
 
 ### Composition mechanics
 
-A patch replaces the targeted row's whole `config` rather than merging into it. Later bundle layers and the user's profile `cordis.patch.yml` override rows by id, with the last write winning per row. Rows whose value differs by mode do not live here: each mode bundle restates its complete configuration, keeping any single row down to one bundle layer plus the user's. The full row set and its rationale are documented inline in [`cordis.patch.yml`](cordis.patch.yml); the [generated composition graph](../../../apps/cli/composition.md) renders it.
+A patch replaces the targeted row's whole `config` rather than merging into it. Later bundle layers and the user's profile `cordis.patch.yml` override rows by id, with the last write winning per row. Rows whose value differs by mode do not live here: each mode bundle restates its complete configuration, keeping any single row down to one bundle layer plus the user's. The full row set and its rationale are documented inline in [`cordis.patch.yml`](cordis.patch.yml); run `pnpm run gen-doc-graphs --print composition` to render it on demand.
 
 ### Platform gating
 
@@ -110,8 +114,7 @@ Read these pages when you want to go deeper into profiles, the surfaces built on
 
 - [app-boot profile section](../../boot/app-boot/README.md) — how profiles are resolved, layered, and customized.
 - [Bundle package map](../README.md) — the surfaces built on this core.
-- [Generated composition graph](../../../apps/cli/composition.md) — the exact plugin set each shipped profile uses.
-- Profile plugin bundles note — the profile and bundle composition design.
+- [Base bundle patch](cordis.patch.yml) — the exact base plugin rows (inspect any shipped profile with `dsh --profile <name> --dump-default-config`, or render the base graph with `pnpm run gen-doc-graphs --print composition`).
 - [Codex and Claude Code provider bundles](../../subagent/README.md) — optional provider bundles you can install on top.
 
 -----
@@ -143,6 +146,8 @@ These limits tell you when the core needs extra care or where an override must g
 <details>
 <summary>Working context for maintainers — click to expand</summary>
 
-The base composition mounts `authorization` and `credentials`, while `deepseek-account`, `llm-deepseek-account`, `session-log-deepseek`, and `session-telemetry-otel` are declared with `disabled: true` by default in this workspace (API-key only, no outbound telemetry). When re-enabled in an overlay, the platform account provider opens a callback listener only during an explicit login attempt.
+None.
 
 </details>
+
+The base composition mounts authorization and the platform account provider alongside credentials. The provider opens a callback listener only during an explicit login attempt.

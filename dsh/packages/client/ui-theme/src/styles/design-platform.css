@@ -75,9 +75,11 @@ body {
   --dsw-static-neutral-bluish-150: rgb(233, 236, 242);
   --dsw-static-neutral-bluish-200: rgb(225, 229, 238);
   --dsw-static-neutral-bluish-300: rgb(207, 211, 214);
+  --dsw-static-neutral-bluish-310: rgb(202, 210, 219);
   --dsw-static-neutral-bluish-400: rgb(173, 178, 184);
   --dsw-static-neutral-bluish-500: rgb(151, 157, 166);
   --dsw-static-neutral-bluish-50: rgb(249, 250, 251);
+  --dsw-static-neutral-bluish-55: rgb(245, 247, 250);
   --dsw-static-neutral-bluish-600: rgb(129, 133, 140);
   --dsw-static-neutral-bluish-60: rgb(245, 246, 247);
   --dsw-static-neutral-bluish-700: rgb(97, 102, 107);
@@ -87,6 +89,7 @@ body {
   --dsw-static-neutral-bluish-850: rgb(44, 44, 46);
   --dsw-static-neutral-bluish-875: rgb(35, 35, 36);
   --dsw-static-neutral-bluish-900: rgb(27, 27, 28);
+  --dsw-static-neutral-bluish-90: rgb(237, 240, 244);
   --dsw-static-neutral-bluish-950: rgb(21, 21, 23);
   --dsw-static-red-100: rgb(254, 226, 226);
   --dsw-static-red-400: rgb(242, 90, 90);
@@ -96,6 +99,8 @@ body {
   --dsw-static-red-600: rgb(236, 19, 19);
   --dsw-static-red-600-a08: rgb(236 19 19 / 8%);
   --dsw-static-red-900: rgb(87, 12, 12);
+  --dsw-static-violet-400: rgb(167, 139, 250);
+  --dsw-static-violet-600: rgb(124, 58, 237);
 }
 
 body[data-ds-dark-theme] {
@@ -156,9 +161,11 @@ body[data-ds-dark-theme] {
   --dsw-static-neutral-bluish-150: rgb(233, 236, 242);
   --dsw-static-neutral-bluish-200: rgb(225, 229, 238);
   --dsw-static-neutral-bluish-300: rgb(207, 211, 214);
+  --dsw-static-neutral-bluish-310: rgb(202, 210, 219);
   --dsw-static-neutral-bluish-400: rgb(173, 178, 184);
   --dsw-static-neutral-bluish-500: rgb(151, 157, 166);
   --dsw-static-neutral-bluish-50: rgb(249, 250, 251);
+  --dsw-static-neutral-bluish-55: rgb(245, 247, 250);
   --dsw-static-neutral-bluish-600: rgb(129, 133, 140);
   --dsw-static-neutral-bluish-60: rgb(249, 250, 251);
   --dsw-static-neutral-bluish-700: rgb(97, 102, 107);
@@ -168,6 +175,7 @@ body[data-ds-dark-theme] {
   --dsw-static-neutral-bluish-850: rgb(44, 44, 46);
   --dsw-static-neutral-bluish-875: rgb(35, 35, 36);
   --dsw-static-neutral-bluish-900: rgb(27, 27, 28);
+  --dsw-static-neutral-bluish-90: rgb(237, 240, 244);
   --dsw-static-neutral-bluish-950: rgb(21, 21, 23);
   --dsw-static-red-100: rgb(254, 226, 226);
   --dsw-static-red-400: rgb(242, 90, 90);
@@ -177,6 +185,8 @@ body[data-ds-dark-theme] {
   --dsw-static-red-600: rgb(236, 19, 19);
   --dsw-static-red-600-a08: rgb(236 19 19 / 8%);
   --dsw-static-red-900: rgb(87, 12, 12);
+  --dsw-static-violet-400: rgb(167, 139, 250);
+  --dsw-static-violet-600: rgb(124, 58, 237);
 }
 
 body {
@@ -184,6 +194,7 @@ body {
   --dsw-alias-bg-base: rgb(255, 255, 255);
   --dsw-alias-bg-document-preview: rgb(250, 251, 253);
   --dsw-alias-bg-document-selection: color-mix(in srgb, rgb(0, 113, 227) 20%, transparent);
+  --dsw-alias-bg-presentation-stage: var(--dsw-static-neutral-1000);
   --dsw-alias-label-document-preview: var(--dsw-static-neutral-600);
   --dsw-alias-bg-layer-1: rgb(255, 255, 255);
   --dsw-alias-bg-layer-2: rgb(240, 242, 245);
@@ -194,6 +205,8 @@ body {
   --dsw-alias-bg-mask-photo: rgba(12, 12, 14, 0.88);
   --dsw-alias-bg-mask-drop: rgba(255, 255, 255, 0.84);
   --dsw-alias-bg-module-platform: var(--dsw-alias-bg-layer-2);
+  --dsw-alias-appearance-selected-fill: var(--dsw-alias-button-ghost-active-fill);
+  --dsw-alias-appearance-selected-border: var(--dsw-static-neutral-bluish-700);
   --dsw-alias-bg-multi-select: rgb(243, 245, 249);
   --dsw-alias-bg-overlay: rgb(248, 249, 251);
   --dsw-alias-bg-skeleton: rgba(0, 0, 0, 0.06);
@@ -204,6 +217,7 @@ body {
   --dsw-alias-border-l2: rgba(0, 0, 0, 0.12);
   --dsw-alias-border-l3: rgba(0, 0, 0, 0.145);
   --dsw-alias-border-l4: rgba(0, 0, 0, 0.21);
+  --dsw-alias-border-selected: var(--dsw-static-neutral-bluish-400);
   --dsw-alias-brand-primary-invert: var(--dsw-static-neutral-900);
   --dsw-alias-brand-primary-new-colorprimary-new-color: rgb(0, 113, 227);
   --dsw-alias-brand-primary: rgb(0, 113, 227);
@@ -224,16 +238,42 @@ body {
   --dsw-alias-button-tool-bar-fill-invisible: rgba(29, 29, 31, 0.36);
   --dsw-alias-button-tool-bar-fill: rgba(60, 60, 67, 0.56);
   --dsw-alias-button-tool-bar-hover: rgba(60, 60, 67, 0.76);
+  --dsw-alias-card-fill: var(--dsw-static-neutral-50);
+  --dsw-alias-card-fill-hover: var(--dsw-static-neutral-100);
+  --dsw-alias-card-tile-fill: color-mix(in srgb, var(--dsw-static-neutral-00) 50%, transparent);
+  --dsw-alias-chart-messages: var(--dsw-static-blue-450);
+  --dsw-alias-chart-system: var(--dsw-static-neutral-bluish-400);
+  --dsw-alias-chart-tools: var(--dsw-static-violet-400);
+  --dsw-alias-hovercard-bg: var(--dsw-static-neutral-bluish-850);
+  --dsw-alias-hovercard-label-primary: var(--dsw-static-neutral-bluish-00);
+  --dsw-alias-hovercard-label-secondary: var(--dsw-static-neutral-bluish-300);
+  --dsw-alias-hovercard-label-tertiary: var(--dsw-static-neutral-bluish-400);
+  --dsw-alias-hovercard-state-done: var(--dsw-static-violet-400);
+  --dsw-alias-hovercard-state-error: var(--dsw-static-red-400);
+  --dsw-alias-illustration-background: var(--dsw-static-neutral-bluish-55);
+  --dsw-alias-illustration-backing: var(--dsw-static-neutral-bluish-310);
+  --dsw-alias-illustration-detail: var(--dsw-static-neutral-bluish-310);
+  --dsw-alias-illustration-inset: var(--dsw-alias-illustration-surface);
+  --dsw-alias-illustration-shadow: var(--dsw-alias-illustration-surface);
+  --dsw-alias-illustration-surface: var(--dsw-static-neutral-bluish-90);
   --dsw-alias-interactive-bg-active: rgba(0, 0, 0, 0.085);
   --dsw-alias-interactive-bg-hover-accent: rgba(0, 113, 227, 0.08);
   --dsw-alias-interactive-bg-hover-danger: rgba(225, 29, 72, 0.09);
   --dsw-alias-interactive-bg-hover-solid: rgb(238, 238, 241);
   --dsw-alias-interactive-bg-hover: rgba(0, 0, 0, 0.045);
+  --dsw-alias-json-tree-hover: rgb(60 64 67 / 4%);
+  --dsw-alias-json-tree-icon: #5f6368;
+  --dsw-alias-json-tree-keyword: #1c00cf;
+  --dsw-alias-json-tree-number: #1c00cf;
+  --dsw-alias-json-tree-property: #881391;
+  --dsw-alias-json-tree-punctuation: #202124;
+  --dsw-alias-json-tree-string: #c41a16;
   /* Crisp high-contrast neutral Apple ink ladder (zero blue-gray wash). */
   --dsw-alias-label-caption: rgb(104, 104, 110);
   --dsw-alias-label-deep-diving: rgb(0, 113, 227);
   --dsw-alias-label-deep-diving-shimmer: rgb(56, 152, 255);
   --dsw-alias-label-dimmed: rgb(124, 124, 130);
+  --dsw-alias-label-on-color: var(--dsw-static-neutral-bluish-00);
   --dsw-alias-label-primary-bluish: rgb(29, 29, 31);
   --dsw-alias-label-primary-dimmed: rgb(44, 44, 46);
   --dsw-alias-label-primary-foreground: var(--dsw-static-neutral-00);
@@ -266,6 +306,7 @@ body {
   --dsw-alias-file-diff-deleted-bg: rgb(252, 230, 226);
   --dsw-alias-file-diff-deleted-gutter: rgb(253, 236, 233);
   --dsw-alias-file-diff-deleted-marker: rgb(186, 39, 35);
+  --dsw-alias-state-done-primary: var(--dsw-static-violet-600);
   --dsw-alias-state-error-primary: rgb(220, 38, 68);
   --dsw-alias-state-error-secondary: rgb(244, 63, 94);
   --dsw-alias-state-idle-primary: var(--dsw-static-neutral-300);
@@ -277,18 +318,25 @@ body {
   --dsw-alias-state-warn-secondary: rgb(245, 158, 11);
   --dsw-alias-state-warn-tertiary: rgb(255, 247, 232);
   --dsw-alias-switch-thumb: var(--dsw-static-neutral-00);
+  --dsw-alias-toast-action: var(--dsw-static-deepseek-400);
   --dsw-alias-toast-bg: var(--dsw-static-neutral-800);
   --dsw-alias-toast-label: var(--dsw-static-neutral-00);
   --dsw-alias-tooltip-bg: var(--dsw-static-neutral-850);
   --dsw-alias-tooltip-key-bg: color-mix(in srgb, var(--dsw-alias-tooltip-bg), white 18%);
+  --dsw-alias-tooltip-label: var(--dsw-static-neutral-bluish-00);
+  --dsw-alias-trajectory-accent: var(--dsw-static-blue-500);
   --dsw-alias-turn-trigger-bg: var(--dsw-alias-markdown-code-block);
   --dsw-alias-turn-trigger-bg-hover: var(--dsw-alias-interactive-bg-hover);
   --dsw-specific-bubble-highlight: rgb(235, 235, 240);
   --dsw-specific-bubble: var(--dsw-alias-bg-layer-2);
+  /* Black 8% in both palettes: the upload card keeps its original track value. */
+  --dsw-specific-file-upload-track: rgba(0, 0, 0, 0.08);
+  --dsw-specific-guide-hero: var(--dsw-static-neutral-200);
+  --dsw-specific-sidebar-right-flash: var(--dsw-alias-brand-primary-new-colorprimary-new-color);
   --dsw-specific-input-major: rgb(255, 255, 255);
   --dsw-specific-login-input: rgb(248, 248, 250);
-  --dsw-menu-surface-fill: rgba(255, 255, 255, 0.96);
-  --dsw-alias-menu-group-header-fill: rgba(255, 255, 255, 0.95);
+  --dsw-menu-surface-fill: rgba(252, 253, 254, 0.7);
+  --dsw-alias-menu-group-header-fill: rgba(248, 249, 250, 0.94);
   --dsw-specific-menu: var(--dsw-menu-surface-fill);
   --dsw-specific-selector: var(--dsw-alias-bg-layer-2);
   --dsw-specific-sidebar-bg: rgb(248, 249, 251);
@@ -298,38 +346,22 @@ body {
   --dsw-specific-sidebar-nav-item-hover: rgba(25, 37, 54, 0.035);
   --dsw-specific-tip: rgb(248, 249, 251);
   /* Settings cards and wells share the workspace surface scale. */
-  --dsw-alias-settings-nav-fill: var(--dsw-specific-sidebar-fill);
-  --dsw-alias-settings-canvas-fill: var(--dsw-alias-bg-document-preview);
   --dsw-alias-settings-card-fill: var(--dsw-alias-bg-layer-1);
   --dsw-alias-settings-card-stroke: var(--dsw-alias-border-l1);
-  --dsw-alias-settings-well-fill: var(--dsw-alias-bg-layer-2);
-  --dsw-alias-settings-segment-active: var(--dsw-alias-bg-layer-3);
   --dsw-alias-settings-input-fill: rgb(255, 255, 255);
   --dsw-alias-settings-input-stroke: rgba(20, 30, 45, 0.13);
   --dsw-alias-switch-track-off: rgb(209, 209, 214);
   --dsw-alias-switch-track-on: rgb(0, 113, 227);
   --dsw-alias-switch-thumb-off: rgb(255, 255, 255);
   --dsw-alias-switch-thumb-on: rgb(255, 255, 255);
-  --avenlo-card-shadow: 0 2px 8px rgba(20, 30, 45, 0.045);
-  --avenlo-graph-dot: rgba(41, 60, 82, 0.15);
-  --avenlo-meter-track: rgb(240, 242, 245);
-  --avenlo-bg-canvas-gradient: var(--dsw-alias-bg-base);
-  --avenlo-bg-hero-aurora: linear-gradient(180deg, #fafafa 0%, #ffffff 34%, #ffffff 100%);
-  --avenlo-bg-sidebar-gradient: var(--dsw-specific-sidebar-fill);
+  --avenlo-outline-button-shadow:
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.72),
+    0 1px 2px rgba(0, 0, 0, 0.055),
+    0 2px 6px -2px rgba(0, 0, 0, 0.04);
+  --avenlo-mermaid-image-filter: none;
   --avenlo-gradient-primary: var(--dsw-alias-button-primary-fill);
   --avenlo-gradient-primary-hover: var(--dsw-alias-button-primary-hover);
   --avenlo-gradient-primary-soft: rgba(0, 113, 227, 0.08);
-  --avenlo-gradient-bubble: var(--dsw-specific-bubble);
-  --avenlo-gradient-effort: linear-gradient(90deg, #38BDF8 0%, #0071E3 100%);
-  --avenlo-gradient-effort-max: linear-gradient(90deg, #0EA5E9 0%, #005BBF 100%);
-  --avenlo-gradient-mint: linear-gradient(90deg, #06C694 0%, #38BDF8 100%);
-  --avenlo-gradient-sunset: linear-gradient(90deg, #F59E0B 0%, #FB923C 100%);
-  --avenlo-gradient-berry: linear-gradient(90deg, #0EA5E9 0%, #38BDF8 100%);
-  --avenlo-gradient-nebula: linear-gradient(90deg, #0071E3 0%, #0EA5E9 100%);
-  --avenlo-gradient-ocean: linear-gradient(90deg, #0EA5E9 0%, #38BDF8 55%, #06D6A0 100%);
-  --avenlo-mesh-stage:
-    radial-gradient(64% 68% at 18% 18%, rgba(0, 0, 0, 0.025) 0%, transparent 72%),
-    linear-gradient(155deg, #f7f7f8 0%, #f5f5f7 52%, #f8f8fa 100%);
 
   color-scheme: light;
   background-color: var(--dsw-alias-bg-base);
@@ -340,6 +372,7 @@ body[data-ds-dark-theme] {
   --dsw-alias-bg-base: rgb(37, 38, 41);
   --dsw-alias-bg-document-preview: rgb(37, 38, 41);
   --dsw-alias-bg-document-selection: color-mix(in srgb, rgb(48, 148, 255) 32%, transparent);
+  --dsw-alias-bg-presentation-stage: var(--dsw-static-neutral-1000);
   --dsw-alias-label-document-preview: var(--dsw-static-neutral-300);
   --dsw-alias-bg-layer-1: rgb(48, 49, 53);
   --dsw-alias-bg-layer-2: rgb(53, 54, 58);
@@ -350,6 +383,8 @@ body[data-ds-dark-theme] {
   --dsw-alias-bg-mask-photo: rgba(0, 0, 0, 0.90);
   --dsw-alias-bg-mask-drop: rgba(48, 49, 53, 0.78);
   --dsw-alias-bg-module-platform: var(--dsw-alias-bg-layer-2);
+  --dsw-alias-appearance-selected-fill: var(--dsw-alias-button-ghost-active-fill);
+  --dsw-alias-appearance-selected-border: var(--dsw-static-neutral-bluish-500);
   --dsw-alias-bg-multi-select: var(--dsw-static-neutral-850);
   --dsw-alias-bg-overlay: var(--dsw-static-neutral-700);
   --dsw-alias-bg-skeleton: rgba(255, 255, 255, 0.08);
@@ -360,6 +395,7 @@ body[data-ds-dark-theme] {
   --dsw-alias-border-l2: rgba(255, 255, 255, 0.12);
   --dsw-alias-border-l3: rgba(255, 255, 255, 0.16);
   --dsw-alias-border-l4: rgba(255, 255, 255, 0.22);
+  --dsw-alias-border-selected: var(--dsw-static-neutral-bluish-400);
   --dsw-alias-brand-primary-invert: var(--dsw-static-neutral-50);
   --dsw-alias-brand-primary-new-colorprimary-new-color: rgb(48, 148, 255);
   --dsw-alias-brand-primary: rgb(48, 148, 255);
@@ -379,15 +415,41 @@ body[data-ds-dark-theme] {
   --dsw-alias-button-tool-bar-fill-invisible: rgba(31, 31, 31, 0.36);
   --dsw-alias-button-tool-bar-fill: rgba(110, 110, 115, 0.55);
   --dsw-alias-button-tool-bar-hover: rgba(142, 142, 147, 0.72);
+  --dsw-alias-card-fill: var(--dsw-static-neutral-850);
+  --dsw-alias-card-fill-hover: var(--dsw-static-neutral-800);
+  --dsw-alias-card-tile-fill: color-mix(in srgb, var(--dsw-static-neutral-00) 5%, transparent);
+  --dsw-alias-chart-messages: var(--dsw-static-blue-450);
+  --dsw-alias-chart-system: var(--dsw-static-neutral-bluish-400);
+  --dsw-alias-chart-tools: var(--dsw-static-violet-400);
+  --dsw-alias-hovercard-bg: var(--dsw-static-neutral-bluish-850);
+  --dsw-alias-hovercard-label-primary: var(--dsw-static-neutral-bluish-00);
+  --dsw-alias-hovercard-label-secondary: var(--dsw-static-neutral-bluish-300);
+  --dsw-alias-hovercard-label-tertiary: var(--dsw-static-neutral-bluish-400);
+  --dsw-alias-hovercard-state-done: var(--dsw-static-violet-400);
+  --dsw-alias-hovercard-state-error: var(--dsw-static-red-400);
+  --dsw-alias-illustration-background: var(--dsw-static-neutral-bluish-850);
+  --dsw-alias-illustration-backing: var(--dsw-static-neutral-bluish-750);
+  --dsw-alias-illustration-detail: var(--dsw-static-neutral-bluish-600);
+  --dsw-alias-illustration-inset: var(--dsw-alias-illustration-backing);
+  --dsw-alias-illustration-shadow: var(--dsw-alias-illustration-backing);
+  --dsw-alias-illustration-surface: var(--dsw-static-neutral-bluish-700);
   --dsw-alias-interactive-bg-active: rgba(255, 255, 255, 0.14);
   --dsw-alias-interactive-bg-hover-accent: rgba(48, 148, 255, 0.16);
   --dsw-alias-interactive-bg-hover-danger: rgba(251, 113, 133, 0.16);
   --dsw-alias-interactive-bg-hover-solid: rgb(44, 44, 48);
   --dsw-alias-interactive-bg-hover: rgba(255, 255, 255, 0.08);
+  --dsw-alias-json-tree-hover: rgb(232 234 237 / 5%);
+  --dsw-alias-json-tree-icon: #9aa0a6;
+  --dsw-alias-json-tree-keyword: #99c8ff;
+  --dsw-alias-json-tree-number: #99c8ff;
+  --dsw-alias-json-tree-property: #5db0d7;
+  --dsw-alias-json-tree-punctuation: #e8eaed;
+  --dsw-alias-json-tree-string: #f28b82;
   --dsw-alias-label-caption: rgb(152, 152, 157);
   --dsw-alias-label-deep-diving: rgb(78, 166, 255);
   --dsw-alias-label-deep-diving-shimmer: rgb(147, 197, 253);
   --dsw-alias-label-dimmed: rgb(124, 124, 130);
+  --dsw-alias-label-on-color: var(--dsw-static-neutral-bluish-00);
   --dsw-alias-label-primary-bluish: rgb(245, 245, 247);
   --dsw-alias-label-primary-dimmed: rgb(229, 229, 234);
   --dsw-alias-label-primary-foreground: rgb(255, 255, 255);
@@ -420,6 +482,7 @@ body[data-ds-dark-theme] {
   --dsw-alias-file-diff-deleted-bg: rgb(60, 31, 27);
   --dsw-alias-file-diff-deleted-gutter: rgb(40, 19, 14);
   --dsw-alias-file-diff-deleted-marker: rgb(250, 66, 62);
+  --dsw-alias-state-done-primary: var(--dsw-static-violet-400);
   --dsw-alias-state-error-primary: rgb(251, 113, 133);
   --dsw-alias-state-error-secondary: rgb(251, 113, 133);
   --dsw-alias-state-idle-primary: var(--dsw-static-neutral-600);
@@ -431,18 +494,24 @@ body[data-ds-dark-theme] {
   --dsw-alias-state-warn-secondary: rgb(253, 210, 96);
   --dsw-alias-state-warn-tertiary: rgb(52, 38, 22);
   --dsw-alias-switch-thumb: var(--dsw-static-neutral-400);
+  --dsw-alias-toast-action: var(--dsw-static-deepseek-400);
   --dsw-alias-toast-bg: var(--dsw-alias-bg-layer-2);
   --dsw-alias-toast-label: var(--dsw-static-neutral-00);
   --dsw-alias-turn-trigger-bg: var(--dsw-alias-interactive-bg-hover);
   --dsw-alias-turn-trigger-bg-hover: var(--dsw-alias-interactive-bg-active);
   --dsw-alias-tooltip-bg: var(--dsw-alias-bg-layer-2);
   --dsw-alias-tooltip-key-bg: color-mix(in srgb, var(--dsw-alias-tooltip-bg), white 18%);
-  --dsw-specific-bubble-highlight: var(--dsw-alias-bg-layer-3);
+  --dsw-alias-tooltip-label: var(--dsw-static-neutral-bluish-00);
+  --dsw-alias-trajectory-accent: var(--dsw-static-blue-500);
+  --dsw-specific-bubble-highlight: rgb(68, 70, 76);
   --dsw-specific-bubble: var(--dsw-alias-bg-layer-2);
+  --dsw-specific-file-upload-track: rgba(0, 0, 0, 0.08);
+  --dsw-specific-guide-hero: var(--dsw-static-neutral-700);
+  --dsw-specific-sidebar-right-flash: var(--dsw-static-neutral-00);
   --dsw-specific-input-major: var(--dsw-alias-bg-layer-2);
   --dsw-specific-login-input: rgb(19, 19, 21);
-  --dsw-menu-surface-fill: rgba(67, 69, 74, 0.45);
-  --dsw-alias-menu-group-header-fill: rgba(28, 28, 30, 0.95);
+  --dsw-menu-surface-fill: rgba(48, 49, 54, 0.64);
+  --dsw-alias-menu-group-header-fill: rgba(48, 49, 54, 0.94);
   --dsw-specific-menu: var(--dsw-menu-surface-fill);
   --dsw-specific-selector: var(--dsw-alias-bg-layer-3);
   --dsw-specific-sidebar-bg: rgb(28, 29, 32);
@@ -451,12 +520,8 @@ body[data-ds-dark-theme] {
   --dsw-specific-sidebar-nav-item-active: rgb(46, 48, 54);
   --dsw-specific-sidebar-nav-item-hover: rgba(255, 255, 255, 0.06);
   --dsw-specific-tip: var(--dsw-alias-bg-layer-3);
-  --dsw-alias-settings-nav-fill: var(--dsw-specific-sidebar-fill);
-  --dsw-alias-settings-canvas-fill: var(--dsw-alias-bg-document-preview);
   --dsw-alias-settings-card-fill: var(--dsw-alias-bg-layer-1);
   --dsw-alias-settings-card-stroke: var(--dsw-alias-border-l1);
-  --dsw-alias-settings-well-fill: rgb(32, 33, 36);
-  --dsw-alias-settings-segment-active: var(--dsw-alias-bg-layer-3);
   --dsw-alias-settings-input-fill: rgb(40, 41, 45);
   --dsw-alias-settings-input-stroke: rgba(255, 255, 255, 0.14);
   --dsw-alias-switch-track-off: rgb(62, 62, 66);
@@ -475,27 +540,14 @@ body[data-ds-dark-theme] {
   --avenlo-hue-copper: rgb(220, 153, 113);
   --avenlo-hue-slate: rgb(157, 174, 214);
   --avenlo-hue-tangerine: rgb(255, 152, 82);
-  --avenlo-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
-  --avenlo-graph-dot: rgba(255, 255, 255, 0.10);
-  /* White at 7% over graphite L1, opaque for consistent meter contrast. */
-  --avenlo-meter-track: rgb(62, 63, 67);
-  --avenlo-bg-canvas-gradient: var(--dsw-alias-bg-base);
-  --avenlo-bg-hero-aurora: linear-gradient(180deg, #28292d 0%, var(--dsw-alias-bg-base) 38%);
-  --avenlo-bg-sidebar-gradient: var(--dsw-specific-sidebar-fill);
+  --avenlo-outline-button-shadow:
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.08),
+    0 1px 3px rgba(0, 0, 0, 0.32);
+  --avenlo-mermaid-image-filter: invert(0.92) hue-rotate(180deg);
   --avenlo-gradient-primary: var(--dsw-alias-button-primary-fill);
   --avenlo-gradient-primary-hover: var(--dsw-alias-button-primary-hover);
   --avenlo-gradient-primary-soft: rgba(48, 148, 255, 0.14);
-  --avenlo-gradient-bubble: var(--dsw-specific-bubble);
-  --avenlo-gradient-effort: linear-gradient(90deg, #38BDF8 0%, #3094FF 100%);
-  --avenlo-gradient-effort-max: linear-gradient(90deg, #38BDF8 0%, #0A84FF 100%);
-  --avenlo-gradient-mint: linear-gradient(90deg, #10E0A8 0%, #38BDF8 100%);
-  --avenlo-gradient-sunset: linear-gradient(90deg, #FBBF24 0%, #FB923C 100%);
-  --avenlo-gradient-berry: linear-gradient(90deg, #38BDF8 0%, #60A5FA 100%);
-  --avenlo-gradient-nebula: linear-gradient(90deg, #3094FF 0%, #38BDF8 100%);
-  --avenlo-gradient-ocean: linear-gradient(90deg, #38BDF8 0%, #67E8F9 55%, #2DD4BF 100%);
-  --avenlo-mesh-stage:
-    radial-gradient(64% 68% at 18% 18%, rgba(255, 255, 255, 0.035) 0%, transparent 72%),
-    linear-gradient(155deg, #28292d 0%, #252629 52%, #26272b 100%);
+
   color-scheme: dark;
 }
 
@@ -507,4 +559,30 @@ html[data-platform='darwin'] body {
 
 html[data-platform='darwin'] body[data-ds-dark-theme] {
   --dsw-specific-menu: rgba(48, 49, 54, 0.94);
+}
+
+/* macOS vibrancy sidebar: glass control fills (the collapsed rail drops the
+ * light fill but keeps the dark one), the column's top and bottom
+ * washes with their fully transparent ends, and its translucent tint. Dark drops the tint's blue cast (it reads
+ * purple over dark fills) and thins it so more wallpaper shows. */
+html[data-platform='darwin'] body {
+  --dsw-specific-sidebar-glass-collapsed-fill: transparent;
+  --dsw-specific-sidebar-glass-collapsed-hover: var(--dsw-alias-interactive-bg-hover);
+  --dsw-specific-sidebar-glass-fill: rgb(255 255 255 / 0.55);
+  --dsw-specific-sidebar-glass-hover: rgb(255 255 255 / 0.3);
+  --dsw-specific-sidebar-tint: color-mix(in srgb, color-mix(in srgb, var(--dsw-specific-sidebar-fill) 97%, rgb(122 155 240)) 40%, transparent);
+  --dsw-specific-sidebar-wash-bottom: rgb(143 137 184 / 0.09);
+  --dsw-specific-sidebar-wash-bottom-clear: rgb(143 137 184 / 0);
+  --dsw-specific-sidebar-wash-top: rgb(122 155 240 / 0.1);
+  --dsw-specific-sidebar-wash-top-clear: rgb(122 155 240 / 0);
+}
+
+html[data-platform='darwin'] body[data-ds-dark-theme] {
+  --dsw-specific-sidebar-glass-collapsed-fill: var(--dsw-specific-sidebar-glass-fill);
+  --dsw-specific-sidebar-glass-collapsed-hover: var(--dsw-specific-sidebar-glass-hover);
+  --dsw-specific-sidebar-glass-fill: rgb(255 255 255 / 0.15);
+  --dsw-specific-sidebar-glass-hover: rgb(255 255 255 / 0.2);
+  --dsw-specific-sidebar-tint: color-mix(in srgb, var(--dsw-specific-sidebar-fill) 50%, transparent);
+  --dsw-specific-sidebar-wash-bottom: rgb(143 137 184 / 0.07);
+  --dsw-specific-sidebar-wash-top: rgb(122 155 240 / 0.08);
 }

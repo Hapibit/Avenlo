@@ -1,0 +1,31 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/client/ui-avenlo-kit/README.md
+/:
+  en: 3fde5991e24f62e3
+  zh: 036936e66e176530
+/deepseek-ai-dsh-client-ui-avenlo-kit:
+  en: f1bd020c0d7ce57d
+  zh: 96c235ad03b5b34e
+/deepseek-ai-dsh-client-ui-avenlo-kit/summary:
+  en: 35a4d58d1b214286
+  zh: 4630c0c826703f25
+/deepseek-ai-dsh-client-ui-avenlo-kit/table-of-contents:
+  en: e3061183a3cb2b0f
+  zh: a3084bbc9f5c0172
+/deepseek-ai-dsh-client-ui-avenlo-kit/exports-and-styling:
+  en: d9da48ebf6ba31d6
+  zh: e90fe3a565ebf02e
+/deepseek-ai-dsh-client-ui-avenlo-kit/model-experience:
+  en: 7a2c97526b337d9f
+  zh: 2380e8ded74050ed
+/deepseek-ai-dsh-client-ui-avenlo-kit/model-experience/kv-cache-effect:
+  en: ca75c51c89c2c9b0
+  zh: d8ae7dbf00b3cc1f
+/deepseek-ai-dsh-client-ui-avenlo-kit/known-limitations-and-deferred-work:
+  en: 2db4dcbd3fb7df51
+  zh: 1a4c104482461b38
+/deepseek-ai-dsh-client-ui-avenlo-kit/known-limitations-and-deferred-work/dev-note:
+  en: e67f633dc6fe7773
+  zh: 3bb0c20c93f16f98

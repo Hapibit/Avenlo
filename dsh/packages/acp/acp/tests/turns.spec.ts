@@ -1,18 +1,14 @@
+import { AcpSession } from '../src/session.ts'
 import { mountWorkingDirectoryFixture } from '../../../subagent/subagent/tests/working-directory-fixture.ts'
 import { createUserMessage, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { PROTOCOL_VERSION } from '@agentclientprotocol/sdk'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import { setImmediate } from 'node:timers/promises'
-import GoalService from '@deepseek-ai/dsh-goal'
-import * as goalDriver from '@deepseek-ai/dsh-goal-round-driver'
-import * as toolGoal from '@deepseek-ai/dsh-tool-goal'
 import SubagentRuntime, { NO_START_CAPABILITIES } from '@deepseek-ai/dsh-subagent'
-import { defineContentToolFixture } from '@deepseek-ai/dsh-tools'
-import type { PeerId, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
+import { defineContentToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import { toolCallResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
-import { AcpSession } from '../src/session.ts'
 import {
   errorResponse,
   makeBridgeHarness,
@@ -20,6 +16,7 @@ import {
   textResponse,
   type BridgeHarness,
 } from './harness.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -45,7 +42,7 @@ async function installDelegationTool(ctx: BridgeHarness['ctx']): Promise<() => b
   await ctx.plugin(SubagentRuntime)
   ctx.subagents.registerProvider({
     name: 'local-test', capabilities: NO_START_CAPABILITIES, inheritsParentContext: false,
-    prepareContinuable: () => Promise.resolve({}),
+    continuable: true,
   })
   let delegated = false
   ctx.tools.register(defineContentToolFixture({
@@ -54,7 +51,7 @@ async function installDelegationTool(ctx: BridgeHarness['ctx']): Promise<() => b
       if (exec.agent === undefined) throw new Error('delegation fixture requires an Agent')
       const child = await ctx.subagents.startActivation({
         provider: 'local-test', label: 'later child', delivery: 'caller', signal: exec.signal,
-        request: { parent: exec.agent, prompt: [{ type: 'text', text: 'later child task' }] },
+        parent: exec.agent, prompt: [{ type: 'text', text: 'later child task' }],
       })
       const result = await child.result
       delegated = result.stopReason === 'completed'
@@ -188,18 +185,65 @@ describe('ACP prompt lifecycle', () => {
     expect(messageText(harness)).toBe('')
   })
 
-  it('rejects an ordinary plugin failure through the same prompt boundary', async () => {
-    harness = await makeBridgeHarness({ script: [textResponse('must not run')] })
-    harness.ctx.on('agent/pre-step', () => { throw new Error('plugin pre-step failed') })
+  it('rejects a pre-step failure and runs the queued prompt on the next wake', async () => {
+    harness = await makeBridgeHarness({ script: [textResponse('first ran'), textResponse('second ran')] })
+    const stopFailing = harness.ctx.on('agent/pre-step', () => { throw new Error('plugin pre-step failed') })
     const sessionId = await newSession(harness)
-    await expect(harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'go' }] }))
+    await expect(harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'first' }] }))
       .rejects.toThrow(/turn failed: plugin pre-step failed/)
+    const agent = harness.ctx.agents.get(brandString<SessionId>(sessionId))!
+    expect(agent.inbox.nextTurn.map(message => message.content)).toEqual([[{ type: 'text', text: 'first' }]])
+    expect(messageText(harness)).toBe('')
+
+    stopFailing()
+    await expect(harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'second' }] }))
+      .resolves.toEqual({ stopReason: 'end_turn' })
+    expect(messageText(harness)).toBe('first ransecond ran')
+    expect(agent.session.snapshotEvents().flatMap(event =>
+      event.type === 'user/message' ? [event.data.content] : [],
+    )).toEqual([
+      [{ type: 'text', text: 'first' }],
+      [{ type: 'text', text: 'second' }],
+    ])
+  })
+
+  it('keeps a rejected prompt queued behind unrelated input', async () => {
+    harness = await makeBridgeHarness({ script: [
+      textResponse('old reminder ran'), textResponse('blocked prompt ran'), textResponse('next prompt ran'),
+    ] })
+    const sessionId = await newSession(harness)
+    const agent = harness.ctx.agents.get(brandString<SessionId>(sessionId))!
+    const reminder = createUserMessage({ content: [{ type: 'text', text: 'old reminder' }], source: { kind: 'test' } })
+    const stopFailing = harness.ctx.on('agent/pre-step', ({ messages }, next) => {
+      if (messages.some(message => message.id === reminder.id)) throw new Error('old reminder failed')
+      return next()
+    })
+
+    agent.followup(reminder)
+    await agent.whenIdle()
+    expect(agent.inbox.nextTurn.map(message => message.id)).toEqual([reminder.id])
+    await expect(harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'blocked prompt' }] }))
+      .rejects.toThrow(/old reminder failed/)
+    expect(agent.inbox.nextTurn.map(message => message.content)).toEqual([
+      reminder.content, [{ type: 'text', text: 'blocked prompt' }],
+    ])
+
+    stopFailing()
+    await expect(harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'next prompt' }] }))
+      .resolves.toEqual({ stopReason: 'end_turn' })
+    expect(agent.session.snapshotEvents().flatMap(event =>
+      event.type === 'user/message' ? [event.data.content] : [],
+    )).toEqual([
+      reminder.content,
+      [{ type: 'text', text: 'blocked prompt' }],
+      [{ type: 'text', text: 'next prompt' }],
+    ])
   })
 
   it('rejects a turn-start failure before the prompt is claimed', async () => {
     harness = await makeBridgeHarness({ script: [textResponse('must not run')] })
     const sessionId = await newSession(harness)
-    const agent = harness.ctx.agents.get(SessionId(sessionId))!
+    const agent = harness.ctx.agents.get(brandString<SessionId>(sessionId))!
     const append = agent.session.append.bind(agent.session)
     vi.spyOn(agent.session, 'append').mockImplementation(((type: string, ...rest: never[]) => {
       if (type === 'turn/start') throw new Error('turn start unavailable')
@@ -214,12 +258,12 @@ describe('ACP prompt lifecycle', () => {
   it.each(['turn/start', 'turn/end'] as const)('rejects a later %s append failure after an earlier completed turn', async (failedEvent) => {
     harness = await makeBridgeHarness({ script: [textResponse('waiting'), textResponse('summary')] })
     const sessionId = await newSession(harness)
-    const parent = harness.ctx.agents.get(SessionId(sessionId))!
+    const parent = harness.ctx.agents.get(brandString<SessionId>(sessionId))!
     const append = parent.session.append.bind(parent.session)
     const appendSpy = vi.spyOn(parent.session, 'append')
     const failures: number[] = []
     harness.ctx.on('agent/error', ({ turn }) => { failures.push(turn) })
-    const waitForChildren = vi.fn().mockImplementationOnce(() => {
+    const waitForTreeWork = vi.fn().mockImplementationOnce(() => {
       appendSpy.mockImplementation(((type: string, ...rest: never[]) => {
         if (type === failedEvent) throw new Error(`summary ${failedEvent} unavailable`)
         return (append as (...args: never[]) => unknown)(type as never, ...rest)
@@ -227,7 +271,7 @@ describe('ACP prompt lifecycle', () => {
       parent.followup(createUserMessage({ content: [{ type: 'text', text: 'child result' }], source: { kind: 'test' } }))
       return Promise.resolve(true)
     }).mockResolvedValue(false)
-    harness.ctx.provide('subagents', { waitForChildren, drainDescendants: vi.fn() } as never)
+    harness.ctx.provide('subagents', { waitForTreeWork, drainDescendants: vi.fn() } as never)
     try {
       await expect(harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'delegate' }] }))
         .rejects.toThrow(`summary ${failedEvent} unavailable`)
@@ -251,7 +295,7 @@ describe('ACP prompt lifecycle', () => {
   it('correlates the owning prompt when a synchronous injection joins its first step', async () => {
     harness = await makeBridgeHarness({ script: [textResponse('real answer')] })
     const sessionId = await newSession(harness)
-    const agent = harness.ctx.agents.get(SessionId(sessionId))!
+    const agent = harness.ctx.agents.get(brandString<SessionId>(sessionId))!
     let injected = false
     harness.ctx.on('agent/inbox/inserted', ({ agent: subject, message }) => {
       if (subject === agent && message.source.kind === 'user' && !injected) {
@@ -268,7 +312,7 @@ describe('ACP prompt lifecycle', () => {
   it('ignores an autonomous message turn while correlating the client turn', async () => {
     harness = await makeBridgeHarness({ script: ['hang'] })
     const sessionId = await newSession(harness)
-    const agent = harness.ctx.agents.get(SessionId(sessionId))!
+    const agent = harness.ctx.agents.get(brandString<SessionId>(sessionId))!
     let autonomousStarted!: () => void
     const started = new Promise<void>((resolve) => { autonomousStarted = resolve })
     harness.ctx.on('agent/assistant-stream', ({ agent: subject, frame }) => {
@@ -324,7 +368,7 @@ describe('ACP prompt lifecycle', () => {
     harness = await makeBridgeHarness({ script: ['hang'] })
     const sessionId = await newSession(harness)
     const first = harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'one' }] })
-    await vi.waitFor(() => { expect(harness!.ctx.agents.get(SessionId(sessionId))?.status).toBe('running') })
+    await vi.waitFor(() => { expect(harness!.ctx.agents.get(brandString<SessionId>(sessionId))?.status).toBe('running') })
     await expect(harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'two' }] }))
       .rejects.toThrow(/already in flight/)
     await harness.client.cancel({ sessionId })
@@ -339,7 +383,7 @@ describe('ACP prompt lifecycle', () => {
       { sessionId, prompt: [{ type: 'text', text: 'one' }] },
       { cancellationSignal: controller.signal },
     )
-    await vi.waitFor(() => { expect(harness!.ctx.agents.get(SessionId(sessionId))?.status).toBe('running') })
+    await vi.waitFor(() => { expect(harness!.ctx.agents.get(brandString<SessionId>(sessionId))?.status).toBe('running') })
 
     controller.abort()
 
@@ -384,7 +428,7 @@ describe('ACP prompt lifecycle', () => {
 
     await expect(first).resolves.toEqual({ stopReason: 'cancelled' })
     expect(harness.adapter.requests).toEqual([])
-    const events = harness.ctx.agents.get(SessionId(sessionId))?.session.snapshotEvents() ?? []
+    const events = harness.ctx.agents.get(brandString<SessionId>(sessionId))?.session.snapshotEvents() ?? []
     expect(events.some(event => event.type === 'user/message' || event.type === 'turn/start')).toBe(false)
   })
 
@@ -397,7 +441,7 @@ describe('ACP prompt lifecycle', () => {
       return releaseValidation.promise
     }
     const sessionId = await newSession(harness)
-    const agent = harness.ctx.agents.get(SessionId(sessionId))!
+    const agent = harness.ctx.agents.get(brandString<SessionId>(sessionId))!
     agent.followup(createUserMessage({
       content: [{ type: 'text', text: 'unrelated work' }],
       source: { kind: 'test' },
@@ -420,7 +464,8 @@ describe('ACP prompt lifecycle', () => {
   })
 
   it('does not attribute an unrelated Agent failure during prompt admission', async () => {
-    harness = await makeBridgeHarness({ imageCapable: true, script: [textResponse('answer')] })
+    // The unrelated work's failed Turn returns it to next-turn; the prompt's wake runs it first.
+    harness = await makeBridgeHarness({ imageCapable: true, script: [textResponse('unrelated answer'), textResponse('answer')] })
     const validationStarted = Promise.withResolvers<undefined>()
     const releaseValidation = Promise.withResolvers<undefined>()
     harness.attachments!.beforeValidate = () => {
@@ -434,7 +479,7 @@ describe('ACP prompt lifecycle', () => {
       throw new Error('unrelated pre-step failure')
     })
     const sessionId = await newSession(harness)
-    const agent = harness.ctx.agents.get(SessionId(sessionId))!
+    const agent = harness.ctx.agents.get(brandString<SessionId>(sessionId))!
     const prompt = harness.client.prompt({
       sessionId,
       prompt: [{ type: 'image', data: 'AQ==', mimeType: 'image/png' }],
@@ -449,7 +494,8 @@ describe('ACP prompt lifecycle', () => {
     releaseValidation.resolve(undefined)
 
     await expect(prompt).resolves.toEqual({ stopReason: 'end_turn' })
-    expect(messageText(harness)).toBe('answer')
+    // The mirrored transcript carries the returned work's answer, then the prompt's own.
+    expect(messageText(harness)).toBe('unrelated answeranswer')
   })
 
   it('does not queue admitted content into an agent retired during storage', async () => {
@@ -475,13 +521,16 @@ describe('ACP prompt lifecycle', () => {
     expect(harness.adapter.requests).toEqual([])
   })
 
-  it('honors cancellation in the admission-to-followup handoff gap', async () => {
+  it('cancels after image storage completes before admission receives the result', async () => {
     harness = await makeBridgeHarness({ imageCapable: true, script: [] })
     const sessionId = await newSession(harness)
     const saveImages = harness.attachments!.saveImages.bind(harness.attachments!)
+    const cancel = vi.spyOn(AcpSession.prototype, 'cancel')
+    onTestFinished(() => { cancel.mockRestore() })
     vi.spyOn(harness.attachments!, 'saveImages').mockImplementationOnce(async (inputs) => {
       const refs = await saveImages(inputs)
-      queueMicrotask(() => { void harness!.client.cancel({ sessionId }) })
+      await harness!.client.cancel({ sessionId })
+      await vi.waitFor(() => { expect(cancel).toHaveBeenCalledOnce() })
       return refs
     })
 
@@ -495,7 +544,7 @@ describe('ACP prompt lifecycle', () => {
   it('wraps an unexpected same-process followup failure and frees the prompt slot', async () => {
     harness = await makeBridgeHarness({ script: [] })
     const sessionId = await newSession(harness)
-    const agent = harness.ctx.agents.get(SessionId(sessionId))!
+    const agent = harness.ctx.agents.get(brandString<SessionId>(sessionId))!
     vi.spyOn(agent, 'followup').mockImplementationOnce(() => { throw new Error('synthetic followup failure') })
 
     await expect(harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'go' }] }))
@@ -506,7 +555,7 @@ describe('ACP prompt lifecycle', () => {
     harness = await makeBridgeHarness({ script: ['hang'] })
     const sessionId = await newSession(harness)
     const prompt = harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'go' }] })
-    const agent = harness.ctx.agents.get(SessionId(sessionId))!
+    const agent = harness.ctx.agents.get(brandString<SessionId>(sessionId))!
     await vi.waitFor(() => { expect(agent.status).toBe('running') })
     await harness.client.cancel({ sessionId })
     await expect(prompt).resolves.toEqual({ stopReason: 'cancelled' })
@@ -519,7 +568,7 @@ describe('ACP prompt lifecycle', () => {
     harness = await makeBridgeHarness({ script: ['hang'] })
     const sessionId = await newSession(harness)
     const prompt = harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'go' }] })
-    const agent = harness.ctx.agents.get(SessionId(sessionId))!
+    const agent = harness.ctx.agents.get(brandString<SessionId>(sessionId))!
     await vi.waitFor(() => { expect(agent.status).toBe('running') })
     // A hook or another owner cancels the agent: the ACP client never called
     // session/cancel, so this is ordinary quiescence and reports end_turn.
@@ -530,7 +579,7 @@ describe('ACP prompt lifecycle', () => {
   it('cancels autonomous running work without an in-flight prompt', async () => {
     harness = await makeBridgeHarness({ script: ['hang'] })
     const sessionId = await newSession(harness)
-    const agent = harness.ctx.agents.get(SessionId(sessionId))!
+    const agent = harness.ctx.agents.get(brandString<SessionId>(sessionId))!
     agent.followup(createUserMessage({
       content: [{ type: 'text', text: 'autonomous work' }],
       source: { kind: 'test' },
@@ -559,7 +608,7 @@ describe('ACP prompt lifecycle', () => {
     harness = await makeBridgeHarness({ script: ['hang', textResponse('next')] })
     const sessionId = await newSession(harness)
     const first = harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'one' }] })
-    await vi.waitFor(() => { expect(harness!.ctx.agents.get(SessionId(sessionId))?.status).toBe('running') })
+    await vi.waitFor(() => { expect(harness!.ctx.agents.get(brandString<SessionId>(sessionId))?.status).toBe('running') })
     await harness.client.cancel({ sessionId })
     await expect(first).resolves.toEqual({ stopReason: 'cancelled' })
 
@@ -574,7 +623,7 @@ describe('ACP prompt lifecycle', () => {
     harness = await makeBridgeHarness({ script: [errorResponse('transient boom'), textResponse('recovered')] })
     // A recovery policy: schedule one retry for the failed request.
     let retried = false
-    harness.ctx.on('agent/request-error', async () => {
+    harness.ctx.on('agent/request-finish', async () => {
       if (!retried) {
         retried = true
         return { kind: 'retry' }
@@ -592,13 +641,13 @@ describe('ACP prompt lifecycle', () => {
       outcome === 'completed' ? textResponse('summary') : errorResponse('summary failed'),
     ] })
     const sessionId = await newSession(harness)
-    const parent = harness.ctx.agents.get(SessionId(sessionId))!
+    const parent = harness.ctx.agents.get(brandString<SessionId>(sessionId))!
     const waiting = Promise.withResolvers<undefined>()
     const children = Promise.withResolvers<boolean>()
-    const waitForChildren = vi.fn()
+    const waitForTreeWork = vi.fn()
       .mockImplementationOnce(() => { waiting.resolve(undefined); return children.promise })
       .mockResolvedValue(false)
-    harness.ctx.provide('subagents', { waitForChildren, drainDescendants: vi.fn() } as never)
+    harness.ctx.provide('subagents', { waitForTreeWork, drainDescendants: vi.fn() } as never)
     let settled = false
     const prompt = harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'delegate' }] })
     const observed = prompt.then(() => { settled = true }, () => { settled = true })
@@ -620,11 +669,11 @@ describe('ACP prompt lifecycle', () => {
     const sessionId = await newSession(harness)
     const waiting = Promise.withResolvers<undefined>()
     const children = Promise.withResolvers<boolean>()
-    const waitForChildren = vi.fn()
+    const waitForTreeWork = vi.fn()
       .mockImplementationOnce(() => { waiting.resolve(undefined); return children.promise })
       .mockResolvedValue(false)
     const drainDescendants = vi.fn()
-    harness.ctx.provide('subagents', { waitForChildren, drainDescendants } as never)
+    harness.ctx.provide('subagents', { waitForTreeWork, drainDescendants } as never)
     const first = harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'delegate' }] })
     await waiting.promise
     await harness.client.cancel({ sessionId })
@@ -645,10 +694,10 @@ describe('ACP prompt lifecycle', () => {
     const ctx = harness.ctx
     const delegated = await installDelegationTool(ctx)
     const sessionId = await newSession(harness)
-    const parent = ctx.agents.get(SessionId(sessionId))!
+    const parent = ctx.agents.get(brandString<SessionId>(sessionId))!
     const waiting = Promise.withResolvers<undefined>()
     const children = Promise.withResolvers<boolean>()
-    vi.spyOn(ctx.subagents, 'waitForChildren').mockImplementationOnce(() => {
+    vi.spyOn(ctx.subagents, 'waitForTreeWork').mockImplementationOnce(() => {
       waiting.resolve(undefined)
       return children.promise
     })
@@ -753,7 +802,7 @@ describe('ACP prompt lifecycle', () => {
       yield* stream(options)
     })
     const sessionId = await newSession(harness)
-    const parent = ctx.agents.get(SessionId(sessionId))!
+    const parent = ctx.agents.get(brandString<SessionId>(sessionId))!
     let result: { stopReason: string } | undefined
     const first = harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'interrupted image' }] })
       .then((value) => { result = value; return value })
@@ -799,7 +848,7 @@ describe('ACP prompt lifecycle', () => {
     const ctx = harness.ctx
     const delegated = await installDelegationTool(ctx)
     const sessionId = await newSession(harness)
-    const parent = ctx.agents.get(SessionId(sessionId))!
+    const parent = ctx.agents.get(brandString<SessionId>(sessionId))!
     const queued = Promise.withResolvers<undefined>()
     ctx.on('agent/inbox/inserted', ({ agent, message }) => {
       if (agent === parent && message.content.some(block => block.type === 'text' && block.text === 'queued prompt')) {
@@ -866,7 +915,7 @@ describe('ACP prompt lifecycle', () => {
       { type: 'finish', reason: { kind: 'stop' } },
     ])
     const sessionId = await newSession(harness)
-    const parent = harness.ctx.agents.get(SessionId(sessionId))!
+    const parent = harness.ctx.agents.get(brandString<SessionId>(sessionId))!
     const reading = Promise.withResolvers<undefined>()
     const delivery = Promise.withResolvers<undefined>()
     harness.attachments!.beforeRead = async () => {
@@ -874,11 +923,11 @@ describe('ACP prompt lifecycle', () => {
       await delivery.promise
       if (fail) throw new Error('summary image unavailable')
     }
-    const waitForChildren = vi.fn().mockImplementationOnce(() => {
+    const waitForTreeWork = vi.fn().mockImplementationOnce(() => {
       parent.followup(createUserMessage({ content: [{ type: 'text', text: 'child result' }], source: { kind: 'test' } }))
       return Promise.resolve(true)
     }).mockResolvedValue(false)
-    harness.ctx.provide('subagents', { waitForChildren, drainDescendants: vi.fn() } as never)
+    harness.ctx.provide('subagents', { waitForTreeWork, drainDescendants: vi.fn() } as never)
     let settled = false
     const prompt = harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'delegate' }] })
     const observed = prompt.then(() => { settled = true }, () => { settled = true })
@@ -909,9 +958,9 @@ describe('ACP prompt lifecycle', () => {
       return releaseImage.promise
     }
     const sessionId = await newSession(harness)
-    const parent = ctx.agents.get(SessionId(sessionId))!
+    const parent = ctx.agents.get(brandString<SessionId>(sessionId))!
     const noChildren = Promise.withResolvers<undefined>()
-    vi.spyOn(ctx.subagents, 'waitForChildren').mockImplementationOnce(() => {
+    vi.spyOn(ctx.subagents, 'waitForTreeWork').mockImplementationOnce(() => {
       noChildren.resolve(undefined)
       return Promise.resolve(false)
     })
@@ -953,7 +1002,7 @@ describe('ACP prompt lifecycle', () => {
   it('a failed turn with no retry still rejects', async () => {
     harness = await makeBridgeHarness({ script: [errorResponse('terminal boom')] })
     let offered = 0
-    harness.ctx.on('agent/request-error', async () => { offered += 1 })
+    harness.ctx.on('agent/request-finish', async () => { offered += 1 })
     const sessionId = await newSession(harness)
     await expect(harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'go' }] }))
       .rejects.toThrow(/turn failed: terminal boom/)
@@ -991,244 +1040,5 @@ describe('ACP prompt lifecycle', () => {
 
     await expect(harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'go' }] }))
       .rejects.toThrow(/turn failed: pre-step exploded/)
-  })
-
-  it('admits ACP prompts for direct goal creation while keeping hasWebPromptAdmission false', async () => {
-    harness = await makeBridgeHarness({ script: [] })
-    await harness.ctx.plugin(GoalService)
-    await harness.ctx.plugin(goalDriver)
-    await harness.ctx.plugin(toolGoal)
-
-    const sessionId = await newSession(harness)
-    const agent = harness.ctx.agents.get(SessionId(sessionId))!
-    let step = 0
-    let observedDirect: boolean | undefined
-    let observedWeb: boolean | undefined
-    vi.spyOn(harness.adapter, 'stream').mockImplementation(async function* (options) {
-      harness!.adapter.requests.push(options)
-      const currentStep = step++
-      let chunks: StreamChunk[]
-      if (currentStep === 0) {
-        const events = agent.session.snapshotEvents()
-        const turnStart = events.find(event => event.type === 'turn/start')
-        const userMessage = events.find(event => event.type === 'user/message')
-        if (turnStart !== undefined && userMessage?.type === 'user/message') {
-          observedDirect = harness!.ctx.goals.hasDirectPromptAdmission(agent, userMessage.data.id, turnStart.seq, null)
-          observedWeb = harness!.ctx.goals.hasWebPromptAdmission(agent, userMessage.data.id, turnStart.seq, null)
-        }
-        chunks = toolCallResponse('acp-create', 'create_goal', { objective: 'acp goal' })
-      } else if (currentStep === 1) {
-        const current = harness!.ctx.goals.get(agent)
-        if (current === undefined) throw new Error('expected created ACP goal')
-        chunks = toolCallResponse('acp-complete', 'update_goal', {
-          goal_id: current.id,
-          revision: current.revision,
-          action: 'complete',
-        })
-      } else {
-        chunks = textResponse('acp goal done')
-      }
-      for (const chunk of chunks) yield chunk
-    })
-
-    await expect(harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'create an acp goal' }] }))
-      .resolves.toEqual({ stopReason: 'end_turn' })
-    expect(observedDirect).toBe(true)
-    expect(observedWeb).toBe(false)
-    expect(harness.ctx.goals.get(agent)).toMatchObject({ objective: 'acp goal', phase: 'complete' })
-    expect(messageText(harness)).toBe('acp goal done')
-    const events = agent.session.snapshotEvents()
-    for (const callId of ['acp-create', 'acp-complete']) {
-      const result = events.find(event => event.type === 'tool/result' && event.data.message.toolCallId === callId)
-      expect(result?.type === 'tool/result' && result.data.message.isError).toBe(false)
-    }
-  })
-
-  it('rejects goal creation on autonomous, RPC, model-initiated, and aborted ACP prompts', async () => {
-    harness = await makeBridgeHarness({ script: [] })
-    await harness.ctx.plugin(GoalService)
-    await harness.ctx.plugin(goalDriver)
-    await harness.ctx.plugin(toolGoal)
-
-    const sessionId = await newSession(harness)
-    const mainAgent = harness.ctx.agents.get(SessionId(sessionId))!
-    const observedAdmissions: boolean[] = []
-    const pendingToolIds = ['auto-create', 'rpc-create', 'initiator-create', 'aborted-create']
-    let callIndex = 0
-
-    vi.spyOn(harness.adapter, 'stream').mockImplementation(async function* (options) {
-      harness!.adapter.requests.push(options)
-      const step = callIndex++
-      const callIdx = Math.floor(step / 2)
-      const isToolStep = step % 2 === 0
-      const targetAgent = [...harness!.ctx.agents.list()].find(candidate => candidate.status === 'running')!
-      let chunks: StreamChunk[]
-      if (isToolStep) {
-        const events = targetAgent.session.snapshotEvents()
-        const turnStart = events.findLast(event => event.type === 'turn/start')
-        const userMessage = events.findLast(event => event.type === 'user/message')
-        if (turnStart !== undefined && userMessage?.type === 'user/message') {
-          observedAdmissions.push(harness!.ctx.goals.hasDirectPromptAdmission(targetAgent, userMessage.data.id, turnStart.seq, null))
-        }
-        const toolId = pendingToolIds[callIdx]!
-        chunks = toolCallResponse(toolId, 'create_goal', { objective: `rejected-${toolId}` })
-      } else {
-        chunks = textResponse('rejected')
-      }
-      for (const chunk of chunks) yield chunk
-    })
-
-    const wireSession = (session: AcpSession): (() => void) => {
-      const disposers = [
-        harness!.ctx.on('session/event', (owned, event) => {
-          if (session.ownsSession(owned)) session.onSessionEvent(owned, event)
-        }),
-        harness!.ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
-          if (session.owns(agent)) session.onInboxClaimed(message, turn)
-        }),
-        harness!.ctx.on('agent/error', ({ agent, error }) => {
-          if (session.owns(agent)) session.onAgentError(error)
-        }),
-        harness!.ctx.on('agent/status', ({ agent, status }) => {
-          if (session.owns(agent)) session.onAgentStatus(status)
-        }),
-      ]
-      return () => {
-        for (const dispose of disposers.splice(0)) dispose()
-      }
-    }
-
-    mainAgent.followup(createUserMessage({ content: [{ type: 'text', text: 'autonomous' }], source: { kind: 'user' } }))
-    await mainAgent.whenIdle()
-    expect(harness.ctx.goals.get(mainAgent)).toBeUndefined()
-
-    const invocation: RemoteInvocation = {
-      request: { namespace: 'session', method: 'prompt', args: { request: { sessionId: 'acp-rpc', requestId: 'req-1' } } },
-      service: 'sessionController',
-      peer: {
-        id: 'acp-rpc-peer' as PeerId,
-        ctx: harness.ctx,
-        principal: { kind: 'owner' },
-        interactions: 'answer',
-        signal: new AbortController().signal,
-        dispose: async () => {},
-      },
-      signal: new AbortController().signal,
-      uplink: <In>(): AsyncIterable<In> => ({
-        [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
-      }),
-    }
-    const rpcSession = await AcpSession.create(harness.ctx.extend({ invocation }), {
-      sessionId: SessionId('acp-rpc'),
-      cwd: process.cwd(),
-      mcpServers: [],
-      agentOptions: { provider: 'mock', model: 'mock' },
-      fallbackSelection: { provider: 'mock', model: 'mock' },
-      signal: new AbortController().signal,
-      notify: async () => {},
-    })
-    const unwireRpc = wireSession(rpcSession)
-    try {
-      await expect(rpcSession.prompt({ sessionId: 'acp-rpc', prompt: [{ type: 'text', text: 'rpc' }] }, false))
-        .resolves.toEqual({ stopReason: 'end_turn' })
-      expect(harness.ctx.goals.get(rpcSession.agent)).toBeUndefined()
-    } finally {
-      unwireRpc()
-      await rpcSession.close('test cleanup')
-    }
-
-    const initiatorSession = await AcpSession.create(harness.ctx, {
-      sessionId: SessionId('acp-initiator'),
-      cwd: process.cwd(),
-      mcpServers: [],
-      agentOptions: { provider: 'mock', model: 'mock' },
-      fallbackSelection: { provider: 'mock', model: 'mock' },
-      signal: new AbortController().signal,
-      notify: async () => {},
-    })
-    const unwireInit = wireSession(initiatorSession)
-    try {
-      await expect(harness.ctx.agents.withInitiator(mainAgent, () =>
-        initiatorSession.prompt({ sessionId: 'acp-initiator', prompt: [{ type: 'text', text: 'initiated' }] }, false)))
-        .resolves.toEqual({ stopReason: 'end_turn' })
-      expect(harness.ctx.goals.get(initiatorSession.agent)).toBeUndefined()
-    } finally {
-      unwireInit()
-      await initiatorSession.close('test cleanup')
-    }
-
-    const revokeCalls: Array<ReturnType<typeof vi.fn>> = []
-    const stageCalls: string[] = []
-    const wrapAdmission = (
-      channel: 'headless' | 'acp' | 'sdk' | 'voice',
-      targetSessionId: SessionId,
-    ) => {
-      openSpy.mockRestore()
-      const admission = harness!.ctx.goals.openHostPromptAdmission(channel, targetSessionId)
-      openSpy = vi.spyOn(harness!.ctx.goals, 'openHostPromptAdmission').mockImplementation(wrapAdmission)
-      if (admission === undefined) return undefined
-      return {
-        stage: (agent: Parameters<typeof admission.stage>[0], message: Parameters<typeof admission.stage>[1]) => {
-          stageCalls.push(String(targetSessionId))
-          const ticket = admission.stage(agent, message)
-          const revokeSpy = vi.fn(() => { ticket.revoke() })
-          revokeCalls.push(revokeSpy)
-          return {
-            commit: () => { ticket.commit() },
-            revoke: revokeSpy,
-          }
-        },
-      }
-    }
-    let openSpy = vi.spyOn(harness.ctx.goals, 'openHostPromptAdmission').mockImplementation(wrapAdmission)
-    const abortedController = new AbortController()
-    abortedController.abort()
-    const directAbortedSession = await AcpSession.create(harness.ctx, {
-      sessionId: SessionId('acp-pre-aborted'),
-      cwd: process.cwd(),
-      mcpServers: [],
-      agentOptions: { provider: 'mock', model: 'mock' },
-      fallbackSelection: { provider: 'mock', model: 'mock' },
-      signal: new AbortController().signal,
-      notify: async () => {},
-    })
-    try {
-      await expect(directAbortedSession.prompt(
-        { sessionId: 'acp-pre-aborted', prompt: [{ type: 'text', text: 'pre-aborted' }] },
-        false,
-        abortedController.signal,
-      )).resolves.toEqual({ stopReason: 'cancelled' })
-      expect(stageCalls).toHaveLength(0)
-      expect(revokeCalls).toHaveLength(0)
-    } finally {
-      await directAbortedSession.close('test cleanup')
-    }
-
-    vi.spyOn(mainAgent, 'followup').mockImplementationOnce((message) => {
-      mainAgent.inject(message)
-      throw new Error('acp enqueue failed')
-    })
-    await expect(harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'enqueue throws' }] }))
-      .rejects.toThrow(/prompt was not queued: acp enqueue failed/)
-    openSpy.mockRestore()
-    expect(stageCalls).toEqual([sessionId])
-    expect(revokeCalls).toHaveLength(1)
-    expect(revokeCalls[0]).toHaveBeenCalledOnce()
-
-    mainAgent.followup(createUserMessage({ content: [{ type: 'text', text: 'wake' }], source: { kind: 'user' } }))
-    await mainAgent.whenIdle()
-    expect(harness.ctx.goals.get(mainAgent)).toBeUndefined()
-    expect(observedAdmissions).toEqual([false, false, false, false])
-    for (const [agent, toolId] of [
-      [mainAgent, 'auto-create'],
-      [rpcSession.agent, 'rpc-create'],
-      [initiatorSession.agent, 'initiator-create'],
-      [mainAgent, 'aborted-create'],
-    ] as const) {
-      const result = agent.session.snapshotEvents().find(
-        event => event.type === 'tool/result' && event.data.message.toolCallId === toolId,
-      )
-      expect(result?.type === 'tool/result' && result.data.message.isError).toBe(true)
-    }
   })
 })

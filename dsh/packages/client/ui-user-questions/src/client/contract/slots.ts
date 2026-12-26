@@ -1,18 +1,12 @@
 /** Question composer props and one pending Remote waterfall response. */
-import type { InjectFace, PropsLocale, PropsRenderSlots, PropsRuntime, PropsStore } from '@deepseek-ai/dsh-client-ui-slots'
-import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
+import type { InjectFace, PropsLocale, PropsRenderSlots, PropsRuntime, PropsStore } from '@deepseek-ai/dsh-client-ui-slots/client'
 // The client module declares the conversation.composer SlotMap entry required by PropsRuntime.
-import type { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {
   AskUserQuestionAnswer, AskUserQuestionAnswerItem, AskUserQuestionItem, UserQuestionState,
 } from '@deepseek-ai/dsh-user-questions/types'
 import type { createQuestionDraftStore } from '../draft-store.ts'
-
-/** Match only the reserved controller root format, never an ordinary named chat. */
-export function isControlSession(id: string): boolean {
-  return /^avenlo-skydive-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(id)
-}
 
 declare module '@deepseek-ai/dsh-client-ui-session/client' {
   interface SessionPendingInteractionMap {
@@ -21,7 +15,7 @@ declare module '@deepseek-ai/dsh-client-ui-session/client' {
   }
 }
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface SlotMap {
     /** Actions for the exact plan under review; approval remains with the question composer. */
     'conversation.plan-review.actions': { kind: 'list'; scope: 'session'; owner: { review: PlanReview; requestKey: PendingQuestion['key'] } }
@@ -172,26 +166,26 @@ export interface QuestionWaterfallRequest {
  * outcome for an event it already finished, so a cancel frame loses nothing.
  * @param deadline - Client-clock deadline in epoch milliseconds derived from the business claim's remaining duration.
  * @param signal - Delivery lifetime of the forwarded request.
- * @param onSettle - Called once with the channel when it settles or aborts.
+ * @param onSettle - Called once with the channel when it settles, and whether the request signal ended it.
  * @returns The channel to attach and the promise the listener awaits.
  */
 export function createWaterfallRequest(
   deadline: number | undefined,
   signal: AbortSignal | undefined,
-  onSettle: (channel: QuestionWaterfallChannel) => void,
+  onSettle: (channel: QuestionWaterfallChannel, withdrawn: boolean) => void,
 ): QuestionWaterfallRequest {
   const completion = Promise.withResolvers<QuestionAnswer>()
   const delegated = Symbol('pending question delegated')
   let settled = false
-  const finish = (settle: () => void): void => {
+  const finish = (settle: () => void, withdrawn = false): void => {
     if (settled) return
     settled = true
     signal?.removeEventListener('abort', onAbort)
     settle()
-    onSettle(channel)
+    onSettle(channel, withdrawn)
   }
   const onAbort = (): void => {
-    finish(() => { completion.reject(questionError('ASK_ABORTED')) })
+    finish(() => { completion.reject(questionError('ASK_ABORTED')) }, true)
   }
   const channel: QuestionWaterfallChannel = {
     deadline,
@@ -218,9 +212,16 @@ export interface QuestionCardSnapshot {
    * still times out; `running` is false while a hold or an edit froze it.
    */
   readonly countdown: { readonly remainingMs: number; readonly running: boolean } | undefined
+  /** Host-enforced expiry of a blocking request. Only the Host can cancel or expire it. */
+  readonly autoReject?: { readonly remainingMs: number; readonly hold: () => void }
   /** Channel a submission would use right now. */
   readonly channel: 'waterfall' | 'rpc' | 'none'
-  /** Set once the card left the registry; the mounted composer clears its draft on this. */
+  /**
+   * Set once the card left the registry. The mounted composer then clears its
+   * draft, except for a {@link PendingQuestion.withdrawn} request whose call is
+   * not continued: it moves that draft's answers to the Session composer when it
+   * unmounts.
+   */
   readonly closed: boolean
 }
 
@@ -253,15 +254,13 @@ export class PendingQuestion {
    * persists nothing. A card the Host never named has no way back, so closing
    * it ends the request (`cancel`).
    */
-  get dismissal(): 'hide' | 'cancel' {
-    if (this.callId === undefined) return 'cancel'
-    return isControlSession(this.sessionId) && this.#state === 'open' && !this.review ? 'cancel' : 'hide'
-  }
+  readonly dismissal: 'hide' | 'cancel'
 
   #state: UserQuestionState = 'open'
   #waterfall: QuestionWaterfallChannel | undefined
   #rpc: QuestionRpcChannel | undefined
   #seat: QuestionSeat | undefined
+  #autoReject: QuestionCardSnapshot['autoReject']
   #timedWait = false
   #timer: ReturnType<typeof setInterval> | undefined
   #deadline: number | undefined
@@ -270,6 +269,8 @@ export class PendingQuestion {
   #engaged = false
   #held = false
   #closed = false
+  #withdrawn = false
+  #answersMoved = false
   readonly #siblings: (() => readonly string[]) | undefined
   readonly #listeners = new Set<() => void>()
   #snapshot: QuestionCardSnapshot
@@ -293,6 +294,7 @@ export class PendingQuestion {
     this.kind = planReviewOf(questions) === undefined ? 'question' : 'plan-review'
     this.callId = callId
     this.review = review
+    this.dismissal = callId === undefined ? 'cancel' : 'hide'
     this.#siblings = siblings
     if (callId === undefined) nextQuestionKey += 1
     this.key = callId === undefined
@@ -345,6 +347,7 @@ export class PendingQuestion {
     return {
       state: this.#state,
       waitState,
+      ...(this.#autoReject === undefined ? {} : { autoReject: this.#autoReject }),
       countdown: this.#timedWait
         ? {
           remainingMs: this.#deadline === undefined
@@ -397,6 +400,7 @@ export class PendingQuestion {
    */
   attachWaterfall(channel: QuestionWaterfallChannel): void {
     this.#waterfall = channel
+    this.#withdrawn = false
     this.#timedWait = channel.deadline !== undefined
     if (!this.#held && !this.#engaged) {
       this.#deadline = channel.deadline
@@ -411,10 +415,12 @@ export class PendingQuestion {
   /**
    * Drop a waterfall channel that settled or was cancelled; the card stays.
    * @param channel - the channel that ended.
+   * @param withdrawn - whether the request ended before this Client settled it.
    */
-  detachWaterfall(channel: QuestionWaterfallChannel): void {
+  detachWaterfall(channel: QuestionWaterfallChannel, withdrawn = false): void {
     if (this.#waterfall !== channel) return
     this.#waterfall = undefined
+    this.#withdrawn = withdrawn
     this.#timedWait = false
     this.#deadline = undefined
     this.publish()
@@ -426,6 +432,27 @@ export class PendingQuestion {
    */
   hasWaterfall(): boolean {
     return this.#waterfall !== undefined
+  }
+
+  /**
+   * Whether the last live request ended before this Client settled it: the Host
+   * withdrew it, as a `run_code` deadline or a stopped turn does, another Client
+   * answered it, or its delivery was lost.
+   * @returns the outcome of the last detached request; false while one is attached.
+   */
+  withdrawn(): boolean {
+    return this.#withdrawn
+  }
+
+  /**
+   * Mark this card's answers as moved to the Session composer. Every mounted
+   * presentation of a closed, withdrawn card asks as it leaves; only the first moves them.
+   * @returns false when another presentation already moved them.
+   */
+  markAnswersMoved(): boolean {
+    if (this.#answersMoved) return false
+    this.#answersMoved = true
+    return true
   }
 
   /**
@@ -452,6 +479,15 @@ export class PendingQuestion {
   setState(state: UserQuestionState): void {
     if (this.#state === state) return
     this.#state = state
+    this.publish()
+  }
+
+  /**
+   * Display the blocking request deadline separately from the editable foreground wait.
+   * @param countdown - Remaining time and hold action, or undefined when observation ends.
+   */
+  setAutoReject(countdown: QuestionCardSnapshot['autoReject']): void {
+    this.#autoReject = countdown
     this.publish()
   }
 
@@ -521,7 +557,7 @@ export class PendingQuestion {
     this.#waterfall?.delegate()
   }
 
-  /** Mark the card removed from the registry; the mounted composer clears its draft. */
+  /** Mark the card removed from the registry; the mounted composer clears or moves its draft. */
   close(): void {
     if (this.#closed) return
     this.#closed = true
@@ -577,6 +613,10 @@ export type QuestionComposerProps =
   PropsRuntime<'conversation.composer'>
   & PropsStore<ReturnType<typeof createQuestionDraftStore>>
   & PropsRenderSlots<'conversation.plan-review.actions'>
-  & InjectFace<{ keyedHooks: { questionCard: (key: string) => PendingQuestion | undefined } }>
+  & InjectFace<{
+    keyedHooks: { questionCard: (key: string) => PendingQuestion | undefined }
+    /** Add text as new paragraphs after the Session composer's draft; a composer that is sending, or a released Session, drops it. */
+    appendToDraft: (text: string) => void
+  }>
   & { matched: QuestionWait }
   & PropsLocale<'question'>

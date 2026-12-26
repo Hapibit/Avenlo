@@ -6,9 +6,7 @@
     "tsBuildInfoFile": "lib/tsconfig.host.tsbuildinfo"
   },
   "files": [
-    "src/index.ts",
-    "src/mcp-servers.ts",
-    "src/types.ts"
+    "src/index.ts"
   ],
   "references": [
     {

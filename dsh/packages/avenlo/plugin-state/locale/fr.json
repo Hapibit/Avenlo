@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "État du plugin",
+    "description": "Projette l'état de domaine courant détenu par le fiber dans le contexte d'exécution du modèle logique."
+  }
+}

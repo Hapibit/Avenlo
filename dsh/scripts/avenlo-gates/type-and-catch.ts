@@ -591,8 +591,7 @@ export function findIncompleteWindowsDeviceRegexViolationsFromAst(
             line: lineOf(sf, node),
             rule: 'no-incomplete-windows-reserved-device-regex',
             what: `incomplete Windows reserved-device regex missing ${missing.join(', ')}; `
-              + 'align with /^(?:con|prn|aux|nul|conin\\$|conout\\$|com[0-9¹²³]|lpt[0-9¹²³])\\s*(?:\\.|$)/iu '
-              + '(see packages/avenlo/practice/src/tools-patch.ts)',
+              + 'align with /^(?:con|prn|aux|nul|conin\\$|conout\\$|com[0-9¹²³]|lpt[0-9¹²³])\\s*(?:\\.|$)/iu',
           })
         }
       }

@@ -1,18 +1,5 @@
 /** Desktop-only omissions from already installed production npm packages. */
 
-function expectedCuaDriverSubpackage(target: { platform: NodeJS.Platform; arch: string }): string {
-  switch (target.platform) {
-    case 'win32':
-      return `@trycua/cua-driver-win32-${target.arch}-msvc`
-    case 'darwin':
-      return `@trycua/cua-driver-darwin-${target.arch}`
-    case 'linux':
-      return `@trycua/cua-driver-linux-${target.arch}-gnu`
-    default:
-      return `@trycua/cua-driver-${target.platform}-${target.arch}`
-  }
-}
-
 /**
  * Identify build, diagnostic and other-platform files omitted from the immutable Desktop runtime.
  * Unrecognized assets and target runtime binaries are retained. Paths name the copied
@@ -36,9 +23,13 @@ export function desktopRuntimeFileExclusion(
   const packageParts = parts.slice(parts.lastIndexOf('node_modules') + 1)
   const nameParts = packageParts[0]?.startsWith('@') ? 2 : 1
   const name = packageParts.slice(0, nameParts).join('/')
+  if (target.platform === 'linux' && target.arch === 'x64' && ['sharp', '@img/sharp-linux-x64', '@img/sharp-libvips-linux-x64'].includes(name)) {
+    return 'replaced by the Linux Electron sharp distribution'
+  }
   const entry = packageParts.slice(nameParts).join('/')
-  if (name.startsWith('@trycua/cua-driver-')) {
-    if (name !== expectedCuaDriverSubpackage(target)) return 'cua-driver other platform'
+  if (name === '@deepseek-ai/dsh-cua-macos' && entry.startsWith('native/bin/')) {
+    const platform = packageParts[nameParts + 2]
+    if (platform !== `${target.platform}-${target.arch}`) return 'Computer Use helper for another target'
   }
   if (name.startsWith('@deepseek-ai/libreoffice-kit-')) {
     if (name !== `@deepseek-ai/libreoffice-kit-${officeEngine}`) return 'LibreOffice other platform'
@@ -59,9 +50,6 @@ export function desktopRuntimeFileExclusion(
     if (platform !== undefined && platform !== `${target.platform}-${target.arch}`) return 'node-pty other platform'
     if (file.endsWith('.pdb')) return 'node-pty debug symbols'
   }
-  if (name === '@koromix/koffi-win32-x64' && entry === 'win32_x64/koffi.lib') return 'Koffi import library'
-  if (name === '@napi-rs/canvas' || name.startsWith('@napi-rs/canvas-')) {
-    return 'optional PDF canvas renderer (bundled OCR ships isolated runtime)'
-  }
+  if (file === 'koffi.lib') return 'Koffi import library'
   return undefined
 }

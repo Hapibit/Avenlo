@@ -7,12 +7,11 @@ import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import * as yaml from 'js-yaml'
-import { entryListSchema } from '@deepseek-ai/cordis-plugin-include'
+import { applyEntryPatches, parseEntryYaml, type PatchOptions } from '@deepseek-ai/cordis-plugin-include'
 import { evaluate } from '@deepseek-ai/cordis-plugin-loader'
 
 describe('dsh-base bundle', () => {
-  it('declares a parseable patch list through the dsh.bundle.patch manifest field and disables telemetry/account rows', () => {
+  it('declares a parseable patch list through the dsh.bundle.patch manifest field', () => {
     const root = fileURLToPath(new URL('..', import.meta.url))
     const manifest = JSON.parse(
       readFileSync(resolve(root, 'package.json'), 'utf8'),
@@ -21,44 +20,63 @@ describe('dsh-base bundle', () => {
       dsh?: { bundle?: { patch?: string } }
     }
     expect(manifest.dsh?.bundle?.patch).toBe('./cordis.patch.yml')
-    const parsed = yaml.load(
-      readFileSync(resolve(root, manifest.dsh!.bundle!.patch!), 'utf8'),
-      { schema: entryListSchema },
-    )
+    const parsed = parseEntryYaml(readFileSync(resolve(root, manifest.dsh!.bundle!.patch!), 'utf8'))
     expect(Array.isArray(parsed)).toBe(true)
     // The base layer is one insert list over the empty profile root.
-    const rows = (parsed as { insert?: { id?: string; config?: Record<string, unknown>; disabled?: boolean }[] }[]).flatMap(
+    const rows = (parsed as { insert?: { id?: string; name?: string; config?: Record<string, unknown>; disabled?: boolean }[] }[]).flatMap(
       patch => patch.insert ?? [],
     )
     expect(rows.length).toBeGreaterThan(50)
     expect(rows.some(row => row.id === 'agent-loop')).toBe(true)
-    // Avenlo: outbound telemetry, session-log upload, and DeepSeek account plugins are disabled in the base bundle.
+    expect(rows.filter(row => row.name?.startsWith('@deepseek-ai/dsh-tool-registry-'))
+      .map(({ id, name, disabled = false }) => [id, name, disabled])).toEqual([
+      ['tool-registry-native', '@deepseek-ai/dsh-tool-registry-native', false],
+      ['tool-registry-ptc', '@deepseek-ai/dsh-tool-registry-ptc', true],
+    ])
     expect(rows.find(row => row.id === 'session-telemetry-otel')?.disabled).toBe(true)
-    expect(rows.find(row => row.id === 'session-telemetry-otel')?.config?.['mode']).toEqual({
-      __jsExpr: "process.env.DSH_TELEMETRY_MODE || 'FEEDBACK_ONLY'",
-    })
-    for (const id of ['session-log-deepseek', 'deepseek-account', 'llm-deepseek-account', 'plugin-package-inventory-deepseek']) {
-      expect(rows.find(row => row.id === id)?.disabled, `${id} should be disabled`).toBe(true)
-    }
+    expect(rows.find(row => row.id === 'session-telemetry-otel')?.config?.['mode']).toBe('FEEDBACK_ONLY')
     expect(rows.find(row => row.id === 'hmr')).toMatchObject({
       config: { root: [] },
     })
     expect(rows.filter(row => row.id === 'subagent-codex')).toHaveLength(0)
     expect(rows.filter(row => row.id === 'subagent-claude-code')).toHaveLength(0)
-    expect(rows.find(row => row.id === 'web')?.config).toMatchObject({ fetchProvider: 'http' })
+    expect(rows.find(row => row.id === 'web')?.config).toEqual({ fetchProvider: 'http' })
+    expect(rows.find(row => row.id === 'web-deepseek-api')).toEqual({ id: 'web-deepseek-api', name: '@deepseek-ai/dsh-web-deepseek-api', disabled: true })
     expect(rows.find(row => row.id === 'web-fetch-http')).toBeDefined()
+    expect(rows.find(row => row.id === 'web-search-deepseek')).toMatchObject({
+      name: '@deepseek-ai/dsh-web-search-deepseek', disabled: true, config: { apiKeyEnv: 'DEEPSEEK_API_KEY' },
+    })
     expect(rows.find(row => row.id === 'tool-web')?.config).toMatchObject({ fetch: true })
     expect(manifest.dependencies).not.toHaveProperty('@deepseek-ai/dsh-subagent-codex')
     expect(manifest.dependencies).not.toHaveProperty('@deepseek-ai/dsh-subagent-claude-code')
     expect(manifest.dependencies).toHaveProperty('@deepseek-ai/dsh-web-fetch-http')
+    expect(manifest.dependencies).toHaveProperty('@deepseek-ai/dsh-web-deepseek-api')
+    expect(manifest.dependencies).toHaveProperty('@deepseek-ai/dsh-web-search-deepseek')
+  })
+
+  it('keeps each auxiliary task preference when separate bundles override different rows', () => {
+    const base = parseEntryYaml(readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')) as PatchOptions[]
+    const title = { model: 'primary', reasoningEffort: 'off' }
+    const translation = { model: { provider: 'translator', model: 'small' } }
+    const shared = { model: 'automatic', reasoningEffort: 'low' }
+    const { data: entries } = applyEntryPatches([], [
+      ...base,
+      { id: 'auxiliary-model-session-title', config: title },
+      { id: 'auxiliary-model-translation', config: translation },
+      { id: 'auxiliary-model', config: shared },
+    ])
+    const row = (id: string) => entries.find(entry => entry.id === id)
+    expect(row('auxiliary-model')?.config).toEqual(shared)
+    const name = '@deepseek-ai/dsh-auxiliary-model/slot'
+    expect(row('auxiliary-model-session-title')).toMatchObject({ name, config: title })
+    expect(row('auxiliary-model-translation')).toMatchObject({ name, config: translation })
+    expect(row('auxiliary-model-timeline-report')?.name).toBe(name)
+    expect(row('auxiliary-model-auto-review')?.name).toBe(name)
   })
 
   it('gates each shell stack by platform with a symmetric disabled expression', () => {
     const root = fileURLToPath(new URL('..', import.meta.url))
-    const parsed = yaml.load(
-      readFileSync(resolve(root, 'cordis.patch.yml'), 'utf8'),
-      { schema: entryListSchema },
-    )
+    const parsed = parseEntryYaml(readFileSync(resolve(root, 'cordis.patch.yml'), 'utf8'))
     if (!Array.isArray(parsed)) throw new TypeError('base patch must parse to a patch list')
     const rows = parsed.flatMap((patch): Record<string, unknown>[] =>
       typeof patch === 'object' && patch !== null
@@ -85,34 +103,5 @@ describe('dsh-base bundle', () => {
     }
     // The platform layer folded into these rows: no separate patch file ships.
     expect(existsSync(resolve(root, 'windows.cordis.patch.yml'))).toBe(false)
-  })
-
-  it('retains teaching-policy while excluding web-only Avenlo product plugins', () => {
-    const root = fileURLToPath(new URL('..', import.meta.url))
-    const manifest = JSON.parse(
-      readFileSync(resolve(root, 'package.json'), 'utf8'),
-    ) as { dependencies?: Record<string, string> }
-    const parsed = yaml.load(
-      readFileSync(resolve(root, 'cordis.patch.yml'), 'utf8'),
-      { schema: entryListSchema },
-    ) as { insert?: { id?: string; name?: string; disabled?: unknown }[] }[]
-    const rows = parsed.flatMap(patch => patch.insert ?? [])
-
-    expect(rows.find(row => row.id === 'teaching-policy')).toMatchObject({
-      id: 'teaching-policy',
-      name: '@deepseek-ai/dsh-system-prompt/teaching-policy',
-    })
-    expect(rows.find(row => row.id === 'teaching-policy')?.disabled).toBeUndefined()
-    expect(manifest.dependencies).toHaveProperty('@deepseek-ai/dsh-system-prompt')
-
-    for (const [id, pkg] of [
-      ['avenlo-memory', '@deepseek-ai/dsh-avenlo-memory'],
-      ['avenlo-graph', '@deepseek-ai/dsh-avenlo-graph'],
-      ['avenlo-companion', '@deepseek-ai/dsh-avenlo-companion'],
-      ['avenlo-voice', '@deepseek-ai/dsh-avenlo-voice'],
-    ] as const) {
-      expect(rows.filter(row => row.id === id || row.name === pkg), `${id} should not be mounted in dsh-base`).toHaveLength(0)
-      expect(manifest.dependencies, `${pkg} should not be declared in dsh-base`).not.toHaveProperty(pkg)
-    }
   })
 })

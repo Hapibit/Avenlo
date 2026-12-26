@@ -5,7 +5,7 @@ import { mkdir, open } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 
 /** Current derived-index schema version. Incompatible versions reset in place. */
-export const SESSION_QUERY_SQLITE_SCHEMA_VERSION = 9
+export const SESSION_QUERY_SQLITE_SCHEMA_VERSION = 8
 
 /** SQLite application id protecting unrelated databases from derived resets. */
 export const SESSION_QUERY_SQLITE_APPLICATION_ID = 0x44534851
@@ -22,7 +22,6 @@ const DERIVED_USER_TABLES = new Set([
   'persisted_docs_content',
   'persisted_docs_docsize',
   'persisted_docs_config',
-  'doc_map',
 ])
 
 /**
@@ -136,13 +135,6 @@ function ensurePersistentSchema(db: DatabaseSync): void {
       tokenize = 'unicode61'
     )
   `)
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS doc_map (
-      session_id TEXT NOT NULL,
-      doc_rowid  INTEGER NOT NULL,
-      PRIMARY KEY (session_id, doc_rowid)
-    ) WITHOUT ROWID, STRICT
-  `)
   db.exec(`PRAGMA user_version = ${SESSION_QUERY_SQLITE_SCHEMA_VERSION}`)
 }
 
@@ -173,13 +165,6 @@ function ensureTemporarySchema(db: DatabaseSync): void {
       codepoint_length UNINDEXED,
       tokenize = 'unicode61'
     )
-  `)
-  db.exec(`
-    CREATE TEMP TABLE IF NOT EXISTS live_doc_map (
-      session_id TEXT NOT NULL,
-      doc_rowid  INTEGER NOT NULL,
-      PRIMARY KEY (session_id, doc_rowid)
-    ) WITHOUT ROWID, STRICT
   `)
 }
 

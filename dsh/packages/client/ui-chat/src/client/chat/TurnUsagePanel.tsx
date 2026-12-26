@@ -1,12 +1,11 @@
 /** Completed-Turn token usage action and its accounting details dialog. */
 
 import { createPortal } from 'react-dom'
-import { IconDatabaseOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import { IconDatabaseOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TurnTokenUsage } from '../contract/chat-nodes.ts'
 import type { ChatViewSlotProps } from '../contract/slots.ts'
 import { formatCacheHitPercent, formatExactTokens, formatTokens } from './token-format.ts'
-import { resolveCacheHitTier } from './efficiency-metrics.ts'
-import { MEASURE_STYLE, useStatDialog } from './stat-dialog.ts'
+import { useStatDialog } from './stat-dialog.ts'
 import css from './TurnUsagePanel.module.css'
 import dialogCss from './stat-dialog.module.css'
 
@@ -30,20 +29,16 @@ function formatExactCount(value: number, t: ChatViewSlotProps['t']): string {
  * @returns The trigger and, while open, its portaled dialog anchored above the trigger.
  */
 export function TurnUsagePanel({ usage, t }: TurnUsagePanelProps) {
-  const { open, setOpen, rootRef, panelRef, pos } = useStatDialog()
+  const { open, setOpen, rootRef, panelRef, anchorName } = useStatDialog()
 
-  const promptTokens = Math.max(0, usage.totalTokens - usage.outputTokens)
   const cacheHit = usage.cacheReadTokens === undefined
     ? null
-    : formatCacheHitPercent(usage.cacheReadTokens, promptTokens, 1)
-  const cacheTier = usage.cacheReadTokens === undefined
-    ? 'cold'
-    : resolveCacheHitTier(usage.cacheReadTokens, promptTokens)
+    : formatCacheHitPercent(usage.cacheReadTokens, usage.totalTokens - usage.outputTokens, 1)
   const total = formatCompactCount(usage.totalTokens, t)
   const routes = usage.routes?.map(route => `${route.provider}/${route.model}`).join(', ') ?? ''
 
   return (
-    <span ref={rootRef} className={css.root}>
+    <span ref={rootRef} style={{ anchorName }} className={css.root}>
       <button
         type="button"
         className={css.trigger}
@@ -60,7 +55,7 @@ export function TurnUsagePanel({ usage, t }: TurnUsagePanelProps) {
           className={dialogCss.panel}
           role="dialog"
           aria-label={t('message.turnUsage.title')}
-          style={pos ?? MEASURE_STYLE}
+          style={{ positionAnchor: anchorName }}
         >
           <div className={dialogCss.title}>
             <span className={dialogCss.titleLabel}>
@@ -77,19 +72,10 @@ export function TurnUsagePanel({ usage, t }: TurnUsagePanelProps) {
                 <dd className={dialogCss.route}>{routes}</dd>
               </>
             )}
-            {cacheHit !== null && usage.cacheReadTokens !== undefined && (
+            {cacheHit !== null && (
               <>
                 <dt>{t('message.turnUsage.cacheHit')}</dt>
-                <dd className={dialogCss.cacheMeterValue} data-cache-meter data-cache-tier={cacheTier}>
-                  <span>{`${cacheHit}%`}</span>
-                  <progress
-                    className={dialogCss.cacheBar}
-                    value={Math.max(0, Math.min(usage.cacheReadTokens, promptTokens))}
-                    max={promptTokens}
-                    aria-label={t('stats.dialog.cacheHitMeterLabel', { percent: cacheHit })}
-                    data-cache-tier={cacheTier}
-                  />
-                </dd>
+                <dd>{`${cacheHit}%`}</dd>
               </>
             )}
             <dt>{t('message.turnUsage.input')}</dt>

@@ -1,12 +1,13 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { ReasoningEffortId, type LlmCallConfig } from '@deepseek-ai/dsh-llm'
+import type { AgentOptions } from '@deepseek-ai/dsh-agent'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import {
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type {
   WebhookDeliveryId,
   WebhookRuleId,
   WebhookSourceId,
-  type VerifiedWebhookDelivery,
-  type WebhookSessionRequest,
+  VerifiedWebhookDelivery,
+  WebhookSessionRequest,
 } from '../src/index.ts'
 import { createWebhookSession } from '../src/session.ts'
 
@@ -15,15 +16,18 @@ interface HarnessOptions {
   failDetach?: boolean
   failDispose?: boolean
   abortAt?: 'workspace' | 'agent' | 'attach' | 'permission-continuation'
+  /** How many Workspaces start in the directory the registry resolves; one unless set. */
+  starting?: number
 }
 
 interface SessionHarness {
   readonly ctx: Context
   readonly calls: string[]
   readonly messages: unknown[]
-  readonly modelListeners: Map<string, unknown>
+  readonly agentOptions: AgentOptions | undefined
+  /** Header fields the new Session was created with. */
+  readonly sessionMeta: unknown
   readonly agent: unknown
-  markRequestHeader(): void
   readonly controller: AbortController
   readonly request: WebhookSessionRequest
 }
@@ -38,13 +42,12 @@ afterEach(() => {
 function harness(options: HarnessOptions = {}): SessionHarness {
   const calls: string[] = []
   const messages: unknown[] = []
-  const modelListeners = new Map<string, unknown>()
+  let agentOptions: AgentOptions | undefined
+  let sessionMeta: unknown
   const controller = new AbortController()
-  let requestHeader: object | undefined
   const session = {
     id: 'webhook-session',
     header: { cwd: '/workspace' },
-    requestHeader: () => requestHeader,
   }
   const agent = {
     id: 'webhook-session',
@@ -63,7 +66,8 @@ function harness(options: HarnessOptions = {}): SessionHarness {
     },
   }
   const workspace = {
-    path: '/workspace',
+    id: 'workspace-1',
+    defaultEnvironmentId: 'environment-1',
     async attachSession() {
       calls.push('attach')
       if (options.abortAt === 'attach') controller.abort(new Error('abort after attach'))
@@ -114,23 +118,31 @@ function harness(options: HarnessOptions = {}): SessionHarness {
       },
     },
     workspaceRegistry: {
-      async create(path: string) {
+      // The registry resolves the requested path to the physical main directory of the default environment.
+      environments: { mainDirectory: () => '/physical/workspace' },
+      async findByMainDirectory(path: string) {
         calls.push(`workspace:${path}`)
         if (options.failAt === 'workspace') throw new Error('workspace failed')
         if (options.abortAt === 'workspace') controller.abort(new Error('abort after workspace'))
+        return Array.from({ length: options.starting ?? 1 }, () => workspace)
+      },
+      async create(path: string) {
+        calls.push(`workspace-create:${path}`)
         return workspace
       },
+      get: (id: string) => id === workspace.id ? workspace : undefined,
     },
     agents: {
-      async create(createOptions: { setup?: (ctx: unknown, agent: unknown) => Promise<void> }) {
+      async create(createOptions: {
+        agentOptions: AgentOptions
+        meta: unknown
+        setup?: (ctx: unknown, agent: unknown) => Promise<void>
+      }) {
         calls.push('agent-create')
         if (options.failAt === 'agent') throw new Error('agent failed')
-        await createOptions.setup?.({
-          on(event: string, listener: unknown) {
-            modelListeners.set(event, listener)
-            return () => {}
-          },
-        }, agent)
+        agentOptions = createOptions.agentOptions
+        sessionMeta = createOptions.meta
+        await createOptions.setup?.({}, agent)
         if (options.abortAt === 'agent') controller.abort(new Error('abort after agent'))
         return handle
       },
@@ -147,9 +159,9 @@ function harness(options: HarnessOptions = {}): SessionHarness {
     ctx: fake as unknown as Context,
     calls,
     messages,
-    modelListeners,
+    get agentOptions() { return agentOptions },
+    get sessionMeta() { return sessionMeta },
     agent,
-    markRequestHeader() { requestHeader = {} },
     controller,
     request: {
       workspacePath: '/workspace',
@@ -165,8 +177,8 @@ function harness(options: HarnessOptions = {}): SessionHarness {
 
 const delivery: VerifiedWebhookDelivery = {
   kind: 'github',
-  source: WebhookSourceId('primary'),
-  deliveryId: WebhookDeliveryId('delivery'),
+  source: brandString<WebhookSourceId>('primary'),
+  deliveryId: brandString<WebhookDeliveryId>('delivery'),
   event: { action: 'ready_for_review' },
   receivedAt: 1,
 }
@@ -175,26 +187,10 @@ async function create(test: SessionHarness, request = test.request): Promise<voi
   await createWebhookSession(
     test.ctx,
     delivery,
-    WebhookRuleId('review'),
+    brandString<WebhookRuleId>('review'),
     request,
     test.controller.signal,
   )
-}
-
-/** Read the initial model-selection listener installed during Agent setup. */
-function modelRequestListener(test: SessionHarness): (
-  payload: unknown,
-  next: () => Promise<LlmCallConfig>,
-) => Promise<LlmCallConfig> {
-  const listener = test.modelListeners.get('agent/request')
-  if (typeof listener !== 'function') {
-    throw new Error('webhook Session did not install its initial model selection')
-  }
-  const request = listener as (
-    payload: unknown,
-    next: () => Promise<LlmCallConfig>,
-  ) => Promise<LlmCallConfig>
-  return (_payload, next) => request({ agent: test.agent }, next)
 }
 
 describe('webhook Session creation', () => {
@@ -231,53 +227,63 @@ describe('webhook Session creation', () => {
     const withoutCap = harness()
     await create(withoutCap, { ...withoutCap.request, model: { provider: 'p', model: 'm' } })
     expect(withoutCap.calls).not.toContain('default-model')
-    await expect(modelRequestListener(withoutCap)(undefined, async () => ({
-      provider: 'p', model: 'm', reasoningEffort: ReasoningEffortId('inherited'),
-    }))).resolves.toEqual({ provider: 'p', model: 'm' })
+    expect(withoutCap.agentOptions).toEqual({ provider: 'p', model: 'm' })
+    expect(test.agentOptions).toEqual({ provider: 'p', model: 'm', maxTokens: 10 })
   })
 
-  it('preserves default reasoning until the first request header is durable', async () => {
+  it('starts the Session in the main folder of the default environment of the Workspace', async () => {
     const test = harness()
     await create(test)
-    const request = modelRequestListener(test)
+    expect(test.sessionMeta).toEqual({ cwd: '/physical/workspace', agentPreset: 'standard' })
+  })
 
-    await expect(request(undefined, async () => ({
-      provider: 'other-provider',
-      model: 'default-model',
-      reasoningEffort: ReasoningEffortId('other-provider-effort'),
-    }))).resolves.toMatchObject({ reasoningEffort: 'other-provider-effort' })
-    await expect(request(undefined, async () => ({
-      provider: 'default-provider',
-      model: 'other-model',
-      reasoningEffort: ReasoningEffortId('other-model-effort'),
-    }))).resolves.toMatchObject({ reasoningEffort: 'other-model-effort' })
+  it('starts the Session in the Workspace a request names by id, without resolving or creating one by a path', async () => {
+    const test = harness()
+    const { workspacePath: _path, ...rest } = test.request
+    await create(test, { ...rest, workspaceId: 'workspace-1' as NonNullable<WebhookSessionRequest['workspaceId']> })
+    expect(test.calls.filter(call => call.startsWith('workspace:'))).toEqual([])
+    expect(test.calls).toContain('attach')
+    expect(test.sessionMeta).toEqual({ cwd: '/physical/workspace', agentPreset: 'standard' })
+  })
 
-    const routed: unknown = await request(undefined, async () => ({
-      provider: 'default-provider',
-      model: 'default-model',
-      reasoningEffort: ReasoningEffortId('inherited'),
-    }))
-    expect(routed).toEqual({
-      provider: 'default-provider',
-      model: 'default-model',
-      reasoningEffort: 'high',
-    })
+  it('creates no Session for a request that names a Workspace id no Workspace has', async () => {
+    const test = harness()
+    const { workspacePath: _path, ...rest } = test.request
+    await expect(create(test, { ...rest, workspaceId: 'gone' as NonNullable<WebhookSessionRequest['workspaceId']> }))
+      .rejects.toThrow('names no existing Workspace: "gone"')
+    expect(test.calls).not.toContain('agent-create')
+  })
 
-    test.markRequestHeader()
-    await expect(request(undefined, async () => ({
-      provider: 'later-provider',
-      model: 'later-model',
-      reasoningEffort: ReasoningEffortId('later'),
-    }))).resolves.toEqual({
-      provider: 'later-provider',
-      model: 'later-model',
-      reasoningEffort: 'later',
+  it('creates the Workspace of a directory that no Workspace starts in, and uses the one that does without creating', async () => {
+    const none = harness({ starting: 0 })
+    await create(none)
+    const lookup = none.calls.indexOf('workspace:/workspace')
+    expect(none.calls.slice(lookup, lookup + 2)).toEqual(['workspace:/workspace', 'workspace-create:/workspace'])
+    const one = harness()
+    await create(one)
+    expect(one.calls).not.toContain('workspace-create:/workspace')
+  })
+
+  it('creates no Session for a directory that several Workspaces start in, which only an id tells apart', async () => {
+    const test = harness({ starting: 2 })
+    await expect(create(test)).rejects.toThrow('2 Workspaces start in "/physical/workspace"; the webhook Session request must name one by workspaceId')
+    expect(test.calls).not.toContain('agent-create')
+    expect(test.calls).not.toContain('attach')
+  })
+
+  it('passes the default route and reasoning effort as initial Agent options', async () => {
+    const test = harness()
+    await create(test)
+    expect(test.agentOptions).toEqual({
+      provider: 'default-provider', model: 'default-model', reasoningEffort: 'high',
     })
   })
 
   it.each([
     [null, /must be null or a Session request object/],
-    [{}, /workspacePath/],
+    [{}, /workspaceId or by workspacePath/],
+    [{ workspaceId: 'w', workspacePath: '/w', title: 't', prompt: 'p', agentPreset: 'a', permissionPreset: 'x' }, /not both/],
+    [{ workspaceId: ' ', title: 't', prompt: 'p', agentPreset: 'a', permissionPreset: 'x' }, /workspaceId must be a non-empty string/],
     [{ workspacePath: 'relative', title: 't', prompt: 'p', agentPreset: 'a', permissionPreset: 'x' }, /must be absolute/],
     [{ workspacePath: '/w', title: ' ', prompt: 'p', agentPreset: 'a', permissionPreset: 'x' }, /title/],
     [{ workspacePath: '/w', title: 't', prompt: '', agentPreset: 'a', permissionPreset: 'x' }, /prompt/],

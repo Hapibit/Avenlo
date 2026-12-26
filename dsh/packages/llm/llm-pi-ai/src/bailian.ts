@@ -1,6 +1,6 @@
-import { credentialKey } from '@deepseek-ai/dsh-credentials'
-import type { CredentialProvider } from '@deepseek-ai/dsh-credentials'
-import { assertUsableApiKey } from '@deepseek-ai/dsh-llm'
+import { credentialKey, normalizeApiKey } from '@deepseek-ai/dsh-credentials'
+import type { ApiKeyRejection, CredentialProvider } from '@deepseek-ai/dsh-credentials'
+import { INVALID_CREDENTIAL_CODE, LlmError } from '@deepseek-ai/dsh-llm'
 import type { ResolvedPiAiProviderProfile } from './config.ts'
 
 const voiceKeys = [credentialKey('avenlo-voice', 'aliyun'), credentialKey('dsh-livevoice', 'aliyun')]
@@ -9,6 +9,23 @@ const beijingBase = new RegExp(
   + '[a-z0-9][a-z0-9-]*\\.(?:cn-beijing|ap-southeast-1)\\.maas\\.aliyuncs\\.com)/compatible-mode/v1/?$',
   'u',
 )
+
+/**
+ * Trim a resolved API key and reject blank or header-unsafe values with the credential ref named.
+ * @param value - raw credential value from storage or launch environment.
+ * @param ref - credential reference to cite in the error message.
+ * @returns the normalized API key.
+ */
+export function assertUsableApiKey(value: string, ref: string): string {
+  const checked = normalizeApiKey(value)
+  if (checked.ok) return checked.value
+  const defect: Record<ApiKeyRejection, string> = {
+    empty: `is blank; set ${ref} to the raw key (the web Models page writes it) or export it in the launching environment`,
+    illegalCharacters: 'contains characters no HTTP header can carry;'
+      + ` set ${ref} to the raw key alone (the web Models page writes it)`,
+  }
+  throw new LlmError(`llm-pi-ai: the API key resolved from ${ref} ${defect[checked.reason]}`, INVALID_CREDENTIAL_CODE)
+}
 
 /**
  * Find the exact Chat Completions endpoint permitted to use the existing Avenlo voice credential.
@@ -38,7 +55,7 @@ export async function readVoiceBailianApiKey(
     const record = await credentials.readRecord(ref)
     const key = record?.kind === 'api-key' ? record.key : undefined
     if (key !== undefined && key.length > 0) {
-      return assertUsableApiKey(key, 'llm-pi-ai', ref)
+      return assertUsableApiKey(key, ref)
     }
   }
   return undefined

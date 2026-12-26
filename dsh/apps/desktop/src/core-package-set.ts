@@ -3,7 +3,6 @@
 import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { isPlainRecord } from './record-guard.ts'
 
 /** Descriptor copied beside every Desktop profile's local core tarballs. */
 export const DESKTOP_PACKAGE_SET_FILE = 'desktop-packages.json'
@@ -18,6 +17,7 @@ export const DESKTOP_HOST_PACKAGE = '@deepseek-ai/dsh-desktop-host'
 export const DESKTOP_HOST_RUNTIME_FILES = [
   'lib/index.js',
   'lib/cli.js',
+  'cordis.patch.yml',
 ] as const
 
 /** One immutable npm tarball in the Desktop core package set. */
@@ -42,6 +42,10 @@ const INTEGRITY_PATTERN = /^sha512-[A-Za-z0-9+/]+={0,2}$/u
 const DSH_PACKAGE = '@deepseek-ai/dsh'
 const RELEASE_PACKAGES = [DSH_PACKAGE, DESKTOP_HOST_PACKAGE] as const
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
 /**
  * Validate package-set data read from a release artifact or active profile.
  * @param value - Parsed descriptor JSON.
@@ -52,11 +56,11 @@ export function parseDesktopCorePackageSet(
   value: unknown,
   expectedReleaseVersion?: string,
 ): DesktopCorePackageSet {
-  if (!isPlainRecord(value) || value.schemaVersion !== 1 || !Array.isArray(value.packages)) {
+  if (!isRecord(value) || value.schemaVersion !== 1 || !Array.isArray(value.packages)) {
     throw new Error('desktop package set: invalid descriptor')
   }
   const packages = value.packages.map((entry): DesktopCorePackageRecord => {
-    if (!isPlainRecord(entry) || typeof entry.name !== 'string' || !PACKAGE_NAME_PATTERN.test(entry.name)
+    if (!isRecord(entry) || typeof entry.name !== 'string' || !PACKAGE_NAME_PATTERN.test(entry.name)
       || typeof entry.version !== 'string' || !VERSION_PATTERN.test(entry.version)
       || typeof entry.file !== 'string' || !FILE_PATTERN.test(entry.file)
       || typeof entry.bytes !== 'number' || !Number.isSafeInteger(entry.bytes) || entry.bytes < 0
@@ -110,6 +114,13 @@ export function desktopCorePackageSpec(record: DesktopCorePackageRecord): string
 /** Return the exact pnpm override map that keeps every core package off registries. */
 export function desktopCorePackageOverrides(packageSet: DesktopCorePackageSet): Record<string, string> {
   return Object.fromEntries(packageSet.packages.map(record => [record.name, desktopCorePackageSpec(record)]))
+}
+
+/** Return the local direct dependency spec for the dsh package. */
+export function desktopDshPackageSpec(packageSet: DesktopCorePackageSet): string {
+  const record = packageSet.packages.find(entry => entry.name === DSH_PACKAGE)
+  if (record === undefined) throw new Error(`desktop package set: missing ${DSH_PACKAGE}`)
+  return desktopCorePackageSpec(record)
 }
 
 /**

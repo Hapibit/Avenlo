@@ -1,15 +1,20 @@
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import LlmRuntime, { createUserMessage, ToolCallId  } from '@deepseek-ai/dsh-llm'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import LlmRuntime, { createUserMessage, type ToolCallId  } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
-import SessionStore, {
-  SessionId,
+import {
+  type SessionId,
   type SessionEvent,
   type TurnEndReason,
   type UserMessage,
 } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { defineContentToolFixture, type PostToolDecision, type PreToolDecision } from '@deepseek-ai/dsh-tools'
+import ToolRuntime, { type PostToolDecision, type PreToolDecision } from '@deepseek-ai/dsh-tools'
+import { defineContentToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import AgentRegistry, {
   type Agent,
   type PreStepDecision,
@@ -44,11 +49,13 @@ async function harness(adapter: MockAdapter) {
   const ctx = new Context()
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(SessionStore)
+  await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(AgentRegistry)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   ctx.llm.registerAdapter(['mock'], adapter)
   return ctx
 }
@@ -72,435 +79,11 @@ function events(agent: Agent): readonly SessionEvent[] {
   return agent.session.snapshotEvents()
 }
 
-describe('waking input after a rejected pre-step', () => {
-  it('delivers later followups and steering once without another send', async () => {
-    const adapter = new MockAdapter([textResponse('first'), textResponse('second')])
-    const ctx = await harness(adapter)
-    const agent = await ctx.agentLoop.create(SessionId('rejected-wakes'), { provider: 'mock', model: 'mock' })
-    const entered = Promise.withResolvers<undefined>()
-    const release = Promise.withResolvers<undefined>()
-    let first = true
-    ctx.on('agent/pre-step', async (_payload, next) => {
-      if (!first) return next()
-      first = false
-      entered.resolve(undefined)
-      await release.promise
-      return { kind: 'reject' }
-    })
-    const source = Object.assign(Object.create(null) as { kind: 'user' }, { kind: 'user' as const })
-    const followup = createUserMessage({ content: [{ type: 'text', text: 'queued followup' }], source })
-    const steering = createUserMessage({ content: [{ type: 'text', text: 'queued steering' }], source: { kind: 'user' } })
-    const later = createUserMessage({ content: [{ type: 'text', text: 'later followup' }], source: { kind: 'user' } })
-    const context = createUserMessage({ content: [{ type: 'text', text: 'queued context' }], source: { kind: 'test' } })
-
-    send(agent, 'rejected original')
-    await entered.promise
-    agent.followup(followup)
-    agent.steer(steering)
-    agent.inject(context)
-    agent.followup(later)
-    release.resolve(undefined)
-    await agent.whenIdle()
-
-    expect(adapter.requests).toHaveLength(2)
-    const firstRequest = JSON.stringify(adapter.requests[0]?.messages)
-    expect(firstRequest).toContain('queued followup')
-    expect(firstRequest).toContain('queued steering')
-    expect(firstRequest).toContain('queued context')
-    expect(firstRequest).not.toContain('rejected original')
-    expect(JSON.stringify(adapter.requests[1]?.messages)).toContain('later followup')
-    const admitted = events(agent).flatMap(event => event.type === 'user/message' ? [event.data.id] : [])
-    for (const message of [followup, steering, later, context]) {
-      expect(admitted.filter(id => id === message.id)).toHaveLength(1)
-    }
-  })
-
-  it('delivers unchanged waking input restored from the rejected claimed batch', async () => {
-    const adapter = new MockAdapter([textResponse('delivered')])
-    const ctx = await harness(adapter)
-    const agent = await ctx.agentLoop.create(SessionId('rejected-restored-wake'), { provider: 'mock', model: 'mock' })
-    const steering = createUserMessage({ content: [{ type: 'text', text: 'restored steering' }], source: { kind: 'user' } })
-    let inserted = false
-    ctx.on('agent/inbox/inserted', ({ agent: subject, message }) => {
-      if (subject !== agent || inserted || message.id === steering.id) return
-      inserted = true
-      agent.steer(steering)
-    })
-    let rejected = false
-    ctx.on('agent/pre-step', async ({ messages }, next) => {
-      const retained = messages.find(message => message.id === steering.id)
-      if (rejected || retained === undefined) return next()
-      rejected = true
-      agent.inbox.prepend('next-step', retained)
-      return { kind: 'reject' }
-    })
-
-    send(agent, 'rejected original')
-    await agent.whenIdle()
-
-    expect(adapter.requests).toHaveLength(1)
-    expect(JSON.stringify(adapter.requests[0]?.messages)).toContain('restored steering')
-    expect(JSON.stringify(adapter.requests[0]?.messages)).not.toContain('rejected original')
-    expect(events(agent).filter(event => event.type === 'user/message' && event.data.id === steering.id)).toHaveLength(1)
-  })
-
-  it('does not transfer a wake to modified input restored from a rejected batch', async () => {
-    const adapter = new MockAdapter([])
-    const ctx = await harness(adapter)
-    const agent = await ctx.agentLoop.create(SessionId('rejected-modified-wake'), { provider: 'mock', model: 'mock' })
-    const steering = createUserMessage({ content: [{ type: 'text', text: 'original steering' }], source: { kind: 'user' } })
-    let inserted = false
-    ctx.on('agent/inbox/inserted', ({ agent: subject, message }) => {
-      if (subject !== agent || inserted || message.id === steering.id) return
-      inserted = true
-      agent.steer(steering)
-    })
-    ctx.on('agent/pre-step', async ({ messages }) => {
-      const retained = messages.find(message => message.id === steering.id)
-      if (retained !== undefined) {
-        agent.inbox.prepend('next-step', { ...retained, content: [{ type: 'text', text: 'modified steering' }] })
-      }
-      return { kind: 'reject' }
-    })
-
-    send(agent, 'rejected original')
-    await agent.whenIdle()
-
-    expect(adapter.requests).toHaveLength(0)
-    expect(events(agent).filter(event => event.type === 'turn/start')).toHaveLength(1)
-    expect(agent.inbox.nextStep[0]?.content).toEqual([{ type: 'text', text: 'modified steering' }])
-  })
-
-  it('does not retain a wake after a restored input is discarded and reinserted without waking', async () => {
-    const adapter = new MockAdapter([])
-    const ctx = await harness(adapter)
-    const steering = createUserMessage({ content: [{ type: 'text', text: 'restored then discarded' }], source: { kind: 'user' } })
-    let staged = false
-    let insertions = 0
-    let removed = false
-    ctx.on('agent/inbox/inserted', ({ agent: subject, message }) => {
-      if (subject !== agent) return
-      if (message.id !== steering.id && !staged) {
-        staged = true
-        agent.steer(steering)
-      } else if (message.id === steering.id && ++insertions === 2) {
-        removed = agent.inbox.remove(steering.id)
-        agent.inbox.append('next-step', message)
-      }
-    })
-    const agent = await ctx.agentLoop.create(SessionId('rejected-restored-discard'), { provider: 'mock', model: 'mock' })
-    ctx.on('agent/pre-step', async ({ messages }) => {
-      const retained = messages.find(message => message.id === steering.id)
-      if (retained !== undefined) agent.inbox.prepend('next-step', retained)
-      return { kind: 'reject' }
-    })
-
-    send(agent, 'rejected original')
-    await agent.whenIdle()
-
-    expect(insertions).toBe(3)
-    expect(removed).toBe(true)
-    expect(adapter.requests).toHaveLength(0)
-    expect(events(agent).filter(event => event.type === 'turn/start')).toHaveLength(1)
-    expect(agent.inbox.nextStep.map(message => message.id)).toEqual([steering.id])
-  })
-
-  it('delivers a wake sent after the rejected turn closes but before the driver goes idle', async () => {
-    const adapter = new MockAdapter([textResponse('delivered')])
-    const ctx = await harness(adapter)
-    const agent = await ctx.agentLoop.create(SessionId('rejected-wake-turn-end'), { provider: 'mock', model: 'mock' })
-    let rejected = false
-    ctx.on('agent/pre-step', async (_payload, next) => {
-      if (rejected) return next()
-      rejected = true
-      return { kind: 'reject' }
-    })
-    ctx.on('session/event', (session, event) => {
-      if (session === agent.session && event.type === 'turn/end' && event.data.reason.kind === 'blocked') {
-        queueMicrotask(() => { send(agent, 'after turn end') })
-      }
-    })
-
-    send(agent, 'rejected original')
-    await agent.whenIdle()
-
-    expect(adapter.requests).toHaveLength(1)
-    expect(JSON.stringify(adapter.requests[0]?.messages)).toContain('after turn end')
-  })
-
-  it.each([false, true])('keeps FIFO wake behind earlier rejected input (restore=%s)', async (restore) => {
-    const adapter = new MockAdapter(Array.from({ length: 4 }, () => textResponse('input delivered')))
-    const ctx = await harness(adapter)
-    const warn = vi.spyOn(ctx.logger, 'warn')
-    const agent = await ctx.agentLoop.create(SessionId(`rejected-wake-fifo-${restore}`), { provider: 'mock', model: 'mock' })
-    const entered = Promise.withResolvers<undefined>()
-    const release = Promise.withResolvers<undefined>()
-    const earlier = createUserMessage({ content: [{ type: 'text', text: 'earlier non-waking' }], source: { kind: 'test' } })
-    const waking = createUserMessage({ content: [{ type: 'text', text: 'later waking' }], source: { kind: 'user' } })
-    const secondWake = createUserMessage({ content: [{ type: 'text', text: 'second waking' }], source: { kind: 'user' } })
-    let calls = 0
-    let allowEarlier = false
-    ctx.on('agent/pre-step', async ({ messages }, next) => {
-      calls += 1
-      if (calls === 1) {
-        entered.resolve(undefined)
-        await release.promise
-        return { kind: 'reject' }
-      }
-      const rejected = messages.find(message => message.id === earlier.id)
-      if (rejected !== undefined && !allowEarlier) {
-        if (restore) agent.inbox.prepend('next-turn', rejected)
-        return { kind: 'reject' }
-      }
-      return next()
-    })
-
-    send(agent, 'rejected original')
-    await entered.promise
-    agent.inbox.append('next-turn', earlier)
-    agent.followup(waking)
-    agent.followup(secondWake)
-    release.resolve(undefined)
-    await agent.whenIdle()
-
-    expect(calls).toBe(restore ? 3 : 4)
-    expect(adapter.requests).toHaveLength(restore ? 0 : 2)
-    if (restore) {
-      expect(agent.inbox.nextTurn.map(message => message.id)).toEqual([earlier.id, waking.id, secondWake.id])
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining('waking input remains queued'))
-      allowEarlier = true
-      send(agent, 'explicit next wake')
-      await agent.whenIdle()
-      expect(adapter.requests).toHaveLength(4)
-      expect(events(agent).flatMap(event => event.type === 'user/message' ? [event.data.id] : []).slice(0, 3))
-        .toEqual([earlier.id, waking.id, secondWake.id])
-    } else {
-      expect(JSON.stringify(adapter.requests[0]?.messages)).toContain('later waking')
-      expect(JSON.stringify(adapter.requests[1]?.messages)).toContain('second waking')
-      expect(events(agent).filter(event => event.type === 'user/message' && event.data.id === waking.id)).toHaveLength(1)
-      expect(events(agent).filter(event => event.type === 'user/message' && event.data.id === secondWake.id)).toHaveLength(1)
-    }
-  })
-
-  it('does not spin when a restored waking message is rejected again', async () => {
-    const adapter = new MockAdapter([])
-    const ctx = await harness(adapter)
-    const agent = await ctx.agentLoop.create(SessionId('rejected-wake-twice'), { provider: 'mock', model: 'mock' })
-    const entered = Promise.withResolvers<undefined>()
-    const release = Promise.withResolvers<undefined>()
-    const followup = createUserMessage({ content: [{ type: 'text', text: 'pending followup' }], source: { kind: 'user' } })
-    let calls = 0
-    ctx.on('agent/pre-step', async ({ messages }) => {
-      calls += 1
-      if (calls === 1) {
-        entered.resolve(undefined)
-        await release.promise
-      } else {
-        const retained = messages.find(message => message.id === followup.id)
-        if (retained !== undefined) agent.inbox.prepend('next-step', retained)
-      }
-      return { kind: 'reject' }
-    })
-
-    send(agent, 'rejected original')
-    await entered.promise
-    agent.followup(followup)
-    release.resolve(undefined)
-    await agent.whenIdle()
-
-    expect(calls).toBe(2)
-    expect(adapter.requests).toHaveLength(0)
-    expect(agent.inbox.nextStep.map(message => message.id)).toEqual([followup.id])
-  })
-
-  it.each(['remove', 'replace'] as const)('does not wake for a pending message after %s', async (operation) => {
-    const adapter = new MockAdapter([])
-    const ctx = await harness(adapter)
-    const agent = await ctx.agentLoop.create(SessionId(`rejected-wake-${operation}`), { provider: 'mock', model: 'mock' })
-    const entered = Promise.withResolvers<undefined>()
-    const release = Promise.withResolvers<undefined>()
-    ctx.on('agent/pre-step', async () => {
-      entered.resolve(undefined)
-      await release.promise
-      return { kind: 'reject' }
-    })
-    const followup = createUserMessage({ content: [{ type: 'text', text: 'removed wake' }], source: { kind: 'user' } })
-    const context = createUserMessage({ content: [{ type: 'text', text: 'parked context' }], source: { kind: 'test' } })
-
-    send(agent, 'rejected original')
-    await entered.promise
-    agent.followup(followup)
-    if (operation === 'remove') expect(agent.inbox.remove(followup.id)).toBe(true)
-    else expect(agent.inbox.replace(followup.id, followup)).toBe(true)
-    agent.inject(context)
-    release.resolve(undefined)
-    await agent.whenIdle()
-
-    expect(events(agent).filter(event => event.type === 'turn/start')).toHaveLength(1)
-    expect(adapter.requests).toHaveLength(0)
-    expect(agent.inbox.nextStep.map(message => message.id)).toContain(context.id)
-    expect(agent.inbox.nextTurn.some(message => message.id === followup.id)).toBe(operation === 'replace')
-  })
-
-  it('preserves the original wake if a duplicate injection is rejected', async () => {
-    const adapter = new MockAdapter([textResponse('delivered')])
-    const ctx = await harness(adapter)
-    const agent = await ctx.agentLoop.create(SessionId('rejected-wake-duplicate'), { provider: 'mock', model: 'mock' })
-    const entered = Promise.withResolvers<undefined>()
-    const release = Promise.withResolvers<undefined>()
-    let first = true
-    ctx.on('agent/pre-step', async (_payload, next) => {
-      if (!first) return next()
-      first = false
-      entered.resolve(undefined)
-      await release.promise
-      return { kind: 'reject' }
-    })
-    const followup = createUserMessage({ content: [{ type: 'text', text: 'original followup' }], source: { kind: 'user' } })
-
-    send(agent, 'rejected original')
-    await entered.promise
-    agent.followup(followup)
-    expect(() => { agent.inject(followup) }).toThrow('already pending')
-    release.resolve(undefined)
-    await agent.whenIdle()
-
-    expect(adapter.requests).toHaveLength(1)
-    expect(JSON.stringify(adapter.requests[0]?.messages)).toContain('original followup')
-  })
-
-  it('retains a new waking send made while the previous message is discarded', async () => {
-    const adapter = new MockAdapter([textResponse('delivered')])
-    const ctx = await harness(adapter)
-    const entered = Promise.withResolvers<undefined>()
-    const release = Promise.withResolvers<undefined>()
-    const followup = createUserMessage({ content: [{ type: 'text', text: 'resent followup' }], source: { kind: 'user' } })
-    ctx.on('agent/inbox/discarded', ({ agent: subject, message }) => {
-      if (subject === agent && message.id === followup.id) agent.followup(followup)
-    })
-    const agent = await ctx.agentLoop.create(SessionId('rejected-wake-rediscard'), { provider: 'mock', model: 'mock' })
-    let first = true
-    ctx.on('agent/pre-step', async (_payload, next) => {
-      if (!first) return next()
-      first = false
-      entered.resolve(undefined)
-      await release.promise
-      return { kind: 'reject' }
-    })
-    send(agent, 'rejected original')
-    await entered.promise
-    agent.followup(followup)
-    expect(agent.inbox.remove(followup.id)).toBe(true)
-    release.resolve(undefined)
-    await agent.whenIdle()
-
-    expect(adapter.requests).toHaveLength(1)
-    expect(events(agent).filter(event => event.type === 'user/message' && event.data.id === followup.id)).toHaveLength(1)
-  })
-
-  it('does not reuse a consumed wake for a later inject of the same message', async () => {
-    const initial = createUserMessage({ content: [{ type: 'text', text: 'first prompt' }], source: { kind: 'user' } })
-    const adapter = new MockAdapter([() => {
-      agent.inject(initial)
-      return textResponse('first completed')
-    }])
-    const ctx = await harness(adapter)
-    const agent = await ctx.agentLoop.create(SessionId('consumed-wake-inject'), { provider: 'mock', model: 'mock' })
-    ctx.on('agent/pre-step', async ({ messages, step }, next) => {
-      if (step !== 2) return next()
-      const restored = messages.find(message => message.id === initial.id)
-      if (restored !== undefined) agent.inbox.prepend('next-step', restored)
-      return { kind: 'reject' }
-    })
-
-    agent.followup(initial)
-    await agent.whenIdle()
-
-    expect(adapter.requests).toHaveLength(1)
-    expect(events(agent).filter(event => event.type === 'turn/start')).toHaveLength(1)
-    expect(agent.inbox.nextStep.map(message => message.id)).toEqual([initial.id])
-  })
-
-  it.each(['cancel', 'throw'] as const)('does not replay earlier queued input after %s', async (mode) => {
-    const adapter = new MockAdapter([])
-    const ctx = await harness(adapter)
-    const agent = await ctx.agentLoop.create(SessionId(`rejected-wake-${mode}`), { provider: 'mock', model: 'mock' })
-    const entered = Promise.withResolvers<undefined>()
-    const release = Promise.withResolvers<undefined>()
-    ctx.on('agent/pre-step', async () => {
-      entered.resolve(undefined)
-      await release.promise
-      if (mode === 'throw') throw new Error('pre-step failed')
-      return { kind: 'reject' }
-    })
-    const followup = createUserMessage({ content: [{ type: 'text', text: 'parked followup' }], source: { kind: 'user' } })
-
-    send(agent, 'original')
-    await entered.promise
-    agent.followup(followup)
-    if (mode === 'cancel') agent.cancel({ kind: 'user' }, { keepInbox: true })
-    release.resolve(undefined)
-    await agent.whenIdle()
-
-    expect(events(agent).filter(event => event.type === 'turn/start')).toHaveLength(1)
-    expect(adapter.requests).toHaveLength(0)
-    expect(agent.inbox.nextTurn.map(message => message.id)).toEqual([followup.id])
-    const endings = events(agent).filter(event => event.type === 'turn/end')
-    expect(endings[0]?.type === 'turn/end' && endings[0].data.reason.kind).toBe(mode === 'cancel' ? 'aborted' : 'error')
-  })
-
-  it('does not wake queued input after a model failure', async () => {
-    const followup = createUserMessage({ content: [{ type: 'text', text: 'parked followup' }], source: { kind: 'user' } })
-    const adapter = new MockAdapter([() => {
-      agent.followup(followup)
-      throw new Error('model failed')
-    }])
-    const ctx = await harness(adapter)
-    const agent = await ctx.agentLoop.create(SessionId('rejected-wake-model-error'), { provider: 'mock', model: 'mock' })
-
-    send(agent, 'original')
-    await agent.whenIdle()
-
-    expect(adapter.requests).toHaveLength(1)
-    expect(agent.inbox.nextTurn.map(message => message.id)).toEqual([followup.id])
-    const endings = events(agent).flatMap(event => event.type === 'turn/end' ? [event.data.reason.kind] : [])
-    expect(endings).toEqual(['error'])
-  })
-
-  it('does not restart a disposed agent with queued waking input', async () => {
-    const adapter = new MockAdapter([])
-    const ctx = await harness(adapter)
-    let agent!: Agent
-    const fiber = await ctx.plugin(Object.assign(async (inner: Context) => {
-      agent = await inner.agentLoop.create(SessionId('rejected-wake-dispose'), { provider: 'mock', model: 'mock' })
-    }, { inject: ['agentLoop'] }))
-    const entered = Promise.withResolvers<undefined>()
-    const release = Promise.withResolvers<undefined>()
-    ctx.on('agent/pre-step', async () => {
-      entered.resolve(undefined)
-      await release.promise
-      return { kind: 'reject' }
-    })
-
-    send(agent, 'original')
-    await entered.promise
-    send(agent, 'must not restart')
-    const disposed = fiber.dispose()
-    release.resolve(undefined)
-    await disposed
-    await agent.whenIdle()
-
-    expect(ctx.agents.get(agent.id)).toBeUndefined()
-    expect(events(agent).filter(event => event.type === 'turn/start')).toHaveLength(1)
-    expect(adapter.requests).toHaveLength(0)
-  })
-})
-
 describe('agent/pre-step', () => {
   it('enter (default via next) records the user/message unchanged', async () => {
     const adapter = new MockAdapter([textResponse('ok')])
     const ctx = await harness(adapter)
-    const agent = await ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('a1'), { provider: 'mock', model: 'mock' })
 
     const seen: string[] = []
     ctx.on('agent/pre-step', async ({ messages }, next) => {
@@ -528,7 +111,7 @@ describe('agent/pre-step', () => {
       parameters: { text: { type: 'string', required: true } },
       execute: async ({ text }) => [{ type: 'text', text }],
     }))
-    const agent = await ctx.agentLoop.create(SessionId('prompt-coordinates'), { provider: 'mock', model: 'mock' })
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('prompt-coordinates'), { provider: 'mock', model: 'mock' })
     const seen: Array<{ turn: number; step: number; messages: number }> = []
     ctx.on('agent/pre-step', async ({ messages, turn, step }, next) => {
       seen.push({ turn, step, messages: messages.length })
@@ -547,7 +130,7 @@ describe('agent/pre-step', () => {
   it('publishes frozen input without replacing its identity', async () => {
     const adapter = new MockAdapter([textResponse('ok')])
     const ctx = await harness(adapter)
-    const agent = await ctx.agentLoop.create(SessionId('owned-input'), { provider: 'mock', model: 'mock' })
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('owned-input'), { provider: 'mock', model: 'mock' })
     const entered = Promise.withResolvers<undefined>()
     const decision = Promise.withResolvers<PreStepDecision>()
     const observed: UserMessage[] = []
@@ -599,7 +182,7 @@ describe('agent/pre-step', () => {
   it('enter with content rewrites the prompt before it is recorded', async () => {
     const adapter = new MockAdapter([textResponse('ok')])
     const ctx = await harness(adapter)
-    const agent = await ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('a1'), { provider: 'mock', model: 'mock' })
 
     ctx.on('agent/pre-step', async ({ messages }): Promise<PreStepDecision> =>
       ({
@@ -620,7 +203,7 @@ describe('agent/pre-step', () => {
   it('enter with additional messages records separately sourced context in the turn', async () => {
     const adapter = new MockAdapter([textResponse('ok')])
     const ctx = await harness(adapter)
-    const agent = await ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('a1'), { provider: 'mock', model: 'mock' })
 
     ctx.on('agent/pre-step', async ({ messages }): Promise<PreStepDecision> =>
       ({
@@ -647,7 +230,7 @@ describe('agent/pre-step', () => {
   it('does not open another step when a completed turn rewrites pending input to empty', async () => {
     const adapter = new MockAdapter([textResponse('done')])
     const ctx = await harness(adapter)
-    const agent = await ctx.agentLoop.create(SessionId('empty-completed-continuation'), {
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('empty-completed-continuation'), {
       provider: 'mock',
       model: 'mock',
     })
@@ -674,7 +257,7 @@ describe('agent/pre-step', () => {
   it('reject closes the claimed prompt turn without a step or model call', async () => {
     const adapter = new MockAdapter([textResponse('should not run')])
     const ctx = await harness(adapter)
-    const agent = await ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('a1'), { provider: 'mock', model: 'mock' })
 
     ctx.on('agent/pre-step', async (): Promise<PreStepDecision> => ({ kind: 'reject' }))
 
@@ -697,7 +280,7 @@ describe('agent/pre-step', () => {
   it('stages inject and steer during pre-step for the entered turn', async () => {
     const adapter = new MockAdapter([textResponse('ok')])
     const ctx = await harness(adapter)
-    const agent = await ctx.agentLoop.create(SessionId('pre-step-outbox'), { provider: 'mock', model: 'mock' })
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('pre-step-outbox'), { provider: 'mock', model: 'mock' })
     const entered = Promise.withResolvers<undefined>()
     const decision = Promise.withResolvers<PreStepDecision>()
     let claimed: UserMessage[] = []
@@ -756,10 +339,10 @@ describe('agent/pre-step', () => {
     expect(nextRequest).toContain('pre-step steering')
   })
 
-  it('delivers waking input staged after the blocked batch was claimed', async () => {
+  it('preserves input staged after the blocked batch was claimed', async () => {
     const adapter = new MockAdapter([textResponse('retried')])
     const ctx = await harness(adapter)
-    const agent = await ctx.agentLoop.create(SessionId('blocked-pre-step-outbox'), { provider: 'mock', model: 'mock' })
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('blocked-pre-step-outbox'), { provider: 'mock', model: 'mock' })
     const entered = Promise.withResolvers<undefined>()
     const decision = Promise.withResolvers<PreStepDecision>()
     const disposeBlock = ctx.on('agent/pre-step', async () => {
@@ -767,6 +350,7 @@ describe('agent/pre-step', () => {
       return decision.promise
     })
 
+    const blockedIdle = waitForIdle(ctx, agent)
     send(agent, 'blocked prompt')
     await entered.promise
     agent.inject(createUserMessage({
@@ -774,29 +358,41 @@ describe('agent/pre-step', () => {
       source: { kind: 'test' },
     }))
     agent.steer(createUserMessage({ content: [{ type: 'text', text: 'staged steering' }], source: { kind: 'user' } }))
-    disposeBlock()
     decision.resolve({ kind: 'reject' })
-    await agent.whenIdle()
+    await blockedIdle
+
+    expect(agent.inbox.nextStep.map(message => message.content[0]))
+      .toEqual([
+        { type: 'text', text: 'staged context' },
+        { type: 'text', text: 'staged steering' },
+      ])
+    expect(events(agent).filter(event => event.type === 'turn/start' || event.type === 'turn/end')
+      .map(event => event.type)).toEqual(['turn/start', 'turn/end'])
+    expect(adapter.requests).toEqual([])
+
+    disposeBlock()
+    send(agent, 'resume')
+    await waitForIdle(ctx, agent)
 
     const staged = events(agent).filter(event =>
       event.type === 'user/message')
     expect(staged.map(event => event.type)).toEqual([
       'user/message',
       'user/message',
+      'user/message',
     ])
-    expect(events(agent).flatMap(event => event.type === 'turn/end' ? [event.data.reason.kind] : []))
-      .toEqual(['blocked', 'completed'])
-    expect(agent.inbox.nextTurn.length + agent.inbox.nextStep.length).toBe(0)
-    expect(adapter.requests).toHaveLength(1)
     expect(JSON.stringify(adapter.requests[0]?.messages)).not.toContain('blocked prompt')
     expect(JSON.stringify(adapter.requests[0]?.messages)).toContain('staged context')
     expect(JSON.stringify(adapter.requests[0]?.messages)).toContain('staged steering')
   })
 
-  it('delivers later queued work when a step is rejected', async () => {
-    const adapter = new MockAdapter([textResponse('continued')])
+  it('preserves later queued work when a step is rejected', async () => {
+    const adapter = new MockAdapter([
+      textResponse('continued'),
+      textResponse('wake reply'),
+    ])
     const ctx = await harness(adapter)
-    const agent = await ctx.agentLoop.create(SessionId('rejected-pre-step-order'), {
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('rejected-pre-step-order'), {
       provider: 'mock',
       model: 'mock',
     })
@@ -822,14 +418,25 @@ describe('agent/pre-step', () => {
       return next()
     })
 
+    const idle = waitForIdle(ctx, agent)
     send(agent, 'blocked prompt')
     send(agent, 'later prompt')
-    await agent.whenIdle()
+    await idle
 
     expect(events(agent).filter(event => event.type === 'turn/start' || event.type === 'turn/end')
-      .map(event => event.type)).toEqual(['turn/start', 'turn/end', 'turn/start', 'turn/end'])
-    expect(agent.inbox.nextTurn.length + agent.inbox.nextStep.length).toBe(0)
-    expect(adapter.requests).toHaveLength(1)
+      .map(event => event.type)).toEqual(['turn/start', 'turn/end'])
+    expect(agent.inbox.nextStep.map(message => message.content[0]))
+      .toEqual([
+        { type: 'text', text: 'earlier state change' },
+        { type: 'text', text: 'earlier steering' },
+      ])
+    expect(agent.inbox.nextTurn.map(message => message.content[0]))
+      .toEqual([{ type: 'text', text: 'later prompt' }])
+    expect(adapter.requests).toEqual([])
+
+    const resumed = waitForIdle(ctx, agent)
+    send(agent, 'wake')
+    await resumed
     const request = JSON.stringify(adapter.requests[0]?.messages)
     expect(request).toContain('earlier state change')
     expect(request).toContain('earlier steering')
@@ -840,7 +447,7 @@ describe('agent/pre-step', () => {
   it('preserves context-only injection staged after pre-step began', async () => {
     const adapter = new MockAdapter([textResponse('continued')])
     const ctx = await harness(adapter)
-    const agent = await ctx.agentLoop.create(SessionId('rejected-pre-step-context'), { provider: 'mock', model: 'mock' })
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('rejected-pre-step-context'), { provider: 'mock', model: 'mock' })
     const entered = Promise.withResolvers<undefined>()
     const decision = Promise.withResolvers<PreStepDecision>()
     const disposeBlock = ctx.on('agent/pre-step', async () => {
@@ -875,7 +482,7 @@ describe('agent/pre-step', () => {
   it('leaves inbox state unchanged when its durable append fails', async () => {
     const adapter = new MockAdapter([])
     const ctx = await harness(adapter)
-    const agent = await ctx.agentLoop.create(SessionId('rejected-pre-step-append-failure'), {
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('rejected-pre-step-append-failure'), {
       provider: 'mock',
       model: 'mock',
     })
@@ -892,10 +499,13 @@ describe('agent/pre-step', () => {
     expect(agent.status).toBe('idle')
   })
 
-  it('a blocked prompt does not strand an adjacent waking prompt', async () => {
-    const adapter = new MockAdapter([textResponse('safe reply')])
+  it('a blocked prompt preserves adjacent queued prompts', async () => {
+    const adapter = new MockAdapter([
+      textResponse('safe reply'),
+      textResponse('wake reply'),
+    ])
     const ctx = await harness(adapter)
-    const agent = await ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('a1'), { provider: 'mock', model: 'mock' })
 
     ctx.on('agent/pre-step', async ({ messages }, next): Promise<PreStepDecision> => {
       const text = messages.flatMap(message => message.content)
@@ -910,16 +520,20 @@ describe('agent/pre-step', () => {
 
     send(agent, 'secret')
     send(agent, 'safe')
-    await agent.whenIdle()
+    await waitForIdle(ctx, agent)
 
     const log = events(agent)
-    expect(log.flatMap(e => e.type === 'user/message' ? [e.data.content] : []))
-      .toEqual([[{ type: 'text', text: 'safe' }]])
-    expect(adapter.requests).toHaveLength(1)
-    expect(log.filter(e => e.type === 'turn/start')).toHaveLength(2)
-    expect(log.filter(e => e.type === 'turn/end')).toHaveLength(2)
-    expect(reasons).toEqual([{ kind: 'blocked' }, { kind: 'completed' }])
-    expect(agent.inbox.nextTurn.length + agent.inbox.nextStep.length).toBe(0)
+    expect(log.filter(e => e.type === 'user/message')).toHaveLength(0)
+    expect(adapter.requests).toHaveLength(0)
+    expect(log.filter(e => e.type === 'turn/start')).toHaveLength(1)
+    expect(log.filter(e => e.type === 'turn/end')).toHaveLength(1)
+    expect(reasons).toEqual([{ kind: 'blocked' }])
+    expect(agent.inbox.nextTurn.map(message => message.content[0]))
+      .toEqual([{ type: 'text', text: 'safe' }])
+
+    const resumed = waitForIdle(ctx, agent)
+    send(agent, 'wake')
+    await resumed
     expect(JSON.stringify(adapter.requests[0]?.messages)).toContain('safe')
     expect(JSON.stringify(adapter.requests[0]?.messages)).not.toContain('secret')
   })
@@ -927,7 +541,7 @@ describe('agent/pre-step', () => {
   it('a throwing pre-step listener reports the driver error and retains adjacent work', async () => {
     const adapter = new MockAdapter([textResponse('after')])
     const ctx = await harness(adapter)
-    const agent = await ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('a1'), { provider: 'mock', model: 'mock' })
 
     let threw = false
     ctx.on('agent/pre-step', async ({ messages }) => {
@@ -959,8 +573,9 @@ describe('agent/pre-step', () => {
     }])
     expect(statuses).toEqual(['running', 'idle'])
     expect(adapter.requests).toHaveLength(0)
+    // The failed Turn returned 'first' to the head of next-turn, ahead of the adjacent work.
     expect(agent.inbox.nextTurn.map(message => message.content[0]))
-      .toEqual([{ type: 'text', text: 'second' }])
+      .toEqual([{ type: 'text', text: 'first' }, { type: 'text', text: 'second' }])
   })
 })
 
@@ -972,7 +587,7 @@ describe('agent/created', () => {
     const sources: SessionStartSource[] = []
     ctx.on('agent/created', ({ source }) => void sources.push(source))
 
-    const agent = await ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('a1'), { provider: 'mock', model: 'mock' })
     expect(sources).toEqual(['startup'])
     expect(events(agent).some(e => e.type === 'turn/start')).toBe(false)
 
@@ -989,7 +604,7 @@ describe('agent/created', () => {
       agent.inject(createUserMessage({ content: [{ type: 'text', text: 'session preamble' }], source: { kind: 'test' } }))
     })
 
-    const agent = await ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('a1'), { provider: 'mock', model: 'mock' })
     send(agent, 'go')
     await waitForIdle(ctx, agent)
 
@@ -1007,7 +622,7 @@ describe('agent/created', () => {
     const reason = new Error('creation hook broke')
     ctx.on('agent/created', () => { throw reason })
 
-    await expect(ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })).rejects.toBe(reason)
+    await expect(ctx.agentLoop.create(brandString<SessionId>('a1'), { provider: 'mock', model: 'mock' })).rejects.toBe(reason)
     expect(ctx.agents.list()).toEqual([])
     expect(ctx.sessions.list()).toEqual([])
     expect(adapter.requests).toHaveLength(0)
@@ -1019,9 +634,9 @@ describe('tool additionalContexts buffering across a step', () => {
     // One assistant step with TWO tool calls; the second model response stops.
     const twoCalls = [
       { type: 'block-start' as const, index: 0, blockType: 'tool-call' as const },
-      { type: 'block-end' as const, index: 0, block: { type: 'tool-call' as const, id: ToolCallId('c1'), name: 'echo', arguments: '{"text":"a"}' } },
+      { type: 'block-end' as const, index: 0, block: { type: 'tool-call' as const, id: brandString<ToolCallId>('c1'), name: 'echo', arguments: '{"text":"a"}' } },
       { type: 'block-start' as const, index: 1, blockType: 'tool-call' as const },
-      { type: 'block-end' as const, index: 1, block: { type: 'tool-call' as const, id: ToolCallId('c2'), name: 'echo', arguments: '{"text":"b"}' } },
+      { type: 'block-end' as const, index: 1, block: { type: 'tool-call' as const, id: brandString<ToolCallId>('c2'), name: 'echo', arguments: '{"text":"b"}' } },
       { type: 'usage' as const, usage: { inputTokens: 5, outputTokens: 5 } },
       { type: 'finish' as const, reason: { kind: 'tool-calls' as const } },
     ]
@@ -1031,7 +646,7 @@ describe('tool additionalContexts buffering across a step', () => {
       name: 'echo', description: 'echo', parameters: { text: { type: 'string' } },
       async execute(args) { return [{ type: 'text', text: String(args.text) }] },
     }))
-    const agent = await ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('a1'), { provider: 'mock', model: 'mock' })
 
     // Each call attaches one context naming itself.
     ctx.on('tools/post-execute', async (exec, _result): Promise<PostToolDecision> =>
@@ -1078,7 +693,7 @@ describe('tool additionalContexts buffering across a step', () => {
         return [{ type: 'text', text: 'outer result' }]
       },
     }))
-    const agent = await ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('a1'), { provider: 'mock', model: 'mock' })
 
     send(agent, 'go')
     await waitForIdle(ctx, agent)
@@ -1104,7 +719,7 @@ describe('tools/pre-execute gate (native-plugin permission pattern, end-to-end t
       name: 'danger', description: 'danger', parameters: {},
       async execute() { ran = true; return [{ type: 'text', text: 'should not run' }] },
     }))
-    const agent = await ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('a1'), { provider: 'mock', model: 'mock' })
 
     ctx.on('tools/pre-execute', async (exec, next): Promise<PreToolDecision> => {
       if (exec.name === 'danger') return { kind: 'deny', reason: 'blocked dangerous tool' }
@@ -1168,7 +783,7 @@ describe('worked example: a native hook plugin is just a cordis plugin on the se
       name: 'echo', description: 'echo', parameters: { text: { type: 'string' } },
       async execute(args) { return [{ type: 'text', text: String(args.text) }] },
     }))
-    const agent = await ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('a1'), { provider: 'mock', model: 'mock' })
 
     send(agent, 'please echo hi')
     await waitForIdle(ctx, agent)
@@ -1191,7 +806,7 @@ describe('worked example: a native hook plugin is just a cordis plugin on the se
     const adapter = new MockAdapter([textResponse('should not run')])
     const ctx = await harness(adapter)
     await ctx.plugin(NativeGuard)
-    const agent = await ctx.agentLoop.create(SessionId('a2'), { provider: 'mock', model: 'mock' })
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('a2'), { provider: 'mock', model: 'mock' })
 
     const reasons: TurnEndReason[] = []
     ctx.on('session/event', (_s, event: SessionEvent) => { if (event.type === 'turn/end') reasons.push(event.data.reason) })
@@ -1210,44 +825,11 @@ describe('worked example: a native hook plugin is just a cordis plugin on the se
     await fiber.dispose()
 
     // After disposal, a destructive prompt is NOT blocked (the listener is gone).
-    const agent = await ctx.agentLoop.create(SessionId('a3'), { provider: 'mock', model: 'mock' })
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('a3'), { provider: 'mock', model: 'mock' })
     send(agent, 'run rm -rf /')
     await waitForIdle(ctx, agent)
     // the prompt ran (not rejected) — proving the pre-step listener was disposed
     expect(adapter.requests).toHaveLength(1)
     expect(events(agent).some(e => e.type === 'user/message')).toBe(true)
-  })
-
-  it('continues draining queued nextTurn user followups after an initial pre-step returns empty enter messages', async () => {
-    const adapter = new MockAdapter([textResponse('followup answered')])
-    const ctx = await harness(adapter)
-    const agent = await ctx.agentLoop.create(SessionId('empty-enter-drains-followup'), { provider: 'mock', model: 'mock' })
-    const entered = Promise.withResolvers<undefined>()
-    const release = Promise.withResolvers<undefined>()
-    let first = true
-    ctx.on('agent/pre-step', async (_payload, next) => {
-      if (!first) return next()
-      first = false
-      entered.resolve(undefined)
-      await release.promise
-      return { kind: 'enter', messages: [] }
-    })
-
-    const reasons: TurnEndReason[] = []
-    ctx.on('session/event', (session, event: SessionEvent) => {
-      if (session === agent.session && event.type === 'turn/end') {
-        reasons.push(event.data.reason)
-      }
-    })
-
-    send(agent, 'dropped waking message')
-    await entered.promise
-    send(agent, 'queued real user followup')
-    release.resolve(undefined)
-    await agent.whenIdle()
-
-    expect(adapter.requests).toHaveLength(1)
-    expect(JSON.stringify(adapter.requests[0]?.messages)).toContain('queued real user followup')
-    expect(reasons).toEqual([{ kind: 'completed' }, { kind: 'completed' }])
   })
 })

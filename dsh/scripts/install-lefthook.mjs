@@ -563,10 +563,9 @@ function environmentWithoutCommandGitConfig() {
   return env
 }
 
-function runLefthook(root, lefthook, configPath) {
+function runLefthook(root, lefthook) {
   const args = ['install', '--force']
   const env = environmentWithoutCommandGitConfig()
-  if (configPath !== undefined) env.LEFTHOOK_CONFIG = configPath
   // Node refuses to spawn Windows `.cmd` shims directly; the quoted path is
   // re-parsed by cmd.exe, while POSIX can execute its extensionless shim.
   const result = process.platform === 'win32'
@@ -628,22 +627,8 @@ async function main() {
   if (probe.status !== 0) return
   const root = stripGitLineTerminator(probe.stdout)
   const isWindows = process.platform === 'win32'
-  const binName = isWindows ? 'lefthook.cmd' : 'lefthook'
-  const rootLefthook = join(root, 'node_modules', '.bin', binName)
-  const nestedDshRoot = join(root, 'dsh')
-  const nestedLefthook = join(nestedDshRoot, 'node_modules', '.bin', binName)
-  let lefthook
-  let lefthookConfigPath
-  if (existsSync(rootLefthook)) {
-    lefthook = rootLefthook
-  } else if (existsSync(nestedLefthook)) {
-    lefthook = nestedLefthook
-    if (!existsSync(join(root, 'lefthook.yml')) && existsSync(join(nestedDshRoot, 'lefthook.yml'))) {
-      lefthookConfigPath = join(nestedDshRoot, 'lefthook.yml')
-    }
-  } else {
-    return
-  }
+  const lefthook = join(root, 'node_modules', '.bin', isWindows ? 'lefthook.cmd' : 'lefthook')
+  if (!existsSync(lefthook)) return
 
   assertSupportedGit(root)
   const gitDirectory = stripGitLineTerminator(git(['rev-parse', '--absolute-git-dir'], root).stdout)
@@ -734,7 +719,7 @@ async function main() {
       ) {
         throw new Error('new worktree-local core.hooksPath did not become the effective direct worktree value')
       }
-      runLefthook(root, lefthook, lefthookConfigPath)
+      runLefthook(root, lefthook)
       updateOwnershipMarker(ownedHooksDirectory.markerPath, hooksPath)
     } catch (error) {
       const rollbackErrors = []

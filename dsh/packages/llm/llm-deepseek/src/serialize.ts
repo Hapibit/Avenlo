@@ -1,5 +1,6 @@
 /** Map system snapshots, tool changes, and conversation turns to Messages using the configured route capability. */
 
+import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
 import { LlmError, requestImageHandleText } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, GenerateOptions, ImageAttachmentAccessResolver, Message, RequestMessage } from '@deepseek-ai/dsh-llm'
 import type { ImageAttachmentRef, RequestImageAttachment } from '@deepseek-ai/dsh-attachment'
@@ -8,171 +9,8 @@ import type { DeepSeekFileId } from './file-id.ts'
 import { readReplay } from './replay.ts'
 import type { WireBlock, WireInput, WireMessage, WireRequest } from './wire-types.ts'
 
-/** Maximum raw image byte length eligible for base64 memoization (20 MiB). */
-const MAX_CACHED_BASE64_IMAGE_BYTES = 20 * 1024 * 1024
-
-/** Maximum entry count retained in the keyed base64 image LRU cache. */
-export const MAX_BASE64_LRU_ENTRIES = 64
-
-/** Maximum total encoded base64 byte budget retained in the keyed LRU cache (48 MiB). */
-export const MAX_BASE64_LRU_BYTES = 48 * 1024 * 1024
-
-/** Bounded keyed LRU + GC-safe WeakMap cache for zero-copy base64 image encoding. */
-export interface Base64ImageCache {
-  /** Encode immutable image bytes, reusing keyed LRU or GC-safe WeakMap memoization. */
-  encode(data: Uint8Array, cacheKey?: string): string
-  /** Current number of keyed entries retained in the LRU cache. */
-  readonly size: number
-  /** Total encoded base64 byte count retained in the LRU cache. */
-  readonly totalBytes: number
-  /** Clear all keyed LRU entries and reset retained byte accounting. */
-  clear(): void
-}
-
 function unsupported(type: string): never {
   throw new LlmError(`DeepSeek Messages cannot represent ${type}`, 'UNSUPPORTED_CONTENT')
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
-  const proto: unknown = Object.getPrototypeOf(value)
-  return proto === Object.prototype || proto === null
-}
-
-function canonicalizePlainObject(
-  value: Record<string, unknown>,
-  ancestors: WeakSet<object>,
-): Record<string, unknown> {
-  if (ancestors.has(value)) return value
-  ancestors.add(value)
-  try {
-    const keys = Object.keys(value).sort()
-    const sorted: Record<string, unknown> = {}
-    for (const key of keys) {
-      const canonical = canonicalizeWireValueInner(value[key], ancestors)
-      if (key === '__proto__') {
-        Object.defineProperty(sorted, key, {
-          value: canonical,
-          enumerable: true,
-          writable: true,
-          configurable: true,
-        })
-      } else {
-        sorted[key] = canonical
-      }
-    }
-    return sorted
-  } finally {
-    ancestors.delete(value)
-  }
-}
-
-function canonicalizeWireValueInner(value: unknown, ancestors: WeakSet<object>): unknown {
-  if (Array.isArray(value)) {
-    if (ancestors.has(value)) return value
-    ancestors.add(value)
-    try {
-      return value.map(item => canonicalizeWireValueInner(item, ancestors))
-    } finally {
-      ancestors.delete(value)
-    }
-  }
-  if (isPlainObject(value)) {
-    return canonicalizePlainObject(value, ancestors)
-  }
-  return value
-}
-
-/**
- * Recursively canonicalize a wire JSON value by sorting plain object keys
- * lexicographically while preserving arrays, primitives, non-plain objects,
- * and cyclic references safely without mutating the input.
- * @param value - Value to canonicalize for deterministic JSON serialization.
- * @returns A canonicalized copy for plain objects and arrays, or the original value otherwise.
- */
-export function canonicalizeWireValue(value: unknown): unknown {
-  return canonicalizeWireValueInner(value, new WeakSet())
-}
-
-function encodeZeroCopyBase64(data: Uint8Array): string {
-  return Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('base64')
-}
-
-/**
- * Create a bounded LRU + GC-safe `WeakMap` base64 image cache so fresh `Uint8Array` buffers read
- * from disk across turns still hit when keyed by stable attachment variant identity.
- * @param maxEntries - Maximum keyed entries retained in the LRU map.
- * @param maxBytes - Maximum total encoded base64 byte count retained in the LRU map.
- * @returns Isolated base64 image cache instance.
- */
-export function createBase64ImageCache(
-  maxEntries: number = MAX_BASE64_LRU_ENTRIES,
-  maxBytes: number = MAX_BASE64_LRU_BYTES,
-): Base64ImageCache {
-  const weakCache = new WeakMap<Uint8Array, string>()
-  const lru = new Map<string, string>()
-  let totalBytes = 0
-
-  return {
-    get size(): number {
-      return lru.size
-    },
-    get totalBytes(): number {
-      return totalBytes
-    },
-    clear(): void {
-      lru.clear()
-      totalBytes = 0
-    },
-    encode(data: Uint8Array, cacheKey?: string): string {
-      if (data.byteLength > MAX_CACHED_BASE64_IMAGE_BYTES) {
-        return encodeZeroCopyBase64(data)
-      }
-      if (cacheKey !== undefined && cacheKey.length > 0) {
-        const hit = lru.get(cacheKey)
-        if (hit !== undefined) {
-          lru.delete(cacheKey)
-          lru.set(cacheKey, hit)
-          return hit
-        }
-        const encoded = weakCache.get(data) ?? encodeZeroCopyBase64(data)
-        weakCache.set(data, encoded)
-        if (maxEntries > 0 && encoded.length <= maxBytes) {
-          for (const [oldKey, oldValue] of lru) {
-            if (lru.size < maxEntries && totalBytes + encoded.length <= maxBytes) break
-            lru.delete(oldKey)
-            totalBytes -= oldValue.length
-          }
-          lru.set(cacheKey, encoded)
-          totalBytes += encoded.length
-        }
-        return encoded
-      }
-      const cached = weakCache.get(data)
-      if (cached !== undefined) return cached
-      const encoded = encodeZeroCopyBase64(data)
-      weakCache.set(data, encoded)
-      return encoded
-    },
-  }
-}
-
-const defaultBase64ImageCache = createBase64ImageCache()
-
-function requestImageCacheKey(attachment: ImageAttachmentRef, version: RequestImageAttachment): string {
-  return `${version.variantId}|${attachment.attachmentId}|${version.mediaType}|${version.width}x${version.height}|${version.data.byteLength}`
-}
-
-/**
- * Encode immutable inline image bytes to RFC 4648 base64, memoizing across turns in a bounded
- * keyed LRU cache (max 64 entries / 48 MiB encoded bytes) when `cacheKey` is supplied, or in a
- * GC-safe `WeakMap` keyed by the `Uint8Array` instance otherwise, up to 20 MiB raw bytes.
- * @param data - Immutable encoded image bytes.
- * @param cacheKey - Optional deterministic attachment-variant identity key for cross-turn LRU hits.
- * @returns Base64-encoded image string.
- */
-export function encodeImageBase64Cached(data: Uint8Array, cacheKey?: string): string {
-  return defaultBase64ImageCache.encode(data, cacheKey)
 }
 
 /** Historical arguments that Messages cannot represent use empty input; durable content stays unchanged. */
@@ -181,8 +19,8 @@ function toolInput(raw: string): Record<string, unknown> {
   try { value = JSON.parse(raw) } catch (_invalidToolHistoryJson) {
     return {}
   }
-  return isPlainObject(value)
-    ? canonicalizePlainObject(value, new WeakSet())
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
     : {}
 }
 
@@ -218,7 +56,7 @@ function assistant(message: Message, model: string, onReplayDegrade?: (reason: s
  * @returns the Messages API JSON body.
  */
 export function serialize(
-  options: GenerateOptions, connection: Connection, history: readonly RequestMessage[],
+  options: GenerateOptions<string>, connection: Connection, history: readonly RequestMessage[],
   images: ReadonlyMap<ImageAttachmentRef['attachmentId'], RequestImageAttachment>, access: ImageAttachmentAccessResolver,
   onReplayDegrade?: (reason: string) => void,
   fileIds?: ReadonlyMap<ImageAttachmentRef['attachmentId'], DeepSeekFileId>,
@@ -236,14 +74,7 @@ export function serialize(
     return [
       { type: 'text', text: requestImageHandleText(block.attachment, version, access(block.attachment)) },
       fileId === undefined
-        ? {
-          type: 'image',
-          source: {
-            type: 'base64',
-            media_type: version.mediaType,
-            data: encodeImageBase64Cached(version.data, requestImageCacheKey(block.attachment, version)),
-          },
-        }
+        ? { type: 'image', source: { type: 'base64', media_type: version.mediaType, data: Buffer.from(version.data).toString('base64') } }
         : { type: 'image', source: { type: 'file', file_id: fileId } },
     ]
   })
@@ -274,14 +105,13 @@ export function serialize(
       return unsupported('tool-change blocks outside developer messages')
     }
     if (message.role === 'system') {
-      const texts = message.content.filter(block => block.type === 'text')
-      if (texts.length !== message.content.length) return unsupported('non-text system message')
-      const text = texts.map(block => block.text).join('')
+      if (message.content.some(block => block.type !== 'text')) return unsupported('non-text system message')
+      const text = extractTextContent(message.content, { separator: '\n\n', trim: true })
+      if (text.length === 0) continue
       if (inHistory && messages.length > 0) {
-        if (text.length === 0) return unsupported('empty in-history system update')
         systemUpdates.push({ role: 'system', content: [{ type: 'text', text }] })
       } else {
-        historySystem = text
+        historySystem = [historySystem, text].filter(Boolean).join('\n\n')
       }
       continue
     }
@@ -315,17 +145,15 @@ export function serialize(
   }
   if (pending.size > 0) throw new LlmError('DeepSeek Messages history ends with unresolved tools', 'INVALID_REQUEST')
   const effort = options.reasoningEffort ?? (connection.defaults.reasoningEffort ?? (connection.defaults.thinking === 'disabled' ? 'off' : 'high'))
-  // Avenlo: accept the 5-level `xhigh` tier and map it cleanly to DeepSeek's wire `max` effort.
-  if (!['off', 'low', 'high', 'xhigh', 'max'].includes(effort) || (connection.defaults.thinking === 'disabled' && effort !== 'off')) {
+  if (!['off', 'low', 'high', 'max'].includes(effort) || (connection.defaults.thinking === 'disabled' && effort !== 'off')) {
     throw new LlmError(`DeepSeek Messages does not support reasoning effort ${effort}`, 'UNSUPPORTED_REASONING_EFFORT')
   }
-  const wireEffort: 'low' | 'high' | 'max' = effort === 'xhigh' ? 'max' : (effort as 'low' | 'high' | 'max')
   const system = [options.system, historySystem].filter(Boolean).join('\n\n')
   return {
     model: options.model, stream: true, messages,
     max_tokens: options.maxTokens ?? model?.maxTokens ?? connection.maxTokens,
     thinking: { type: effort === 'off' ? 'disabled' : 'enabled' },
-    ...effort === 'off' ? {} : { output_config: { effort: wireEffort } },
+    ...effort === 'off' ? {} : { output_config: { effort: effort as 'low' | 'high' | 'max' } },
     ...system.length === 0 ? {} : { system },
     ...options.temperature === undefined ? {} : { temperature: options.temperature },
     ...options.stop === undefined ? {} : { stop_sequences: options.stop },
@@ -333,9 +161,7 @@ export function serialize(
       tools: options.tools.map(tool => ({
         name: tool.name,
         description: tool.description,
-        input_schema: isPlainObject(tool.parameters)
-          ? canonicalizePlainObject(tool.parameters, new WeakSet())
-          : tool.parameters,
+        input_schema: tool.parameters,
         ...tool.deferLoading === true ? { defer_loading: true as const } : {},
       })),
     },

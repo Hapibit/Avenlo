@@ -333,7 +333,6 @@ describe('plan entry points and document', () => {
     expect(screen.getByRole('status').textContent).toBe(dictionary['preview.unavailable'])
     for (const [code, message] of [
       ['plan/invalid-address', dictionary['preview.invalidAddress']],
-      ['plan/unavailable', dictionary['preview.historyUnavailable']],
       ['plan/not-found', dictionary['preview.notFound']],
       ['plan/read-failed', 'connection lost'],
       ['session/not-found', 'connection lost'],
@@ -341,37 +340,5 @@ describe('plan entry points and document', () => {
       view.rerender(<PlanPreview {...{ ...props, useResource: () => ({ status: 'failed', failure: { code, message: 'connection lost' } }) } as unknown as Parameters<typeof PlanPreview>[0]} />)
       expect(screen.getByRole('status').textContent).toBe(dictionary['preview.failed'] + message)
     }
-  })
-
-  it('sends lightweight plan revision feedback back to the conversation and reports outcomes', async () => {
-    const submitFeedback = vi.fn()
-      .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce('session busy (session/busy)')
-    const props = {
-      t,
-      useTabInfo: () => ({ tab: { title: 'Plan', navigation: { address: planAddress(target) } } }),
-      useResource: () => ({ status: 'live', value: plan }),
-      submitFeedback,
-    }
-    render(<PlanPreview {...props as never as Parameters<typeof PlanPreview>[0]} />)
-
-    const input = screen.getByRole<HTMLInputElement>('textbox', { name: en['preview.feedback.aria'] })
-    const sendButton = screen.getByRole<HTMLButtonElement>('button', { name: en['preview.feedback.send'] })
-    expect(sendButton.disabled).toBe(true)
-
-    fireEvent.change(input, { target: { value: 'Skip migration step' } })
-    expect(sendButton.disabled).toBe(false)
-    fireEvent.click(sendButton)
-
-    expect(submitFeedback).toHaveBeenCalledExactlyOnceWith('Revision notes for plan "Keep this plan": Skip migration step')
-    expect((await screen.findByRole('status')).textContent).toBe(en['preview.feedback.sent'])
-    expect(input.value).toBe('')
-
-    fireEvent.change(input, { target: { value: 'Add rollback plan' } })
-    fireEvent.click(sendButton)
-    const errorNode = await screen.findByRole('status')
-    expect(errorNode.textContent).toBe(en['preview.feedback.failed'])
-    expect(errorNode.getAttribute('title')).toBe('session busy (session/busy)')
-    expect(input.value).toBe('Add rollback plan')
   })
 })

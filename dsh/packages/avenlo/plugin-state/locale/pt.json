@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Estado do plugin",
+    "description": "Projeta o estado atual de domínio pertencente ao fiber no contexto de execução do modelo lógico."
+  }
+}

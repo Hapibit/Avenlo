@@ -1,43 +1,62 @@
+import { execFileSync } from 'node:child_process'
+import { join } from 'node:path'
+import { readInstallerLocales } from '../scripts/installer-locales.mjs'
 import { tmpdir } from 'node:os'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { Arch, Platform } from 'electron-builder'
-import { Packager } from 'app-builder-lib'
+import { AppInfo, Packager } from 'app-builder-lib'
+import { expandMacro } from 'app-builder-lib/out/util/macroExpander.js'
 import { describe, expect, it, vi } from 'vitest'
-import { directoryInstallerPages } from '../scripts/windows-directory-installer.mjs'
 
-const { execute } = vi.hoisted(() => ({ execute: vi.fn(async () => undefined) }))
+const { execute, write } = vi.hoisted(() => ({ execute: vi.fn(async () => undefined), write: vi.fn(async () => undefined) }))
 vi.mock('node:child_process', async (importOriginal) => {
   const original = await importOriginal<typeof import('node:child_process')>()
   const { promisify } = await import('node:util')
   return { ...original, execFile: Object.assign(vi.fn(), { [promisify.custom]: execute }) }
 })
 
-it('uses the custom welcome directory selection and goes directly to the progress page', () => {
-  const source = readFileSync(new URL('../node_modules/app-builder-lib/templates/nsis/assistedInstaller.nsh', import.meta.url), 'utf8')
-  const pages = directoryInstallerPages(source)
-  expect(pages).not.toContain('MUI_PAGE_DIRECTORY')
-  expect(pages).not.toContain('instFilesPre')
-  expect(pages.indexOf('!insertmacro customWelcomePage')).toBeGreaterThanOrEqual(0)
-  expect(pages.indexOf('!insertmacro customWelcomePage')).toBeLessThan(pages.indexOf('!insertmacro customPageAfterChangeDir'))
-  expect(pages.indexOf('!insertmacro customPageAfterChangeDir')).toBeLessThan(pages.indexOf('!insertmacro MUI_PAGE_INSTFILES'))
-  expect(pages.indexOf('!insertmacro MUI_PAGE_INSTFILES')).toBeLessThan(pages.indexOf('!insertmacro customFinishPage'))
-  expect(pages).toContain('!insertmacro MUI_UNPAGE_INSTFILES')
-  expect(pages).toContain('ReadRegStr $perUserInstallationFolder')
-  expect(directoryInstallerPages(source.replaceAll('\n', '\r\n'))).toBe(pages)
-  expect(() => directoryInstallerPages(source.replace('!insertmacro MUI_PAGE_DIRECTORY', ''))).toThrow('template changed')
-})
-
-it('offers an application subfolder when browsing to a drive root and still validates the selected path', () => {
-  const pages = readFileSync(new URL('../installer/pages.nsh', import.meta.url), 'utf8')
-  const browse = pages.split('Function InstallerBrowsePath')[1]?.split('FunctionEnd')[0] ?? ''
-  expect(browse).toContain('StrLen $1 $0')
-  expect(browse).toContain('StrCpy $0 "$0${APP_FILENAME}"')
-  expect(browse).toContain('Call InstallerValidateEditedPath')
-  const leave = pages.split('Function InstallerWelcomeLeave')[1]?.split('FunctionEnd')[0] ?? ''
-  expect(leave).toContain('Call InstallerPreflight')
-})
+vi.mock('node:fs/promises', async importOriginal => ({
+  ...await importOriginal<typeof import('node:fs/promises')>(), writeFile: write,
+}))
 
 describe('installer preparation preserves application dependencies', () => {
+  it('stages a local Linux AppImage with a named executable and no publish provider', async () => {
+    const { createElectronBuilderConfig } = await import('../scripts/electron-builder-config.mjs')
+    const config = createElectronBuilderConfig({ DSH_DESKTOP_APP_ID: 'com.deepseek.harness', DSH_DESKTOP_UNSIGNED: '1' }, 'linux', 'x64')
+    expect(config).toMatchObject({ toolsets: { appimage: '1.0.3' }, linux: { syncDesktopName: true, target: ['AppImage'], executableName: 'deepseek-harness', executableArgs: [] }, publish: null })
+    expect(config.files).toContainEqual(expect.objectContaining({ to: 'dsh' }))
+    expect(config.files).toContainEqual(expect.objectContaining({ to: 'dsh/node_modules' }))
+    expect(config.extraResources).not.toContainEqual(expect.objectContaining({ to: 'dsh' }))
+    expect(config.directories.output).toContain('linux-x64')
+    expect(config.extraMetadata).not.toHaveProperty('dshMandatoryUpdatePolicy')
+  })
+
+  it.skipIf(process.platform === 'win32').each([0, 1])('passes Linux sandbox fallback flags only for a failed namespace probe (%i)', async (status) => {
+    const { generateAppRunScript } = await import('app-builder-lib/out/targets/appimage/appImageUtil.js')
+    const appDir = mkdtempSync(join(tmpdir(), 'dsh-apprun-'))
+    try {
+      const launcher = generateAppRunScript({ ExecutableName: 'deepseek-harness', DesktopFileName: 'deepseek-harness.desktop', ProductFilename: 'DeepSeek Harness', ProductName: 'DeepSeek Harness', ResourceName: 'deepseek-harness' })
+      writeFileSync(join(appDir, 'AppRun'), launcher)
+      writeFileSync(join(appDir, 'unshare'), `#!/bin/sh\nexit ${status}\n`, { mode: 0o755 })
+      writeFileSync(join(appDir, 'deepseek-harness'), '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o755 })
+      const output = execFileSync('bash', [join(appDir, 'AppRun'), 'dsh://open'], {
+        env: { ...process.env, APPDIR: appDir, APPIMAGE_EXIT_AFTER_INSTALL: '' }, encoding: 'utf8',
+      })
+      expect(output.trim().split('\n')).toEqual(status === 0 ? ['dsh://open'] : ['--no-sandbox', 'dsh://open'])
+    } finally {
+      rmSync(appDir, { recursive: true, force: true })
+    }
+  })
+
+  it.each(['stable', 'develop', 'nightly'])('embeds the production %s feed in the Linux AppImage', async (channel) => {
+    const { createElectronBuilderConfig } = await import('../scripts/electron-builder-config.mjs')
+    const config = createElectronBuilderConfig({ DSH_DESKTOP_APP_ID: 'com.deepseek.dsh',
+      DSH_DESKTOP_AUTO_UPDATE_ENV: 'production', DSH_DESKTOP_UPDATE_CHANNEL: channel,
+      DSH_DESKTOP_MANDATORY_UPDATE_PROD_ORIGIN: 'https://policy.example.com' }, 'linux', 'x64')
+    expect(config).toMatchObject({ toolsets: { appimage: '1.0.3' }, appId: 'com.deepseek.dsh', extraMetadata: { dshDesktopUpdateChannel: channel },
+      publish: [{ provider: 'generic', url: 'https://download.deepseek.com/dsh-desk/feeds/linux-x64/', channel }] })
+  })
+
   it.each(['win32', 'darwin'] as const)('rejects a missing production policy before signing on %s', async (platform) => {
     const { createElectronBuilderConfig } = await import('../scripts/electron-builder-config.mjs')
     expect(() => createElectronBuilderConfig({ DSH_DESKTOP_APP_ID: 'com.example.installer',
@@ -45,8 +64,9 @@ describe('installer preparation preserves application dependencies', () => {
       DSH_DESKTOP_MANDATORY_UPDATE_TEST_ORIGIN: 'https://test.example.com',
     }, platform, 'x64')).toThrow('DSH_DESKTOP_MANDATORY_UPDATE_PROD_ORIGIN')
   })
-  it.each(['win32', 'darwin'] as const)('keeps electron-builder responsible for node_modules on %s', async (platform) => {
+  it.each(['win32', 'darwin'] as const)('preserves installer metadata and dependency ownership on %s', async (platform) => {
     execute.mockClear()
+    write.mockClear()
     const env = {
       DSH_DESKTOP_APP_ID: 'com.example.installer',
       DSH_DESKTOP_MANDATORY_UPDATE_TEST_ORIGIN: 'https://policy.example.com',
@@ -63,6 +83,20 @@ describe('installer preparation preserves application dependencies', () => {
     try {
       const { createElectronBuilderConfig } = await import('../electron-builder.config.mjs')
       const config = createElectronBuilderConfig(env, platform, 'x64')
+      expect(config).not.toHaveProperty('toolsets')
+      const metadataPackager = new Packager({ projectDir: tmpdir() })
+      const metadata: unknown = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+      Object.defineProperties(metadataPackager, {
+        config: { value: config },
+        metadata: { value: metadata },
+      })
+      const appInfo = new AppInfo(metadataPackager, undefined)
+      expect(appInfo.companyName).toBe('Hangzhou DeepSeek Artificial Intelligence Co., Ltd.')
+      expect(appInfo.copyright).toBe(`Copyright © ${new Date().getFullYear()} DeepSeek Harness`)
+      if (platform === 'win32') {
+        expect(expandMacro(config.nsis.uninstallDisplayName, null, appInfo, {}, false)).toBe('DeepSeek Harness')
+        expect(config.nsis.installerLanguages).toEqual(readInstallerLocales().map(locale => locale.id))
+      }
       const aboutIcon = config.extraResources.find(resource => resource.to === 'icon.png')
       expect(aboutIcon).toBeDefined()
       expect(readFileSync(aboutIcon!.from)).toEqual(readFileSync(new URL('../resources/icon-windows.png', import.meta.url)))
@@ -84,6 +118,11 @@ describe('installer preparation preserves application dependencies', () => {
       await packager.installAppDependencies(process.platform === 'win32' ? Platform.LINUX : Platform.WINDOWS, Arch.x64)
       expect(packager.areNodeModulesHandledExternally).toBe(false)
       expect(execute).toHaveBeenCalledTimes(platform === 'win32' ? 1 : 0)
+      expect(write).toHaveBeenCalledTimes(platform === 'win32' ? 1 : 0)
+      if (platform === 'win32') {
+        expect(write).toHaveBeenCalledWith(expect.stringMatching(/installer-ui[\\/]strings\.nsh$/u),
+          expect.stringContaining('LangString INSTALLER_INSTALL ${LANG_JAPANESE}'), 'utf8')
+      }
     } finally {
       vi.unstubAllEnvs()
       vi.restoreAllMocks()
@@ -100,61 +139,7 @@ describe('installer preparation preserves application dependencies', () => {
       DSH_DESKTOP_TARGET_ARCH: 'x64',
       DSH_DESKTOP_UNSIGNED: '1',
     }, 'win32', 'x64')
-    expect(config.artifactName).toBe('Avenlo-${version}-${os}-${arch}-unsigned.${ext}')
-    expect(config.productName).toBe('Avenlo')
-    expect(config.protocols).toEqual([{ name: 'Avenlo', schemes: ['dsh'] }])
-    expect(config.mac.extendInfo).toEqual({
-      CFBundleLocalizations: ['en', 'zh_CN'],
-      NSMicrophoneUsageDescription: 'Avenlo uses your microphone to transcribe speech into message drafts.',
-    })
-    expect(config.nsis.allowToChangeInstallationDirectory).toBe(true)
-    const overridden = createElectronBuilderConfig({
-      DSH_DESKTOP_APP_ID: 'com.example.installer',
-      DSH_DESKTOP_PRODUCT_NAME: 'Custom Avenlo Build',
-      DSH_DESKTOP_MANDATORY_UPDATE_TEST_ORIGIN: 'https://policy.example.com',
-      DSH_DESKTOP_MANDATORY_UPDATE_CONFIG: JSON.stringify({ allowedAuthOrigins: ['https://login.example.com'] }),
-      DSH_DESKTOP_TARGET_PLATFORM: 'win32',
-      DSH_DESKTOP_TARGET_ARCH: 'x64',
-      DSH_DESKTOP_UNSIGNED: '1',
-    }, 'win32', 'x64')
-    expect(overridden.productName).toBe('Custom Avenlo Build')
-    expect(overridden.win.target).toEqual(['nsis'])
-
-    const msiConfig = createElectronBuilderConfig({
-      DSH_DESKTOP_APP_ID: 'com.example.installer',
-      DSH_DESKTOP_MANDATORY_UPDATE_TEST_ORIGIN: 'https://policy.example.com',
-      DSH_DESKTOP_MANDATORY_UPDATE_CONFIG: JSON.stringify({ allowedAuthOrigins: ['https://login.example.com'] }),
-      DSH_DESKTOP_TARGET_PLATFORM: 'win32',
-      DSH_DESKTOP_TARGET_ARCH: 'x64',
-      DSH_DESKTOP_UNSIGNED: '1',
-      DSH_DESKTOP_WIN_TARGET: 'msi',
-    }, 'win32', 'x64')
-    expect(msiConfig.win.target).toEqual(['msi'])
-    expect(msiConfig.msi.oneClick).toBe(false)
-    expect(msiConfig.msi.perMachine).toBe(false)
-    expect(msiConfig.msi.warningsAsErrors).toBe(false)
-    expect(msiConfig.msi.additionalLightArgs).toEqual(['-sval'])
-    expect(await msiConfig.beforeBuild()).toBe(true)
-
-    expect(() => createElectronBuilderConfig({
-      DSH_DESKTOP_APP_ID: 'com.example.installer',
-      DSH_DESKTOP_TARGET_PLATFORM: 'win32',
-      DSH_DESKTOP_TARGET_ARCH: 'x64',
-      DSH_DESKTOP_UNSIGNED: '1',
-      DSH_DESKTOP_WIN_TARGET: 'dmg',
-    }, 'win32', 'x64')).toThrow(/DSH_DESKTOP_WIN_TARGET/u)
-  })
-
-  it('ships third-party notices covering dsh-pet MIT code and CC BY-NC-SA 4.0 character assets', () => {
-    const notices = readFileSync(new URL('../THIRD_PARTY_NOTICES.md', import.meta.url), 'utf8')
-    expect(notices).toContain('PC2005-cloud/dsh-pet')
-    expect(notices).toContain('0.4.7')
-    expect(notices).toContain('MIT')
-    expect(notices).toContain('CC BY-NC-SA 4.0')
-    expect(notices).toContain('上善无形')
-    expect(notices).toContain('溟月')
-    expect(notices).toContain('ZipZipPipe')
-    expect(notices).not.toContain('click-duck.wav')
+    expect(config.artifactName).toBe('deepseek-harness-${version}-${os}-${arch}-unsigned.${ext}')
   })
 
   it('packages every preload entry point the shell loads', async () => {

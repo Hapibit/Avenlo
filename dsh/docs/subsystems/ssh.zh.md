@@ -26,8 +26,6 @@
 
 headless 通过已挂载的文件系统提供方记录和检查 Session cwd。因此远端 FS、Bash、终端、LSP 及 PTC 消费方可以共享这些坐标。假定可访问主机文件系统的 Web 工作区视图需要单独集成；仅替换提供方并不会使这些视图支持远端。
 
-运行时选项、鉴权方式与验证责任见 `packages/ssh/` 下各包 README。
-
 ## 连接 API
 
 ```ts type-equiv

@@ -1,12 +1,5 @@
-/* Stat-dialog surface skin shared by the Turn-stat pills (TurnUsagePanel) and
-   the session stats pills (StatsPills.tsx): menu surface, elevation-prominent
-   — ContextMeter's panel skin. Placement comes from useStatDialog
-   (stat-dialog.ts). */
-
-/* Portal surface: fixed in the viewport, left/top supplied inline from the
-   anchored-position clamp so the panel keeps its 12px viewport margin instead
-   of hanging off the trigger and clipping at the window edge. Portaled panels
-   layer above modal overlays (z 1000). */
+/* Shared surface for TurnUsagePanel and the session statistics pills.
+   CSS anchors place the portaled panel above its trigger, with a 12px window inset. */
 .panel {
   position: fixed;
   z-index: 1100;
@@ -28,6 +21,24 @@
   line-height: 18px;
   color: var(--dsw-alias-label-secondary);
   cursor: default;
+  max-height: calc(100dvh - 12px - max(12px, var(--dsh-frame-overlay-top, 12px)));
+  overflow-x: hidden;
+  overflow-y: auto;
+  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
+  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
+  position-area: none;
+  /* Anchor insets stay linear because scroll compensation runs after layout;
+     a clamp would drift from a sticky trigger while the transcript grows. */
+  top: max(12px, var(--dsh-frame-overlay-top, 12px));
+  bottom: calc(anchor(top) + 8px);
+  left: anchor(left);
+  right: 12px;
+  position-try-fallbacks: --dsh-stat-window, --dsh-stat-opposite, --dsh-stat-wide-opposite, --dsh-stat-tall, --dsh-stat-viewport;
+  align-self: end;
+  justify-self: start;
+  height: fit-content;
+  min-height: 0;
+  margin: 0;
 }
 
 /* Dialog heading row: the section name left, the section's headline value
@@ -94,108 +105,47 @@
   white-space: nowrap;
 }
 
-/* Inline KV-Cache hit meter directly inside <dd> (valid WHATWG <dl> model):
-   row-reverse keeps DOM text order ("Cache hit90%") while placing the native
-   <progress> bar cleanly left of the flush-right tabular percentage reading. */
-.details .cacheMeterValue {
-  display: flex;
-  flex-direction: row-reverse;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 8px;
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
+@position-try --dsh-stat-window {
+  position-area: none;
+  top: max(12px, var(--dsh-frame-overlay-top, 12px));
+  bottom: calc(anchor(top) + 8px);
+  left: 12px;
+  right: 12px;
+  margin: 0;
+  align-self: safe end;
+  justify-self: safe end;
 }
 
-.details .cacheMeterValue[data-cache-tier='high'] {
-  color: var(--dsw-alias-state-success-primary);
+@position-try --dsh-stat-opposite {
+  top: calc(anchor(bottom) + 8px);
+  bottom: 12px;
+  align-self: start;
 }
 
-.details .cacheMeterValue[data-cache-tier='warming'] {
-  color: var(--dsw-alias-state-warn-label);
+@position-try --dsh-stat-wide-opposite {
+  top: calc(anchor(bottom) + 8px);
+  bottom: 12px;
+  left: 12px;
+  right: 12px;
+  align-self: start;
+  justify-self: safe end;
 }
 
-.details .cacheMeterValue[data-cache-tier='cold'] {
-  color: var(--dsw-alias-label-secondary);
+@position-try --dsh-stat-tall {
+  position-area: none;
+  top: max(12px, var(--dsh-frame-overlay-top, 12px));
+  bottom: 12px;
+  left: anchor(left);
+  right: 12px;
+  margin: 0;
+  align-self: safe start;
+  justify-self: start;
 }
 
-/* Native <progress> styling: appearance: none, border: 0 solid, overflow: clip,
-   and separate browser-prefixed fill pseudo-elements (never grouped). */
-.cacheBar {
-  --cache-bar-fill: var(--dsw-alias-label-caption);
-  appearance: none;
-  display: block;
-  flex: 0 1 88px;
-  inline-size: 88px;
-  min-inline-size: 48px;
-  block-size: 5px;
-  border: 0 solid;
-  border-radius: 999px;
-  corner-shape: round;
-  overflow: clip;
-  background: color-mix(in srgb, var(--dsw-alias-label-primary) 10%, transparent);
-}
-
-.cacheBar[data-cache-tier='high'] {
-  --cache-bar-fill: var(--dsw-alias-state-success-primary);
-}
-
-.cacheBar[data-cache-tier='warming'] {
-  --cache-bar-fill: var(--dsw-alias-state-warn-primary);
-}
-
-.cacheBar[data-cache-tier='cold'] {
-  --cache-bar-fill: var(--dsw-alias-label-caption);
-}
-
-.cacheBar::-webkit-progress-bar {
-  background: transparent;
-}
-
-.cacheBar::-webkit-progress-value {
-  background: var(--cache-bar-fill);
-  border-radius: 999px;
-  corner-shape: round;
-  transition: inline-size 0.3s ease-out;
-}
-
-.cacheBar::-moz-progress-bar {
-  background: var(--cache-bar-fill);
-  border-radius: 999px;
-  corner-shape: round;
-  transition: inline-size 0.3s ease-out;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .cacheBar::-webkit-progress-value {
-    transition: none;
-  }
-
-  .cacheBar::-moz-progress-bar {
-    transition: none;
-  }
-}
-
-.sectionRule {
-  margin: 14px 0 10px;
-  border-top: 0.5px solid var(--dsw-alias-border-l2);
-}
-
-.sectionHeading {
-  margin: 0 0 8px;
-  color: var(--dsw-alias-label-primary);
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 18px;
-}
-
-/* Scoped inside .details so specificity (0,2,0) cleanly wins over .details dd (0,1,1). */
-.details .savingAccent {
-  color: var(--dsw-alias-state-success-primary);
-  font-weight: 500;
-}
-
-.subNote {
-  color: var(--dsw-alias-label-tertiary);
-  font-weight: 400;
+@position-try --dsh-stat-viewport {
+  position-area: none;
+  inset: max(12px, var(--dsh-frame-overlay-top, 12px)) 12px 12px;
+  margin: 0;
+  align-self: safe start;
+  justify-self: safe end;
 }

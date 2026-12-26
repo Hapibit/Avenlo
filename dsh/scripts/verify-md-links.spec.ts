@@ -45,11 +45,12 @@ describe('Markdown source discovery', () => {
       ])
   })
 
-  it('checks package instructions and nested docs while excluding unpatterned .agents/notes paths', () => {
+  it('checks package instructions, nested docs, and detail documents while excluding frozen notes', () => {
     const root = layout({
       'packages/AGENTS.md': '[missing](missing.md)\n',
       'packages/core/README.md': '[missing](missing.md)\n',
       'packages/core/probe/README.md': '[missing](missing.md)\n',
+      'packages/core/probe/docs/DETAIL.md': '![missing](missing.png)\n',
       '.agents/notes/archived/process/frozen.md': '[historical](missing.md)\n',
     })
     const sources = markdownLinkSourcePaths(root)
@@ -58,61 +59,7 @@ describe('Markdown source discovery', () => {
       join('packages', 'AGENTS.md'),
       join('packages', 'core', 'README.md'),
       join('packages', 'core', 'probe', 'README.md'),
-    ])
-  })
-
-  it('catches broken links in root design/notice docs, apps, benchmarks, and tooling AGENTS', () => {
-    const root = layout({
-      'DESIGN.md': '[missing](missing.md)\n',
-      'THIRD_PARTY_NOTICES.md': '[missing](missing.md)\n',
-      'apps/desktop/README.md': '[missing](missing.md)\n',
-      'benchmarks/AGENTS.md': '[missing](missing.md)\n',
-      'benchmarks/mini/README.md': '[missing](missing.md)\n',
-      '.github/AGENTS.md': '[missing](missing.md)\n',
-      'scripts/AGENTS.md': '[missing](missing.md)\n',
-    })
-    const sources = markdownLinkSourcePaths(root)
-    const violations = sources.flatMap(file => findViolations(join(root, file), markdownLinkCache(), root))
-    expect(violations.map(({ file }) => file).sort()).toEqual([
-      join('.github', 'AGENTS.md'),
-      'DESIGN.md',
-      'THIRD_PARTY_NOTICES.md',
-      join('apps', 'desktop', 'README.md'),
-      join('benchmarks', 'AGENTS.md'),
-      join('benchmarks', 'mini', 'README.md'),
-      join('scripts', 'AGENTS.md'),
-    ])
-  })
-
-  it('exempts removed upstream .agents/notes links only inside packages/core when .agents/notes is absent', () => {
-    const root = layout({
-      'packages/core/session/README.md': [
-        '[hist](../../../.agents/notes/implemented/x.md)',
-        '[broken](missing.md)',
-        '[sibling-dir](../../../.agents/notes-extra/x.md)',
-        '[dotdot](../../../.agents/notes/../secret.md)',
-        '[encoded-dotdot](../../../.agents/notes/%2e%2e/secret.md)',
-      ].join(' ') + '\n',
-      'packages/core-extra/README.md': '[sibling-pkg](../../.agents/notes/implemented/x.md)\n',
-      'docs/guide.md': '[stale](../.agents/notes/implemented/x.md)\n',
-    })
-    expect(violationsIn(root, 'packages/core/session/README.md')).toEqual([
-      { url: 'missing.md', reason: 'target' },
-      { url: '../../../.agents/notes-extra/x.md', reason: 'target' },
-      { url: '../../../.agents/notes/../secret.md', reason: 'target' },
-      { url: '../../../.agents/notes/%2e%2e/secret.md', reason: 'target' },
-    ])
-    expect(violationsIn(root, 'packages/core-extra/README.md')).toEqual([
-      { url: '../../.agents/notes/implemented/x.md', reason: 'target' },
-    ])
-    expect(violationsIn(root, 'docs/guide.md')).toEqual([{ url: '../.agents/notes/implemented/x.md', reason: 'target' }])
-
-    const rootWithNotes = layout({
-      '.agents/notes/keep.md': '# Keep\n',
-      'packages/core/session/README.md': '[hist](../../../.agents/notes/implemented/x.md)\n',
-    })
-    expect(violationsIn(rootWithNotes, 'packages/core/session/README.md')).toEqual([
-      { url: '../../../.agents/notes/implemented/x.md', reason: 'target' },
+      join('packages', 'core', 'probe', 'docs', 'DETAIL.md'),
     ])
   })
 })
@@ -161,13 +108,26 @@ describe('documentAnchors', () => {
 })
 
 describe('findViolations fragments', () => {
-  it('accepts resolving same-file and cross-file fragments, non-md fragments, and externals', () => {
+  it('accepts resolving same-file and cross-file fragments, non-line non-md fragments, and externals', () => {
     const root = layout({
-      'a.md': '# A\n\n## Deferred work\n\n[self](#deferred-work) [b](b.md#part-two) [code](x.ts#L10) [ext](https://x.example/#frag)\n',
+      'a.md': '# A\n\n## Deferred work\n\n[self](#deferred-work) [b](b.md#part-two) [code](x.ts) [section](x.ts#section) [ext](https://x.example/x.ts#L10)\n',
       'b.md': '# B\n\n## Part two\n',
       'x.ts': 'export {}\n',
     })
     expect(violationsIn(root, 'a.md')).toEqual([])
+  })
+
+  it('rejects local source line fragments and colon-line labels while allowing external line links', () => {
+    const root = layout({
+      'a.md': '# A\n\n[single](x.ts#L10) [range](x.ts#L10-L20) [`x.ts:10`](x.ts) [`dir/x.ts:10-20`](x.ts) [ext](https://x.example/x.ts#L10-L20)\n',
+      'x.ts': 'export {}\n',
+    })
+    expect(violationsIn(root, 'a.md')).toEqual([
+      { url: 'x.ts#L10', reason: 'line-reference' },
+      { url: 'x.ts#L10-L20', reason: 'line-reference' },
+      { url: 'x.ts', reason: 'line-reference' },
+      { url: 'x.ts', reason: 'line-reference' },
+    ])
   })
 
   it('rejects a same-file fragment that names no heading or <a id>', () => {

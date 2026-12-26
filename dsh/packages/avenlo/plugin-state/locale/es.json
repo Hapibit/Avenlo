@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Estado del complemento",
+    "description": "Proyecta el estado actual de dominio propiedad del fiber en el contexto de ejecución del modelo lógico."
+  }
+}

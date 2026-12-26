@@ -8,11 +8,8 @@
 import { randomUUID } from 'node:crypto'
 import { Context, Service, symbols } from '@deepseek-ai/cordis'
 import type {
-  BrowserHttpRpcLease,
-  BrowserHttpRpcTicket,
   ConnectionRpcAttachment,
   ConnectionRpcHandler,
-  HostConnectionHandle,
 } from '@deepseek-ai/dsh-client-connection'
 import type { RemoteAccessDecision } from '@deepseek-ai/dsh-api-remote-access'
 import { callResources, eventResources } from './access.ts'
@@ -39,6 +36,7 @@ import {
 } from '@deepseek-ai/dsh-typert-protocol'
 import type {
   InvokeRemoteRequest,
+  PendingRemoteEventInfo,
   TypertGateway,
   TypertGatewayErrorCode,
   TypertGatewayWireStream,
@@ -50,7 +48,6 @@ import type {
 } from './types.ts'
 import {
   RemoteStreamMuxServer,
-  rejectRemoteStreamUpgrade,
 } from './stream-server.ts'
 import {
   REMOTE_EVENT_STREAM_ENDPOINT,
@@ -73,6 +70,7 @@ import {
 
 export type {
   InvokeRemoteRequest,
+  PendingRemoteEventInfo,
   TypertGateway,
   TypertGatewayErrorCode,
   TypertGatewayWireStream,
@@ -149,6 +147,7 @@ type ConnectionRpcError = Extract<ConnectionRpcResult, { readonly ok: false }>['
 const NEVER_ABORTED_SIGNAL = new AbortController().signal
 const DEFAULT_WEBSOCKET_HEARTBEAT_INTERVAL_MS = 2_000
 const DEFAULT_STREAM_INBOX_BYTES = 262_144
+const DEFAULT_STREAM_OUTBOX_BYTES = 1_048_576
 const EMPTY_ASYNC_ITERABLE: AsyncIterable<never> = {
   [Symbol.asyncIterator]: () => ({ next: () => Promise.resolve({ value: undefined, done: true }) }),
 }
@@ -161,11 +160,20 @@ export interface Config {
   readonly websocketHeartbeatIntervalMs?: number
   /** Buffered uplink frame bytes one logical stream may hold before it fails with `gateway/uplink-overflow`. @default 262144 */
   readonly streamInboxBytes?: number
+  /**
+   * Encoded downlink bytes one WebSocket connection may have queued and unwritten before every logical stream on it
+   * pauses reading its source. Items leave in the order their streams produced them. @default 1048576
+   */
+  readonly streamOutboxBytes?: number
+  /** Per-message compression for the Remote stream WebSocket; `'none'` disables the extension. @default 'deflate' */
+  readonly websocketCompression?: 'none' | 'deflate'
 }
 
 interface ResolvedConfig extends Config {
   readonly websocketHeartbeatIntervalMs: number
   readonly streamInboxBytes: number
+  readonly streamOutboxBytes: number
+  readonly websocketCompression: 'none' | 'deflate'
 }
 
 /**
@@ -215,6 +223,8 @@ export class TypertGatewayService extends Service implements TypertGateway {
     websocketHeartbeatIntervalMs: z.number().step(1).min(1).max(MAX_TIMER_DELAY_MS)
       .default(DEFAULT_WEBSOCKET_HEARTBEAT_INTERVAL_MS),
     streamInboxBytes: z.number().step(1).min(1).default(DEFAULT_STREAM_INBOX_BYTES),
+    streamOutboxBytes: z.number().step(1).min(1).default(DEFAULT_STREAM_OUTBOX_BYTES),
+    websocketCompression: z.union([z.const('none'), z.const('deflate')]).default('deflate'),
   })
 
   /** Carrier adapter shared by the WebSocket mux and local Host transports. */
@@ -228,9 +238,6 @@ export class TypertGatewayService extends Service implements TypertGateway {
   private remoteEvents: RegisteredRemoteEventSource | undefined
   private readonly remoteEventClients = new Map<RemoteEventClientId, RemoteEventClient>()
   private readonly pendingRemoteEvents = new Map<RemoteEventId, PendingRemoteEvent>()
-  private readonly activeUnaryInvocations = new WeakSet<RemoteInvocation>()
-  private readonly activeBrowserInvocations = new WeakMap<RemoteInvocation, BrowserHttpRpcLease>()
-  private invocationVerificationActive = true
 
   /**
    * Register the Gateway against the active Typert registry.
@@ -242,16 +249,14 @@ export class TypertGatewayService extends Service implements TypertGateway {
   constructor(ctx: Context, config: Config) {
     super(ctx, 'typertGateway')
     const resolved = config as ResolvedConfig
-    ctx.effect(() => () => { this.invocationVerificationActive = false }, 'gateway invocation verification')
     ctx.on('internal/service', () => {
       this.srcClaims = undefined
     })
     ctx.inject(['connection'], (connectionCtx) => {
-      const connection = connectionCtx.connection
-      connection.rpc.intercept(
+      connectionCtx.connection.rpc.intercept(
         '/api',
         endpoint => this.claimsEndpoint(endpoint),
-        (endpoint, payload, signal, peer, ticket) => this.dispatchRpc(endpoint, payload, signal, peer, connection, ticket),
+        (endpoint, payload, signal, peer) => this.dispatchRpc(endpoint, payload, signal, peer),
       )
     })
     ctx.inject(['connection', 'webServer'], (webCtx) => {
@@ -260,49 +265,22 @@ export class TypertGatewayService extends Service implements TypertGateway {
           (endpoint, payload, uplink, peer, control, window) =>
             this.openWireStream(endpoint, payload, uplink, peer, control.signal, control, window),
           this.wireStream.failure,
-          resolved.websocketHeartbeatIntervalMs,
-          resolved.streamInboxBytes,
+          {
+            heartbeatIntervalMs: resolved.websocketHeartbeatIntervalMs,
+            streamInboxBytes: resolved.streamInboxBytes,
+            streamOutboxBytes: resolved.streamOutboxBytes,
+            compression: resolved.websocketCompression === 'deflate',
+          },
         )
-        const releases = new Set<Promise<void>>()
         webCtx.effect(function* () {
           yield async () => {
             await mux.close()
-            await Promise.all(releases)
           }
           const route: WebUpgradeRoute = {
             path: REMOTE_STREAM_MUX_PATH,
-            handler: (req, socket, head) => {
-              const admission = webCtx.connection.admitConnection(req)
-              if ('rejection' in admission) {
-                rejectRemoteStreamUpgrade(socket, admission.rejection)
-                return
-              }
-              const release = (): void => {
-                // release removes the API Peer synchronously, before awaiting
-                // scope cleanup or any logical-stream iterator's return.
-                const done = admission.release().catch((error: unknown) => {
-                  console.error('[api-gateway] Peer release failed:', error)
-                })
-                releases.add(done)
-                void done.then(() => { releases.delete(done) })
-              }
-              const closed = (): void => {
-                socket.removeListener('error', release)
-                release()
-              }
-              socket.on('error', release)
-              socket.once('close', closed)
-              if (socket.destroyed) {
-                closed()
-                return
-              }
-              try {
-                mux.handleUpgrade(req, socket, head, admission.peer)
-              } catch (error) {
-                release()
-                socket.destroy()
-                console.error('[api-gateway] Remote stream upgrade failed:', error)
-              }
+            auth: 'required',
+            handler: (req, socket, head, peer) => {
+              mux.handleUpgrade(req, socket, head, peer as PeerScope)
             },
           }
           yield webCtx.webServer.registerUpgrade(route)
@@ -332,6 +310,14 @@ export class TypertGatewayService extends Service implements TypertGateway {
       if (client.answers && !client.signal.aborted) return true
     }
     return false
+  }
+
+  /**
+   * Inspect unsettled forwarded events without changing their lifetime.
+   * @returns detached event names and Agent identities.
+   */
+  getPendingRemoteEvents(): readonly PendingRemoteEventInfo[] {
+    return [...this.pendingRemoteEvents.values()].map(({ frame }) => ({ event: frame.event, agentId: frame.agentId }))
   }
 
   /**
@@ -416,27 +402,6 @@ export class TypertGatewayService extends Service implements TypertGateway {
     return this.invokePrepared(await this.prepareInvocation(request, new AbortController()))
   }
 
-  /**
-   * Check exact unary invocation identity while its business method is running.
-   * @param invocation - the exact invocation record being verified.
-   * @returns whether verification is enabled, the invocation is registered active, and neither it nor its peer has aborted.
-   */
-  isActiveUnaryInvocation(invocation: RemoteInvocation): boolean {
-    return this.invocationVerificationActive && this.activeUnaryInvocations.has(invocation)
-      && !invocation.signal.aborted && !invocation.peer.signal.aborted
-  }
-
-  /**
-   * Check a live unary call admitted by this Host's browser HTTP route.
-   * @param invocation - the exact invocation record being verified.
-   * @returns whether the invocation is active, holds a live browser lease, and belongs to the current owner browser peer.
-   */
-  isActiveBrowserInvocation(invocation: RemoteInvocation): boolean {
-    const lease = this.activeBrowserInvocations.get(invocation)
-    return this.isActiveUnaryInvocation(invocation) && lease !== undefined && lease()
-      && invocation.peer === this.ctx.get('connection')?.browserPeer
-  }
-
   private async invokePrepared(prepared: PreparedInvocation): Promise<unknown> {
     if (prepared.descriptor.mode !== undefined) {
       throw new TypertGatewayError(
@@ -446,14 +411,12 @@ export class TypertGatewayService extends Service implements TypertGateway {
       )
     }
 
-    this.activeUnaryInvocations.add(prepared.invocation)
     try {
       return await Reflect.apply(prepared.method, prepared.receiver, prepared.args) as unknown
     } catch (error) {
       if (prepared.invocation.signal.aborted) throw remoteCancelled(prepared.endpoint, error)
       throw error
     } finally {
-      this.activeUnaryInvocations.delete(prepared.invocation)
       // A unary call's uplink is readable only while the method runs.
       await prepared.invocation.close()
     }
@@ -507,8 +470,6 @@ export class TypertGatewayService extends Service implements TypertGateway {
     payload: unknown,
     signal: AbortSignal,
     peer: PeerScope,
-    connection: HostConnectionHandle,
-    ticket?: BrowserHttpRpcTicket,
   ): Promise<ConnectionRpcResult> {
     if (endpoint === REMOTE_EVENT_RESULT_ENDPOINT) {
       try {
@@ -535,7 +496,7 @@ export class TypertGatewayService extends Service implements TypertGateway {
         return rpcFailure(error)
       }
     }
-    return this.invokeRpc(endpoint, payload, signal, peer, connection, ticket)
+    return this.invokeRpc(endpoint, payload, signal, peer)
   }
 
   private async openWireStream(
@@ -789,27 +750,17 @@ export class TypertGatewayService extends Service implements TypertGateway {
     payload: unknown,
     signal: AbortSignal,
     peer: PeerScope,
-    connection: HostConnectionHandle,
-    ticket?: BrowserHttpRpcTicket,
   ): Promise<ConnectionRpcResult> {
     try {
-      const lease = ticket === undefined ? undefined : connection.claimBrowserHttpRpc?.(ticket, endpoint, payload, signal, peer)
       const prepared = await this.prepareInvocation(
         remoteRequest(endpoint, payload, signal, peer),
         new AbortController(),
       )
-      if (lease !== undefined && lease() && prepared.invocation.peer === peer && prepared.invocation.signal === signal) {
-        this.activeBrowserInvocations.set(prepared.invocation, lease)
-      }
-      try {
-        const value = await this.invokePrepared(prepared)
-        // A void or explicitly absent business result carries no `value` field;
-        // JSON has no `undefined`, and the envelope's optional slot is the one
-        // representation of absence that both args and results already use.
-        return encodeRpcResult(value, prepared.descriptor.result)
-      } finally {
-        this.activeBrowserInvocations.delete(prepared.invocation)
-      }
+      const value = await this.invokePrepared(prepared)
+      // A void or explicitly absent business result carries no `value` field;
+      // JSON has no `undefined`, and the envelope's optional slot is the one
+      // representation of absence that both args and results already use.
+      return encodeRpcResult(value, prepared.descriptor.result)
     } catch (error) {
       return rpcFailure(error)
     }

@@ -12,6 +12,8 @@ import { connectFreshWorkspace, expandOwningTurnProcess, newEnglishPage, writeCo
 const SUMMARY = `Next paragraph: ${'inspect the loaded context and pending tools '.repeat(8).trim()}`
 const DELTAS = ['First paragraph', `\nDetails\n\n\n${SUMMARY}`, '\nMore detail', '\n\nExpanded update']
 const UI_EXPECTED = fileURLToPath(new URL('./expected/reasoning-preview/running.expected.md', import.meta.url))
+/** Computed mask of the animated whale: the ui-chat package asset URL, whose `@` is percent-encoded. */
+const WHALE_MASK = /^url\("([^"]*\/plugins\/@deepseek-ai\/dsh-client-ui-chat\/assets\/running-whale%402x-[0-9a-f]{12}\.png)"\)$/
 
 class PausedReasoningAdapter extends LlmAdapter {
   constructor(private readonly prefix: string) { super() }
@@ -73,6 +75,16 @@ it.each(['plain', 'signature'])('shows completed paragraph first lines with a ri
       const animatedWhale = whale.locator(':scope > span')
       const restingWhale = whale.locator(':scope > svg')
       await whale.waitFor()
+      const prompt = (await page.locator('[data-chat-flow-kind="user"]').getByText('Show a streamed reasoning preview.', { exact: true }).boundingBox())!
+      const running = (await page.locator('[data-chat-running]').boundingBox())!
+      await page.mouse.move(prompt.x + 1, prompt.y + prompt.height / 2)
+      await page.mouse.down()
+      await page.mouse.move(running.x + running.width - 4, running.y + running.height - 4, { steps: 10 })
+      await page.mouse.up()
+      const selected = await page.evaluate(() => window.getSelection()?.toString() ?? '')
+      expect(selected).toContain('Show a streamed reasoning preview.')
+      expect(selected).not.toContain('Deep diving')
+      await page.evaluate(() => { window.getSelection()?.removeAllRanges() })
       expect(await whale.locator('animate').count()).toBe(0)
       const expectStaticWhale = async () => {
         await expect.poll(() => animatedWhale.isVisible()).toBe(false)
@@ -100,14 +112,14 @@ it.each(['plain', 'signature'])('shows completed paragraph first lines with a ri
         await page.emulateMedia({ reducedMotion: 'no-preference', forcedColors: 'none' })
         await expect.poll(() => animatedWhale.isVisible()).toBe(true)
         expect(await animatedWhale.evaluate(element => getComputedStyle(element).maskMode)).toBe('alpha')
-        const imageSize = await animatedWhale.evaluate(async (element) => {
-          const source = getComputedStyle(element).maskImage.match(/^url\("?(data:image\/png;base64,[A-Za-z0-9+/=]+)"?\)$/)?.[1]
-          if (source === undefined) throw new Error('Running whale mask must use the bundled PNG data URL')
+        const imageSize = await animatedWhale.evaluate(async (element, mask) => {
+          const source = getComputedStyle(element).maskImage.match(new RegExp(mask))?.[1]
+          if (source === undefined) throw new Error('Running whale mask must use the ui-chat package asset URL')
           const image = new Image()
           image.src = source
           await image.decode()
           return [image.naturalWidth, image.naturalHeight]
-        })
+        }, WHALE_MASK.source)
         expect(imageSize).toEqual([28, 28])
         expect(await restingWhale.isVisible()).toBe(false)
         const firstWhaleFrame = await whale.screenshot({ animations: 'allow' })

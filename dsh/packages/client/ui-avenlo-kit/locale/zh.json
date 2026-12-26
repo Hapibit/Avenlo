@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Avenlo UI 工具包",
+    "description": "为 Avenlo 提供共享浏览器 UI 控件、Mermaid 与 KaTeX 辅助工具及客户端 Hooks。"
+  }
+}

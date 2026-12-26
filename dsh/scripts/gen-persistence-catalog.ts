@@ -21,7 +21,7 @@ import { collectPluginRecords, type PluginRecordEntry } from './plugin-record-ca
 
 export { annotateSurface, collectEventEnvelopeTypes, collectLogEvents, collectSurfaceEventTypes } from './persistence-catalog-source.ts'
 export type { AnnotatedLogEventEntry, EventEnvelopeTypeEntry, LogEventEntry } from './persistence-catalog-source.ts'
-import { persistenceSchemaSnapshot, type PersistenceSchemaInventory } from './persistence-schema-model.ts'
+import { encodePersistenceSnapshot, type PersistenceSchemaInventory } from './persistence-schema-model.ts'
 import { renderPersistenceSchemaDefinitions, renderPersistenceSchemaIndex } from './render-persistence-schema.ts'
 
 const root = resolve(import.meta.dirname, '..')
@@ -80,7 +80,7 @@ function renderEvent(e: AnnotatedLogEventEntry, locale: PersistenceCatalogLocale
   out.push('```' + FENCE, e.declaration, '```', '')
   const links = typeLinks(e.payload, locale)
   if (links) out.push(links, '')
-  out.push(`${persistenceCatalogText[locale].source}[\`${e.source}\`](../${e.source.split(':')[0]})`, '')
+  out.push(`${persistenceCatalogText[locale].source}[\`${e.source}\`](../${e.source})`, '')
   return out
 }
 
@@ -154,7 +154,7 @@ export function render(
     envelopeTypes.map(entry => entry.declaration).join('\n\n'),
     '```',
     '',
-    `${text.sources}${envelopeTypes.map(entry => `[\`${entry.source}\`](../${entry.source.split(':')[0]})`).join(' · ')}`,
+    `${text.sources}${[...new Set(envelopeTypes.map(entry => entry.source))].map(file => `[\`${file}\`](../${file})`).join(' · ')}`,
     '',
     `## ${text.events}`,
     '',
@@ -196,7 +196,8 @@ export function renderKnownEventTypes(events: AnnotatedLogEventEntry[]): string 
     ' * construction. The persisted `SessionEvent.ignorable` marker is the',
     ' * compatibility mechanism; event-name registration was rejected because',
     ' * it does not classify omission safety and would make reads',
-    ' * composition-dependent (see `docs/persistence-catalog.md`).',
+    ' * composition-dependent. The rationale is in',
+    ' * `.agents/notes/implemented/architecture/2026-08-30-retain-ignorable-external-session-events.md`.',
     ' */',
     'export const KNOWN_SESSION_EVENT_TYPES: ReadonlySet<string> = new Set([',
     ...names.map(name => `  '${name}',`),
@@ -224,7 +225,7 @@ export function persistenceCatalogArtifacts(scanRoot: string, schema: Persistenc
     ...renderPersistencePair(scanRoot, OUT, render(events, envelope, schema), render(events, envelope, schema, 'zh')),
     ...renderPersistencePair(scanRoot, OUT_PLUGIN_RECORDS, renderPluginRecordCatalog(pluginRecords), renderPluginRecordCatalog(pluginRecords, 'zh')),
     { path: OUT_RUNTIME_TYPES, content: renderKnownEventTypes(events) },
-    { path: OUT_SCHEMA, content: `${JSON.stringify(persistenceSchemaSnapshot(schema), null, 2)}\n` },
+    { path: OUT_SCHEMA, content: encodePersistenceSnapshot(schema) },
   ]
 }
 

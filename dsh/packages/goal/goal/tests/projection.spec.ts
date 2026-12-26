@@ -14,19 +14,15 @@ import AgentRegistry, { agentEvents } from '@deepseek-ai/dsh-agent'
 import type { Agent, AgentStatus } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionSeq } from '@deepseek-ai/dsh-session'
-import type { Session } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import type { Session, SessionId } from '@deepseek-ai/dsh-session'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import GoalService, {
-  GoalId,
-  applyGoalProjection,
-  applyGoalTurnProjection,
-  foldGoal,
-  goalProjectionDefinition,
-  goalTurnProjectionDefinition,
-} from '@deepseek-ai/dsh-goal'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { GoalId } from '@deepseek-ai/dsh-goal/types'
+import GoalService, { applyGoalProjection, foldGoal, goalProjectionDefinition } from '@deepseek-ai/dsh-goal'
 import type { GoalProjection, GoalProjectionState, GoalRef } from '@deepseek-ai/dsh-goal'
-import { unsupportedInbox } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createLiveSession, unsupportedModel, unsupportedInbox, registerTestAgent } from '@deepseek-ai/dsh-agent-loop-testkit'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -49,36 +45,38 @@ async function liveAgent(ctx: Context, session: Session): Promise<Agent> {
     id: session.id,
     options: {},
     session,
+    model: unsupportedModel(),
     inbox: unsupportedInbox(),
     ctx,
     get status() { return status },
     send: () => {},
     followup: () => {},
+    wake: () => {},
     steer: () => ({ outcome: Promise.resolve({ status: 'rejected' as const }) }),
     inject: () => { throw new Error('goal projection tests do not inject model context') },
     cancel() {},
     runMaintenance: task => task(new AbortController().signal),
     whenIdle() { return Promise.resolve() },
-    tryGenerateEphemeral: async () => ({ kind: 'unavailable' as const }),
   }
-  await ctx.agents.register(agent)
+  await registerTestAgent(ctx, agent)
   return agent
 }
 
 async function harness(withGoal: boolean): Promise<Bench> {
   const ctx = new Context()
   await ctx.plugin(SessionStore)
-  await ctx.plugin(AgentRegistry)
+  await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
+  await ctx.plugin(AgentRegistry)
   if (withGoal) await ctx.plugin(GoalService)
-  const session = ctx.sessions.create()
+  const session = await createLiveSession(ctx, { id: brandString<SessionId>('goal-projection-harness') })
   const agent = await liveAgent(ctx, session)
   return {
     ctx,
     session,
     agent,
-    tailValues: () => ctx.sessionProjections.snapshot(session).values,
-    tailAsOfSeq: () => ctx.sessionProjections.snapshot(session).asOfSeq,
+    tailValues: () => ctx.sessionProjections.getProjections(session).values,
+    tailAsOfSeq: () => ctx.sessionProjections.getProjections(session).asOfSeq,
   }
 }
 
@@ -163,7 +161,7 @@ describe('goal projection unit', () => {
     })
     const user = { type: 'user/message', seq: 0, time: 1, data: plainUser } as never
     const current: GoalProjection = {
-      goal: { id: GoalId('g1'), revision: 1, objective: 'x', phase: 'active', maxGoalRounds: 4 },
+      goal: { id: brandString<GoalId>('g1'), revision: 1, objective: 'x', phase: 'active', maxGoalRounds: 4 },
       roundsStarted: 0,
       createdAt: 1,
       updatedAt: 1,
@@ -171,14 +169,10 @@ describe('goal projection unit', () => {
     const state: GoalProjectionState = {
       current,
       seenGoalIds: [current.goal.id],
-      lastGoalChangeSeq: SessionSeq(0),
-      goalChangeCount: 1,
       failure: null,
     }
     expect(goalProjectionDefinition.stateSchema.parse(state)).toEqual(state)
     expect(goalProjectionDefinition.stateSchema.safeParse({ ...state, seenGoalIds: [] }).success).toBe(false)
-    expect(goalProjectionDefinition.stateSchema.safeParse({ ...state, lastGoalChangeSeq: null }).success).toBe(false)
-    expect(goalProjectionDefinition.stateSchema.safeParse({ ...state, lastGoalChangeSeq: null, goalChangeCount: 0 }).success).toBe(false)
     expect(goalProjectionDefinition.stateSchema.safeParse({
       ...state,
       current: { ...current, createdAt: 2, updatedAt: 1 },
@@ -247,13 +241,15 @@ describe('goal projection unit', () => {
     const bench = await harness(true)
     bench.ctx.goals.create(bench.agent, { objective: 'poisoned replay' })
     const failure = 'goal replay failed at session event 0: invalid restored goal stream'
-    const state = bench.ctx.sessionProjections.stateOf(bench.session, 'goal')
+    const handle = await bench.ctx.sessionProjections.register(goalProjectionDefinition)
+    const state = handle.stateOf(bench.session)
     expect(state).toBeDefined()
-    Object.assign(state!, { failure })
+    Object.assign(state, { failure })
 
     await expect(agentEvents(bench.ctx, bench.agent).serial('agent/created', { source: 'resume' }))
       .resolves.toBeUndefined()
-    expect(() => bench.ctx.goals.get(bench.agent)).toThrow(failure)
+    expect(() => bench.ctx.goals.get(bench.agent))
+      .toThrow(expect.objectContaining({ name: 'GoalError', code: 'GOAL_STATE_CORRUPT', message: failure }))
     expect(bench.tailValues().goal).toMatchObject({ goal: { objective: 'poisoned replay' } })
   })
 
@@ -270,33 +266,5 @@ describe('goal projection unit', () => {
     expect(bench.tailValues().goal).toBeNull()
     await fiber.dispose()
     expect('goal' in (bench.tailValues() ?? {})).toBe(false)
-  })
-
-  it('tracks lastGoalChangeSeq, goalChangeCount, and host-only goalTurn incrementally', () => {
-    const emptyTurn = goalTurnProjectionDefinition.init()
-    expect(goalTurnProjectionDefinition.stateSchema.parse(emptyTurn)).toEqual(emptyTurn)
-    const message = createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } })
-    const userOutsideTurn = { type: 'user/message', seq: SessionSeq(0), time: 1, data: message } as never
-    expect(applyGoalTurnProjection(emptyTurn, userOutsideTurn)).toBe(emptyTurn)
-
-    const turnStart = { type: 'turn/start', seq: SessionSeq(1), time: 2, data: { turn: 1 } } as never
-    const opened = applyGoalTurnProjection(emptyTurn, turnStart)
-    expect(opened).toEqual({ openTurns: [{ turn: 1, startSeq: SessionSeq(1), messages: [] }] })
-
-    const userInTurn = { type: 'user/message', seq: SessionSeq(2), time: 3, data: message } as never
-    const withMessage = applyGoalTurnProjection(opened, userInTurn)
-    expect(withMessage).toEqual({
-      openTurns: [{ turn: 1, startSeq: SessionSeq(1), messages: [{ seq: SessionSeq(2), message }] }],
-    })
-    expect(goalTurnProjectionDefinition.stateSchema.parse(withMessage)).toEqual(withMessage)
-
-    const unrelated = { type: 'step/start', seq: SessionSeq(3), time: 4, data: { turn: 1, step: 1 } } as never
-    expect(applyGoalTurnProjection(withMessage, unrelated)).toBe(withMessage)
-
-    const mismatchedEnd = { type: 'turn/end', seq: SessionSeq(4), time: 5, data: { turn: 99, reason: { kind: 'stop' } } } as never
-    expect(applyGoalTurnProjection(withMessage, mismatchedEnd)).toBe(withMessage)
-
-    const turnEnd = { type: 'turn/end', seq: SessionSeq(5), time: 6, data: { turn: 1, reason: { kind: 'stop' } } } as never
-    expect(applyGoalTurnProjection(withMessage, turnEnd)).toEqual({ openTurns: [] })
   })
 })

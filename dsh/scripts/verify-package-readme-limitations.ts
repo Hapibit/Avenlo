@@ -2,6 +2,8 @@
  * Doc-sync gate for the canonical package-README limitations section. It scans
  * package manifests, rejects missing or variant sections, and requires one
  * top-level bullet; audited packages in {@link NO_LIMITATIONS} must omit it.
+ * The archived [limitations gate record](../.agents/notes/archived/process/2026-07-10-readme-known-limitations-gate.md)
+ * documents the original decision.
  */
 
 import { existsSync, globSync, readFileSync } from 'node:fs'
@@ -16,6 +18,7 @@ const CANONICAL = '## Known Limitations and Deferred Work'
 /** Packages audited as having no limitations section, keyed by repo-relative directory. */
 const NO_LIMITATIONS: Readonly<Record<string, string>> = {
   'packages/util/brand': 'Stateless nominal-string and canonical-key helpers have no deferred work.',
+  'packages/util/error': 'A single base class with no behavior beyond its constructor has no deferred work.',
 }
 
 /** A heading that reads as a limitations section — canonical or drifted. */

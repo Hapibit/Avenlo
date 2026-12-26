@@ -1,19 +1,30 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { isAbsolute, join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import { aggregateCheckArgs, buildHostContracts, buildLibraryArtifacts, compileReferencedProjects } from './compile-referenced-projects.ts'
+import {
+  aggregateBuildArgs,
+  aggregateCheckArgs,
+  buildHostContracts,
+  buildLibraryArtifacts,
+  compileReferencedProjects,
+  libraryBuildSteps,
+  referencedProjectsArgs,
+} from './compile-referenced-projects.ts'
 import { runCiBench } from './run-ci-bench.ts'
 import { removeFixtureSafely } from './test-fixture-cleanup.ts'
+import { implementationArgs, resolveCompiler } from './typescript-compiler.ts'
 import { setPublishedFiles, writeTypertWorkspace } from './typert-workspace.fixture.ts'
 
-const compiler = fileURLToPath(import.meta.resolve('typescript/bin/tsc'))
+/** The compiler a command resolves on this machine. */
+const compiler = resolveCompiler()
 
 function fixture(): { root: string; leaf: string } {
   const root = mkdtempSync(join(tmpdir(), 'dsh-referenced-projects-'))
   onTestFinished(() => { removeFixtureSafely(root) })
+  mkdirSync(join(root, 'packages'))
   const leaf = join(root, 'leaf package')
   mkdirSync(join(leaf, 'src'), { recursive: true })
   writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module' }))
@@ -98,7 +109,7 @@ describe('internal artifact build order', () => {
     const { root } = fixture()
     const commands = recordedCommands(root)
 
-    buildLibraryArtifacts(root, hostOnly)
+    buildLibraryArtifacts(root, compiler, hostOnly)
 
     const expected = [
       ['exec', 'tsdown', '--config-loader', 'native', '--env.DSH_BUILD_FACE', 'host'],
@@ -110,11 +121,36 @@ describe('internal artifact build order', () => {
     expect(commands()).toEqual(expected.map(args => ({ args, title: 'Inherited Build Title' })))
   })
 
+  it('compiles a Host metadata consumer from a clean tree', () => {
+    const { root } = fixture()
+    const producer = writeTypertWorkspace(root)
+    const commands = recordedCommands(root)
+    const consumer = join(root, 'consumer')
+    mkdirSync(join(consumer, 'src'), { recursive: true })
+    writeFileSync(join(consumer, 'src/index.ts'), 'import { TYPERT } from "../../packages/fixture/probe/lib/typert.host.js"\nexport const value: unknown = TYPERT\n')
+    writeFileSync(join(consumer, 'tsconfig.json'), JSON.stringify({
+      extends: '../tsconfig.base.json', compilerOptions: { rootDir: 'src', outDir: 'lib/types' },
+      include: ['src'], references: [{ path: '../packages/fixture/probe' }],
+    }))
+    writeFileSync(join(root, 'tsconfig.host.json'), JSON.stringify({
+      extends: './tsconfig.base.json', compilerOptions: { noEmit: true }, files: [],
+      references: [{ path: producer }, { path: consumer }],
+    }))
+
+    expect(existsSync(join(producer, 'lib'))).toBe(false)
+    buildLibraryArtifacts(root, compiler, true)
+
+    expect(readFileSync(join(consumer, 'lib/types/index.js'), 'utf8')).toContain('TYPERT')
+    expect(commands().map(command => command.args)).toEqual([
+      ['exec', 'tsdown', '--config-loader', 'native', '--env.DSH_BUILD_FACE', 'host'],
+    ])
+  })
+
   it('stops after a failed Host bundler before Desktop and Client builds', () => {
     const { root } = fixture()
     const commands = recordedCommands(root, true)
 
-    expect(() => { buildLibraryArtifacts(root, false) }).toThrow('exited with 7')
+    expect(() => { buildLibraryArtifacts(root, compiler, false) }).toThrow('exited with 7')
     expect(commands()).toHaveLength(1)
   })
 
@@ -123,7 +159,7 @@ describe('internal artifact build order', () => {
     const commands = recordedCommands(root)
     writeFileSync(join(leaf, 'src/index.ts'), 'export const value: number = "invalid"\n')
 
-    runCiBench(root)
+    runCiBench(root, compiler)
 
     expect(commands()).toEqual([
       ['run', 'build:native-system'],
@@ -135,7 +171,7 @@ describe('internal artifact build order', () => {
       ['run', 'test:bench:built'],
     ].map(args => ({ args, title: 'Inherited Build Title' })))
 
-    expect(() => { buildLibraryArtifacts(root, false) }).toThrow('host compiler exited with')
+    expect(() => { buildLibraryArtifacts(root, compiler, false) }).toThrow('host compiler exited with')
     expect(commands()).toHaveLength(7)
   })
 })
@@ -150,7 +186,7 @@ describe('bundle-free Host contracts', { timeout: 60_000 }, () => {
       pkg,
       run: async () => {
         try {
-          await buildHostContracts(root)
+          await buildHostContracts(root, compiler)
         } finally {
           expect(existsSync(join(root, 'commands.jsonl')) ? commands() : []).toEqual([])
         }
@@ -174,25 +210,21 @@ describe('bundle-free Host contracts', { timeout: 60_000 }, () => {
     expect(outputs()).toEqual(expect.arrayContaining(['typert.host.d.ts', 'typert.host.js']))
   })
 
-  it('fails when the Typert pass rejects a contributor while Host compilation completes', async () => {
-    const { pkg, run, outputs } = typertWorkspace()
+  it('does not compile Host packages after Typert rejects a contributor', async () => {
+    const { pkg, run } = typertWorkspace()
     setPublishedFiles(pkg, [])
 
     await expect(run()).rejects.toThrow('Host Typert exited with 1')
-    expect(outputs()).toEqual(['types/index.d.ts', 'types/index.js'])
+    expect(existsSync(join(pkg, 'lib'))).toBe(false)
   })
 
-  it('reports both steps when both fail', async () => {
+  it('reports generation before an unrelated compiler error', async () => {
     const { pkg, run } = typertWorkspace('/** @typert schema */\nexport interface Payload { value: string }\nexport const value: number = "invalid"\n')
     setPublishedFiles(pkg, [])
 
     const failure: unknown = await run().then(() => undefined, (error: unknown) => error)
 
-    expect(failure).toBeInstanceOf(AggregateError)
-    expect((failure as AggregateError).errors.map(error => String(error))).toEqual([
-      expect.stringContaining('host compiler exited with'),
-      expect.stringContaining('Host Typert exited with 1'),
-    ])
+    expect(String(failure)).toContain('Host Typert exited with 1')
   })
 })
 
@@ -209,7 +241,7 @@ describe('package project compilation', () => {
 
   it.each(['host', 'client'] as const)('preserves every %s package artifact byte', (face) => {
     const { root, leaf } = fixture()
-    const complete = spawnSync(process.execPath, [compiler, '-b', `tsconfig.${face}.json`], {
+    const complete = spawnSync(process.execPath, implementationArgs(compiler, ['-b', `tsconfig.${face}.json`]), {
       cwd: root,
       encoding: 'utf8',
     })
@@ -220,7 +252,7 @@ describe('package project compilation', () => {
     ]))
     rmSync(join(leaf, 'lib'), { recursive: true })
 
-    compileReferencedProjects(root, face)
+    compileReferencedProjects(root, compiler, face)
 
     expect(artifacts(leaf)).toEqual(expected)
   })
@@ -238,7 +270,7 @@ describe('package project compilation', () => {
       'export function describe(payload: Payload): string { return `${payload.label}: ${value}` }',
       '',
     ].join('\n'))
-    compileReferencedProjects(root, face)
+    compileReferencedProjects(root, compiler, face)
     const runtimeArtifacts = () => Object.fromEntries(Object.entries(artifacts(leaf))
       .filter(([path]) => /\.js(?:\.map)?$/.test(path)))
     const expected = runtimeArtifacts()
@@ -247,7 +279,7 @@ describe('package project compilation', () => {
     ])
     rmSync(join(leaf, 'lib'), { recursive: true })
 
-    compileReferencedProjects(root, face, 'benchmark-emit')
+    compileReferencedProjects(root, compiler, face, 'benchmark-emit')
 
     expect(runtimeArtifacts()).toEqual(expected)
     const entrypoint = pathToFileURL(join(leaf, 'lib/types/index.js')).href
@@ -265,10 +297,10 @@ describe('package project compilation', () => {
     const { root, leaf } = fixture()
     writeFileSync(join(leaf, 'src/index.ts'), 'export const value: number = "invalid"\n')
 
-    compileReferencedProjects(root, face, 'benchmark-emit')
+    compileReferencedProjects(root, compiler, face, 'benchmark-emit')
 
     expect(Object.keys(artifacts(leaf)).some(path => path.endsWith('.tsbuildinfo'))).toBe(true)
-    const complete = spawnSync(process.execPath, [compiler, '-b', `tsconfig.${face}.json`], {
+    const complete = spawnSync(process.execPath, implementationArgs(compiler, ['-b', `tsconfig.${face}.json`]), {
       cwd: root,
       encoding: 'utf8',
     })
@@ -282,7 +314,7 @@ describe('package project compilation', () => {
     const { root, leaf } = fixture()
     writeFileSync(join(leaf, 'src/index.ts'), 'export const value = ;\n')
 
-    expect(() => { compileReferencedProjects(root, 'host', 'benchmark-emit') })
+    expect(() => { compileReferencedProjects(root, compiler, 'host', 'benchmark-emit') })
       .toThrow('host compiler exited with')
   })
 
@@ -290,8 +322,8 @@ describe('package project compilation', () => {
     const { root } = fixture()
     writeFileSync(join(root, 'aggregate.ts'), 'export const aggregate: number = "invalid"\n')
 
-    expect(() => { compileReferencedProjects(root, 'host') }).not.toThrow()
-    const complete = spawnSync(process.execPath, [compiler, '-b', 'tsconfig.host.json'], {
+    expect(() => { compileReferencedProjects(root, compiler, 'host') }).not.toThrow()
+    const complete = spawnSync(process.execPath, implementationArgs(compiler, ['-b', 'tsconfig.host.json']), {
       cwd: root,
       encoding: 'utf8',
     })
@@ -301,12 +333,12 @@ describe('package project compilation', () => {
 
   it('checks only the aggregate program in project mode', () => {
     const { root, leaf } = fixture()
-    compileReferencedProjects(root, 'host')
-    const check = () => spawnSync(process.execPath, aggregateCheckArgs('host'), { cwd: root, encoding: 'utf8' })
+    compileReferencedProjects(root, compiler, 'host')
+    const check = () => spawnSync(process.execPath, implementationArgs(compiler, aggregateCheckArgs('host')), { cwd: root, encoding: 'utf8' })
 
     const clean = check()
     expect(clean.status, clean.stdout + clean.stderr).toBe(0)
-    const dry = spawnSync(process.execPath, [compiler, '-b', '--dry', 'tsconfig.host.json'], { cwd: root, encoding: 'utf8' })
+    const dry = spawnSync(process.execPath, implementationArgs(compiler, ['-b', '--dry', 'tsconfig.host.json']), { cwd: root, encoding: 'utf8' })
     expect(dry.status, dry.stdout + dry.stderr).toBe(0)
     expect(dry.stdout).not.toContain('A non-dry build would')
 
@@ -320,7 +352,7 @@ describe('package project compilation', () => {
   it('reports missing package declarations without compiling references', () => {
     const { root, leaf } = fixture()
 
-    const result = spawnSync(process.execPath, aggregateCheckArgs('client'), { cwd: root, encoding: 'utf8' })
+    const result = spawnSync(process.execPath, implementationArgs(compiler, aggregateCheckArgs('client')), { cwd: root, encoding: 'utf8' })
 
     expect(result.status).not.toBe(0)
     expect(result.stdout).toContain('error TS6305')
@@ -331,14 +363,14 @@ describe('package project compilation', () => {
     const { root, leaf } = fixture()
     writeFileSync(join(leaf, 'src/index.ts'), 'export const value: number = "invalid"\n')
 
-    expect(() => { compileReferencedProjects(root, 'host') }).toThrow('host compiler exited with')
+    expect(() => { compileReferencedProjects(root, compiler, 'host') }).toThrow('host compiler exited with')
   })
 
   it.each([undefined, []])('rejects an aggregate with missing or empty references: %j', (references) => {
     const { root } = fixture()
     writeFileSync(join(root, 'tsconfig.host.json'), JSON.stringify({ files: [], references }))
 
-    expect(() => { compileReferencedProjects(root, 'host') }).toThrow('requires non-empty project references')
+    expect(() => { compileReferencedProjects(root, compiler, 'host') }).toThrow('requires non-empty project references')
   })
 
   it('rejects a missing referenced project', () => {
@@ -349,7 +381,7 @@ describe('package project compilation', () => {
       references: [{ path: './absent' }],
     }))
 
-    expect(() => { compileReferencedProjects(root, 'host') }).toThrow('host compiler exited with')
+    expect(() => { compileReferencedProjects(root, compiler, 'host') }).toThrow('host compiler exited with')
   })
 
   it.each([undefined, false])('rejects an aggregate capable of emitting files: noEmit=%s', (noEmit) => {
@@ -360,7 +392,7 @@ describe('package project compilation', () => {
       references: [{ path: './leaf package' }],
     }))
 
-    expect(() => { compileReferencedProjects(root, 'host') }).toThrow(
+    expect(() => { compileReferencedProjects(root, compiler, 'host') }).toThrow(
       `${join(root, 'tsconfig.host.json')} requires noEmit: true`,
     )
   })
@@ -369,7 +401,7 @@ describe('package project compilation', () => {
     const { root } = fixture()
     rmSync(join(root, 'tsconfig.host.json'))
 
-    expect(() => { compileReferencedProjects(root, 'host') }).toThrow('Cannot read file')
+    expect(() => { compileReferencedProjects(root, compiler, 'host') }).toThrow('Cannot read file')
   })
 
   it('rejects invalid compiler options', () => {
@@ -380,7 +412,34 @@ describe('package project compilation', () => {
       references: [{ path: './leaf package' }],
     }))
 
-    expect(() => { compileReferencedProjects(root, 'host') }).toThrow("Argument for '--target' option must be")
+    expect(() => { compileReferencedProjects(root, compiler, 'host') }).toThrow("Argument for '--target' option must be")
+  })
+
+  it('passes every implementation the same compiler arguments, with repository-relative references', () => {
+    const { root } = fixture()
+    // Absolute reference paths would push the Host command line toward the Windows limit of 32767 characters.
+    expect(referencedProjectsArgs(root, 'host')).toEqual(['-b', 'leaf package'])
+    expect(referencedProjectsArgs(root, 'client', 'benchmark-emit')).toEqual(['-b', '--noCheck', 'leaf package'])
+    expect(aggregateCheckArgs('host')).toEqual(['-p', 'tsconfig.host.json'])
+    expect(aggregateBuildArgs('client')).toEqual(['-b', 'tsconfig.client.json'])
+  })
+
+  it.each(['typescript6', 'typescript7', 'tsrs'] as const)('starts %s itself in each compiler step', (name) => {
+    const { root } = fixture()
+    const compilerSteps = libraryBuildSteps(root, name, 'all').filter(step => step.id.endsWith('-src'))
+    expect(compilerSteps.map(step => [step.command, step.args])).toEqual([
+      [process.execPath, implementationArgs(name, ['-b', 'leaf package'])],
+      [process.execPath, implementationArgs(name, ['-b', 'leaf package'])],
+    ])
+  })
+
+  it('keeps the Host reference list of this repository relative and within the Windows command-line limit', () => {
+    const repository = resolve(import.meta.dirname, '..')
+    const [mode, ...references] = referencedProjectsArgs(repository, 'host')
+    expect(mode).toBe('-b')
+    expect(references.length).toBeGreaterThan(300)
+    expect(references.filter(reference => isAbsolute(reference))).toEqual([])
+    expect(references.join(' ').length).toBeLessThan(24_000)
   })
 
   it('rejects an unsupported build mode before building', () => {

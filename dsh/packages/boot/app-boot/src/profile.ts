@@ -1,66 +1,32 @@
 /**
- * Profile discovery, initialization, and patch-layer composition for the
- * `dsh --profile` launcher family.
- *
- * A profile is a directory under `$DSH_HOME/profiles/<name>` holding a
- * `package.json` (out-of-tree plugin dependencies plus the profile manifest
- * `dsh.profile` with its ordered `bundles` list) and a `cordis.patch.yml`
- * (the user's own patch layer, applied after every bundle layer). Bundles are
- * npm packages whose manifest declares
- * `"dsh": { "bundle": { "patch": "./cordis.patch.yml" } }` (one file, or an
- * ordered list of files); the tree is composed by applying each bundle's patch
- * lists in `dsh.profile.bundles` order over an empty entry list, then the
- * profile's own patches, then any launcher layers (`--patch` files and
- * flag-derived patches).
- *
- * Module resolution is two-anchor by construction: a bundle name resolves
- * first from the dsh installation (the launcher's own package), then from the
- * profile directory. Pnpm-managed entries in the profile's `node_modules`
- * resolve first. The runtime resolution supplies packages carried by the
- * installation and selected bundles to Node's ESM and CommonJS resolvers.
+ * Composes ordered bundle patches, then profile patches, then launcher overrides. Bundle lookup starts at
+ * the installation and falls back to the profile. Preserve the profile's pnpm-managed entries during
+ * runtime resolution.
+ * @see [Profiles](../README.md#profiles)
  * @module @deepseek-ai/dsh-app-boot/profile
  */
 
 import { createRequire } from 'node:module'
-import { randomUUID } from 'node:crypto'
-import {
-  closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync,
-  realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
-} from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import type { EntryOptions } from '@deepseek-ai/cordis-plugin-loader'
 import { applyEntryPatches, type PatchOptions } from '@deepseek-ai/cordis-plugin-include'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import type { DshBundleManifest, DshPackageManifest } from '@deepseek-ai/dsh-package-manifest'
+import { INSTALLATION_OWNED_PROFILE_TUPLES, PROFILE_TEMPLATES, RETIRED_BUNDLES } from '@deepseek-ai/dsh-official-bundles'
+import { migrateCuaBundle } from './migrate-cua.ts'
+import { assertBundlePlatform } from './bundle-platform.ts'
 import { evaluatePluginCompatibility, pluginCompatibilityWarning } from './plugin-compatibility.ts'
 import { readProfileVersionExemptions } from './profile-compatibility.ts'
-import { loadOptionalPatches, loadOverlayPatches } from './index.ts'
+import { loadOverlayPatches } from './index.ts'
 import { realModuleDirectory } from './profile-resolution/legacy-links.ts'
+import { barePackageName } from './profile-resolution/resolver.ts'
 
 /** Directory under the Harness home holding every profile. */
 export const PROFILES_DIR = 'profiles'
 
 /** The user patch layer inside a profile directory (hot-reloaded on long-lived surfaces). */
 export const PROFILE_PATCH_FILENAME = 'cordis.patch.yml'
-
-const AVENLO_KNOWLEDGE_BUNDLE = '@deepseek-ai/dsh-avenlo-knowledge'
-const AVENLO_REMOTE_BRIDGE_BUNDLE = '@agents-anywhere/dsh-bridge-next'
-const AVENLO_PROFILE_TEMPLATE_VERSION = '1.0.0'
-const AVENLO_WEB_DEFAULTS = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app']
-const AVENLO_KNOWLEDGE_HOST_ID = 'avenlo-knowledge'
-const AVENLO_KNOWLEDGE_UI_ID = 'ui-avenlo-knowledge'
-const AVENLO_KNOWLEDGE_UI = '@deepseek-ai/dsh-client-ui-avenlo-knowledge'
-const LEGACY_KNOWLEDGE_NAMES = [AVENLO_KNOWLEDGE_BUNDLE, `${AVENLO_KNOWLEDGE_BUNDLE}/codfish`, `${AVENLO_KNOWLEDGE_BUNDLE}/soren`]
-
-function avenloTemplateProfile(dir: string): boolean {
-  return basename(dirname(dir)) === PROFILES_DIR && (basename(dir) === 'web' || basename(dir) === 'desktop')
-}
-
-/** Installation-owned defaults used when a shipped profile is first opened. */
-export interface ProfileTemplate {
-  /** Ordered bundle layer list. */
-  bundles: readonly string[]
-}
 
 /** Package metadata accepted by the profile reader; local profiles need no published identity. */
 export type ProfileManifest = Partial<DshPackageManifest>
@@ -138,6 +104,17 @@ export function reportSkippedBundles(binName: string, profile: Pick<Profile, 'sk
   }
 }
 
+/**
+ * Print each bundle plugin warning once; computing a resolution never prints, so launchers call this once per start.
+ * @param binName - the diagnostic prefix.
+ * @param resolution - the computed resolution.
+ */
+export function reportBundlePluginWarnings(
+  binName: string, resolution: { readonly bundlePluginWarnings: readonly string[] },
+): void {
+  for (const warning of resolution.bundlePluginWarnings) process.stderr.write(`${binName}: warning: ${warning}\n`)
+}
+
 /** One package the runtime resolution supplies at the interception layer. */
 export interface RuntimeResolutionEntry {
   /** Bare package name. */
@@ -150,6 +127,17 @@ export interface RuntimeResolutionEntry {
   readonly declarer: string
   /** Whether every profile or only the active profile receives this entry. */
   readonly scope: 'installation' | 'profile'
+}
+
+/** The bundle that the rows of one plugin package name are bound to. */
+export interface BundlePlugin {
+  /** Bare package name of the rows. */
+  readonly name: string
+  /**
+   * Package directory, as its layer spells it, of the first bundle that inserts a row of that name and declares the
+   * package as its own dependency. The rows resolve again from this directory.
+   */
+  readonly bundleDir: string
 }
 
 /**
@@ -173,6 +161,12 @@ export interface RuntimeResolution {
   readonly localPackageNames: readonly string[]
   /** Installation-scope entries followed by profile-scope entries in precedence order. */
   readonly entries: readonly RuntimeResolutionEntry[]
+  /**
+   * The bundle each plugin package name is bound to; absent means none. The root config tree requests its rows from
+   * the active profile directory itself, and such a request for a bound name resolves again from the bundle's
+   * directory, as an import of that bundle does. No other importer uses this list.
+   */
+  readonly bundlePlugins?: readonly BundlePlugin[]
   /** Active profile links to external directories, sorted by name. */
   readonly linkedRoots: readonly LinkedRoot[]
 }
@@ -191,63 +185,6 @@ export function resolveProfileDir(name: string, home: string = resolveDshHome())
   }
   return join(home, PROFILES_DIR, name)
 }
-
-/** The shipped profile templates auto-initialized on first use, by name. */
-export const PROFILE_TEMPLATES: Record<string, ProfileTemplate> = {
-  acp: {
-    bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-acp-app'],
-  },
-  web: {
-    bundles: [...AVENLO_WEB_DEFAULTS, AVENLO_KNOWLEDGE_BUNDLE, AVENLO_REMOTE_BRIDGE_BUNDLE],
-  },
-  headless: {
-    bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-headless'],
-  },
-  sdk: {
-    bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-sdk-app'],
-  },
-  'sdk-minimal': {
-    bundles: ['@deepseek-ai/dsh-sdk-minimal'],
-  },
-}
-
-/** Installation-owned bundle tuples normalized to the shipped template. */
-const INSTALLATION_OWNED_PROFILE_TUPLES: Record<string, readonly string[]> = {
-  headless: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@deepseek-ai/dsh-headless'],
-}
-
-/**
- * Bundles an earlier release shipped and the installation no longer carries;
- * {@link loadProfileDirectory} removes them from the profile's bundle list.
- */
-const RETIRED_BUNDLES: ReadonlySet<string> = new Set([
-  // The Web composition mounts Schedule itself.
-  '@deepseek-ai/dsh-experimental-schedule-bundle',
-])
-
-/** The bundle list a `dsh plugin` init uses for a name with no shipped template. */
-export const DEFAULT_PROFILE_BUNDLES: readonly string[] = ['@deepseek-ai/dsh-base']
-
-/**
- * The bundles the dsh installation ships for a person to switch on: each a
- * runtime dependency of the installation that declares `dsh.bundle.patch`,
- * an `icon`, and `./locale/*.json` display metadata, selected by no shipped
- * template, and offered switched off by the plugin manager.
- */
-export const OPTIONAL_BUNDLES: readonly string[] = [
-  '@deepseek-ai/dsh-experimental-session-search',
-  '@deepseek-ai/dsh-experimental-ralph-bundle',
-  '@deepseek-ai/dsh-experimental-terminal-bundle',
-  '@deepseek-ai/dsh-experimental-badge-skill-bundle',
-  '@deepseek-ai/dsh-experimental-session-titles-bundle',
-  '@deepseek-ai/dsh-experimental-agent-team-profile',
-  '@deepseek-ai/dsh-experimental-voice-input-bundle',
-  '@deepseek-ai/dsh-experimental-cot-translation-bundle',
-  '@deepseek-ai/dsh-experimental-auto-review',
-  '@deepseek-ai/dsh-experimental-inspector-profile',
-  '@deepseek-ai/dsh-experimental-plugin-market-bundle',
-  '@deepseek-ai/dsh-experimental-tool-worktree',
-]
 
 const PROFILE_PATCH_TEMPLATE = `# Your patch layer for this dsh profile, applied after every bundle layer:
 # a top-level YAML array of loader patch entries (id-targeted config
@@ -283,7 +220,6 @@ export function initProfile(
     const manifest: ProfileManifest & { private: boolean } = {
       name: `dsh-profile-${basename(dir)}`,
       private: true,
-      ...(avenloTemplateProfile(dir) && bundles.includes(AVENLO_KNOWLEDGE_BUNDLE) ? { version: AVENLO_PROFILE_TEMPLATE_VERSION } : {}),
       dependencies: {},
       dsh: { profile: { bundles: [...bundles] } },
     }
@@ -389,7 +325,8 @@ function readPackageManifest(anchor: string): ProfileManifest {
 
 /** Return dependency names that may be imported by a loader-visible plugin. */
 function profileDependencyNames(manifest: ProfileManifest): string[] {
-  return [...Object.keys(manifest.dependencies ?? {}), ...Object.keys(manifest.peerDependencies ?? {})]
+  return [...Object.keys(manifest.dependencies ?? {}), ...Object.keys(manifest.peerDependencies ?? {}),
+    ...Object.keys(manifest.optionalDependencies ?? {})]
 }
 
 /** Resolve the installation packages that the runtime resolver supplies to every profile. */
@@ -477,6 +414,7 @@ export async function createRuntimeResolution(
     ? new Map<string, string>()
     : collectProfileScopePackages(profile, packageNames, profileDeclarers, profileVersions)
   const linkedRoots = profile === undefined ? [] : linkedProfileRoots(profile, profilesDir)
+  const bundlePlugins = profile === undefined ? { plugins: [], warnings: [] } : mergeBundlePlugins(profile)
   // The Promise return type is the pre-stable API; construction has no asynchronous step.
   return await Promise.resolve(new ProfileRuntimeResolution({ installAnchor, profileDir: profile?.dir, home }, {
     profilesDir,
@@ -493,7 +431,73 @@ export async function createRuntimeResolution(
         declarer: profileDeclarers.get(name) as string, scope: 'profile' as const,
       })),
     ]),
-  }))
+    bundlePlugins: Object.freeze(bundlePlugins.plugins),
+  }, Object.freeze(bundlePlugins.warnings)))
+}
+
+/**
+ * Bare package names of the rows a patch list inserts, each once, in the order the configuration first names them:
+ * the inserted rows, the rows of inserted groups, and the rows an inserted row lists under `config.plugins`, as an
+ * agent preset does.
+ */
+function insertedPackageNames(patches: readonly PatchOptions[]): Set<string> {
+  const names = new Set<string>()
+  // The patch parser accepts a row whose name is not a string, and a `plugins` list need not hold rows.
+  const visit = (entry: EntryOptions | null | undefined): void => {
+    const name = typeof entry?.name === 'string' ? barePackageName(entry.name) : undefined
+    if (name !== undefined) names.add(name)
+    const config: unknown = entry?.config
+    // The group plugin mounts its configuration as rows with or without the `group` marker.
+    const group = entry?.group || entry?.name === 'cordis:group' || entry?.name === '@deepseek-ai/cordis-plugin-group'
+    const rows = group ? config : (config as { plugins?: unknown } | null | undefined)?.plugins
+    if (Array.isArray(rows)) rows.forEach(visit)
+  }
+  for (const patch of patches) patch.insert?.forEach(visit)
+  return names
+}
+
+/**
+ * Bind each plugin package name that the bundle layers insert as rows to the first layer that inserts it and declares
+ * the package as its own dependency. A name the bundle does not declare, or declares only as a peer or a development
+ * dependency, is not bound by that bundle: its directory does not say which copy the row uses. No package is looked
+ * up, except to describe two layers that bind the same name and declare different ranges for it.
+ */
+function mergeBundlePlugins(profile: Profile): { plugins: BundlePlugin[]; warnings: string[] } {
+  const selected = new Map<string, { layer: ProfileLayer; range: string }>()
+  const warnings: string[] = []
+  for (const layer of profile.layers) {
+    const manifest = readPackageManifest(join(layer.packageDir, 'package.json'))
+    const declared = { ...manifest.optionalDependencies, ...manifest.dependencies }
+    for (const name of insertedPackageNames(layer.patches)) {
+      const range = Object.hasOwn(declared, name) ? declared[name] : undefined
+      if (range === undefined) continue
+      const first = selected.get(name)
+      if (first === undefined) selected.set(name, { layer, range })
+      // Bundles that declare the same range are taken to reach the same copy, without reading the disk.
+      else if (first.range !== range) warnings.push(...bundlePluginConflict(name, first.layer, layer))
+    }
+  }
+  return {
+    plugins: Array.from(selected, ([name, { layer }]) => Object.freeze({ name, bundleDir: layer.packageDir })),
+    warnings,
+  }
+}
+
+/** Describe two layers that bind one name and reach different copies of the package; none when they agree. */
+function bundlePluginConflict(name: string, first: ProfileLayer, later: ProfileLayer): string[] {
+  const copy = (layer: ProfileLayer): string | undefined => {
+    const dir = packageDirFromAnchor(join(layer.packageDir, 'package.json'), name)
+    return dir === undefined ? undefined : realModuleDirectory(dir)
+  }
+  const kept = copy(first)
+  const other = copy(later)
+  if (kept === undefined || other === undefined || kept === other) return []
+  const version = (dir: string): string => String(readPackageManifest(join(dir, 'package.json')).version)
+  return [
+    `bundle ${JSON.stringify(later.packageName)} resolves plugin ${JSON.stringify(name)} to ${other} (version ${version(other)}), `
+    + `but bundle ${JSON.stringify(first.packageName)} already resolved it to ${kept} (version ${version(kept)}); `
+    + `every ${JSON.stringify(name)} row loads ${kept}`,
+  ]
 }
 
 /** Inputs a {@link ProfileRuntimeResolution} reuses to compute its successor. */
@@ -512,20 +516,26 @@ export class ProfileRuntimeResolution implements RuntimeResolution {
   readonly profileDir: string | undefined
   readonly localPackageNames: readonly string[]
   readonly entries: readonly RuntimeResolutionEntry[]
+  readonly bundlePlugins: readonly BundlePlugin[]
   readonly linkedRoots: readonly LinkedRoot[]
+  /** One line per later bundle that binds a name another bundle holds, declares another range, and reaches another copy. */
+  readonly bundlePluginWarnings: readonly string[]
   readonly #source: ResolutionSource
 
   /**
    * @param source - inputs of {@link createRuntimeResolution}, reused by {@link computeLatestResolution}.
    * @param table - the computed package table.
+   * @param bundlePluginWarnings - the warnings recorded while `table.bundlePlugins` was bound.
    */
-  constructor(source: ResolutionSource, table: RuntimeResolution) {
+  constructor(source: ResolutionSource, table: RuntimeResolution, bundlePluginWarnings: readonly string[] = []) {
     this.#source = source
     this.profilesDir = table.profilesDir
     this.profileDir = table.profileDir
     this.localPackageNames = table.localPackageNames
     this.entries = table.entries
+    this.bundlePlugins = table.bundlePlugins ?? []
     this.linkedRoots = table.linkedRoots
+    this.bundlePluginWarnings = bundlePluginWarnings
     Object.freeze(this)
   }
 
@@ -673,7 +683,9 @@ function withBundles(manifest: ProfileManifest, bundles: readonly string[]): Pro
  */
 function normalizeShippedProfile(name: string, dir: string, manifest: ProfileManifest): ProfileManifest {
   const installationOwned = INSTALLATION_OWNED_PROFILE_TUPLES[name]
-  const template = PROFILE_TEMPLATES[name]
+  const template = Object.hasOwn(PROFILE_TEMPLATES, name)
+    ? PROFILE_TEMPLATES[name as keyof typeof PROFILE_TEMPLATES]
+    : undefined
   const bundles = manifest.dsh?.profile?.bundles
   if (template === undefined || bundles === undefined) return manifest
   const isRetiredTuple = installationOwned !== undefined && sameBundles(bundles, installationOwned)
@@ -739,98 +751,13 @@ export function resolveBundleDir(
   )
 }
 
-function knowledgeRegistration(entries: readonly EntryOptions[]): boolean {
-  return entries.some(entry => entry.id === AVENLO_KNOWLEDGE_HOST_ID || entry.id === AVENLO_KNOWLEDGE_UI_ID
-    || entry.name === AVENLO_KNOWLEDGE_BUNDLE || entry.name.startsWith(`${AVENLO_KNOWLEDGE_BUNDLE}/`)
-    || (entry.group && Array.isArray(entry.config) && knowledgeRegistration(entry.config as EntryOptions[])))
-}
-
-/** Save a template upgrade under the same manifest lock that plugin operations use. */
-function commitAvenloTemplateUpgrade(
-  binName: string, dir: string, previous: ProfileManifest, next: ProfileManifest, selectionUnchanged = () => true,
-): boolean {
-  const path = join(dir, 'package.json')
-  const lock = `${path}.lock`
-  let fd: number
-  try {
-    fd = openSync(lock, 'wx', 0o600)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false
-    throw error
-  }
-  const staged = `${path}.${randomUUID()}.tmp`
-  try {
-    writeFileSync(fd, `${process.pid}\n`)
-    if (JSON.stringify(readProfileManifest(binName, dir)) !== JSON.stringify(previous) || !selectionUnchanged()) return false
-    writeFileSync(staged, JSON.stringify(next, undefined, 2) + '\n', { flag: 'wx', mode: 0o600 })
-    renameSync(staged, path)
-    return true
-  } finally {
-    try { rmSync(staged, { force: true }) }
-    finally {
-      closeSync(fd)
-      unlinkSync(lock)
-    }
-  }
-}
-
-/** Upgrade unversioned pre-Avenlo web/desktop profiles once to enable the default workspace knowledge bundle unless opted out. */
-function migrateAvenloTemplate(
-  binName: string, dir: string, installAnchor: string, manifest: ProfileManifest, layers: readonly ProfileLayer[],
-): boolean {
-  const bundles = manifest.dsh?.profile?.bundles ?? []
-  if (!avenloTemplateProfile(dir) || manifest.name !== `dsh-profile-${basename(dir)}`
-    || manifest.private !== true || manifest.version !== undefined
-    || !AVENLO_WEB_DEFAULTS.every((bundle, index) => bundles[index] === bundle)
-    || packageDirFromAnchor(installAnchor, AVENLO_KNOWLEDGE_BUNDLE) === undefined) return false
-
-  if (bundles.includes(AVENLO_KNOWLEDGE_BUNDLE)) {
-    commitAvenloTemplateUpgrade(binName, dir, manifest, { ...manifest, version: AVENLO_PROFILE_TEMPLATE_VERSION })
-    return false
-  }
-  if (manifest.dependencies?.[AVENLO_KNOWLEDGE_BUNDLE] !== undefined) return false
-  const readSelection = () => [join(dir, PROFILE_PATCH_FILENAME), join(dirname(dirname(dir)), PROFILE_PATCH_FILENAME)]
-    .flatMap(path => loadOptionalPatches(binName, path) ?? [])
-  let patches: PatchOptions[]
-  try {
-    patches = readSelection()
-  } catch (_error) {
-    // Bundle-only diagnostics must still load even when the user patch is malformed.
-    return false
-  }
-  if (knowledgeRegistration(composeEntries([...layers.map(layer => layer.patches), patches]))) return false
-
-  let configuredRagflow = false
-  const disabled = new Map<string, boolean>()
-  for (const patch of patches) {
-    const { id, name } = patch
-    const config: unknown = patch.config
-    if (patch.insert || (id !== AVENLO_KNOWLEDGE_HOST_ID && id !== AVENLO_KNOWLEDGE_UI_ID)) continue
-    if (id === AVENLO_KNOWLEDGE_HOST_ID) {
-      if (name === `${AVENLO_KNOWLEDGE_BUNDLE}/ragflow`
-        || (config !== null && typeof config === 'object' && Object.hasOwn(config, 'ragflow'))) configuredRagflow = true
-      if (name !== undefined && !LEGACY_KNOWLEDGE_NAMES.includes(name)) continue
-    } else if (name !== undefined && name !== AVENLO_KNOWLEDGE_UI) {
-      continue
-    }
-    if (patch.disabled !== undefined) disabled.set(id, patch.disabled !== false)
-  }
-  const keptDisabled = [...disabled.values()].some(Boolean)
-  const activate = !configuredRagflow && !keptDisabled
-  const next = { ...(activate ? withBundles(manifest, [...bundles, AVENLO_KNOWLEDGE_BUNDLE]) : manifest),
-    version: AVENLO_PROFILE_TEMPLATE_VERSION }
-  return commitAvenloTemplateUpgrade(binName, dir, manifest, next, () => {
-    try { return JSON.stringify(readSelection()) === JSON.stringify(patches) }
-    catch (_error) { return false }
-  }) && activate
-}
-
 /**
  * Load an already initialized profile directory without resolving it through
  * the shared Harness home. This is used by application-owned profiles whose
  * package project and lifecycle belong to that application.
  * Retired bundles are removed from the stored bundle list first, rewriting the
- * manifest when it listed one. Unreadable bundles, and bundles whose own dsh requirements the profile does not exempt, are skipped
+ * manifest when it listed one. Unreadable bundles, unsupported Host platforms, and bundles whose own dsh requirements
+ * the profile does not exempt are skipped
  * without changing the manifest and listed in `skippedBundles`; nothing is printed.
  * @param binName - the diagnostic prefix on thrown errors.
  * @param dir - absolute profile package directory.
@@ -844,12 +771,13 @@ export function loadProfileDirectory(
   installAnchor: string,
   options: { userLayer?: boolean } = {},
 ): Profile {
-  const manifest = dropRetiredBundles(dir, readProfileManifest(binName, dir))
+  const manifest = dropRetiredBundles(dir, migrateCuaBundle(dir, readProfileManifest(binName, dir),
+    () => resolveBundleDir(binName, '@deepseek-ai/dsh-web-app', installAnchor, dir)))
   const bundles = manifest.dsh?.profile?.bundles ?? []
   const layers: ProfileLayer[] = []
   const skippedBundles: SkippedBundle[] = []
   const exemptions = bundles.length === 0 ? {} : readProfileVersionExemptions(dir)
-  const addLayer = (packageName: string): void => {
+  for (const packageName of bundles) {
     try {
       const packageDir = resolveBundleDir(binName, packageName, installAnchor, dir)
       const bundleManifest = readProfileManifest(binName, packageDir)
@@ -857,6 +785,7 @@ export function loadProfileDirectory(
       if (bundle === undefined) {
         throw new Error(`${binName}: profile bundle ${JSON.stringify(packageName)} declares no dsh.bundle in its package.json`)
       }
+      assertBundlePlatform(bundle.platforms, process.platform)
       // A bundle is not a plugin row, so row admission never reads its own dsh requirements.
       const issue = evaluatePluginCompatibility(bundleManifest, exemptions)
       if (issue !== undefined && !issue.exempted) throw new Error(pluginCompatibilityWarning(issue))
@@ -867,8 +796,6 @@ export function loadProfileDirectory(
       skippedBundles.push({ packageName, reason: String(error) })
     }
   }
-  for (const packageName of bundles) addLayer(packageName)
-  if (migrateAvenloTemplate(binName, dir, installAnchor, manifest, layers)) addLayer(AVENLO_KNOWLEDGE_BUNDLE)
   const patchPath = join(dir, PROFILE_PATCH_FILENAME)
   const patches = options.userLayer !== false && existsSync(patchPath)
     ? loadOverlayPatches(binName, patchPath)
@@ -878,8 +805,8 @@ export function loadProfileDirectory(
 
 /**
  * Load a profile: resolve every `dsh.profile.bundles` entry to its patch
- * layer and parse the profile's own patch file. Unreadable or incompatible bundles
- * are skipped and listed in `skippedBundles`; profile manifest and user patch errors still throw.
+ * layer and parse the profile's own patch file. Unreadable bundles, unsupported Host platforms,
+ * and incompatible bundles are skipped and listed in `skippedBundles`; profile manifest and user patch errors still throw.
  * @param binName - the diagnostic prefix on thrown errors.
  * @param name - the profile name.
  * @param installAnchor - absolute path of the dsh app's package.json (first resolution anchor).
@@ -895,7 +822,9 @@ export function loadProfile(
 ): Profile {
   const dir = resolveProfileDir(name, home)
   if (!existsSync(join(dir, 'package.json'))) {
-    const template = PROFILE_TEMPLATES[name]
+    const template = Object.hasOwn(PROFILE_TEMPLATES, name)
+      ? PROFILE_TEMPLATES[name as keyof typeof PROFILE_TEMPLATES]
+      : undefined
     if (template === undefined) {
       throw new Error(
         `${binName}: profile ${JSON.stringify(name)} does not exist; create it with 'dsh plugin --profile ${name} add <package>'`,
@@ -922,5 +851,5 @@ export function composeEntries(
   return applyEntryPatches([], structuredClone(layers.flat()), (message: string, ...args: unknown[]) => {
     let index = 0
     warn(message.replace(/%C/g, () => JSON.stringify(args[index++])))
-  })
+  }).data
 }

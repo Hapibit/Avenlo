@@ -382,7 +382,14 @@ class Hmr extends Service {
       })
       yield () => { unsubscribe(); started.resolve(false); return Promise.resolve() }
       const manifestPath = join(profile.dir, 'package.json')
-      const patchFiles = [profile.patchPath, join(profile.home, PROFILE_PATCH_FILENAME)]
+      // A file named by several layers or repeated `--patch` options, under any spelling, is watched and compared once.
+      const canonicalFiles = new Set<string>()
+      const patchFiles = [profile.patchPath, join(profile.home, PROFILE_PATCH_FILENAME), ...profile.overlayPaths].filter((filename) => {
+        const canonical = canonicalPath(filename)
+        if (canonicalFiles.has(canonical)) return false
+        canonicalFiles.add(canonical)
+        return true
+      })
       let lastInputs: string | undefined
       let lastBundles = JSON.stringify(profile.startedBundles)
       const refresh = async (manifestOnly: boolean): Promise<void> => {
@@ -469,7 +476,10 @@ class Hmr extends Service {
           loader.exit()
           return
         }
-        for (const include of includes) await include.refresh()
+        for (const include of includes) {
+          // A rejected refresh reports unsaved runtime changes; Include keeps its running tree.
+          try { await include.refresh() } catch (error) { this.ctx.logger.warn(error) }
+        }
         if (this.stashed.size > 0) {
           try { await this.partialReload() } finally { this.stashed.clear() }
         }
@@ -646,7 +656,7 @@ class Hmr extends Service {
       ...info, previous,
       fibers: [...info.runtime?.fibers ?? []].map((fiber) => {
         const entry = fiber.entry?.fiber?.uid === fiber.uid ? fiber.entry : undefined
-        const config: unknown = entry === undefined ? fiber._config : entry.options.config
+        const config: unknown = entry === undefined ? fiber.rawConfig : entry.options.config
         return { fiber, entry, config, moduleNamespace: entry?.moduleNamespace }
       }),
     }))
@@ -678,10 +688,12 @@ class Hmr extends Service {
       activated: Fiber[] = [],
     ) => {
       for (const [previousFiber, implementation] of replacements.getActiveImplementations(this.ctx, plugin, fibers)) {
-        const fiber = previousFiber.fiber.parent.registry.plugin(implementation, previousFiber.config, this.getOuterStack).ctx.fiber
+        const wrapper = previousFiber.fiber.parent.registry.plugin(implementation, previousFiber.config, this.getOuterStack)
+        const fiber = wrapper.ctx.fiber
         if (previousFiber.entry !== undefined) {
           fiber.entry = previousFiber.entry
-          previousFiber.entry.fiber = fiber
+          // Like Loader activation, store the registry wrapper; identity checks compare `.ctx.fiber`.
+          previousFiber.entry.fiber = wrapper
         }
         activated.push(fiber)
       }
@@ -831,7 +843,7 @@ class Hmr extends Service {
       const owner = (fiber: Fiber): Entry | undefined => {
         for (let current = fiber; current.uid !== 0; current = current.parent.fiber) {
           const entry = current.entry
-          if (entry?.fiber === current && managed.has(entry) && affectedFibers.has(current)) return entry
+          if (entry?.fiber?.ctx.fiber === current && managed.has(entry) && affectedFibers.has(current)) return entry
         }
         return undefined
       }
@@ -952,21 +964,21 @@ class Hmr extends Service {
           return plan.pending
         }, pending)
       }
-      // Modules whose links or evaluation failed are evicted, so the recomposition retries failed imports against a
-      // corrected file or a dependency installed since.
+      // Modules that failed to link or evaluate, or that a failed import left unevaluated, are evicted, so the
+      // recomposition retries failed imports against a corrected file or a dependency installed since.
       await this.contained('expiring failed imports', () => {
         // Without an ES module cache no failed module is known.
         if (unavailable) return
         const roots = compared?.roots ?? [realpathSync(profile.dir) + sep]
         // A dependency installed since the failed import can sit in a directory Node recorded as having no manifest.
         for (const root of roots) this.manifests.invalidate(join(root, 'package.json'))
-        // Node keeps a module whose links or evaluation failed.
+        // Node keeps these modules in its cache.
         this.evict(this.profileModules(roots).filter((url) => {
           const job = this.esmJob(url)
           return job !== undefined && namespaceOf(job) === undefined
         }))
       }, undefined)
-      const result = await recomposeProfile(this.ownerContext.root, patches, 'dsh', { requiredIds, running })
+      const result = await recomposeProfile(this.ownerContext[Context.root], patches, 'dsh', { requiredIds, running })
       const restartReason = compared === undefined || unavailable ? 'module-comparison' : result.restartReason
       return { warnings: result.warnings, pending, ...restartReason === undefined ? {} : { restartReason } }
     } finally {
@@ -1024,34 +1036,31 @@ export interface PendingModule {
   reason: 'host-module' | 'unmanaged-plugin' | 'module-comparison'
 }
 
-/** Node's `kErrored` module status, the same in every supported Node version. */
-const MODULE_ERRORED = 5
+/** Node's `kEvaluating` and `kEvaluated` module statuses, the same in every supported Node version. */
+const MODULE_EVALUATING = 3
+const MODULE_EVALUATED = 4
 
-/** The namespace of a cached module job, or `undefined` when it has none or its evaluation threw. */
+/**
+ * The namespace of a cached module job whose module is evaluating or evaluated, or `undefined` otherwise. A module that
+ * failed to link or evaluate, or that was instantiated but never evaluated because another module in its graph failed
+ * to evaluate, exports no running plugin, and reading its uninitialized bindings throws.
+ */
 function namespaceOf(job: ModuleJob | undefined): unknown {
   if (job?.module === undefined) return undefined
-  // A module whose evaluation threw keeps a namespace whose bindings were never initialized. `getStatus()` exists on
-  // ModuleWrap in every supported Node version, like the other loader internals HMR reads.
+  // `getStatus()` exists on ModuleWrap in every supported Node version, like the other loader internals HMR reads.
   const status: unknown = Reflect.apply(Reflect.get(job.module, 'getStatus') as () => number, job.module, [])
-  if (status === MODULE_ERRORED) return undefined
-  try {
-    return job.module.getNamespace()
-  /* v8 ignore start -- a cached module still linking in a concurrent import has no namespace yet; tests cannot hold an import there */
-  } catch (_error) {
-    // A module that has not been instantiated exports no running plugin.
-    return undefined
-  }
-  /* v8 ignore stop */
+  if (status !== MODULE_EVALUATING && status !== MODULE_EVALUATED) return undefined
+  return job.module.getNamespace()
 }
 
 /**
- * The jobs a module job links to. Node 24+ may expose them as an array; Node 22 keeps the job of a failed import
+ * The jobs a module job links to. The v2 loader may expose them as an array; v1 keeps the job of a failed import
  * whose links reject, and such a job contributes no links.
  */
 async function linkedJobs(job: ModuleJob): Promise<ModuleJob[]> {
-  /* v8 ignore next -- CI coverage runs Node 24+, which drops failed jobs from the cache */
+  /* v8 ignore next -- CI coverage uses the v2 loader, which drops failed jobs from the cache */
   const linked = await Promise.resolve(job.linked).catch((_error: unknown) => [])
-  // Node 22 may return a null-prototype array without methods or an iterator.
+  // The v1 loader may return a null-prototype array without methods or an iterator.
   return Array.from(linked)
 }
 

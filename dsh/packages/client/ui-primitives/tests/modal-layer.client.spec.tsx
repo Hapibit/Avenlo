@@ -1,12 +1,10 @@
 // @vitest-environment jsdom
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
-import { Modal } from '../src/Modal.tsx'
-import { closeTopModal, isBehindModal } from '../src/useModalLayer.ts'
-import { Menu } from '../src/Menu.tsx'
+import { Modal } from '../src/client/Modal.tsx'
+import { closeTopModal, isBehindModal, useModalLayer } from '../src/client/useModalLayer.ts'
+import { Menu, MenuItemButton } from '../src/client/Menu.tsx'
 
 afterEach(cleanup)
 function Nested({ withSearch = true }: { withSearch?: boolean }) {
@@ -25,7 +23,59 @@ function Nested({ withSearch = true }: { withSearch?: boolean }) {
     </Modal>
   </>
 }
-const pressEscape = (init = {}) => fireEvent.keyDown(document.activeElement ?? document, { key: 'Escape', code: 'Escape', ...init })
+const escape = (init = {}) => fireEvent.keyDown(document.activeElement ?? document, { key: 'Escape', code: 'Escape', ...init })
+
+function SearchableMenuDialog({ onClose }: { onClose: () => void }) {
+  const [open, setOpen] = useState(false)
+  const [query, setQuery] = useState('')
+  const items = 'Copy'.toLowerCase().includes(query.toLowerCase()) ? [{ id: 'copy', label: 'Copy' }] : []
+  return <Modal open title="Settings" closeLabel="Close settings" onClose={onClose}>
+    <Menu open={open} portal anchor={<button onClick={() => { setOpen(true) }}>Actions</button>}
+      items={items} onClose={() => { setOpen(false) }}
+      search={{ label: 'Filter actions', clearLabel: 'Clear filter', value: query, onChange: setQuery, emptyMessage: 'No matching actions' }} />
+  </Modal>
+}
+
+it('restores the opener after a closing dialog updates its retained controls', () => {
+  function RetainedDialog({ open }: { open: boolean }) {
+    const dialog = useRef<HTMLDivElement>(null)
+    useModalLayer(dialog, open, () => {})
+    return <div ref={dialog} role="dialog" aria-modal={open || undefined}>
+      <button data-modal-autofocus>{open ? 'Close' : 'Open'}</button>
+    </div>
+  }
+  const view = render(<><button>Opener</button><RetainedDialog open={false} /></>)
+  const opener = screen.getByRole('button', { name: 'Opener' })
+  opener.focus()
+  view.rerender(<><button>Opener</button><RetainedDialog open /></>)
+  expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Close' }))
+  view.rerender(<><button>Opener</button><RetainedDialog open={false} /></>)
+  expect(document.activeElement).toBe(opener)
+})
+
+it('preserves the owner return focus when a dialog unmounts', () => {
+  function Details() {
+    const [open, setOpen] = useState(false)
+    const more = useRef<HTMLButtonElement>(null)
+    return <>
+      <section aria-label="Details" tabIndex={-1}>
+        <button ref={more} onClick={() => { setOpen(true) }}>More</button>
+      </section>
+      <Modal open={open} title="Confirm" closeLabel="Cancel" onClose={() => {
+        setOpen(false)
+        more.current?.focus()
+      }} />
+    </>
+  }
+  render(<Details />)
+  screen.getByRole('region', { name: 'Details' }).focus()
+  const more = screen.getByRole('button', { name: 'More' })
+  fireEvent.click(more)
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(document.activeElement).toBe(more)
+})
+
 it('closes only the top modal through application commands and restores each opener', () => {
   render(<Nested />)
   const settings = screen.getByRole('button', { name: 'Settings' }); settings.focus(); fireEvent.click(settings)
@@ -71,24 +121,24 @@ it('closes one layer per Escape, honors local menus and IME, and restores the re
   const reference = screen.getByRole('button', { name: 'Reference' }); reference.focus(); fireEvent.click(reference)
   expect(document.activeElement).toBe(screen.getByRole('textbox'))
   fireEvent.compositionStart(screen.getByRole('textbox'))
-  pressEscape()
+  escape()
   fireEvent.compositionEnd(screen.getByRole('textbox'))
-  pressEscape()
-  pressEscape({ isComposing: true }); pressEscape({ ctrlKey: true }); pressEscape({ repeat: true })
+  escape()
+  escape({ isComposing: true }); escape({ ctrlKey: true }); escape({ repeat: true })
   expect(screen.getAllByRole('dialog')).toHaveLength(2)
   fireEvent.click(screen.getByRole('button', { name: 'Menu' }))
   fireEvent.compositionStart(document.activeElement!)
   fireEvent.compositionEnd(document.activeElement!)
-  pressEscape()
+  escape()
   expect(screen.getByRole('menu')).toBeTruthy()
   fireEvent.keyUp(document.activeElement!, { key: 'Escape' })
-  pressEscape()
+  escape()
   expect(screen.queryByRole('menu')).toBeNull()
   expect(screen.getAllByRole('dialog')).toHaveLength(2)
-  pressEscape()
+  escape()
   expect(screen.getAllByRole('dialog')).toHaveLength(1)
   expect(document.activeElement).toBe(reference)
-  pressEscape()
+  escape()
   expect(screen.queryByRole('dialog')).toBeNull()
   expect(document.activeElement).toBe(settings)
 })
@@ -121,7 +171,7 @@ it.each([
 
   expect(fireEvent.keyDown(dialog, { key: 'Tab', shiftKey })).toBe(false)
   expect(document.activeElement).toBe(screen.getByRole('button', { name: target }))
-  pressEscape()
+  escape()
   expect(screen.queryByRole('dialog', { name: 'Reference' })).toBeNull()
   expect(document.activeElement).toBe(reference)
 })
@@ -143,6 +193,107 @@ it('keeps focus in a headless empty dialog and leaves portaled menu traversal to
     expect(fireEvent.keyDown(button, { key: 'Tab' })).toBe(true)
     fireEvent.blur(window)
   } finally { menu.remove() }
+})
+
+it('leaves native Tab traversal between a portaled menu search field and its clear button', () => {
+  render(<SearchableMenuDialog onClose={() => {}} />)
+  const opener = screen.getByRole('button', { name: 'Actions' })
+  opener.focus()
+  fireEvent.click(opener)
+  const search = screen.getByRole('searchbox', { name: 'Filter actions' })
+  const clear = screen.getByRole('button', { name: 'Clear filter' })
+
+  expect(document.activeElement).toBe(search)
+  expect(fireEvent.keyDown(search, { key: 'Tab' })).toBe(true)
+  expect(document.activeElement).toBe(search)
+  clear.focus()
+  expect(fireEvent.keyDown(clear, { key: 'Tab', shiftKey: true })).toBe(true)
+  expect(document.activeElement).toBe(clear)
+  expect(fireEvent.keyDown(clear, { key: 'Tab' })).toBe(false)
+  expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Copy' }))
+})
+
+it('activates the first enabled search result on Enter after composition ends', () => {
+  const onSelect = vi.fn()
+  render(<Menu open anchor={null} onClose={() => {}} onSelect={onSelect}
+    items={[{ id: 'disabled', label: 'Unavailable', disabled: true }, { id: 'copy', label: 'Copy' }, { id: 'paste', label: 'Paste' }]}
+    search={{ label: 'Filter actions', value: 'p', onChange: () => {} }} />)
+  const search = screen.getByRole('searchbox', { name: 'Filter actions' })
+  expect(screen.queryByRole('button')).toBeNull()
+
+  fireEvent.compositionStart(search)
+  expect(fireEvent.keyDown(search, { key: 'Enter' })).toBe(true)
+  fireEvent.compositionEnd(search)
+  expect(fireEvent.keyDown(search, { key: 'Enter' })).toBe(true)
+  fireEvent.keyUp(search, { key: 'Enter' })
+  expect(fireEvent.keyDown(search, { key: 'Enter', repeat: true })).toBe(false)
+  expect(onSelect).not.toHaveBeenCalled()
+
+  expect(fireEvent.keyDown(search, { key: 'Enter' })).toBe(false)
+  expect(onSelect).toHaveBeenCalledExactlyOnceWith('copy')
+})
+
+it('keeps explained results focusable while Enter chooses the next selectable result', () => {
+  const onCopy = vi.fn()
+  const onLocked = vi.fn()
+  const onSelect = vi.fn()
+  render(<Menu open anchor={null} onClose={() => {}} onSelect={onSelect}
+    footer={[{ id: 'add', label: 'Add workspace' }]}
+    search={{ label: 'Filter actions', value: '', onChange: () => {} }}>
+    <MenuItemButton disabled disabledReason="Waiting for access" onSelect={onLocked}>Locked</MenuItemButton>
+    <MenuItemButton onSelect={onCopy}>Copy</MenuItemButton>
+  </Menu>)
+  const search = screen.getByRole('searchbox', { name: 'Filter actions' })
+  fireEvent.keyDown(search, { key: 'ArrowDown' })
+  expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Locked' }))
+  act(() => { search.focus() })
+  fireEvent.keyDown(search, { key: 'Enter' })
+  expect(onCopy).toHaveBeenCalledOnce()
+  expect(onLocked).not.toHaveBeenCalled()
+  expect(onSelect).not.toHaveBeenCalled()
+})
+
+it.each(['Home', 'End'])('leaves %s to native text navigation while the menu search has focus', (key) => {
+  render(<SearchableMenuDialog onClose={() => {}} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Actions' }))
+  const search = screen.getByRole('searchbox', { name: 'Filter actions' })
+  fireEvent.change(search, { target: { value: 'Cop' } })
+  expect(screen.getByRole('menuitem', { name: 'Copy' })).toBeTruthy()
+  expect(document.activeElement).toBe(search)
+  expect(fireEvent.keyDown(search, { key })).toBe(true)
+  expect(document.activeElement).toBe(search)
+})
+
+it('keeps an empty searchable menu in front of the dialog for application close commands', () => {
+  const closeDialog = vi.fn()
+  render(<SearchableMenuDialog onClose={closeDialog} />)
+  const opener = screen.getByRole('button', { name: 'Actions' })
+  opener.focus()
+  fireEvent.click(opener)
+  const search = screen.getByRole('searchbox', { name: 'Filter actions' })
+  const clear = screen.getByRole('button', { name: 'Clear filter' })
+  expect(screen.getByRole('menu')).toBeTruthy()
+  expect(search.closest('[role="menu"]')).toBeNull()
+  fireEvent.change(search, { target: { value: 'missing' } })
+  expect(screen.getByRole('status').textContent).toBe('No matching actions')
+  expect(screen.queryByRole('menu')).toBeNull()
+  clear.focus()
+  expect(fireEvent.keyDown(clear, { key: 'Tab' })).toBe(false)
+  expect(document.activeElement).toBe(search)
+
+  act(() => { closeTopModal(document) })
+  expect(closeDialog).not.toHaveBeenCalled()
+  fireEvent.click(clear)
+  expect(screen.getByRole('menu')).toBeTruthy()
+  expect(screen.getByRole('menuitem', { name: 'Copy' })).toBeTruthy()
+  expect(screen.queryByRole('status')).toBeNull()
+  fireEvent.change(search, { target: { value: 'missing' } })
+  escape()
+  expect(screen.queryByRole('searchbox')).toBeNull()
+  expect(document.activeElement).toBe(opener)
+  expect(closeDialog).not.toHaveBeenCalled()
+  act(() => { closeTopModal(document) })
+  expect(closeDialog).toHaveBeenCalledOnce()
 })
 
 it('does not steal focus when a lower layer disappears and restores a remaining parent after opener removal', () => {
@@ -178,18 +329,7 @@ it('gives a new modal Escape ahead of an older menu', () => {
     </Modal>
     <Modal open title="Child" closeLabel="Close child" onClose={() => { childClosed = true }}><input data-modal-autofocus /></Modal>
   </>)
-  pressEscape()
+  escape()
   expect(menuClosed).toBe(false)
   expect(childClosed).toBe(true)
-})
-
-it('bounds dialog height to viewport and keeps modal body vertically scrollable', () => {
-  const source = readFileSync(resolve(process.cwd(), 'packages/client/ui-primitives/src/Modal.module.css'), 'utf8')
-  const dialogBlock = /\.dialog\s*\{([^}]*)\}/u.exec(source)?.[1] ?? ''
-  const contentBlock = /\.content\s*\{([^}]*)\}/u.exec(source)?.[1] ?? ''
-  const bodyBlock = /\.body\s*\{([^}]*)\}/u.exec(source)?.[1] ?? ''
-  expect(dialogBlock).toContain('max-height: 100%')
-  expect(contentBlock).toContain('min-height: 0')
-  expect(bodyBlock).toContain('overflow-y: auto')
-  expect(bodyBlock).toContain('min-height: 0')
 })

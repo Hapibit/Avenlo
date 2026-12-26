@@ -3,7 +3,9 @@
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { join } from 'node:path'
-import { AttachmentError, AttachmentId } from '@deepseek-ai/dsh-attachment'
+import { AttachmentError } from '@deepseek-ai/dsh-attachment'
+import type { AttachmentId } from '@deepseek-ai/dsh-attachment/types'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import type {
   FileAttachmentRef, SaveFileAttachment, SaveFileStreamAttachment,
 } from '@deepseek-ai/dsh-attachment'
@@ -12,7 +14,7 @@ import {
 } from './store.ts'
 
 const FILE_ID_PATTERN = /^sha256:([a-f0-9]{64})$/
-const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])\s*(?:\.|$)/iu
+const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/iu
 
 function isWindowsDeviceName(name: string): boolean {
   const dot = name.indexOf('.')
@@ -49,10 +51,9 @@ export function fileLeafName(value: string | undefined): string {
     .replace(/[\u0000-\u001f\u007f]/g, '')
     .replace(/[<>:"|?*]/g, '_')
     .trim()
+    .replace(/[. ]+$/u, '')
+  if (isWindowsDeviceName(clean)) clean = `_${clean}`
   clean = utf8Prefix(clean, 255).replace(/[. ]+$/u, '')
-  if (isWindowsDeviceName(clean)) {
-    clean = utf8Prefix(`_${clean}`, 255).replace(/[. ]+$/u, '')
-  }
   return clean === '' || clean === '.' || clean === '..' ? 'file' : clean
 }
 
@@ -95,7 +96,7 @@ export async function saveFileVerbatim(
 ): Promise<FileAttachmentRef> {
   const sha256 = createHash('sha256').update(input.data).digest('hex')
   const ref: FileAttachmentRef = {
-    attachmentId: AttachmentId(`sha256:${sha256}`),
+    attachmentId: brandString<AttachmentId>(`sha256:${sha256}`),
     name: fileLeafName(input.name),
     bytes: input.data.byteLength,
   }
@@ -123,7 +124,7 @@ export async function saveFileStreamVerbatim(
     input.signal,
   )
   const ref: FileAttachmentRef = {
-    attachmentId: AttachmentId(`sha256:${stored.sha256}`),
+    attachmentId: brandString<AttachmentId>(`sha256:${stored.sha256}`),
     name,
     bytes: stored.bytes,
   }

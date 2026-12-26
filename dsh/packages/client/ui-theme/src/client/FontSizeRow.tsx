@@ -6,7 +6,10 @@
  * settings group. The displayed value follows the persisted setting, never the
  * click echo.
  */
-import type { PropsLocale, PropsRuntime, PropsStore } from '@deepseek-ai/dsh-client-ui-slots'
+import {
+  IconChevronDownOutlineRegular, IconChevronUpOutlineRegular,
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { PropsLocale, PropsRuntime, PropsStore } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { FONT_SIZE_SPECS, type FontRole } from '../theme-settings.ts'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { createFontRowStore } from './settings-store.ts'
@@ -54,35 +57,29 @@ export function FontSizeRow({ t, role, setFontSize, useStore, expander }: FontSi
       </div>
       <div className={css.control}>
         <div className={css.stepper}>
-          <button
-            type="button"
-            className={css.stepBtn}
-            aria-label={t(`fontSize.${role}.decrease`)}
-            title={t(`fontSize.${role}.decrease`)}
-            disabled={fontSize <= min}
-            onClick={() => { setFontSize(fontSize - 1) }}
-          >
-            <svg width={12} height={12} viewBox="0 0 12 12" fill="none" aria-hidden="true">
-              <path d="M2.5 6h7" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-            </svg>
-          </button>
-          <span className={css.readout}>
-            <span className={css.value}>{fontSize}</span>
-            <span className={css.unit}>{t('fontSize.unit')}</span>
+          <span className={css.value}>{fontSize}</span>
+          <span className={css.arrows}>
+            <button
+              type="button"
+              className={css.arrow}
+              aria-label={t(`fontSize.${role}.increase`)}
+              disabled={fontSize >= max}
+              onClick={() => { setFontSize(fontSize + 1) }}
+            >
+              <IconChevronUpOutlineRegular size={9} />
+            </button>
+            <button
+              type="button"
+              className={css.arrow}
+              aria-label={t(`fontSize.${role}.decrease`)}
+              disabled={fontSize <= min}
+              onClick={() => { setFontSize(fontSize - 1) }}
+            >
+              <IconChevronDownOutlineRegular size={9} />
+            </button>
           </span>
-          <button
-            type="button"
-            className={css.stepBtn}
-            aria-label={t(`fontSize.${role}.increase`)}
-            title={t(`fontSize.${role}.increase`)}
-            disabled={fontSize >= max}
-            onClick={() => { setFontSize(fontSize + 1) }}
-          >
-            <svg width={12} height={12} viewBox="0 0 12 12" fill="none" aria-hidden="true">
-              <path d="M6 2.5v7M2.5 6h7" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-            </svg>
-          </button>
         </div>
+        <span className={css.unit}>{t('fontSize.unit')}</span>
         {expander !== undefined && (
           <button
             type="button"
@@ -93,9 +90,7 @@ export function FontSizeRow({ t, role, setFontSize, useStore, expander }: FontSi
             aria-controls={expander.controls}
             onClick={expander.onToggle}
           >
-            <svg width={12} height={12} viewBox="0 0 12 12" fill="none" aria-hidden="true">
-              <path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
+            <IconChevronDownOutlineRegular size={12} />
           </button>
         )}
       </div>

@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import type React from 'react'
-import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-import { IconCloseCircleFillRegular, IconPlanOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+import { IconCloseCircleFillRegular, IconPlanOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
 // Type-only: pulls the ui-conversation SlotMap merge (the input.plan seat and
 // its {locked} owner share).
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
@@ -14,16 +13,10 @@ export type PlanChipProps =
 
 /**
  * Plan-mode status over the host-computed `plan` projection. The chip renders
- * only while either this session's own target (`pending ? !active : active`) or
- * a live parent session's inherited plan restriction (`inheritedActive`) is in
- * force; in default mode it renders nothing so the composer stays uncluttered.
- * Pure inherited restrictions disable the button so clicks never dispatch a
- * misleading no-op `/plan off` in the child session.
- *
- * @param props - Slot runtime props, exit callback, and localized `plan` strings.
- * @returns Rendered plan status chip, or `null` when plan mode is inactive.
+ * only while the effective target is plan mode (`pending ? !active : active`
+ * — a folded host value, not client optimism) and executes /plan off.
  */
-export function PlanChip({ useProjection, locked, exitPlanMode, t }: PlanChipProps): React.JSX.Element | null {
+export function PlanChip({ useProjection, locked, exitPlanMode, t }: PlanChipProps) {
   const plan = useProjection('plan')
   const [leaving, setLeaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -37,12 +30,11 @@ export function PlanChip({ useProjection, locked, exitPlanMode, t }: PlanChipPro
   }, [])
 
   if (plan === undefined) return null
-  const ownTarget = plan.pending ? !plan.active : plan.active
-  const inheritedOnly = plan.inheritedActive === true && !ownTarget
-  const effectiveTarget = plan.effectiveActive ?? (ownTarget || plan.inheritedActive === true)
-  if (!effectiveTarget) return null
+  const target = plan.pending ? !plan.active : plan.active
+  if (!target) return null
 
   const off = (): void => {
+    // No leaving/locked guard: both disable the button, so no click arrives.
     setLeaving(true)
     setError(null)
     void exitPlanMode().then((failure) => {
@@ -61,9 +53,9 @@ export function PlanChip({ useProjection, locked, exitPlanMode, t }: PlanChipPro
       <button
         type="button"
         className={css.chip}
-        aria-label={t(inheritedOnly ? 'chip.inherited.aria' : 'chip.on.aria')}
-        title={t(inheritedOnly ? 'chip.inherited.title' : 'chip.on.title')}
-        disabled={locked || leaving || inheritedOnly}
+        aria-label={t('chip.on.aria')}
+        title={t('chip.on.title')}
+        disabled={locked || leaving}
         onClick={off}
       >
         <span className={css.glyph} aria-hidden>

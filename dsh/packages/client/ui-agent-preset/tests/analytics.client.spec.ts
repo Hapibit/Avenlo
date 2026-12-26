@@ -10,6 +10,7 @@ import { analyticsMode } from '../src/client/analytics.ts'
 describe('analyticsMode', () => {
   it.each([
     ['cordis', 'creator'],
+    ['chat', 'chat'],
     ['ptc', 'ptc'],
     ['minimal', 'minimal'],
     ['standard', 'standard'],
@@ -17,8 +18,7 @@ describe('analyticsMode', () => {
     expect(analyticsMode(id)).toBe(category)
   })
 
-  it('treats super-agent and any other preset id as other', () => {
-    expect(analyticsMode('super-agent')).toBe('other')
+  it('treats any other preset id as other', () => {
     expect(analyticsMode('mine')).toBe('other')
     expect(analyticsMode('private-id')).toBe('other')
   })

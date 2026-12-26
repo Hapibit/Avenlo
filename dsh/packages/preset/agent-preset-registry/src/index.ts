@@ -1,40 +1,26 @@
 /** Declarative Agent capability sets, activation and session binding. */
-import { Context } from '@deepseek-ai/cordis'
+import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
+import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { bindScopeParent, createScope, scopeOf, scopeParentOf, type Scope, type ScopeKey, type ScopeParentBinding } from '@deepseek-ai/dsh-scope'
-import { entryListSchema } from '@deepseek-ai/cordis-plugin-include'
-import { dump } from 'js-yaml'
+import { stringifyEntryYaml } from '@deepseek-ai/cordis-plugin-include'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { Session } from '@deepseek-ai/dsh-session'
 // Type-only: the optional `settings` service this registry keeps off the generated pages.
 import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-tools'
 import type { AgentPresetDocument, AgentPresetRoster } from './types.ts'
+import type { PresetDisplaySource } from './types.ts'
 import { entryListProblem, type PresetDefinition } from './definition.ts'
 import type { AgentPreset, Config } from './preset.ts'
-import { agentPresetProjectionDefinition } from './session.ts'
-import {
-  auditRows,
-  formatOptionalRowWarning,
-  leakedServices,
-  mountPreset,
-  serviceForMount,
-  type OptionalRowWarning,
-  type PresetMount,
-} from './mount.ts'
+import { agentPresetProjectionDefinition, agentPresetSelectableProjectionDefinition } from './session.ts'
+import { auditRows, leakedServices, mountPreset, serviceForMount, type PresetMount } from './mount.ts'
 import { activeCompositionModules, definitionComposition, mountedCompositionRows, type AgentPresetComposition, type AgentPresetInspection } from './composition-inventory.ts'
 
 export { agentPresetProjectionDefinition } from './session.ts'
-export { entryListProblem, type PresetDefinition, type PresetPluginRow } from './definition.ts'
-export {
-  auditRows,
-  leakedServices,
-  type AuditRowsOptions,
-  type OptionalRowFailureKind,
-  type OptionalRowWarning,
-  type PresetMount,
-  type RowAudit,
-} from './mount.ts'
+export { entryListProblem, type PresetDefinition } from './definition.ts'
+export { auditRows, leakedServices, type PresetMount, type RowAudit } from './mount.ts'
 export type { AgentPresetInspection } from './composition-inventory.ts'
 export type { AgentPreset, Config } from './preset.ts'
 
@@ -51,94 +37,89 @@ interface Generation {
   users: number
   retired: boolean
 }
-type PresetGeneration = Generation
 interface Definition {
   config: PresetDefinition
   context: Context
   ready: Promise<void>
-  generation?: PresetGeneration
+  generation?: Generation
   /** Mount failure; unset while a tree is mounted, whose rows {@link AgentPresetRegistry.diagnostic} re-audits on read. */
   broken?: string
 }
 interface Binding {
   parent: ScopeParentBinding
-  generation: PresetGeneration
-}
-
-type RegistryConfig = Config & {
-  /** Defer mounting inactive presets until a session selects them. */
-  readonly lazyActivation?: boolean
-  /** Preset ids mounted eagerly at startup even when lazy activation is enabled. */
-  readonly eagerPresets?: readonly string[]
+  generation: Generation
 }
 
 /** Registry of YAML-declared presets and the revisions live Agents retain. */
 export class AgentPresetRegistry extends TypertRemoteService {
-  static inject = ['loader', 'sessionProjections']
+  static inject = ['loader', 'sessionProjections', 'agents']
   static Config = z.object({
-    default: z.string().required(),
+    default: z.string(),
     selectedDefault: z.string().volatile(),
-    lazyActivation: z.boolean().default(false),
-    eagerPresets: z.array(z.string()).default([]),
   })
+  private agentPresetProjectionHandle!: ProjectionHandle<string | null>
+  private selectableProjectionHandle!: ProjectionHandle<'unrecorded' | 'recorded' | 'started'>
   private readonly owner: Context
   private readonly definitions = new Map<string, Definition>()
-  private readonly generations = new Map<ScopeKey, PresetGeneration>()
+  private readonly generations = new Map<ScopeKey, Generation>()
   private readonly bindings = new WeakMap<ScopeKey, Binding>()
   private readonly switches = new Map<string, Promise<unknown>>()
-  private readonly inFlightActivations = new Map<string, Promise<PresetGeneration | undefined>>()
-  private readonly inFlightOwners = new WeakMap<Promise<PresetGeneration | undefined>, Definition>()
-  private readonly warnedOptionalEntries = new WeakMap<PresetMount, Set<string>>()
 
-  constructor(ctx: Context, public config: RegistryConfig) {
+  constructor(ctx: Context, public config: Config) {
     super(ctx, 'agentPresets')
     this.owner = ctx
-    ctx.sessionProjections.register(agentPresetProjectionDefinition)
+  }
+
+  protected async [Service.init](): Promise<void> {
+    const ctx = this.owner
+    this.agentPresetProjectionHandle = await ctx.sessionProjections.register(agentPresetProjectionDefinition)
+    this.selectableProjectionHandle = await ctx.sessionProjections.register(agentPresetSelectableProjectionDefinition)
     ctx.inject(['settings'], (child) => { child.effect(() => child.settings.configure({ auto: false }, ctx.fiber)) })
     ctx.on('session/event', (session, event) => {
       if (event.type === 'agent-preset/selected') ctx.emit('agent-preset/selected', session.id, event.data.agentPreset)
     })
+    // `running` is entered before the driver appends `turn/start`, so the record precedes the turn it covers.
+    ctx.on('agent/status', ({ agent, status }) => { if (status === 'running') this.recordComposition(agent) })
   }
 
-  /** Default preset for a subsequently created session. */
-  get defaultId(): string { return this.config.selectedDefault.get() ?? this.config.default }
-
-  private isLazy(): boolean {
-    return this.config.lazyActivation === true
+  /**
+   * Record the preset an Agent is composed under when its Session's log names none, so
+   * the turn about to start runs under a logged composition. The agent event dispatch
+   * contains a failed append; the driver's own `turn/start` append then reports the Session.
+   * @param agent - Agent entering `running`.
+   */
+  private recordComposition(agent: Agent): void {
+    const composed = this.composedPreset(agent.ctx)
+    if (composed === undefined || this.agentPresetProjectionHandle.stateOf(agent.session) !== null) return
+    agent.session.append('agent-preset/selected', { agentPreset: composed })
   }
 
-  private shouldActivateEagerly(id: string): boolean {
-    if (!this.isLazy()) return true
-    return this.config.eagerPresets?.includes(id) === true
-  }
+  /** Default preset for a subsequently created session; undefined when the deployment configures none. */
+  get defaultId(): string | undefined { return this.config.selectedDefault.get() ?? this.config.default }
 
-  private ensureActivated(record: Definition): Promise<PresetGeneration | undefined> {
-    if (record.generation !== undefined || record.broken !== undefined) {
-      return Promise.resolve(record.generation)
+  /** The requested preset, or the default for a caller that names none. */
+  private requested(id: string | undefined): string {
+    const wanted = id ?? this.defaultId
+    if (wanted === undefined) {
+      throw new RemoteError('agent-preset/no-default', 'No default agent preset is configured. Specify a preset or configure `default`.', {
+        available: [...this.definitions.keys()],
+      })
     }
-    const id = record.config.id
-    const existing = this.inFlightActivations.get(id)
-    if (existing !== undefined && this.inFlightOwners.get(existing) === record) {
-      return existing
-    }
-    const task = (async (): Promise<PresetGeneration | undefined> => {
-      await this.activate(record)
-      return record.generation
-    })()
-    this.inFlightOwners.set(task, record)
-    this.inFlightActivations.set(id, task)
-    record.ready = task.then(() => undefined)
-    void task.finally(() => {
-      if (this.inFlightActivations.get(id) === task) {
-        this.inFlightActivations.delete(id)
-      }
-    })
-    return task
+    return wanted
   }
 
-  /** Register a definition and activate it eagerly unless lazy activation defers non-eager presets.
+  /**
+   * Read the preset recorded for a Session, including selections no longer in the roster.
+   * @param session - Session whose committed preset selection is read.
+   * @returns the recorded preset, or null when none was selected.
+   */
+  presetForSession(session: Session): string | null {
+    return this.agentPresetProjectionHandle.stateOf(session)
+  }
+
+  /** Register and eagerly load a definition; activation failure remains visible in the roster.
    * @param definition Parsed configuration supplied by the declaring plugin.
-   * @returns Definition disposer after eager activation (or immediately when deferred); the declaring plugin owns it.
+   * @returns Definition disposer after activation or its diagnostic settles; the declaring plugin owns it.
    */
   async register(definition: PresetDefinition): Promise<() => Promise<void>> {
     const context = this.ctx
@@ -157,10 +138,8 @@ export class AgentPresetRegistry extends TypertRemoteService {
         await this.collect(record.generation)
       }
     }
-    if (this.shouldActivateEagerly(definition.id)) {
-      record.ready = this.ensureActivated(record).then(() => undefined)
-      await record.ready
-    }
+    record.ready = this.activate(record)
+    await record.ready
     return unregister
   }
 
@@ -172,9 +151,6 @@ export class AgentPresetRegistry extends TypertRemoteService {
       if (problem !== undefined) throw new Error(problem)
       const context = scope.ctx.extend({ baseUrl: record.context.baseUrl })
       const mount = await mountPreset(context, record.config.id, record.config.plugins)
-      if (mount.warnings !== undefined && mount.warnings.length > 0) {
-        this.warnedOptionalEntries.set(mount, new Set(mount.warnings.map(warning => warning.entryId)))
-      }
       const generation: Generation = { scope, key, mount, users: 0, retired: false }
       context.effect(() => {
         this.generations.set(key, generation)
@@ -199,51 +175,17 @@ export class AgentPresetRegistry extends TypertRemoteService {
    * @param record - the definition to audit.
    * @returns one line per unusable row, or undefined when the definition is usable.
    */
-  private async diagnostic(
-    record: Definition,
-    options: { readonly activate?: boolean } = {},
-  ): Promise<{ readonly broken?: string; readonly warnings?: readonly OptionalRowWarning[] }> {
-    if (options.activate !== false) {
-      await this.ensureActivated(record)
-    } else {
-      const inFlight = this.inFlightActivations.get(record.config.id)
-      if (inFlight !== undefined && this.inFlightOwners.get(inFlight) === record) {
-        await record.ready
-      }
-      if (record.generation === undefined) {
-        const broken = record.broken ?? entryListProblem(record.config.plugins)
-        return broken === undefined ? {} : { broken }
-      }
-    }
+  private async diagnostic(record: Definition): Promise<string | undefined> {
     await record.ready
-    if (record.generation === undefined) {
-      return record.broken === undefined ? {} : { broken: record.broken }
-    }
-    const mount = record.generation.mount
-    const tree = mount.tree
+    if (record.generation === undefined) return record.broken
+    const tree = record.generation.mount.tree
     let audit = await auditRows(tree)
     if (audit.pending.length > 0) {
       await this.owner.loader.await()
-      audit = await auditRows(tree, { isolatePendingOptional: true })
-    }
-    if (audit.warnings !== undefined && audit.warnings.length > 0) {
-      let seen = this.warnedOptionalEntries.get(mount)
-      if (seen === undefined) {
-        seen = new Set<string>()
-        this.warnedOptionalEntries.set(mount, seen)
-      }
-      for (const warning of audit.warnings) {
-        if (seen.has(warning.entryId)) continue
-        seen.add(warning.entryId)
-        this.owner.logger.warn(formatOptionalRowWarning(record.config.id, warning))
-      }
+      audit = await auditRows(tree)
     }
     const lines = [...audit.failed, ...audit.pending]
-    const broken = lines.length === 0 ? undefined : lines.join('\n')
-    return {
-      ...(broken === undefined ? {} : { broken }),
-      ...(audit.warnings === undefined || audit.warnings.length === 0 ? {} : { warnings: audit.warnings }),
-    }
+    return lines.length === 0 ? undefined : lines.join('\n')
   }
 
   private async collect(generation: Generation): Promise<void> {
@@ -276,16 +218,14 @@ export class AgentPresetRegistry extends TypertRemoteService {
    * @returns Display metadata and loading diagnostics.
    */
   async list(): Promise<AgentPreset[]> {
-    const activate = !this.isLazy()
     const rows = await Promise.all([...this.definitions.values()].map(async (record) => {
-      const diag = await this.diagnostic(record, { activate })
+      const broken = await this.diagnostic(record)
       return {
         id: record.config.id,
         ...(record.config.name === undefined ? {} : { name: record.config.name }),
         ...(record.config.description === undefined ? {} : { description: record.config.description }),
         ...(record.config.order === undefined ? {} : { order: record.config.order }),
-        ...(diag.broken === undefined ? {} : { broken: diag.broken }),
-        ...(diag.warnings === undefined ? {} : { warnings: diag.warnings }),
+        ...(broken === undefined ? {} : { broken }),
       }
     }))
     return rows.sort((a, b) => (a.order ?? Infinity) - (b.order ?? Infinity) || a.id.localeCompare(b.id))
@@ -303,18 +243,15 @@ export class AgentPresetRegistry extends TypertRemoteService {
   /** Resolve an identity without starting an Agent.
    * @param id Explicit preset or the current default.
    * @returns Current metadata, including failure when activation failed.
+   * @throws RemoteError `agent-preset/no-default` when `id` is omitted and no default is configured.
    */
   async resolve(id?: string): Promise<AgentPreset> {
-    const wanted = id ?? this.defaultId
+    const wanted = this.requested(id)
     const record = this.definitions.get(wanted)
     if (record === undefined) throw new RemoteError('agent-preset/not-found', `Unknown agent preset: ${wanted}`,
       { agentPreset: wanted, available: [...this.definitions.keys()] })
-    const diag = await this.diagnostic(record, { activate: !this.isLazy() })
-    return {
-      id: wanted,
-      ...(diag.broken === undefined ? {} : { broken: diag.broken }),
-      ...(diag.warnings === undefined ? {} : { warnings: diag.warnings }),
-    }
+    const broken = await this.diagnostic(record)
+    return { id: wanted, ...(broken === undefined ? {} : { broken }) }
   }
 
   /** Read one declaration's child plugin list as YAML, for viewing only.
@@ -330,23 +267,23 @@ export class AgentPresetRegistry extends TypertRemoteService {
     }
     const { id, name, description, plugins } = record.config
     // The Loader's own dialect, so `!!js` conditions read as declared rather than as expression objects.
-    const content = dump(plugins, { schema: entryListSchema, noRefs: true, lineWidth: -1 })
+    const content = stringifyEntryYaml(plugins, { lineWidth: -1 })
     return Promise.resolve({
       agentPreset: id, content, ...(name === undefined ? {} : { name }), ...(description === undefined ? {} : { description }),
     })
   }
 
   private async retain(id?: string): Promise<Generation> {
-    const wanted = id ?? this.defaultId
+    const wanted = this.requested(id)
     while (true) {
       const record = this.definitions.get(wanted)
       if (record === undefined) throw new RemoteError('agent-preset/not-found', `Unknown agent preset: ${wanted}`,
         { agentPreset: wanted, available: [...this.definitions.keys()] })
-      const diag = await this.diagnostic(record, { activate: true })
+      const broken = await this.diagnostic(record)
       if (this.definitions.get(wanted) !== record) continue
       const generation = record.generation
-      if (diag.broken !== undefined || generation === undefined) {
-        const reason = diag.broken as string
+      if (broken !== undefined || generation === undefined) {
+        const reason = broken as string
         throw new RemoteError('agent-preset/invalid', reason, { agentPreset: wanted, reason })
       }
       generation.users++
@@ -423,6 +360,32 @@ export class AgentPresetRegistry extends TypertRemoteService {
    */
   composedPreset(ctx: Context): string | undefined { return this.generationFor(ctx)?.mount.presetId }
 
+  /** Read the preset a Session's live Agent is composed under, which its log may not record yet.
+   * @param agent Target Agent.
+   * @returns Its preset id, or null when no preset composes it.
+   */
+  @Remote('composed')
+  remoteComposedPreset(agent: Agent): Promise<string | null> {
+    return Promise.resolve(this.composedPreset(agent.ctx) ?? null)
+  }
+
+  /** Read the display metadata for the preset a Session records.
+   * @param agent Target Agent.
+   * @returns The recorded preset's display source, or null when none is recorded or its definition is unavailable.
+   */
+  @Remote('label')
+  remoteLabel(agent: Agent): PresetDisplaySource | null {
+    const id = this.presetForSession(agent.session)
+    if (id === null) return null
+    const config = this.definitions.get(id)?.config
+    if (config === undefined) return null
+    return {
+      id,
+      ...(config.name === undefined ? {} : { name: config.name }),
+      ...(config.description === undefined ? {} : { description: config.description }),
+    }
+  }
+
   /** Read a service supplied inside an Agent's isolated preset group.
    * @param agent Agent whose composition is queried.
    * @param name Cordis service name.
@@ -433,7 +396,7 @@ export class AgentPresetRegistry extends TypertRemoteService {
     return mount === undefined ? undefined : serviceForMount(this.owner, mount, name)
   }
 
-  /** Rebind a blank Agent; the caller owns the blank-session check.
+  /** Rebind an Agent whose preset can still change; the caller owns that check.
    * @param ctx Agent context.
    * @param id Requested preset.
    * @returns The bound identity.
@@ -445,23 +408,26 @@ export class AgentPresetRegistry extends TypertRemoteService {
     return preset
   }
 
-  /** Select a preset before a session starts its first turn. A Session whose
-   * log records the preset and whose Agent runs its current revision keeps its
-   * composition; nothing is logged or announced.
+  /** Select a preset while no turn is running and none has started under the
+   * Session's recorded preset. A Session that records no preset stays
+   * selectable whatever turns its log holds. A Session whose log records the
+   * preset and whose Agent runs its current revision keeps its composition;
+   * nothing is logged or announced.
    * @param agent Target Agent.
    * @param agentPreset Requested identity.
    * @returns Committed preset identity.
+   * @throws RemoteError `agent-preset/locked` once the Session's preset is fixed.
    */
   @Remote('select')
   async select(agent: Agent, agentPreset: string): Promise<string> {
     const turn = (this.switches.get(agent.id) ?? Promise.resolve()).then(async () => {
-      const boundary = this.owner.sessionProjections.stateOf(agent.session, 'turnBoundary')
-      if (boundary !== undefined && (boundary.openTurnStartSeq !== null || boundary.lastTurn > 0)) {
+      const boundary = this.owner.agents.turnBoundaryOf(agent.session)
+      if (boundary.openTurnStartSeq !== null || this.selectableProjectionHandle.stateOf(agent.session) === 'started') {
         throw new RemoteError('agent-preset/locked', 'This session has already started', { sessionId: agent.id, agentPreset })
       }
       const current = this.definitions.get(agentPreset)?.generation
       if (current !== undefined && this.generationFor(agent.ctx) === current
-        && this.owner.sessionProjections.stateOf(agent.session, 'agentPreset') === agentPreset) return agentPreset
+        && this.agentPresetProjectionHandle.stateOf(agent.session) === agentPreset) return agentPreset
       const preset = await this.recompose(agent.ctx, agentPreset)
       agent.session.append('agent-preset/selected', { agentPreset: preset.id })
       return preset.id
@@ -492,16 +458,13 @@ export class AgentPresetRegistry extends TypertRemoteService {
    * @returns Current declaration metadata and activation states.
    */
   compositionInventory(): Promise<AgentPresetComposition[]> {
-    const activate = !this.isLazy()
     return Promise.all([...this.definitions.values()].map(async (record) => {
       const { id, name, description } = record.config
-      const diag = await this.diagnostic(record, { activate })
+      const broken = await this.diagnostic(record)
       const read = definitionComposition(record.config.plugins, () => { throw new Error('Inactive definition') })
-      const effectiveBroken = diag.broken ?? ('broken' in read ? read.broken : undefined)
       return { id, ...(name === undefined ? {} : { name }), ...(description === undefined ? {} : { description }),
         isDefault: id === this.defaultId,
-        ...(effectiveBroken === undefined ? {} : { broken: effectiveBroken }),
-        ...(diag.warnings === undefined ? {} : { warnings: diag.warnings }),
+        ...(broken === undefined ? {} : { broken }),
         rows: record.generation === undefined ? ('rows' in read ? read.rows : []) : mountedCompositionRows(record.generation.mount.tree) }
     }))
   }

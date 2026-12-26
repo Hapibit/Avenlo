@@ -1,11 +1,10 @@
 // Shared IconActions chrome for user and assistant messages: copy
 // live, optional branch wiring, and an optional date-aware clock.
 
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { useId, type ReactNode } from 'react'
 import {
-  IconBranchOutlineRegular, IconCheckOutlineRegular, IconCopyOutlineRegular,
-  IconEditOutlineRegular, IconRefreshOutlineRegular, Tooltip, writeClipboard,
-} from '@deepseek-ai/dsh-client-ui-primitives'
+  IconBranchOutlineRegular, IconCheckOutlineRegular, IconCopyOutlineRegular, Tooltip, useClipboardCopy,
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ChatViewSlotProps } from '../contract/slots.ts'
 import { formatMessageClock } from './message-chrome.ts'
 import { useCalendarDay } from './use-calendar-day.ts'
@@ -22,12 +21,6 @@ export interface MessageIconActionsProps {
   onBranch?: (() => void) | undefined
   /** The message is not a completed transcript tail, so branch stays visible but unavailable. */
   branchUnavailable?: boolean | undefined
-  /** Prefill this user message back into the composer for editing and resending. */
-  onEdit?: (() => void) | undefined
-  /** Regenerate the latest completed turn using its original user prompt. */
-  onRegenerate?: (() => void) | undefined
-  /** Temporarily disables regenerate while the session is busy. */
-  regenerateDisabled?: boolean | undefined
   /** Parent layout class composed onto the actions row. */
   className?: string | undefined
   /**
@@ -50,37 +43,12 @@ export interface MessageIconActionsProps {
  * @returns The actions row element.
  */
 export function MessageIconActions({
-  text, time, clock, onBranch, branchUnavailable = false, onEdit, onRegenerate, regenerateDisabled = false, className,
+  text, time, clock, onBranch, branchUnavailable = false, className,
   extraActions, usageAction, t,
 }: MessageIconActionsProps) {
   const day = useCalendarDay()
   const reasonId = useId()
-  // Same success chrome as CodeBlock: a short check swap after the write,
-  // gated so re-clicks during the window neither re-copy nor stack timers.
-  const [copied, setCopied] = useState(false)
-  const copyPending = useRef(false)
-  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const copyEpoch = useRef(0)
-  useEffect(() => () => {
-    copyEpoch.current += 1
-    copyPending.current = false
-    if (copyTimer.current !== null) clearTimeout(copyTimer.current)
-  }, [])
-  const onCopy = useCallback(() => {
-    if (copied || copyPending.current) return
-    const epoch = copyEpoch.current
-    copyPending.current = true
-    void writeClipboard(text).then((ok) => {
-      if (epoch !== copyEpoch.current) return
-      copyPending.current = false
-      if (!ok) return
-      setCopied(true)
-      copyTimer.current = window.setTimeout(() => {
-        copyTimer.current = null
-        setCopied(false)
-      }, 1000)
-    })
-  }, [copied, text])
+  const { copied, onCopy } = useClipboardCopy(text)
   const clockEl = time === undefined ? null : (
     <span className={clock === 'start' ? css.timeStart : css.timeEnd}>
       {formatMessageClock(time, t, day)}
@@ -94,30 +62,9 @@ export function MessageIconActions({
           {copied ? <IconCheckOutlineRegular /> : <IconCopyOutlineRegular />}
         </button>
       </Tooltip>
-      {onEdit !== undefined && (
-        <Tooltip label={t('message.editResend')} side="bottom">
-          <button type="button" className={css.action} aria-label={t('message.editResend')} onClick={onEdit}>
-            <IconEditOutlineRegular />
-          </button>
-        </Tooltip>
-      )}
-      {onRegenerate !== undefined && (
-        <Tooltip label={t('message.regenerate')} side="bottom">
-          <button
-            type="button"
-            className={css.action}
-            aria-label={t('message.regenerate')}
-            aria-disabled={regenerateDisabled || undefined}
-            data-unavailable={regenerateDisabled || undefined}
-            onClick={regenerateDisabled ? undefined : onRegenerate}
-          >
-            <IconRefreshOutlineRegular />
-          </button>
-        </Tooltip>
-      )}
       {extraActions}
       {onBranch !== undefined && (
-        <Tooltip label={branchUnavailable ? t('message.branchUnavailable') : t('message.branch')} side="bottom">
+        <Tooltip label={branchUnavailable ? t('message.branchUnavailable') : t('message.branch')} side="bottom" openOnClick={branchUnavailable}>
           {/* Native disabled buttons do not deliver the hover/focus events Tooltip needs. */}
           <button
             type="button"

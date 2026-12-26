@@ -64,14 +64,7 @@ export function resolveDesktopLoginShellConfig(env: NodeJS.ProcessEnv): DesktopL
  */
 export function loginShellCandidates(): readonly string[] {
   let account: string | null = null
-  try {
-    account = userInfo().shell
-  } catch (error: unknown) {
-    // No account record for this uid: fixed candidates only.
-    if (error instanceof TypeError || error instanceof ReferenceError) {
-      console.warn('desktop login shell: userInfo lookup failed', error.name)
-    }
-  }
+  try { account = userInfo().shell } catch (_error) { /* No account record for this uid: fixed candidates only. */ }
   return [...new Set([...account === null || account === '' ? [] : [account], ...FALLBACK_SHELLS])]
 }
 
@@ -142,15 +135,7 @@ function readShell(
       // An asynchronous spawn failure settles through the error listener before a timer or abort
       // listener can run, so the pid is present here.
       const group = -(child.pid as number)
-      try {
-        process.kill(group, 'SIGKILL')
-      } catch (error: unknown) {
-        // The group already exited.
-        const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined
-        if (code !== 'ESRCH' && code !== 'EPERM') {
-          console.warn('desktop login shell: group kill failed', error instanceof Error ? error.name : typeof error)
-        }
-      }
+      try { process.kill(group, 'SIGKILL') } catch (_error) { /* The group already exited. */ }
     }
     // Members that left the process group can keep stdout open after SIGKILL, so a stopped read
     // resolves without waiting for `close`.

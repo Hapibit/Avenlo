@@ -1,5 +1,5 @@
 /**
- * Compaction vocabulary: the result type and the `compaction/*` session events.
+ * Compaction vocabulary: the result type, the checkpoint message source, and the `compaction/*` session events.
  * Those declaration-merged events record the lock and summary inputs without entering the surface, so they are not
  * surface events; a separate replacement `user/message` carries the summary.
  * Backend packages own configuration and retention policy; see the
@@ -8,11 +8,24 @@
  */
 
 import type { ContentBlock, TokenUsage } from '@deepseek-ai/dsh-llm'
-import type { CommandId } from '@deepseek-ai/dsh-commands/brand'
+import type { CommandId } from '@deepseek-ai/dsh-commands/types'
 import type { SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { CompactionId } from './brand.ts'
 
 export type { CompactionId }
+
+/** Message source carried by a concrete compaction checkpoint. */
+export type CompactionCheckpointSource = {
+  readonly kind: 'compact-checkpoint'
+  readonly compactionId: CompactionId
+  readonly sourceCommandId?: CommandId
+}
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'compact-checkpoint': CompactionCheckpointSource
+  }
+}
 
 declare module '@deepseek-ai/dsh-session/types' {
   interface SessionEventMap {
@@ -37,6 +50,14 @@ declare module '@deepseek-ai/dsh-session/types' {
       summary: ContentBlock[]
       shadowedRange: { start: SessionSeq; end: SessionSeq }
       shadowedSeqs: SessionSeq[]
+      /** Members of `shadowedSeqs` left out of the summary request; absent when the request carried all of them. */
+      omittedSeqs?: SessionSeq[]
+      /**
+       * Budgets under which the summary request carried long tool results
+       * with their middle cut; absent when it carried every result whole.
+       * The replaced nodes themselves are unchanged.
+       */
+      toolResultLimits?: { thresholdChars: number; headChars: number; tailChars: number }
       shadowedTokenCount: number
       /** The provider route that wrote the summary. */
       provider: string
@@ -90,12 +111,6 @@ declare module '@deepseek-ai/dsh-session/types' {
   }
 }
 
-/** Optional parameters forwarded from a manual `/compact` invocation. */
-export interface ManualCompactionOptions {
-  /** Optional user-supplied focus directive prioritizing specific facts, code, or agreements to retain. */
-  readonly focus?: string
-}
-
 /** Result of a successful compaction operation. */
 export interface CompactionResult {
   /** Stable identity shared by this compaction's complete durable lifecycle. */
@@ -123,6 +138,4 @@ export interface CompactionResult {
   shadowedSeqs: SessionSeq[]
   /** Estimated token count of the shadowed content. */
   shadowedTokenCount: number
-  /** Estimated framed token count of the replacement summary checkpoint, when measured by the backend. */
-  summaryTokenCount?: number
 }

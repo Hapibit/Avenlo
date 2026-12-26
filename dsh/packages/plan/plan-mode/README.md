@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Plan mode has an agent explore and design before acting, then submit the finished plan for your approval. Enter with `/plan` (optionally with text or ordered image and file attachments); leave with `/plan off`, approve to continue, or return feedback to keep planning. While planning, tools without a proven read-only or allowed user-interaction declaration are denied, as are arbitrary PTC programs and arbitrary or external delegation; delegation via a registered trusted in-process provider without an independent preset may continue. Sandbox and approval policies apply independently, and active plan state survives session resume and forks.
+Plan mode asks an agent to explore and design before execution, then presents the finished plan for your approval. Enter it with `/plan`, optionally with a message or ordered image and file attachments; leave with `/plan off`, approve the review to continue, or return feedback for more planning. Deployment-defined guidance controls planning behavior, but every tool remains available, so use sandbox mode and approval prompts for enforced limits. The active state survives session resume and forks. Choose it when you want a reviewed plan before the agent acts.
 
 ## Table of Contents
 
@@ -29,7 +29,7 @@ When plan mode is active, the agent works under your instructions and presents i
 
 ### When to choose it
 
-Choose plan mode when the agent should explore and design before executing and you want to approve the plan first. The guard rejects unknown or unclassified tools even if another policy would approve them. Read-only declarations are trusted Host plugin code, not a sandbox against malicious code in the same process.
+Choose plan mode when the agent should explore and design before executing and you want to approve the plan first. It does not restrict the agent: every tool stays callable, so use sandbox mode and approval prompts when you need enforced limits. Skip it when the agent should act on your requests immediately, without a planning phase.
 
 ### Minimal configuration
 
@@ -45,7 +45,7 @@ The only required configuration is the guidance text the agent follows while pla
 
 | Field | Default | Meaning |
 |---|---|---|
-| `section` | required | Guidance rendered as the `plan:policy` prompt section while plan mode is active |
+| `section` | required | Conditional `plan:policy` guidance retained after the first plan-mode entry |
 
 The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-plan-mode) is the exhaustive source for every accepted field and its JSDoc.
 
@@ -78,13 +78,11 @@ This section explains the design decisions behind the package and points at the 
 
 ### Design philosophy
 
-Plan mode is a product package, not a capability seam: state, guidance, command, exit tool, and the read-only guard live in one place. The durable stance is one log-only whole-value-replace event, so resume, fork, and compaction recover it by folding the log. The guard checks the actual tool definition and rechecks it immediately before dispatch; pending entry and pending exit both retain the restriction.
+Plan mode is a product package, not a capability seam: there is no swappable backend, so the state, guidance, command, and exit tool live in one place. The durable stance is one log-only whole-value-replace event, never a live mirror, so resume, fork, and compaction recover it by folding the log. Guidance is a soft layer — the package registers one prompt section and one tool, and restrains through text rather than filtering capabilities.
 
 ### Durable state and step-boundary appends
 
-The package persists one log-only whole-value event, `plan/mode`, and the last logged value is the state. A mode change appends immediately when no turn is open; during an open turn it stays pending until the next accepted in-turn pre-step — the only append point while an agent runs — and an append failure rejects that request while retaining the pending selection and existing restriction. The `set`/`get` service methods and their exact return states live in [`src/index.ts`](src/index.ts) and read the registered `plan` projection; the first dependent access fails explicitly when the registry or key is absent.
-
-The proposed next-step prompt and tool presentation use the pending target; execution keeps the durable restriction until acceptance commits it. A concurrent selection, overlapping assembly with the same control signal, cancellation, or rejected pre-step prevents admission of that candidate. Signal-free previews cannot replace the candidate used for admission. Runtime-owned children derive inherited restrictions from their exact live owner; an inherited fork prefix does not become an independent child selection, while child-owned selections and forks resumed as roots retain their own state.
+The package persists one log-only whole-value event, `plan/mode`, and the last logged value is the state. A mode change appends immediately when no turn is open; during an open turn it stays pending until the next accepted in-turn pre-step — the only append point while an agent runs — and an append failure cannot block the turn. The `set`/`get` service methods and their exact return states live in [`src/index.ts`](src/index.ts) and read the retained `plan` projection handle, acquired during activation.
 
 ### The `/plan` command
 
@@ -92,11 +90,13 @@ The command child activates only when a commands service is composed. It maps ba
 
 ### The exit tool
 
-`exit_plan_mode` remains registered while inactive. An approved review records a silent pending exit that the next accepted in-turn pre-step appends, keeping the restriction for the rest of the current tool batch. In a PTC deployment, planning temporarily presents native tools so questions and review remain callable; arbitrary `run_code` is denied, and the previous presentation returns after exit. A committed active switch aborts PTC programs still running for that Session, so an already-started program cannot keep direct Node access. Without a user-questions channel, or after a service reload while the review is pending, the call fails closed and `/plan off` remains the manual escape.
+`exit_plan_mode` is disclosed progressively: the service registers it in an `AgentToolRegistry` and adds it for an Agent once the Agent's selected plan state is active or its Session has entered plan mode, so entering plan mode the first time adds it together with the guidance, and later transitions change only the guidance; cancelling a first entry before it is appended removes it again. The service updates an Agent's tools on Agent creation, on `set()`, at the step-start append, after an approved exit, and on `agent-preset/selected` when a blank Session's preset change moves the Agent into the service's preset, and it updates the Agents that exist when it loads. Native and PTC execution use the same tools. A call while plan mode is not committed fails with `PlanModeError` `PLAN_NOT_ACTIVE`, and a plan without a leading `#` heading fails with `ToolArgsError` before review. An approved review records a silent pending exit that the next accepted in-turn pre-step appends, keeping plan guidance for the rest of the current tool batch. Without a user-questions channel (`ToolContextUnavailableError`), or after a service reload while the review is pending (`PLAN_REVIEW_INTERRUPTED`), the call fails closed and `/plan off` remains the manual escape. [`src/error.ts`](src/error.ts) lists the `PlanModeError` codes.
 
 ### Session projection unit
 
-When `ctx.sessionProjections` is composed, the package registers the `plan` unit through optional injection. The unit turns logged `/plan` command runs into a candidate target, commits the logged state on `plan/mode`, and derives `{ active, pending }` for `view`, where `pending` is true only while an unsettled or successful selection differs from the logged state — a pure replay quantity recoverable from the log alone. The key merges into `SessionProjectionMap` from [`src/types.ts`](src/types.ts); the framework drives the unit, and unloading the plugin fiber unregisters the key. Plan-mode reads require this unit and the `turnBoundary` unit, and fail explicitly if the registry or either key is absent.
+The package requires `ctx.sessionProjections` and awaits registration of the `plan` unit during activation. Its prompt section is registered before that wait. Agent prompt assembly, the `/plan` command, and `exit_plan_mode` fail with `PlanModeError` `PLAN_STATE_UNAVAILABLE` while the reader is unavailable, so a restored plan cannot run without its guidance. Callers must await plugin activation before running an agent.
+
+The unit turns logged `/plan` command runs into a candidate target, commits the logged state on `plan/mode`, and derives `{ active, pending }` for `view`, where `pending` is true only while an unsettled or successful selection differs from the logged state — a pure replay quantity recoverable from the log alone. The key merges into `SessionProjectionMap` from [`src/types.ts`](src/types.ts); the framework drives the unit, and unloading the plugin fiber unregisters the key. State reads use the retained handle and remain available after unregistration.
 
 ### Source map
 
@@ -104,6 +104,7 @@ When `ctx.sessionProjections` is composed, the package registers the `plan` unit
 |---|---|
 | [`src/index.ts`](src/index.ts) | Plugin entry: `Config` schema, the `ctx.planMode` service, `plan:policy` section, `/plan` command, `exit_plan_mode` tool |
 | [`src/types.ts`](src/types.ts) | The `plan` projection-key declaration and `PlanProjection` wire value |
+| [`src/error.ts`](src/error.ts) | `PlanModeError` and its closed code union |
 | [`src/client.ts`](src/client.ts) | Client-namespace re-export of the types outlet |
 
 The review intent carries the originating tool-call id, so the Web client can reopen the same submitted plan after the review closes. The complete Markdown remains in the existing native call or PTC dispatch log.
@@ -121,7 +122,7 @@ Read these pages when the package-level contract is not enough. They move from t
 - [plan/ package map](../README.md) — the group and its single package.
 - [exit_plan_mode tool catalog entry](../../../docs/tool-catalog.md#deepseek-aidsh-plan-mode) — the exact schema the model receives.
 - [Generated configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-plan-mode) — every accepted config field and its meaning.
-- archived Plan-specific collaboration state — the design decision behind plan mode.
+- [archived Plan-specific collaboration state](../../../.agents/notes/archived/simplification/2026-07-22-plan-specific-collaboration-state.md) — the design decision behind plan mode.
 
 -----
 
@@ -132,7 +133,7 @@ Read these pages when the package-level contract is not enough. They move from t
 
 #### What the model sees
 
-While plan mode is active, the model sees the deployment's exact `section` text at first-party prompt order 500; inactive mode contributes no text.
+The first entry introduces `plan:policy`: a conditional introduction followed by the configured `section` text. The policy remains registered after exit. A separate `plan:status` states whether plan mode is active; exit and reentry change only this status. After compaction, the service restores the policy and current status together.
 
 ##### Configuration example
 
@@ -142,39 +143,39 @@ You are in plan mode. Explore and design before presenting the complete plan thr
 
 #### Token effect
 
-Inactive mode adds no tokens; active mode adds the configured section to every request.
+Before first entry, plan mode contributes no text. Afterwards, the policy stays in history; each transition adds only a short status notice. Compaction introduces the retained policy and current status once.
 
 #### KV Cache effect
 
-The section is stable within plan mode, but entering or leaving changes the system prompt from first-party order 500 onward.
+Mode transitions append status without changing the earlier instruction prefix. The first entry also appends the policy. Provider cache reuse depends on the adapter’s representation.
 
 ### Human command
 
 #### What the model sees
 
-`/plan`, `/plan off`, and their terminal results stay outside model history. A non-empty suffix other than the exact `off` argument becomes one user message through `agent.steer()` after plan mode is selected: admitted image and file blocks in selection order, then the trimmed text block. Bare `/plan` with admitted attachments steers one user message containing only those blocks. An active `/plan off` selection contributes the standard logged user-switch notice only when the last request header described plan mode; cancelling a pending entry contributes none because no request observed it.
+`/plan`, `/plan off`, and their terminal results stay outside model history. A non-empty suffix other than the exact `off` argument becomes one user message through `agent.steer()` after plan mode is selected: admitted image and file blocks in selection order, then the trimmed text block. Bare `/plan` with admitted attachments steers one user message containing only those blocks. Every committed user-selected mode transition adds a logged user-switch notice, including entry before the first request. No-op selections and pending switches cancelled before commitment add none. An approved exit tool result explains its transition without an extra notice.
 
 #### Token effect
 
-The optional message costs the same history tokens as submitting that content separately. Bare `/plan` without attachments and `/plan off` add none; bare `/plan` with attachments has the normal image and file-handle cost. A narrated active exit adds the small retained switch notice.
+The optional message costs the same history tokens as submitting that content separately. Each committed user-selected transition adds a short retained notice; attachments have their normal image and file-handle cost.
 
 #### KV Cache effect
 
-The user block is append-only conversation growth. Entering or leaving plan mode changes the earlier policy section; a narrated exit notice is appended after the reusable request prefix.
+User content and switch notices append after the existing conversation prefix. Mode transitions append system status updates without rewriting the retained policy.
 
 ### Exit tool schema and review exchange
 
 #### What the model sees
 
-The [`exit_plan_mode` schema](../../../docs/tool-catalog.md#deepseek-aidsh-plan-mode) remains available in both states; execution outside plan mode fails, while an approved in-mode review returns the canonical `{ approved: true }` value and renders the existing confirmation text. Rejection remains a failed call carrying review feedback. A dismissed review returns `{ approved: false }`, renders a note that the user will reply, and concludes the turn without another model request.
+The [`exit_plan_mode` schema](../../../docs/tool-catalog.md#deepseek-aidsh-plan-mode) is offered from the first plan-mode entry in a Session; earlier calls return `UNKNOWN_TOOL`, calls after leaving plan mode fail as unavailable outside plan mode, and an approved in-mode review returns the canonical `{ approved: true }` value and renders the existing confirmation text. Rejection remains a failed call with `PLAN_REVISION_REQUESTED` carrying review feedback. A dismissed review returns `{ approved: false }`, renders a note that the user will reply, and concludes the turn without another model request.
 
 #### Token effect
 
-The stable schema is paid according to ToolRuntime mode, and each plan argument and review result remains in conversation history.
+The schema is paid from the first entry on, as a direct schema under a native root or an SDK binding under a PTC root, and each plan argument and review result remains in conversation history.
 
 #### KV Cache effect
 
-Native deployments keep their tool catalog. PTC deployments switch to native schemas during planning and restore PTC after exit, which can invalidate cached prompt or schema prefixes. Plan arguments and review results extend the conversation normally.
+The first entry into plan mode adds the exit tool through the route’s tool-update protocol; `in-history` and `addition-only` routes record the addition after cached history, while a route without tool updates resends its changed declaration list once. Later transitions leave the tool list unchanged. Plan arguments and review results extend the conversation normally.
 
 ## Known Limitations and Deferred Work
 
@@ -183,10 +184,10 @@ Native deployments keep their tool catalog. PTC deployments switch to native sch
 
 These limits describe when plan mode does not behave as you might expect or needs extra care. They are current package constraints, not a roadmap.
 
-- **Trusted Host plugins** — tool access declarations and same-process hooks must be trustworthy; this guard does not confine malicious plugins. Arbitrary PTC programs, arbitrary or external delegation, and tools without a proven read-only declaration are denied during planning; delegation may continue only through the registered delegation tool whose in-process provider passes `isReadOnlyPlanningProvider` and whose request names no independent preset. Read-only web search/fetch, skill loading, image reading, MCP resource reads, goal/team/subagent inspection, and Avenlo graph/pet/companion reads remain available; file writes, arbitrary PTC programs, and unclassified tools remain denied.
+- **Guidance, not enforcement** — plan mode restrains through text only; deployments that need enforced restrictions configure sandbox mode and approval policy independently.
 - **Pending selections are process-local** — a selection made after the turn's final accepted pre-step is lost if the process exits before another accepted in-turn pre-step; the UI must reapply it.
-- **No creation-time plan option** — forked agents inherit logged plan state, while a newly spawned agent's own selection begins inactive; a live planning owner's restriction still reaches it along the owner chain at execution.
-- **Live children cannot open the review** — a child owned by another live agent fails the `exit_plan_mode` call and is told to include the unresolved decision in its final result; durable fork lineage alone does not prevent a session resumed as a runtime root from opening the review.
+- **No creation-time plan option** — forked agents inherit logged plan state, while newly spawned agents begin inactive.
+- **Subagents cannot open the review** — a Session with subagent origin fails the `exit_plan_mode` call and is told to include the unresolved decision in its final result; historical ordinary forks can open the review despite retained parent metadata.
 - **One specialized review renderer** — only the Web UI has a `plan-review` presentation; another interaction provider presents the same request through its generic option flow.
 
 <a id="dev-note"></a>

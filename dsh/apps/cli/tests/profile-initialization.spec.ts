@@ -7,11 +7,11 @@ import { fileURLToPath } from 'node:url'
 import {
   initProfile,
   PROFILE_PATCH_FILENAME,
-  PROFILE_TEMPLATES,
   readProfileManifest,
   resolveProfileDir,
   writeProfileManifest,
 } from '@deepseek-ai/dsh-app-boot'
+import { PROFILE_TEMPLATES } from '@deepseek-ai/dsh-official-bundles'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { execa } from 'execa'
 import { initializeProfileFromDefault } from '../src/profile-boot.ts'
@@ -96,7 +96,7 @@ describe('initializeProfileFromDefault', () => {
       const target = readProfileManifest('test', targetDir)
       expect(target.dependencies).toEqual({})
       expect(target.dsh?.profile).toEqual({
-        bundles: [...PROFILE_TEMPLATES.web!.bundles],
+        bundles: [...PROFILE_TEMPLATES.web.bundles],
       })
       expect(readFileSync(join(targetDir, PROFILE_PATCH_FILENAME), 'utf8')).not.toContain('local-only')
     })
@@ -118,7 +118,7 @@ describe('initializeProfileFromDefault', () => {
         name: 'dsh-profile-rescue',
         private: true,
         dependencies: {},
-        dsh: { profile: { bundles: [...PROFILE_TEMPLATES.web!.bundles] } },
+        dsh: { profile: { bundles: [...PROFILE_TEMPLATES.web.bundles] } },
       })
       expect(readFileSync(join(dir, PROFILE_PATCH_FILENAME), 'utf8')).not.toContain('existing')
       expect(existsSync(join(dir, 'node_modules'))).toBe(false)

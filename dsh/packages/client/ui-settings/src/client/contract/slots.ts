@@ -1,47 +1,36 @@
 /**
- * Settings slot contract — the canonical home of every settings slot type,
- * owned by the settings domain base rather than by the shell that renders
- * them (ui-settings-general, which occupies `sidebar.settings`). The shell has
- * zero copy of its own: ALL text (trigger label, panel title, header actions,
- * close aria, section content) arrives from registrants. A feature owns its
- * own settings pages — adding a setting never means editing the shell; copy
- * that belongs to no single feature (chrome, the General section) is owned by
- * ui-settings-general too.
+ * Declares extension points for the Settings shell. Feature plugins own their sections and copy. Shared
+ * chrome and General settings belong to ui-settings-general.
+ * @see [Filling the settings slots](../../../README.md#filling-the-settings-slots)
  */
 
-import type {} from '@deepseek-ai/dsh-client-ui-slots'
+import type {} from '@deepseek-ai/dsh-client-ui-slots/client'
 
-/** An exact version a tab asks the Plugins page to install, with the text the install dialog shows for it. */
-export interface PluginTabInstall {
-  /** The install spec, such as `name@version` or a pinned `git+https` URL. */
-  readonly spec: string
-  /** The registry to ask first for this install only; absent keeps the dialog's registry choice. */
-  readonly registry?: string
-  /** Display name of the plugin, already localized. */
-  readonly title: string
-  /** The version being installed. */
-  readonly version: string
-}
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
+  interface SlotFactoryMap {
+    /**
+     * One `settings.section` entry, rendered wherever a surface shows that
+     * page: the Settings panel and the Plugins page. Props: `id` (the entry's
+     * id) and `close` (the surface's leave action, passed to the entry).
+     * Registered by the settings shell, which therefore declares
+     * `settings.section`.
+     */
+    'settings.section.view': {
+      scope: 'root'
+      props: SettingsSectionViewProps
+      children: { 'settings.section': { kind: 'list'; scope: 'root' } }
+    }
+  }
 
-/** Owner props of a page tab another plugin contributes, such as Discover. */
-export interface PluginTabProps {
-  /**
-   * Install an exact version the person already confirmed: the page's install dialog opens at its check and progress
-   * screens, without the spec form, and names the plugin and version above the spec.
-   * @param target - the spec, optional registry, and display text.
-   */
-  readonly install: (target: PluginTabInstall) => void
-  /**
-   * Switch to the Installed tab and open a bundle's page.
-   * @param packageName - npm package name of the bundle.
-   */
-  readonly openPackage: (packageName: string) => void
-}
-
-declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface SlotMap {
     /** Optional sidebar account launcher; opens the shell-owned settings panel. */
     'settings.launcher': { kind: 'single'; scope: 'root'; owner: SettingsLauncherOwnerProps }
+    /**
+     * Optional content anchored above the launcher row at the launcher row's
+     * full width. The row takes no height, so the content floats over the
+     * sidebar list; the shell hides it in the rail without unmounting it.
+     */
+    'settings.notice': { kind: 'single'; scope: 'root'; owner: SettingsNoticeOwnerProps }
 
     /**
      * The sidebar-foot trigger row content: icon + label, supplied as slot
@@ -71,25 +60,27 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
      */
     'settings.close': { kind: 'single'; scope: 'root'; owner: SettingsHeaderOwnerProps }
     /**
-     * One settings page per list entry. Registrant options carry the nav
+     * One settings page per list entry, rendered through the
+     * `settings.section.view` Factory. Settings lists every entry in its
+     * navigation; the Plugins page also shows an entry on the listed bundle row
+     * (or bundle) whose module is the registering package, when that row (or
+     * bundle) registers no configuration of its own. Registrant options carry the nav
      * identity: `id` (section key, drives `only` filtering), `order` (nav
-     * position), `label` (registrant-localized display text — the registrant
-     * re-registers with fresh text on locale change, so the shell never
-     * subscribes locale state; the ledger bump doubles as the shell's
-     * re-render trigger). Sections render inside the panel content column.
-     * (`settings.general.item`, declared by ui-settings-general's General
-     * entry, is typed in the locale package — the common dependency of every
-     * item registrant; the shell neither declares nor renders it.)
+     * position), `label` (registrant-localized display text, usually a thunk
+     * that each projection re-reads on locale change). An entry renders
+     * wherever a caller renders `settings.section.view` with its id.
+     * General Settings hosts the `settings.general.group` list; each group
+     * owns its content and any child preference slots.
      */
     'settings.section': { kind: 'list'; scope: 'root'; owner: SettingsSectionOwnerProps }
     /**
-     * Tabs after the page's own Installed tab, such as Discover: `label` names the tab and `order` places it. The
-     * page renders the selected entry under its header and tabs; the entry draws its own content and installs
-     * through the owner's `install`.
+     * Optional navigation icons addressed by the matching settings.section id.
+     * The registration id must equal the target section's id; unmatched ids
+     * never render. The icon's label option is not displayed.
+     * The shell owns the button and label and keeps its default glyph when
+     * no icon is registered for that id.
      */
-    'plugins.tab': { kind: 'list'; scope: 'root'; owner: PluginTabProps }
-    /** Legacy owner props retained for the unmounted Settings section. */
-    'settings.plugins.tab': { kind: 'list'; scope: 'root'; owner: SettingsPluginsTabOwnerProps }
+    'settings.section.icon': { kind: 'list'; scope: 'root'; inline: true; owner: SettingsSectionIconOwnerProps }
     /**
      * Root-scoped onboarding steps contributed by settings features. The
      * shell mounts one ordered step at a time; the active registrant either
@@ -102,32 +93,56 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
      */
     'settings.onboarding': { kind: 'list'; scope: 'root'; owner: SettingsOnboardingOwnerProps }
     /**
-     * One preference row inside the General section — the additive seat for a
-     * single setting that needs no page of its own (a whole page is
-     * `settings.section`), contributed by the feature plugin that owns the
-     * preference (locale → Language, ui-theme → Appearance, ui-conversation →
-     * Composer Enter). Options: `id` (row key), `order` (row position). The
-     * section column only stacks rows, so a row draws its own internals,
-     * including its label: nothing projects a `label` here and the owner passes
-     * no props at all — copy, current value, and the write path are all yours,
-     * through your own inject face and `host.call`. Declared at runtime by
-     * ui-settings-general's General entry; the type lives here with every other
-     * settings slot type, because this package is the settings domain's base
-     * layer and every registrant already depends on it for `ctx.configForms`.
+     * One titled group in General Settings. Options carry its unique id,
+     * localized label, and order. The page owns the enclosing card; the
+     * registrant owns content and any child item-slot declarations.
+     */
+    'settings.general.group': { kind: 'list'; scope: 'root'; owner: SettingsGeneralGroupOwnerProps }
+    /** Session and work-step display preferences. */
+    'settings.general.group.display.item': { kind: 'list'; scope: 'root'; owner: SettingsGeneralItemOwnerProps }
+    /** Sending behavior, shortcuts, and link preferences. */
+    'settings.general.group.interaction.item': { kind: 'list'; scope: 'root'; owner: SettingsGeneralItemOwnerProps }
+    /** Notification preferences contributed by available providers. */
+    'settings.general.group.notifications.item': { kind: 'list'; scope: 'root'; owner: SettingsGeneralItemOwnerProps }
+    /** Data and Session-log preferences. */
+    'settings.general.group.data.item': { kind: 'list'; scope: 'root'; owner: SettingsGeneralItemOwnerProps }
+    /** Release and update information. */
+    'settings.general.group.updates.item': { kind: 'list'; scope: 'root'; owner: SettingsGeneralItemOwnerProps }
+    /**
+     * Legacy additive preferences in the default Preferences group. Options carry
+     * the unique row id and order; registrants own copy, state, and mutations.
+     * Register here when no explicit group is needed. The default group owns
+     * this declaration, preserving existing plugin registrations.
      */
     'settings.general.item': { kind: 'list'; scope: 'root'; owner: SettingsGeneralItemOwnerProps }
   }
 }
+/** Built-in group item slots; custom groups declare their own SlotMap keys. */
+export type SettingsGeneralGroupItemSlot =
+  | 'settings.general.group.display.item'
+  | 'settings.general.group.interaction.item'
+  | 'settings.general.group.notifications.item'
+  | 'settings.general.group.data.item'
+  | 'settings.general.group.updates.item'
+
+/** A group receives no owner data; labels and ordering live on its registration. */
+export interface SettingsGeneralGroupOwnerProps {
+  /** Marker field: group owner props are intentionally empty. */
+  children?: never
+}
+
 /** Owner share of a General preference row (the section supplies nothing). */
 export interface SettingsGeneralItemOwnerProps {
   /** Marker field: item owner props are intentionally empty. */
   children?: never
 }
 
-/** Owner share of a Plugins tab (the section supplies nothing). */
-export interface SettingsPluginsTabOwnerProps {
-  /** Marker field: tab owner props are intentionally empty. */
-  children?: never
+/** Caller props of the `settings.section.view` Factory. */
+export interface SettingsSectionViewProps {
+  /** The `settings.section` entry id to render. */
+  id: string
+  /** The rendering surface's leave action. */
+  close: () => void
 }
 
 /** Owner share of the trigger content seat: the sidebar column state. */
@@ -145,14 +160,21 @@ export interface SettingsHeaderOwnerProps {
 /**
  * Owner share of a settings section entry. The shell owns modal visibility
  * and navigation; a section's data arrives through its own inject faces and
- * stores. Shell callbacks let a section close the panel or navigate to
- * another registered section.
+ * stores. `close` is the one shell affordance a section receives, for flows
+ * that leave settings altogether (starting a session from a section) — the
+ * onboarding coordinator's `openSection`/`complete` precedent, inverted.
  */
 export interface SettingsSectionOwnerProps {
-  /** Close the settings panel (the shell owns the open state). */
+  /** Leave the page: close the settings panel, or on the Plugins page return to the view the page was opened from. */
   close: () => void
-  /** Open another registered section, if supported by the shell. */
-  openSection?: (id: string) => void
+}
+
+/** Icon presentation supplied by the settings navigation row. */
+export interface SettingsSectionIconOwnerProps {
+  /** Requested square edge in pixels. */
+  size: number
+  /** Whether this section is selected. */
+  active: boolean
 }
 
 /** Owner share of the currently active settings-backed onboarding step. */
@@ -167,6 +189,12 @@ export interface SettingsOnboardingOwnerProps {
   openSection: (id: string) => void
 }
 
+/** Settings navigation for the row above the launcher row. */
+export interface SettingsNoticeOwnerProps {
+  /** @param sectionId - section to open; absent uses the shell's default section. */
+  openSettings: (sectionId?: string) => void
+}
+
 /** Sidebar launcher geometry and settings navigation. */
 export interface SettingsLauncherOwnerProps {
   /** Whether the sidebar shows labels. */
@@ -175,8 +203,8 @@ export interface SettingsLauncherOwnerProps {
   settingsOpen: boolean
   /** Effective Settings key labels and accessible combination; omitted when unbound. */
   settingsShortcut?: { readonly keys: readonly string[]; readonly aria?: string | undefined }
-  /** Open the settings panel. */
-  openSettings: () => void
+  /** @param sectionId - section to open; absent uses the shell's default section. */
+  openSettings: (sectionId?: string) => void
   /** @param id - registered onboarding editor to open explicitly. */
   openOnboarding: (id: string) => void
 }

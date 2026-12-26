@@ -1,0 +1,23 @@
+.mermaidFigure {
+  display: grid;
+  place-items: center;
+  margin: 0;
+  padding: 16px;
+  overflow: auto;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+}
+
+.mermaidImage {
+  display: block;
+  max-inline-size: 100%;
+  block-size: auto;
+  filter: var(--avenlo-mermaid-image-filter, none);
+}
+
+.mermaidNotice {
+  margin-block-end: 6px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+}

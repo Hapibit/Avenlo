@@ -1,23 +1,5 @@
 Var InstallerPath
 Var InstallerError
-
-; Keep the drive separator while making path identity independent of trailing backslashes.
-!macro InstallerTrimTrailingSeparators PATH
-    Push $9
-    ${Do}
-        StrLen $9 ${PATH}
-        ${If} $9 <= 3
-            ${ExitDo}
-        ${EndIf}
-        StrCpy $9 ${PATH} 1 -1
-        ${If} $9 != "\"
-            ${ExitDo}
-        ${EndIf}
-        StrCpy ${PATH} ${PATH} -1
-    ${Loop}
-    Pop $9
-!macroend
-
 ; Reject reparse points along the selected path before any write or cleanup.
 !macro InstallerValidatePathFunction PREFIX
 Function ${PREFIX}InstallerValidatePath
@@ -27,7 +9,6 @@ Function ${PREFIX}InstallerValidatePath
     ${OrIf} $0 > 180
         Return
     ${EndIf}
-    !insertmacro InstallerTrimTrailingSeparators $InstallerPath
     StrCpy $0 $InstallerPath 2 1
     ${If} $0 != ":\"
         Return
@@ -131,7 +112,6 @@ Function ${PREFIX}InstallerValidatePath
         Return
     ${EndIf}
     StrCpy $InstallerPath $4
-    !insertmacro InstallerTrimTrailingSeparators $InstallerPath
     StrCpy $InstallerError ""
 FunctionEnd
 !macroend
@@ -145,7 +125,6 @@ Function InstallerPreflight
     ${EndIf}
     StrCpy $INSTDIR $InstallerPath
     ReadRegStr $0 HKCU "${INSTALL_REGISTRY_KEY}" "InstallLocation"
-    !insertmacro InstallerTrimTrailingSeparators $0
     ${If} $0 != $INSTDIR
     ${OrIfNot} ${FileExists} "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
         FindFirst $0 $1 "$INSTDIR\*.*"
@@ -179,7 +158,13 @@ Function InstallerPreflight
         StrCpy $InstallerError "$(INSTALLER_PATH_WRITABLE)"
         Return
     ${EndIf}
-    IntOp $2 ${APP_64_UNPACKED_SIZE} + 65536
+    !ifdef APP_ARM64_UNPACKED_SIZE
+        IntOp $2 ${APP_ARM64_UNPACKED_SIZE} + 65536
+    !else ifdef APP_64_UNPACKED_SIZE
+        IntOp $2 ${APP_64_UNPACKED_SIZE} + 65536
+    !else
+        !error "Missing Windows application unpacked size"
+    !endif
     System::Int64Op $2 * 1024
     Pop $2
     System::Int64Op $0 < $2

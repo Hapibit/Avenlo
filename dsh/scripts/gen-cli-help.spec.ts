@@ -1,7 +1,11 @@
 /** Command discovery and complete output preservation for the CLI reference. */
 
-import { describe, expect, it } from 'vitest'
-import { cliHelpConcurrency, collectCliHelp, parseCliHelp, prefetchHelp, topLevelHelpArgs } from './gen-cli-help.ts'
+import { execFile } from 'node:child_process'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cliHelpConcurrency, collectCliHelp, main, parseCliHelp, prefetchHelp, topLevelHelpArgs } from './gen-cli-help.ts'
+
+vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
+afterEach(() => { vi.unstubAllEnvs(); vi.clearAllMocks() })
 
 interface PendingRead {
   args: string
@@ -25,6 +29,23 @@ function controlledReads(): { reads: PendingRead[]; read: (args: readonly string
 async function flush(): Promise<void> {
   await new Promise<void>((resolve) => { setImmediate(resolve) })
 }
+
+describe('CLI help child budget', () => {
+  it.each([undefined, ''])('keeps the independent worker budget for %j', (raw) => {
+    expect(cliHelpConcurrency(raw, 12)).toBe(12)
+  })
+
+  it('uses an explicit caller allowance', () => {
+    expect(cliHelpConcurrency('1', 12)).toBe(1)
+    expect(cliHelpConcurrency('3', 12)).toBe(3)
+  })
+
+  it.each(['0', '-1', '1.5', '2workers', '02', '9007199254740992'])('rejects %j before spawning help', async (raw) => {
+    vi.stubEnv('DSH_CLI_HELP_CONCURRENCY', raw)
+    await expect(main()).rejects.toThrow('DSH_CLI_HELP_CONCURRENCY must be a positive integer')
+    expect(execFile).not.toHaveBeenCalled()
+  })
+})
 
 describe('CLI help discovery', () => {
   it('reads command rows while retaining wrapped descriptions and examples', () => {
@@ -84,30 +105,6 @@ describe('CLI help discovery', () => {
 })
 
 describe('CLI help prefetch', () => {
-  it('starts only one help subprocess when the parent gate is serial', async () => {
-    const { reads, read } = controlledReads()
-    const concurrency = cliHelpConcurrency({ DSH_GATE_CONCURRENCY: '1' }, 8)
-    const reader = prefetchHelp(read, [['headless'], ['web'], ['sdk']], concurrency)
-    await flush()
-    const started = reads.map(entry => entry.args)
-    const closing = reader.close()
-    for (const entry of reads) entry.resolve('Usage: dsh\n')
-    await closing
-    expect(started).toEqual(['headless'])
-  })
-
-  it('caps nested help reads by the requested and local budgets', () => {
-    expect(cliHelpConcurrency({ DSH_GATE_CONCURRENCY: '3' }, 8)).toBe(3)
-    expect(cliHelpConcurrency({ DSH_GATE_CONCURRENCY: '64' }, 16)).toBe(12)
-    expect(cliHelpConcurrency({ DSH_GATE_CONCURRENCY: '' }, 4)).toBe(4)
-    expect(cliHelpConcurrency({}, 16)).toBe(12)
-    expect(cliHelpConcurrency({ CI: 'true' }, 16)).toBe(16)
-  })
-
-  it.each(['0', 'invalid'])('rejects an invalid inherited gate worker count %j', (value) => {
-    expect(() => cliHelpConcurrency({ DSH_GATE_CONCURRENCY: value }, 8)).toThrow('DSH_GATE_CONCURRENCY must be a positive integer')
-  })
-
   it('starts prefetched reads within the limit and serves them in request order', async () => {
     const { reads, read } = controlledReads()
     const reader = prefetchHelp(read, [['a'], ['b'], ['c']], 2)

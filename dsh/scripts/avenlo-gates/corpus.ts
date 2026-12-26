@@ -1,16 +1,26 @@
 /**
  * Single source of truth for Avenlo-governed source corpus classification and protected-zone rules.
- * Shared by both `verify-avenlo-invariants.ts` and `control-avenlo.ts` so repository scans and
+ * Shared by both `verify-avenlo-invariants.ts` and diff-audit tooling so repository scans and
  * diff audits never disagree on which files are governed.
+ *
+ * `packages/core/` is governed by the ledger-verified mode (`docs/architecture/avenlo-base-modifications.md`),
+ * `packages/client/ui-primitives/` stays unconditionally 0-diff, `docs/assets/showcase/` stays preserved,
+ * and `pnpm-lock.yaml` / `pnpm-workspace.yaml` require an explicit controlled allowlist.
  *
  * @module scripts/avenlo-gates/corpus
  */
 
 import { globSync } from 'node:fs'
+import { loadBaseModLedger } from './base-mod-ledger.ts'
 import { normalizePosix } from './types.ts'
 
-/** Repository path prefixes that Avenlo work must never modify or add to. */
+/** Repository path prefixes that Avenlo work must never modify or add to (100% 0-diff). */
 export const PROTECTED_STRICT_PREFIXES = [
+  'packages/client/ui-primitives/',
+] as const
+
+/** Repository path prefixes governed by `docs/architecture/avenlo-base-modifications.md` (unregistered edits fail closed). */
+export const LEDGER_GOVERNED_CORE_PREFIXES = [
   'packages/core/',
 ] as const
 
@@ -19,17 +29,46 @@ export const PROTECTED_PRESERVE_PREFIXES = [
   'docs/assets/showcase/',
 ] as const
 
-/** Exact repository paths that Avenlo work must never modify. */
+/** Exact repository paths that remain protected unless explicitly admitted by a controlled allowlist. */
 export const PROTECTED_EXACT_PATHS = new Set<string>([
   'pnpm-lock.yaml',
   'pnpm-workspace.yaml',
 ])
 
+/** Options governing ledger-verified core access and controlled lockfile allowlisting. */
+export interface ProtectedChangeOptions {
+  /** Pre-loaded set of paths registered in `docs/architecture/avenlo-base-modifications.md`. */
+  readonly registeredBaseModPaths?: ReadonlySet<string>
+  /** Workspace root from which to load the base-modifications ledger when `registeredBaseModPaths` is omitted. */
+  readonly dshRoot?: string
+  /** Controlled allowlist permitting intentional `pnpm-lock.yaml` or `pnpm-workspace.yaml` updates. */
+  readonly allowControlledLockfiles?: ReadonlySet<string>
+}
+
+function resolveRegisteredCorePaths(options: ProtectedChangeOptions): ReadonlySet<string> | undefined {
+  if (options.registeredBaseModPaths !== undefined) return options.registeredBaseModPaths
+  if (options.dshRoot === undefined) return undefined
+  const ledger = loadBaseModLedger(options.dshRoot)
+  if (ledger.parseViolations.length > 0) return undefined
+  return new Set(ledger.byPath.keys())
+}
+
 /** Return whether a repository-relative POSIX path change violates a protected-zone boundary. */
-export function isProtectedChange(relPosix: string, status: string): boolean {
-  if (PROTECTED_EXACT_PATHS.has(relPosix)) return true
-  if (PROTECTED_STRICT_PREFIXES.some(prefix => relPosix.startsWith(prefix))) return true
-  if (PROTECTED_PRESERVE_PREFIXES.some(prefix => relPosix.startsWith(prefix))) {
+export function isProtectedChange(
+  relPosix: string,
+  status: string,
+  options: ProtectedChangeOptions = {},
+): boolean {
+  const norm = normalizePosix(relPosix)
+  if (PROTECTED_EXACT_PATHS.has(norm)) {
+    return options.allowControlledLockfiles?.has(norm) !== true
+  }
+  if (PROTECTED_STRICT_PREFIXES.some(prefix => norm.startsWith(prefix))) return true
+  if (LEDGER_GOVERNED_CORE_PREFIXES.some(prefix => norm.startsWith(prefix))) {
+    const registered = resolveRegisteredCorePaths(options)
+    return registered?.has(norm) !== true
+  }
+  if (PROTECTED_PRESERVE_PREFIXES.some(prefix => norm.startsWith(prefix))) {
     return status !== '??'
   }
   return false
@@ -76,6 +115,10 @@ export function classifyAvenloFile(relPath: string): AvenloFileCategory {
     || /^packages\/attachment\/attachment-local\/tests\/.+$/.test(norm)
     || /^packages\/compaction\/.+\/tests\/.+$/.test(norm)
     || /^packages\/guard\/.+\/tests\/.+$/.test(norm)
+    || /^packages\/llm\/.+\/tests\/.+$/.test(norm)
+    || /^packages\/fs\/.+\/tests\/.+$/.test(norm)
+    || /^packages\/mcp\/.+\/tests\/.+$/.test(norm)
+    || /^packages\/util\/file-operations\/tests\/.+$/.test(norm)
   ) {
     return 'auxiliary-test'
   }
@@ -85,6 +128,10 @@ export function classifyAvenloFile(relPath: string): AvenloFileCategory {
     || /^packages\/attachment\/attachment-local\/src\/.+$/.test(norm)
     || /^packages\/compaction\/.+$/.test(norm)
     || /^packages\/guard\/.+$/.test(norm)
+    || /^packages\/llm\/.+$/.test(norm)
+    || /^packages\/fs\/.+$/.test(norm)
+    || /^packages\/mcp\/.+$/.test(norm)
+    || /^packages\/util\/file-operations\/.+$/.test(norm)
   ) {
     return TEST_FILE_RE.test(norm) ? 'auxiliary-test' : 'auxiliary-src'
   }
@@ -105,7 +152,7 @@ export function isAvenloSourceFile(relPosix: string): boolean {
 /**
  * Return whether a file belongs to Avenlo's strict production corpus (`host`, `ui`, `desktop`,
  * or Avenlo-governed scripts) where full AST hygiene rules such as `no-empty-catch-in-avenlo`
- * and `no-unsafe-type-escape` apply in both `verify-avenlo-invariants` and `control-avenlo`.
+ * and `no-unsafe-type-escape` apply in both `verify-avenlo-invariants` and diff audits.
  */
 export function isStrictAvenloSource(relPosix: string): boolean {
   const category = classifyAvenloFile(relPosix)
@@ -117,7 +164,6 @@ export function isStrictAvenloSource(relPosix: string): boolean {
 
 /**
  * Return whether `verify-avenlo-invariants.ts` scans this file during full repository verification.
- * Used by `control-avenlo diff-audit` to emit accurate `nextCommand` hints without self-locking.
  */
 export function isScannedByVerifyInvariants(relPosix: string): boolean {
   return isStrictAvenloSource(relPosix) || classifyAvenloFile(relPosix) === 'session-controller'
@@ -132,6 +178,7 @@ export function isAvenloGovernedScript(relPosix: string): boolean {
     || norm === 'scripts/eval-avenlo-harness.ts'
     || norm === 'scripts/eval-memory-sota.ts'
     || norm === 'scripts/eval-compaction-probes.ts'
+    || norm === 'scripts/sync-preset-prompts.ts'
     || /^scripts\/avenlo-gates\/.+\.ts$/.test(norm)
 }
 
@@ -161,7 +208,7 @@ export function collectRepositoryCorpus(dshRoot: string): RepositoryCorpus {
   const controllerFiles = clean('packages/api/session-controller/src/**/*.{ts,tsx}')
   const avenloScriptFiles = [
     ...clean('scripts/avenlo-gates/**/*.ts'),
-    ...clean('scripts/{verify-avenlo-invariants,control-avenlo,eval-avenlo-harness,eval-memory-sota,eval-compaction-probes}.ts'),
+    ...clean('scripts/{verify-avenlo-invariants,control-avenlo,eval-avenlo-harness,eval-memory-sota,eval-compaction-probes,sync-preset-prompts}.ts'),
   ].filter(isAvenloGovernedScript).sort()
 
   return { hostFiles, uiFiles, desktopFiles, controllerFiles, avenloScriptFiles }

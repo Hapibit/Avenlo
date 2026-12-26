@@ -31,7 +31,6 @@ kind: "package-group"
 
 - [Scope](../../docs/subsystems/scope.zh.md)
 - [Cordis](../../docs/cordis-primer.zh.md)
-- Agent preset
 
 <a id="dev-note"></a>
 ## 开发笔记

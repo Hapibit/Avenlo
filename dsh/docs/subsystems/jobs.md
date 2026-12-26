@@ -2,7 +2,7 @@
 
 English | [中文](jobs.zh.md)
 
-Types shared by long-running producers, `ctx.jobs`, and job controls. The [runtime reference](../../packages/jobs/jobs/README.md) owns the service contract; this page records the exact fields and variants from [`packages/jobs/jobs/src/types.ts`](../../packages/jobs/jobs/src/types.ts) and the client-safe [`view.ts`](../../packages/jobs/jobs/src/view.ts) leaf.
+Types shared by long-running producers, `ctx.jobs`, and job controls. The [runtime reference](../../packages/jobs/jobs/README.md) owns the seam contract; this page records the exact fields and variants from [`packages/jobs/jobs/src/types.ts`](../../packages/jobs/jobs/src/types.ts) and the client-safe [`view.ts`](../../packages/jobs/jobs/src/view.ts) leaf.
 
 ## Ids and status
 
@@ -59,8 +59,6 @@ interface JobSettledData extends JobRegisteredData {
   readonly cause: JobSettleCause
   /** True when done fulfilled; false for rejection or forced failure. Does not certify resource release. */
   readonly producerReported: boolean
-  /** Producer-reported cleanup failures; absence means unreported. */
-  readonly cleanupFailures?: number
   /** Terminal reason, including a recorded kill reason when applicable. */
   readonly detail?: string
 }
@@ -93,6 +91,11 @@ interface JobSpec {
   /** One-line model-facing label (the command; the delegation description). */
   label: string
   /**
+   * Optional human-readable description shown as the UI heading when present
+   * (falling back to {@link label} when omitted or blank).
+   */
+  description?: string
+  /**
    * Owning session. Access is fenced by it, and the owner's live Agent must be
    * the one currently registered under that id: its disposal cancels and
    * awaits the job. Omitting the owner creates an unowned job, open to any
@@ -101,6 +104,12 @@ interface JobSpec {
   owner?: SessionId
   /** Creating tool invocation, retained in the durable lifecycle records. */
   toolCall?: JobToolCall
+  /**
+   * True when a foreground caller registers this job at start only so a
+   * timeout can promote it via {@link JobRegistry.detach}. Attached jobs stay
+   * out of the UI roster and model `job_list` until detached.
+   */
+  attached?: boolean
   /**
    * Optional UTF-8 byte cap for each complete model-facing completion notice or
    * output read, including controller status metadata. Independent of ring
@@ -152,7 +161,7 @@ interface JobHandle {
 }
 ```
 
-`JobHooks.done` resolves after the producer releases its resources, not merely when work finishes. A job whose result is a value rather than a stream — a workflow's rendered result — returns it as `JobOutcome.result`; the model's first read after settlement carries it once.
+`JobHooks.done` resolves after the producer releases its resources. A producer can return a final value in `JobOutcome.result`. The model receives it once, on its first read after settlement.
 
 ```ts type-equiv
 /** Hooks through which the runtime controls and observes producer work. */
@@ -184,17 +193,16 @@ interface JobOutcome {
    */
   detail?: string
   /**
-   * Return value for jobs whose result is a value rather than a stream (a
-   * workflow's rendered result, a subagent's report). The output ring carries
-   * the stream; this is handed out once by the model's next {@link JobRegistry.read}.
+   * Exit code of the process the job ran, for a producer that runs one. A
+   * nonzero code on a `completed` job means the command reported failure while
+   * the job itself finished.
+   */
+  exitCode?: number
+  /**
+   * Final value delivered once by the model's next {@link JobRegistry.read}.
+   * The output ring carries streamed output separately.
    */
   result?: string
-  /**
-   * Cleanup failures the producer observed after its work settled. Absence
-   * means the producer did not report cleanup; zero is its report, not proof
-   * that every external resource is gone.
-   */
-  cleanupFailures?: number
 }
 ```
 
@@ -293,21 +301,25 @@ interface JobView {
   readonly kind: string
   /** The producer-supplied one-line label. */
   readonly label: string
+  /** Optional human-readable description shown as the UI heading when present. */
+  readonly description?: string
   /** Owning session; absent for an unowned job, which every caller can see. */
   readonly owner?: SessionId
   /** Producer-owned cap for complete model-facing notices and reads, in UTF-8 bytes. */
   readonly outputLimitBytes?: number
   /** Current lifecycle state. */
   readonly status: JobStatus
+  /**
+   * True while a foreground caller still awaits this job before promotion;
+   * absent once detached or for work started directly in the background.
+   */
+  readonly attached?: true
   /** The producer's live progress line (`3/10`, the current phase); cleared at settlement. */
   readonly progress?: string
   /** Terminal reason (`exit code: 3`); a recorded kill reason is merged in. */
   readonly detail?: string
-  /**
-   * Cleanup failures the producer reported with its terminal outcome. Absence
-   * means unreported; zero does not prove every external resource was released.
-   */
-  readonly cleanupFailures?: number
+  /** Exit code of the process the job ran, once settled, for a producer that reports one. */
+  readonly exitCode?: number
   /** Epoch ms when the job was registered. */
   readonly startedAt: number
   /** Epoch ms when the job settled; absent while live. */
@@ -354,8 +366,8 @@ The registry announces every commit through one filtered stream. Lifecycle event
  */
 type JobEvent =
   | {
-    /** Registration commit, progress line change, stopping transition, or removal from the visible set. */
-    readonly type: 'registered' | 'progress' | 'stopping' | 'removed'
+    /** Registration, progress, stopping, foreground detachment, or removal commit. */
+    readonly type: 'registered' | 'progress' | 'stopping' | 'detached' | 'removed'
     readonly job: JobView
   }
   | {
@@ -417,6 +429,9 @@ Host service backing the generated `ctx.remote.job` namespace.
  * Stream the jobs one session can see — its own plus every unowned job —
  * as whole-set frames: one on open, then one after each coalesced burst of
  * lifecycle commits. The stream has no natural end; the carrier closes it.
+ *
+ * The Gateway names this call's Session resource from `request.sessionId`
+ * through the session controller's resolver; no explicit reader is needed.
  * @param request - the session whose visible set to mirror.
  * @param signal - cancellation owned by the Remote stream carrier.
  * @returns the roster frames.
@@ -469,49 +484,6 @@ Implementations must honor these semantics:
 
 ```ts cordis-catalog
 /**
- * Query the exact synchronous producer delivery.
- * @param _agent - recipient.
- * @param _message - original message.
- * @returns true only inside a verified delivery.
- */
-isDeliveringWorkFeedback(_agent: Agent, _message: UserMessage): boolean
-
-/**
- * Deliver a canonical notice for the current settlement.
- * @param _event - original event.
- * @param _deliver - synchronous consumer.
- * @returns whether this provider delivered it.
- */
-deliverCompletionNotice(_event: Extract<JobEvent, { type: 'settled' }>, _deliver: (message: UserMessage) => void): boolean
-
-/**
- * Park automatic wakes for a stop-owned execution.
- * @param _id - exact job.
- * @param _caller - owner session.
- */
-suppressCompletionWake(_id: JobId, _caller: SessionId): void
-
-/**
- * Query stop ownership without changing collection.
- * @param _id - exact job.
- * @param _caller - owner session.
- * @returns whether a completion must remain quiet.
- */
-isCompletionWakeSuppressed(_id: JobId, _caller: SessionId): boolean
-
-/**
- * Check whether a terminal wait view identifies the specified owned job and
- * its producer fulfilled `done` for the first settlement.
- * A true result is the producer's release declaration, not independent
- * verification of its resources. Unsupported providers return false.
- * @param _view - the original view returned by {@link wait}.
- * @param _id - the captured job id.
- * @param _owner - the captured owning Session.
- * @returns whether the exact job's producer fulfilled `done`.
- */
-isProducerReportedForStop(_view: JobView, _id: JobId, _owner: SessionId): boolean
-
-/**
  * Preflight access, validation, owner cleanup, and implementation-owned
  * admission before starting and atomically registering work. Any preflight
  * rejection leaves no job id or execution resource. A throwing starter
@@ -546,32 +518,6 @@ abstract get(id: JobId, caller?: SessionId): JobView
  * @returns the chunks since the cursor, the lossy flag, the result once, and the post-read projection.
  */
 abstract read(id: JobId, caller?: SessionId): JobRead
-
-/**
- * Stage one model read without advancing the cursor. A successful tool
- * result must call {@link ackRead}; a failed, blocked, or cancelled delivery
- * calls {@link releaseRead}. The default consumes immediately for
- * registries that predate staged delivery.
- * @param id - job to read.
- * @param caller - reading session checked against the owner.
- * @returns the chunks, result once, post-read projection, and ack token.
- */
-stageRead(id: JobId, caller?: SessionId): JobReadStage
-
-/**
- * Commit a staged read after its tool result was accepted. Implementations
- * must make repeated acknowledgements harmless.
- * @param token - token returned by {@link stageRead}.
- * @param caller - reading session checked against the owner.
- */
-ackRead(token: object, caller?: SessionId): void
-
-/**
- * Discard a staged read without advancing the cursor, leaving it readable.
- * @param token - token returned by {@link stageRead}.
- * @param caller - reading session checked against the owner.
- */
-releaseRead(token: object, caller?: SessionId): void
 
 /**
  * Read retained ring output without moving the model cursor. Resume with
@@ -611,6 +557,15 @@ abstract kill(id: JobId, caller?: SessionId, reason?: string): 'requested' | 'al
 abstract wait(id: JobId, timeoutMs: number, caller?: SessionId, signal?: AbortSignal): Promise<JobView>
 
 /**
+ * Promote an attached foreground job into the background roster and announce
+ * `detached`. No-op when the job is already detached. Throws for an unknown
+ * or foreign job.
+ * @param id - job to detach.
+ * @param caller - detaching session checked against the owner.
+ */
+abstract detach(id: JobId, caller?: SessionId): void
+
+/**
  * Drop one settled job's record from the visible set and announce
  * `removed`. For a caller that collected the terminal state through its own
  * {@link wait} and never handed the id to the model, such as a shell tool's
@@ -630,7 +585,7 @@ abstract remove(id: JobId, caller?: SessionId): void
 abstract attachController(name: string): () => void
 ```
 
-Types: [Agent](core.md) · [SessionId](core.md) · [UserMessage](session.md)
+Types: [SessionId](core.md)
 
 Source: [`packages/jobs/jobs/src/index.ts`](../../packages/jobs/jobs/src/index.ts)
 <!-- END GENERATED cordis-surface -->

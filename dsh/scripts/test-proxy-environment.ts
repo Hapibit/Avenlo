@@ -41,9 +41,7 @@ export const TEST_PROXY_SETUP_FILE = './scripts/test-proxy-environment.ts'
  * @returns repository-relative config paths, sorted.
  */
 export function vitestConfigFiles(): string[] {
-  return globSync(['vitest*.ts', 'config/vitest/vitest*.ts'], { cwd: resolve(import.meta.dirname, '..') })
-    .map(file => file.replaceAll('\\', '/'))
-    .sort()
+  return globSync('vitest*.ts', { cwd: resolve(import.meta.dirname, '..') }).sort()
 }
 
 /**

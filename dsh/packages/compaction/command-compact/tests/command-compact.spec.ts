@@ -3,8 +3,9 @@ import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import CommandRuntime, { type CommandResult } from '@deepseek-ai/dsh-commands'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { CompactionId } from '@deepseek-ai/dsh-compaction/types'
 import {
-  CompactionId,
   CompactionEngine,
   ManualCompactionError,
   type CompactionAgentContext,
@@ -12,10 +13,11 @@ import {
   type CompactionTrigger,
   type ManualCompactAgentContext,
 } from '@deepseek-ai/dsh-compaction'
-import { Session, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import { type SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import { createUnpublishedSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import * as commandCompact from '@deepseek-ai/dsh-command-compact'
 
-const COMPACTION_ID = CompactionId('command-compact-test')
+const COMPACTION_ID = brandString<CompactionId>('command-compact-test')
 
 const RESULT: CompactionResult = {
   compactionId: COMPACTION_ID,
@@ -32,11 +34,7 @@ class StubCompactionEngine extends CompactionEngine {
   result: CompactionResult | null = RESULT
   failure: unknown
   operation: (() => Promise<CompactionResult | null>) | undefined
-  calls: {
-    agent: ManualCompactAgentContext
-    signal: AbortSignal
-    options?: Parameters<CompactionEngine['compactNow']>[3]
-  }[] = []
+  calls: { agent: ManualCompactAgentContext; signal: AbortSignal }[] = []
 
   override compactIfNeeded(
     _agent: CompactionAgentContext,
@@ -54,9 +52,8 @@ class StubCompactionEngine extends CompactionEngine {
     agent: ManualCompactAgentContext,
     signal: AbortSignal,
     sourceCommandId?: Parameters<CompactionEngine['compactNow']>[2],
-    options?: Parameters<CompactionEngine['compactNow']>[3],
   ): Promise<CompactionResult | null> {
-    this.calls.push({ agent, signal, ...(options === undefined ? {} : { options }) })
+    this.calls.push({ agent, signal })
     if (this.operation !== undefined) return this.operation()
     return this.failure === undefined
       ? Promise.resolve(this.result === null ? null : this.appendResult(agent, this.result, sourceCommandId))
@@ -97,36 +94,17 @@ interface Harness {
 
 async function harness(): Promise<Harness> {
   const ctx = new Context()
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(CommandRuntime)
   const compact = new StubCompactionEngine(ctx)
   const plugin = await ctx.plugin(commandCompact)
-  const session = Session.create(SessionId('command-compact'))
-  const inbox: Agent['inbox'] = {
-    nextTurn: [],
-    nextStep: [],
-    clear() {},
-    append() {},
-    prepend() {},
-    replace: () => false,
-    remove: () => false,
-    splice: () => [],
-  }
-  const agent: Agent = {
-    id: session.id,
-    options: {},
+  const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('command-compact') })
+  const agent = {
     session,
-    inbox,
     status: 'idle',
-    ctx,
-    cancel() {},
-    whenIdle: () => Promise.resolve(),
-    runMaintenance: task => task(new AbortController().signal),
-    send() {},
-    followup() {},
-    steer() {},
-    inject() {},
-    tryGenerateEphemeral: async () => ({ kind: 'unavailable' }),
-  }
+    options: {},
+    reserveTurnAdmission: () => () => undefined,
+  } as unknown as Agent
   return { ctx, compact, agent, plugin }
 }
 
@@ -190,7 +168,6 @@ describe('@deepseek-ai/dsh-command-compact registration', () => {
       definitionId: '@deepseek-ai/dsh-command-compact',
       name: 'compact',
       description: 'Compact older conversation history',
-      input: { hint: '[focus]' },
     })
 
     await test.plugin.dispose()
@@ -212,7 +189,7 @@ describe('/compact human command', () => {
     expect(test.compact.calls).toEqual([{ agent: test.agent, signal: controller.signal }])
   })
 
-  it('returns direct no-history, forwards optional focus with savings receipt, and rejects oversized focus', async () => {
+  it('returns direct no-history and argument-rejection results', async () => {
     const test = await harness()
     test.compact.result = null
     const empty = await run(test)
@@ -222,24 +199,13 @@ describe('/compact human command', () => {
     })
     expect(empty.commandId).toBe(expectLastLifecycle(test, '', empty.result))
 
-    test.compact.result = { ...RESULT, shadowedTokenCount: 1000, summaryTokenCount: 120 }
-    const focused = await run(test, ' preserve API contracts')
-    expect(focused.result).toEqual({
-      kind: 'success',
-      text: 'Compacted 3 history items (~1000 -> ~120 tokens, -88%) (focus: preserve API contracts).',
-      sourceEventSeq: RESULT.summarySeq,
-    })
-    expect(focused.commandId).toBe(expectLastLifecycle(test, ' preserve API contracts', focused.result))
-    expect(test.compact.calls.at(-1)?.options).toEqual({ focus: 'preserve API contracts' })
-
-    const tooLong = ` ${'x'.repeat(501)}`
-    const rejected = await run(test, tooLong)
+    const rejected = await run(test, ' now')
     expect(rejected.result).toEqual({
       kind: 'error',
-      text: 'Compaction focus instruction must be 500 characters or fewer.',
+      text: 'Usage: /compact (no arguments)',
     })
-    expect(rejected.commandId).toBe(expectLastLifecycle(test, tooLong, rejected.result))
-    expect(test.compact.calls).toHaveLength(2)
+    expect(rejected.commandId).toBe(expectLastLifecycle(test, ' now', rejected.result))
+    expect(test.compact.calls).toHaveLength(1)
   })
 
   it.each([

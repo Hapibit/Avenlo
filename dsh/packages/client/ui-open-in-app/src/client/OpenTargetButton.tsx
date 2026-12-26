@@ -1,13 +1,12 @@
-/** Shared file and directory opener: one default action, application menu, and per-gesture feedback. */
-import { useRef, useState } from 'react'
+/** Shared file and directory opener: one default action, application menu, and one reported outcome per gesture. */
+import { useCallback, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import {
   IconChevronDownOutlineRegular, IconFolderOpenOutlineRegular, IconRightUpOutlineRegular, Menu, Tooltip,
-} from '@deepseek-ai/dsh-client-ui-primitives'
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ShortcutCatalogEntry } from '@deepseek-ai/dsh-client-shortcuts/client'
-import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
-import type { OpenInAppPathFailure } from './open-path.ts'
-import { useOpenFailureToast } from './open-failure-toast.tsx'
+import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type { OpenInAppOutcome } from './outcome.ts'
 import type { NS } from './locales.ts'
 import css from './OpenTargetButton.module.css'
 
@@ -21,8 +20,14 @@ export interface OpenTargetApplication {
 /** Opening intent; default selection remains owned by the target's adapter. */
 export type OpenTargetOperation = { readonly kind: 'default' } | { readonly kind: 'application'; readonly id: string } | { readonly kind: 'reveal' }
 
+/** Seat a contribution sends one settled gesture to for app-wide announcement. */
+export interface OpenTargetReporter {
+  /** Report the settled outcome; `{ kind: 'skipped' }` announces nothing. */
+  readonly report: (outcome: OpenInAppOutcome) => void
+}
+
 /** Inputs shared by both target adapters and the file empty-state action. */
-export interface OpenTargetButtonProps {
+export interface OpenTargetButtonProps extends OpenTargetReporter {
   readonly shortcut?: Pick<ShortcutCatalogEntry, 'keys' | 'aria'> | undefined
   readonly kind: 'file' | 'directory'
   readonly applications: readonly OpenTargetApplication[]
@@ -31,52 +36,36 @@ export interface OpenTargetButtonProps {
   readonly busy?: boolean
   readonly loading?: boolean
   readonly prominent?: boolean
-  readonly monochromeTriggerIcon?: boolean | undefined
   readonly t: TranslateNS<typeof NS>
-  readonly execute: (operation: OpenTargetOperation) => Promise<OpenInAppPathFailure | null>
+  /** Resolve every gesture to an outcome, including Host and transport failures; never reject. */
+  readonly execute: (operation: OpenTargetOperation) => Promise<OpenInAppOutcome>
   readonly refresh?: () => void
 }
 
 /**
- * Serialize gestures and announce their failures through the initiating control's toast.
- * @param execute - target adapter that returns the failure to announce, or null.
- * @param t - localized control copy.
- * @returns the pending state, feedback, and guarded action callback.
+ * Serialize gestures and report the outcome each one settles on to the app-wide
+ * announcer, which outlives this control and the panel holding it.
+ * @param execute - target adapter that settles on the gesture's outcome.
+ * @param report - announcement seat the settled outcome is sent to.
+ * @returns the pending state and the guarded action callback.
  */
-export function useOpenTargetGesture(execute: OpenTargetButtonProps['execute'], t: TranslateNS<typeof NS>): {
+export function useOpenTargetGesture(
+  execute: OpenTargetButtonProps['execute'], report: OpenTargetButtonProps['report'],
+): {
   pending: boolean
-  toast: ReactNode
   act: (operation: OpenTargetOperation) => void
 } {
   const [pending, setPending] = useState(false)
   const inFlight = useRef(false)
-  const { toast, show } = useOpenFailureToast()
   return {
     pending,
-    toast,
     act: (operation) => {
       if (inFlight.current) return
       inFlight.current = true
       setPending(true)
-      void execute(operation).then((failure) => {
-        if (failure !== null) show(t(`path.${failure}`))
-      }).finally(() => { inFlight.current = false; setPending(false) })
+      void execute(operation).then(report).finally(() => { inFlight.current = false; setPending(false) })
     },
   }
-}
-
-/** Crisp monochrome folder outline used in session header toolbars so compact triggers stay unified with adjacent SVGs. */
-function HeaderDirectoryGlyph({ size = 16 }: { size?: number }): ReactNode {
-  return (
-    <svg width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
-      <path
-        d="M3 5.75C3 4.78 3.78 4 4.75 4H7.95C8.4 4 8.83 4.2 9.12 4.55L10.18 5.85H15.25C16.22 5.85 17 6.63 17 7.6V14.25C17 15.22 16.22 16 15.25 16H4.75C3.78 16 3 15.22 3 14.25V5.75Z"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        strokeLinejoin="round"
-      />
-    </svg>
-  )
 }
 
 /** One application image with a per-image fallback, shared by main and menu buttons. */
@@ -91,12 +80,12 @@ function ApplicationIcon({ source, size = 14 }: { source: string | null; size?: 
  * Render identical split buttons for files and directories. File reveal always
  * stays last; it is the default only when no application is registered.
  * @param props - target applications, default selection, and operations.
- * @returns the control and its transient failure feedback.
+ * @returns the control alone: its settled outcomes are announced by the seat it reports to.
  */
 export function OpenTargetButton(props: OpenTargetButtonProps): ReactNode {
   const { applications, defaultId, kind, t } = props
   const [menuOpen, setMenuOpen] = useState(false)
-  const { pending, toast, act } = useOpenTargetGesture(props.execute, t)
+  const { pending, act } = useOpenTargetGesture(props.execute, props.report)
   // Files open through an application whenever one is registered: the OS-marked
   // default when the Host reported one, else the first entry in the Shell's
   // preference order. Reveal is only promoted with no registered application, so
@@ -108,7 +97,11 @@ export function OpenTargetButton(props: OpenTargetButtonProps): ReactNode {
   const hasMenu = props.loading === true || props.failed || applications.length + (kind === 'file' ? 1 : 0) > 1
   const revealDefault = kind === 'file' && preferred === undefined && props.loading !== true
   const primaryLabel = preferred === undefined ? t('path.reveal') : t('open.title', { app: preferred.name })
-  const run = (operation: OpenTargetOperation): void => { setMenuOpen(false); act(operation) }
+  const run = useCallback((operation: OpenTargetOperation): void => { setMenuOpen(false); act(operation) }, [act])
+  const onMenuClose = useCallback((): void => { setMenuOpen(false) }, [])
+  const onMenuSelect = useCallback((id: string): void => {
+    run(id === 'reveal' ? { kind: 'reveal' } : { kind: 'application', id: id.slice(4) })
+  }, [run])
   const primary = (): void => {
     if (revealDefault) { run({ kind: 'reveal' }); return }
     // The Host's default marker is best effort. With none, request the application
@@ -120,64 +113,53 @@ export function OpenTargetButton(props: OpenTargetButtonProps): ReactNode {
     ? <span className={css.skeleton} data-open-target-skeleton aria-hidden="true" style={{ width: props.prominent ? 18 : 13, height: props.prominent ? 18 : 13 }} />
     : revealDefault
       ? <IconFolderOpenOutlineRegular size={props.prominent ? 18 : 13} />
-      : props.monochromeTriggerIcon === true && kind === 'directory' && !props.prominent
-        ? <HeaderDirectoryGlyph size={16} />
-        : <ApplicationIcon key={preferred?.icon} source={preferred?.icon ?? null} size={props.prominent ? 18 : 13} />
+      : <ApplicationIcon key={preferred?.icon} source={preferred?.icon ?? null} size={props.prominent ? 18 : 13} />
   return (
-    <>
-      <Menu
-        className={css.menuAnchor}
-        open={menuOpen && !disabled && hasMenu}
-        autoFocus
-        portal
-        dense
-        align="end"
-        onClose={() => { setMenuOpen(false) }}
-        items={[
-          ...applications.map(app => ({
-            id: `app:${app.id}`,
-            icon: <ApplicationIcon key={app.icon} source={app.icon} />,
-            label: app.id === preferred?.id ? t('path.appDefault', { app: app.name }) : app.name,
-          })),
-          ...(props.failed ? [{ id: 'unavailable', label: t('path.appsError'), disabled: true }] : []),
-        ]}
-        footer={kind === 'file' ? [{
-          id: 'reveal', icon: <IconFolderOpenOutlineRegular />,
-          label: revealDefault ? t('path.appDefault', { app: t('path.reveal') }) : t('path.reveal'),
-        }] : []}
-        onSelect={(id) => { run(id === 'reveal' ? { kind: 'reveal' } : { kind: 'application', id: id.slice(4) }) }}
-        anchor={(
-          <div className={css.split} data-open-target={kind} data-size={props.prominent ? 'large' : 'compact'}
-            data-open={menuOpen && !disabled ? 'true' : undefined}
-            data-open-path={kind === 'file' && !props.prominent ? '' : undefined} data-state={disabled ? 'busy' : 'idle'}>
-            <Tooltip portal label={primaryLabel} shortcutKeys={props.shortcut?.keys} side="bottom" delayMs={500}>
-              <button type="button" className={css.main} disabled={disabled} aria-label={props.prominent ? undefined : primaryLabel}
-                aria-keyshortcuts={props.shortcut?.aria}
-                data-open-path-open={kind === 'file' && !props.prominent ? '' : undefined}
-                data-open-path-unpreviewable={props.prominent ? '' : undefined} onClick={primary}>
-                {icon}
-                {props.prominent
-                  ? (revealDefault ? t('path.reveal') : t('path.open'))
-                  : kind === 'directory' && (
-                    <span className={css.compactLabel} aria-hidden="true">{t('path.open')}</span>
-                  )}
-              </button>
-            </Tooltip>
-            {hasMenu && <button
-              type="button" className={css.chevron} disabled={disabled}
-              aria-haspopup="menu" aria-expanded={menuOpen && !disabled} aria-label={t('path.more')}
-              data-open-path-more={kind === 'file' && !props.prominent ? '' : undefined}
-              onClick={() => {
-                if (!menuOpen) props.refresh?.()
-                setMenuOpen(value => !value)
-              }}
-            >
-              <IconChevronDownOutlineRegular size={props.prominent ? 14 : 10} />
-            </button>}
-          </div>
-        )}
-      />
-      {toast}
-    </>
+    <Menu
+      className={css.menuAnchor}
+      open={menuOpen && !disabled && hasMenu}
+      autoFocus
+      portal
+      dense
+      align="end"
+      onClose={onMenuClose}
+      items={[
+        ...applications.map(app => ({
+          id: `app:${app.id}`,
+          icon: <ApplicationIcon key={app.icon} source={app.icon} />,
+          label: app.id === preferred?.id ? t('path.appDefault', { app: app.name }) : app.name,
+        })),
+        ...(props.failed ? [{ id: 'unavailable', label: t('path.appsError'), disabled: true }] : []),
+      ]}
+      footer={kind === 'file' ? [{
+        id: 'reveal', icon: <IconFolderOpenOutlineRegular />,
+        label: revealDefault ? t('path.appDefault', { app: t('path.reveal') }) : t('path.reveal'),
+      }] : []}
+      onSelect={onMenuSelect}
+      anchor={(
+        <div className={css.split} data-open-target={kind} data-size={props.prominent ? 'large' : 'compact'}
+          data-open-path={kind === 'file' && !props.prominent ? '' : undefined} data-state={disabled ? 'busy' : 'idle'}>
+          <Tooltip portal label={primaryLabel} shortcutKeys={props.shortcut?.keys} side="bottom" delayMs={500}>
+            <button type="button" className={css.main} disabled={disabled} aria-label={props.prominent ? undefined : primaryLabel}
+              aria-keyshortcuts={props.shortcut?.aria}
+              data-open-path-open={kind === 'file' && !props.prominent ? '' : undefined}
+              data-open-path-unpreviewable={props.prominent ? '' : undefined} onClick={primary}>
+              {icon}{(props.prominent) && (revealDefault ? t('path.reveal') : t('path.open'))}
+            </button>
+          </Tooltip>
+          {hasMenu && <button
+            type="button" className={css.chevron} disabled={disabled}
+            aria-haspopup="menu" aria-expanded={menuOpen && !disabled} aria-label={t('path.more')}
+            data-open-path-more={kind === 'file' && !props.prominent ? '' : undefined}
+            onClick={() => {
+              if (!menuOpen) props.refresh?.()
+              setMenuOpen(value => !value)
+            }}
+          >
+            <IconChevronDownOutlineRegular size={props.prominent ? 14 : 10} />
+          </button>}
+        </div>
+      )}
+    />
   )
 }

@@ -16,9 +16,11 @@
  * construction. The persisted `SessionEvent.ignorable` marker is the
  * compatibility mechanism; event-name registration was rejected because
  * it does not classify omission safety and would make reads
- * composition-dependent (see `docs/persistence-catalog.md`).
+ * composition-dependent. The rationale is in
+ * `.agents/notes/implemented/architecture/2026-08-30-retain-ignorable-external-session-events.md`.
  */
 export const KNOWN_SESSION_EVENT_TYPES: ReadonlySet<string> = new Set([
+  'action-cards/decision',
   'agent-preset/selected',
   'agent/inbox/spliced',
   'approval/asked',
@@ -26,7 +28,6 @@ export const KNOWN_SESSION_EVENT_TYPES: ReadonlySet<string> = new Set([
   'approval/policy',
   'assistant/attempt',
   'assistant/message',
-  'avenlo/tool-deferral',
   'command/done',
   'command/run',
   'compaction/end',
@@ -35,6 +36,7 @@ export const KNOWN_SESSION_EVENT_TYPES: ReadonlySet<string> = new Set([
   'compaction/summary',
   'deliverables/presented',
   'developer/message',
+  'environment/change',
   'feedback/message-delete',
   'feedback/message-put',
   'feedback/record',
@@ -66,6 +68,7 @@ export const KNOWN_SESSION_EVENT_TYPES: ReadonlySet<string> = new Set([
   'team/member',
   'team/message/delivered',
   'team/message/queued',
+  'team/mode',
   'team/task',
   'todo/write',
   'tool-workflow/agent-end',
@@ -81,6 +84,7 @@ export const KNOWN_SESSION_EVENT_TYPES: ReadonlySet<string> = new Set([
   'user/message',
   'web/deepseek-search-llm-request',
   'working-directory/change',
+  'workspace-root/change',
   'workspace/changes',
 ])
 

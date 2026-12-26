@@ -3,26 +3,29 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write docs/subsystems/subagent.md
 /subagents:
-  en: 9d48a27a49585a3d
-  zh: 89da32c8a16c290a
+  en: 3d828004dee084c6
+  zh: f71296b677691151
 /subagents/capabilities-and-activation-requests:
-  en: 8c92b131f67997f6
-  zh: c2dc606a0859420c
+  en: 5747410f3e09dc6e
+  zh: 86270b2a89b98a27
 /subagents/local-children-and-activations:
-  en: 6f87231d18d82916
-  zh: 9f064b23058f8766
-/subagents/messages-and-interruption:
-  en: 623b06b3c12540bc
-  zh: f56c6341e1c62768
+  en: 8c2d4b6af9e6b52c
+  zh: a4eb364ec2744f2e
+/subagents/agent-names:
+  en: 55b2912080a2b021
+  zh: d234521ecce44275
+/subagents/messages-interruption-and-model-selection:
+  en: 96138a0f582c3bd5
+  zh: deaba33420e49c8c
 /subagents/durable-enumeration:
-  en: 30c3607a969696ce
-  zh: e6359cdf22b1e235
+  en: f656b49b6f8fd414
+  zh: 789887ddab123d61
 /subagents/results-and-backend-handles:
   en: 69ea5bed7d9fb64a
   zh: b187a822b813e80a
 /subagents/the-provider-contract-subagentprovider:
-  en: 226ba8094a8cf96c
-  zh: 719678662905d1eb
-/subagents/durable-enumeration-listchildren-listdescendants-and-their-entries:
-  en: 851dbfcafed04495
-  zh: f715b1c4397cfff9
+  en: f7c38d84b07a0c37
+  zh: c248986279568025
+/subagents/durable-enumeration-listdescendants-and-catalog-entries:
+  en: 8eebf97fd8893a2e
+  zh: 9ebeee77abed93a6

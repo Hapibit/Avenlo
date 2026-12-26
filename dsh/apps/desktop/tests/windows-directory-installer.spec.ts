@@ -3,54 +3,45 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { expect, it } from 'vitest'
-import { directoryInstallerExits, directoryInstallSection, directoryUninstaller } from '../scripts/windows-directory-installer.mjs'
+import { directoryInstallerExits, directoryInstallSection, directoryInstallUtil, directoryUninstaller } from '../scripts/windows-directory-installer.mjs'
 
 const require = createRequire(import.meta.url)
 const section = readFileSync(join(dirname(require.resolve('app-builder-lib/package.json')),
   'templates/nsis/installSection.nsh'), 'utf8')
-const installer = readFileSync(new URL('../scripts/installer.nsh', import.meta.url), 'utf8')
-const pathRules = readFileSync(new URL('../installer/path.nsh', import.meta.url), 'utf8')
+
+it('retains data without preserving obsolete registrations when uninstalling another directory', () => {
+  const source = readFileSync(join(dirname(require.resolve('app-builder-lib/package.json')), 'templates/nsis/include/installUtil.nsh'), 'utf8')
+  const adapted = directoryInstallUtil(source)
+  expect(adapted).toContain('${if} $installationDir == $INSTDIR\n      StrCpy $0 "$0 --updated"\n    ${endif}')
+  expect(adapted).toContain('"$uninstallerFileNameTemp" /S /KEEP_APP_DATA $0 _?=$installationDir')
+  expect(adapted).toContain('"$uninstallerFileName" /S /KEEP_APP_DATA $0 _?=$installationDir')
+  expect(directoryInstallUtil(source.replaceAll('\n', '\r\n'))).toBe(adapted)
+  expect(() => directoryInstallUtil(source.replace('StrCpy $0 "$0 --updated"', ''))).toThrow('template changed')
+  expect(() => directoryInstallUtil(source + source)).toThrow('template changed')
+})
 
 it('keeps data cleanup out of the upstream template while retaining application removal and registration cleanup', () => {
   const source = readFileSync(join(dirname(require.resolve('app-builder-lib/package.json')), 'templates/nsis/uninstaller.nsh'), 'utf8')
   const adapted = directoryUninstaller(source)
   expect(adapted).not.toContain('--delete-app-data')
+  expect(adapted).toContain('Goto dshUninstallFinished')
+  expect(adapted.indexOf('Goto dshUninstallFinished')).toBeLessThan(adapted.indexOf('WinShell::UninstAppUserModelId'))
+  expect(adapted).toContain('Call un.FinishCleanup')
+  expect(adapted).toContain('UninstallNote')
   expect(adapted).not.toContain('RMDir /r "$APPDATA')
   expect(adapted).toContain('!insertmacro customUnInstall')
+  expect(adapted.indexOf('!insertmacro customUnInstall')).toBeLessThan(adapted.indexOf('DeleteRegKey SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}"'))
   expect(adapted).toContain('DeleteRegKey SHELL_CONTEXT "${UNINSTALL_REGISTRY_KEY}"')
   expect(adapted).toContain('DeleteRegKey SHELL_CONTEXT "${UNINSTALL_REGISTRY_KEY_2}"')
   expect(directoryUninstaller(source.replaceAll('\n', '\r\n'))).toBe(adapted)
   expect(adapted).toContain('RMDir /r "\\\\?\\$INSTDIR"')
-  const remove = adapted.indexOf('RMDir /r "\\\\?\\$INSTDIR"')
-  const cleanup = adapted.indexOf('!insertmacro customUnInstall')
-  const registry = adapted.indexOf('DeleteRegKey SHELL_CONTEXT "${UNINSTALL_REGISTRY_KEY}"')
-  expect(cleanup).toBeGreaterThan(remove)
-  expect(cleanup).toBeLessThan(registry)
-  const removalGate = adapted.slice(remove, cleanup)
-  expect(removalGate).toContain('${If} ${Errors}')
-  expect(removalGate).toContain('GetFileAttributesW')
-  expect(removalGate).toContain('SetErrorLevel 2')
-  expect(removalGate).toContain('Abort')
+  expect(adapted).toContain('Rename "\\\\?\\$INSTDIR$R0\\$R2" "\\\\?\\$PLUGINSDIR\\old-install$R0\\$R2"')
+  expect(adapted).toContain('Rename "\\\\?\\$PLUGINSDIR\\old-install$R0\\$R2" "\\\\?\\$INSTDIR$R0\\$R2"')
+  expect(adapted).not.toContain('"$INSTDIR$R0')
+  expect(adapted).not.toContain('"$PLUGINSDIR\\old-install')
+  expect(() => directoryUninstaller(source.replace('  # delete the installed files\n', ''))).toThrow('template changed')
   expect(() => directoryUninstaller(source.replace('  Var /GLOBAL isDeleteAppData\n', ''))).toThrow('template changed')
   expect(() => directoryUninstaller(source.replace('  DeleteRegKey SHELL_CONTEXT "${UNINSTALL_REGISTRY_KEY}"', ''))).toThrow('template changed')
-})
-
-it('normalizes the silent target before checking for the running application', () => {
-  const init = installer.match(/^!macro customInit\n([\s\S]*?)^!macroend/mu)?.[1]
-  expect(init).toBeDefined()
-  const preflight = init?.indexOf('Call InstallerPreflight') ?? -1
-  const running = init?.indexOf('Call InstallerCheckAppRunning') ?? -1
-  expect(preflight).toBeGreaterThan(-1)
-  expect(running).toBeGreaterThan(preflight)
-  expect(init?.slice(preflight, running)).toContain('Quit')
-})
-
-it('uses the same trailing-separator normalization for path validation and registered ownership checks', () => {
-  expect(pathRules).toContain('!insertmacro InstallerTrimTrailingSeparators $InstallerPath')
-  expect(pathRules).toContain('!insertmacro InstallerTrimTrailingSeparators $0')
-  const adapted = directoryInstallSection(section)
-  expect(adapted).toContain('!insertmacro InstallerTrimTrailingSeparators $R4')
-  expect(adapted.indexOf('!insertmacro InstallerTrimTrailingSeparators $R4')).toBeLessThan(adapted.indexOf('${If} $R4 == $INSTDIR'))
 })
 
 it.each(['allowOnlyOneInstallerInstance.nsh', 'installUtil.nsh'])('cleans staged files before %s exits', (helper) => {

@@ -1,5 +1,5 @@
 ---
-description: "Web GUI 的客户端命令 API 与全局 Cmd+K/Ctrl+K 命令面板：/ 命令 source、三类派发、会话级命令目录，以及 popupSelect 与 action 注册；供用户与维护者阅读。"
+description: "Web GUI 的客户端命令 API：/ 命令 source、三类派发、会话级命令目录，以及面向业务包的 popupSelect 与 action 注册；供斜杠命令的用户与维护者阅读。"
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-在输入框键入 `/` 可打开 `popupSelect` 弹窗（`/model`、`/permission`）、触发客户端动作、进入宿主命令输入或直接执行，斜杠命令绝不会静默降级为普通提示词。业务包通过 `ctx.commandUi` 注册或装饰命令，同时保留宿主目录行与参数声明。空格与回车按会话目录将命令解析为 `leadingInput`、`popupSelect`、`action` 或 `execute`。按 `Cmd+K` 或 `Ctrl+K` 可打开 `shell.overlay` 中的全局 `CommandPalette`，模糊检索快捷动作、导航面板、工作区、会话、斜杠命令与主题。
+键入 `/` 命令会打开已注册的弹窗、运行客户端动作、进入宿主命令的输入或直接执行，命令行不会被静默降级为普通提示词。业务包通过 `ctx.commandUi` 注册 popupSelect（`/model`、`/permission`）或 action，也可用这两种方式装饰既有宿主命令，同时保留其目录行与参数声明。空格与回车根据会话目录解析命令行：带 `input` 的宿主描述符是 `leadingInput`，注册了 `CommandUiSpec` 的是 `popupSelect` 或 `action`，其余是 `execute`。
 
 ## 目录
 
@@ -25,7 +25,7 @@ kind: "package-reference"
 <a id="use-this-package"></a>
 ## 使用本包
 
-与 `ui-input-trigger` 及 `ui-conversation` 一起挂载本插件；`/` source 随即出现在触发菜单中，业务包经 `ctx.commandUi` 注册自己的命令表面。键入 `/model` 打开已注册的弹窗；带参数声明的宿主命令打开其输入或直接执行。弹窗持有 composer 焦点：键入即在已加载的行上本地筛选，`↑`／`↓` 在行间移动，回车与 `Tab` 接受高亮行，Escape 与 `Shift+Tab` 把焦点还给 composer。高亮落在选项标记为会话当前值的行上，因此在刚打开的弹窗上接受即确认当前值。composer 的 `+` 按钮与键入的 `/` 打开同一个菜单：「添加」小节（文件、目标、计划、反馈）与「指令」小节（压缩、权限、模型、下载日志）按使用频次排列，每行带图标、本地化的标题与说明，本地化标题与命令名不同时还显示命令名作为别名。
+与 `ui-input-trigger` 及 `ui-conversation` 一起挂载本插件；`/` source 随即出现在触发菜单中，业务包经 `ctx.commandUi` 注册自己的命令表面。键入 `/model` 打开已注册的弹窗；带参数声明的宿主命令打开其输入或直接执行。桌面端的弹窗自动聚焦搜索框。手机和平板需要点击搜索框，遵循共享的[文字输入框聚焦策略](../ui-primitives/README.zh.md#use-this-package)。搜索框聚焦后，键入即在已加载的行上本地筛选，`↑`／`↓` 在行间移动，回车与 `Tab` 接受高亮行，Escape 与 `Shift+Tab` 把焦点还给 composer。高亮落在选项标记为会话当前值的行上，因此在刚打开的弹窗上接受即确认当前值。composer 的 `+` 按钮与键入的 `/` 打开同一个菜单：「添加」小节（文件、目标、计划、反馈）与「指令」小节（压缩、权限、模型、下载日志）按使用频次排列，每行带图标、本地化的标题与说明，本地化标题与命令名不同时还显示命令名作为别名。
 
 ### 种类与装饰
 
@@ -35,7 +35,7 @@ popupSelect 规格可提供 `searchLabels()`，在每次打开时解析占位文
 
 选项可携带 `group: { name, label }`：`name` 标识分组，`label` 提供本地化吸顶标题。同名选项归入同一组；分组保持在已加载选项中首次出现的顺序，即使查询隐藏了较早的行也不变。未分组选项在首次出现的位置组成一个无标题区块。没有匹配行的分组会隐藏。
 
-可选的 `searchMode` 默认为 `'substring'`，不区分大小写地匹配 `label` 与 `detail` 的子串，不进行相关性排序。`'fuzzy-label'` 仅匹配标签中按顺序、不区分大小写的子序列，并在组内排序：前缀优先，其次按匹配得分，最后按原始行顺序。两种模式均忽略查询首尾空格；空查询按分组顺序保留所有行。渲染、键盘导航与选择使用相同的筛选顺序。`/model` 启用 `'fuzzy-label'`；其他命令未显式启用时仍使用子串匹配。
+弹窗搜索使用共享的[文本搜索](../../util/text-search/README.zh.md)：标签模糊匹配，详情按子串匹配，各行在组内按匹配程度排序。空查询按分组顺序保留所有行。渲染、键盘导航与选择使用相同的筛选顺序。
 
 ### 内置行的展示面
 
@@ -45,29 +45,21 @@ popupSelect 规格可提供 `searchLabels()`，在每次打开时解析占位文
 
 composer 携带图片或通用文件提交时，只有声明了 `input.attachments` 的宿主命令继续。其余命令路径都会抛出本地化的 `attachmentsUnsupported` 拒绝，以瞬态 toast 呈现，草稿与附件卡保持原位。处理器出错时保留相同草稿状态供用户重试。
 
-### 全局命令面板（`Cmd+K` / `Ctrl+K`）
-
-[`src/client/CommandPalette.tsx`](src/client/CommandPalette.tsx) 注册到 `shell.overlay` slot（`id: 'command-palette'`，`order: 20`），关闭时保持零视觉占位。按 `Cmd+K`（macOS）或 `Ctrl+K`（Windows/Linux）开关面板；当焦点或事件目标位于 `[data-mod-k-owner]` 或 `<input type="search">` 内时主动让出 `Mod+K`，避免抢占专用搜索框快捷键。
-
-[`src/client/palette-model.ts`](src/client/palette-model.ts) 直接对接实时客户端服务（无静态占位数据），覆盖 6 类条目：`quick`（快捷动作）、`navigation`（导航面板）、`workspaces`（工作区）、`sessions`（最多 12 条未归档根会话）、`commands`（已注册斜杠命令）与 `theme`（`light` / `dark` / `system`），涵盖当前激活的 `main` 面板、MCP 服务器标签页（`pluginNavigation.openMcp()` / `plugins.tab` `'mcp-servers'`）及各 `settings.section` 分区。多词模糊打分（`scorePaletteItem`）按精确匹配 > 前缀 > 词边界 > 子串 > 单词有序子序列排序；支持 `↑`/`↓` 切换、`Enter` 执行与 `Escape` 关闭。
-
 -----
 
 <a id="understand-the-implementation"></a>
 ## 理解实现
 
-弹窗选择面板撑满 composer 浮层宽度，与斜杠菜单一致。弹窗搜索框在浅／深色主题下均保持背景和边框透明。分组选项使用 [ui-primitives](../ui-primitives/README.zh.md#understand-the-implementation) 共享的 `MenuGroup` 标题与 `observeStickyMenuGroups`；普通 effect 负责异步观察，并在渲染分组变化时清理和重建观察器。菜单采用共享 `MenuSurface` 材质，包括用于背景模糊的 macOS 底层；自定义内容遵循[菜单规则](../../../docs/web-styling.zh.md#component-rules)。
+弹窗选择面板撑满 composer 浮层宽度，与斜杠菜单一致。弹窗搜索框在浅／深色主题下均保持透明背景，文字缩进与选项行和分组标题一致。分组选项使用 [ui-primitives](../ui-primitives/README.zh.md#understand-the-implementation) 共享的 `MenuGroup` 标题与 `observeStickyMenuGroups`；普通 effect 负责异步观察，并在渲染分组变化时清理和重建观察器。菜单采用共享 `MenuSurface` 材质，包括用于背景模糊的 macOS 底层；自定义内容遵循[菜单规则](../../../docs/web-styling.zh.md#component-rules)。
 
 <details>
 <summary>实现细节——点击展开</summary>
 
-`src/client/contract.ts` 定义贡献项和装饰的注册接口，以及 `dismiss(name)`：它关闭该命令已打开的弹窗与确认对话框，中止待完成的选项加载，阻止晚到结果重新打开弹窗，并保留 composer 草稿。`CommandDirectory` 负责会话级协议缓存，并通过 `resolution.ts` 解析输入命令；该模块负责内置命令标识匹配和本地化输入写法。`matchSpace` 同步读取就绪缓存，`matchEnter` 等待缓存就绪，预热失败或取消时拒绝。转发的目录和连接事件使缓存失效。宿主执行匹配的命令后，本浏览器发布 `command/executed`，其他客户端只观察持久命令事件。`PopupSelectController` 负责弹窗状态，`PopupSelectView` 占据输入浮层。`presentation.ts` 负责行标题、图标和分节，展示与解析辅助函数均留在插件内部。
+`src/client/contract.ts` 定义贡献项和装饰的注册接口，以及 `dismiss(name)`：它关闭该命令已打开的弹窗与确认对话框，中止待完成的选项加载，阻止晚到结果重新打开弹窗，并保留 composer 草稿。`CommandDirectory` 负责会话级协议缓存，并通过共享的 [`dsh-commands/builtin`](../../interaction/commands/README.zh.md) 库解析输入命令。Client 字典复用其中的中英文 token；`resolution.ts` 选择本地化的菜单输入写法。`matchSpace` 同步读取就绪缓存，`matchEnter` 等待缓存就绪，预热失败或取消时拒绝。转发的目录和连接事件使缓存失效。宿主执行匹配的命令后，本浏览器发布 `command/executed`，其他客户端只观察持久命令事件。`PopupSelectController` 负责弹窗状态，`PopupSelectView` 占据输入浮层。`presentation.ts` 负责行标题、图标和分节，展示与菜单输入辅助函数均留在插件内部。
 
 每次命令目录拉取都要求客户端已持有该会话，并等待首次历史打开成功后才发送 `commands.list`。临时的 `commandCatalog` 引用持续持有会话，直到拉取结束。未被持有的会话或打开失败会直接拒绝，不发送 RPC，因此后台目录刷新不会重新打开已关闭的会话。刷新后以已认领命令开头的草稿经 `matchClaim` 钩子重建认领：它等待同一个目录就绪，只应答 `leadingInput` 认领，不调用也不执行任何东西。
 
 弹出选择面板使用[标准菜单的内缩与菜单项圆角](../../../docs/ui-radius.zh.md#nested-hover)。
-
-`src/client/index.ts` 同时将 `CommandPalette` 注册进 `shell.overlay`（`id: 'command-palette'`、`order: 20`、`shortcutModal="command-palette"`），由 `src/client/palette-model.ts` 中的 `createPaletteAdapter()`（`buildPaletteItems`、`groupPaletteItems`、`scorePaletteItem`）提供数据源。适配器按需读取实时客户端服务（`layout`、`workspaces`、`sessions`、`command`、`pluginNavigation`、`theme` 以及当前存活的 `main` / `settings.section` slot），避免跨会话或面板变化残留过期项。
 
 </details>
 

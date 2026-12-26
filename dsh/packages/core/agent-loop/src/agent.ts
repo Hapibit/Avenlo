@@ -4,7 +4,6 @@
  * @module dsh-agent-loop/agent
  */
 
-import { isDeepStrictEqual } from 'node:util'
 import type {
   Agent,
   AgentCancelCause,
@@ -12,26 +11,16 @@ import type {
   AgentOptions,
   AgentStatus,
   CancelOptions,
-  EphemeralGenerationInput,
+  ModelSelection,
+  ModelSelectionProjectionState,
   InboxTarget,
   PreStepDecision,
-  RequestErrorAction,
+  RequestFinishAction,
 } from '@deepseek-ai/dsh-agent'
-import { agentEvents, assembleContextFor } from '@deepseek-ai/dsh-agent'
-import type {
-  ConfigureCall,
-  GenerateOptions,
-  LlmCallConfig,
-  LlmResolvedModelInfo,
-  Message,
-  MessageId,
-  PreparedLlmCall,
-  ReasoningEffortId,
-  ToolSchema,
-} from '@deepseek-ai/dsh-llm'
+import { AgentModel, agentEvents, assembleContextFor } from '@deepseek-ai/dsh-agent'
+import type { GenerateOptions, LlmCallConfig, Message, PreparedLlmCall } from '@deepseek-ai/dsh-llm'
 import {
   LlmError,
-  callConfigEquals,
   createAssistantMessage,
   createDeveloperMessage,
   errorChain,
@@ -41,47 +30,23 @@ import { assertNever, deepFreeze } from '@deepseek-ai/dsh-util-values'
 import type { Scope } from '@deepseek-ai/dsh-scope'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import type { EpochHeader, RequestContext, Session, SessionId, SessionSeq, TurnEndReason, UserMessage } from '@deepseek-ai/dsh-session'
-import { canonicalHeader, ToolCallRecovery } from '@deepseek-ai/dsh-session'
-import { joinContextSections, renderContextSections, renderPrompt } from '@deepseek-ai/dsh-system-prompt'
+import { ToolCallRecovery } from '@deepseek-ai/dsh-session'
+import { canonicalHeader, headerEquals } from '@deepseek-ai/dsh-session-store'
+import { renderContextSections } from '@deepseek-ai/dsh-system-prompt'
 import type { PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
-import type {} from '@deepseek-ai/dsh-session-projection'
+import { ToolBatchExecutionError } from '@deepseek-ai/dsh-tools'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import type { Context } from '@deepseek-ai/cordis'
-import { ReactLoopInbox } from './inbox.ts'
+import { ReactLoopInbox, type InboxProjectionState } from './inbox.ts'
 import { RuntimeContextProjection } from './runtime-context.ts'
 import { AssistantStreamAttempt } from './assistant-stream.ts'
-import { SystemPromptProjection } from './runtime-context.ts'
-import { executeToolCalls } from './tool-calls.ts'
 
-const EPHEMERAL_INITIAL_OUTPUT_TOKENS = 128
-const EPHEMERAL_MAX_OUTPUT_TOKENS = 2048
-const MAX_PENDING_USER_TEXT_CHARS = 400
-const LOW_REASONING_EFFORT_ORDER = ['off', 'none', 'minimal', 'low'] as const
-
-/** Pick the lowest selectable reasoning effort advertised by the target model. */
-function pickLowReasoningEffort(modelInfo: Readonly<LlmResolvedModelInfo>): ReasoningEffortId | undefined {
-  const efforts = modelInfo.reasoning?.efforts
-  if (efforts === undefined || efforts.length === 0) return undefined
-  for (const preferred of LOW_REASONING_EFFORT_ORDER) {
-    const match = efforts.find(effort => effort.id === preferred)
-    if (match !== undefined) return match.id
-  }
-  return efforts[0]?.id
-}
-
-function extractPendingUserTexts(messages: readonly UserMessage[]): readonly string[] {
-  const texts: string[] = []
-  for (const message of messages) {
-    if (message.source.kind !== 'user') continue
-    let value = ''
-    for (const block of message.content) {
-      if (block.type !== 'text') continue
-      value += block.text.slice(0, MAX_PENDING_USER_TEXT_CHARS - value.length)
-      if (value.length >= MAX_PENDING_USER_TEXT_CHARS) break
-    }
-    const trimmed = value.trim()
-    if (trimmed.length > 0) texts.push(trimmed)
-  }
-  return texts
+/** Projected facts consumed by this driver; registration stays with the factory. */
+interface LoopProjections {
+  /** Current model selection, including pending changes. */
+  readonly modelSelection: () => ModelSelectionProjectionState
+  /** Current queued and claimed input. */
+  readonly inbox: () => InboxProjectionState
 }
 
 type Phase =
@@ -92,15 +57,9 @@ type Phase =
     lastTurn: number
     wakeRequested: boolean
   }
-  | { kind: 'running'; abort: AbortController; turn: number; step: number; wakeRequested: boolean; rejected: boolean }
+  | { kind: 'running'; abort: AbortController; turn: number; step: number; wakeRequested: boolean }
 
 type StepEndReason = Extract<TurnEndReason, { kind: 'completed' | 'max-tokens' }>
-
-interface PendingWake {
-  readonly insertionSeq: number
-  readonly triedBatches: Set<string>
-  remaining?: number
-}
 
 type PreparedStep =
   | { kind: 'reject' }
@@ -109,6 +68,9 @@ type PreparedStep =
     messages: UserMessage[]
     startsRequestSeries?: true
     assembly: PromptAssembly
+    selection: Readonly<ModelSelection>
+    /** Entries the step declared; its tool batch and program calls execute only these. */
+    toolStep: ToolStep
   }
 
 /** Remove adapter-derived values before plugins propose the next request config. */
@@ -147,12 +109,10 @@ function abortedCancelCause(signal: AbortSignal): AgentCancelCause | undefined {
 
 /** Drives one session through turn and step boundaries. */
 export class ReactLoopAgent implements Agent {
+  readonly model: AgentModel
   readonly inbox: ReactLoopInbox
   private phase: Phase
-  private ephemeralAbort: AbortController | undefined
   private activityDone: Promise<void> = Promise.resolve()
-  /** Waking sends whose exact committed input may still survive a rejected proposal. */
-  private readonly pendingWakes = new Map<MessageId, PendingWake>()
 
   /** The agent-scoped registration boundary; the lifecycle owner unwinds it after the driver exits. */
   readonly scope: Scope
@@ -169,39 +129,26 @@ export class ReactLoopAgent implements Agent {
   /** Process-local revision of assistant frames for this attached Session. */
   private assistantStreamRevision = 0
   private assistantAttemptCounter = 0
-  private readonly systemPrompt: SystemPromptProjection
   /** Identities fully frozen by this loop; weak references do not retain replaced history. */
   private readonly frozenMessages = new WeakSet<Message>()
-  /** Cached per-tool JSON strings for the latest logged baseline header. */
-  private cachedBaselineHeader: EpochHeader | undefined
-  private cachedBaselineToolJsons: readonly string[] = []
-  private cachedToolsCheck: {
-    readonly baseline: EpochHeader
-    readonly tools: readonly ToolSchema[]
-    readonly changed: boolean
-  } | undefined
 
   constructor(
     private loopCtx: Context,
     public readonly id: SessionId,
     public readonly options: AgentOptions,
     public readonly session: Session,
+    projections: LoopProjections,
+    lastTurn: number,
+    private readonly lifetimeSignal: AbortSignal,
   ) {
     this.requestSurfaceGeneration = session.surface.contentGeneration
     this.dispatch = agentEvents(loopCtx, this)
     this.scope = createScope(loopCtx, this)
     this.ctx = this.scope.ctx
-    this.inbox = new ReactLoopInbox(this.ctx.sessionProjections, session, this.dispatch)
-    this.ctx.on('agent/inbox/discarded', ({ agent, message }) => {
-      if (agent !== this) return
-      const wake = this.pendingWakes.get(message.id)
-      if (wake !== undefined && this.isWakeOccurrence(wake, message)) this.pendingWakes.delete(message.id)
-    })
-    /* v8 ignore next -- the loop registers its own turnBoundary unit, so the key is always present */
-    const lastTurn = this.loopCtx.sessionProjections.stateOf(session, 'turnBoundary')?.lastTurn ?? 0
+    this.model = new AgentModel(projections.modelSelection, session, options)
+    this.inbox = new ReactLoopInbox(projections.inbox, session, this.dispatch)
     this.phase = { kind: 'idle', lastTurn }
     this.runtimeContext = new RuntimeContextProjection(this.ctx, session)
-    this.systemPrompt = new SystemPromptProjection(session)
   }
 
   get status(): AgentStatus {
@@ -218,132 +165,12 @@ export class ReactLoopAgent implements Agent {
     }
   }
 
-  async tryGenerateEphemeral(input: EphemeralGenerationInput): Promise<{ kind: 'text'; text: string } | { kind: 'unavailable' }> {
-    if (this.phase.kind !== 'idle' || this.inbox.hasPending || this.ephemeralAbort || input.signal.aborted || !input.prompt.trim() || input.prompt.length > 8000) return { kind: 'unavailable' }
-    const { maxOutputTokens } = input
-    if (maxOutputTokens !== undefined && (
-      !Number.isInteger(maxOutputTokens) || maxOutputTokens < 1 || maxOutputTokens > EPHEMERAL_MAX_OUTPUT_TOKENS
-    )) return { kind: 'unavailable' }
-    const budgets = maxOutputTokens === undefined
-      ? [EPHEMERAL_INITIAL_OUTPUT_TOKENS, EPHEMERAL_MAX_OUTPUT_TOKENS]
-      : [maxOutputTokens]
-    const lastTurn = this.phase.lastTurn
-    const abort = new AbortController()
-    this.ephemeralAbort = abort
-    const timeout = setTimeout(() => { abort.abort() }, 30_000)
-    const release = (): void => {
-      clearTimeout(timeout)
-      if (this.ephemeralAbort === abort) this.ephemeralAbort = undefined
-    }
-    const signal = AbortSignal.any([abort.signal, input.signal])
-    const available = () => !signal.aborted && this.phase.kind === 'idle' && !this.inbox.hasPending
-    const work = (async (): Promise<{ kind: 'text'; text: string } | { kind: 'unavailable' }> => {
-      try {
-        const assembleContext = input.includeSystemContext === true
-          ? { ...assembleContextFor(this, signal), readonly: true }
-          : undefined
-        const assembly = assembleContext === undefined ? undefined : await this.loopCtx.systemPrompt.assemble(assembleContext)
-        if (!available()) return { kind: 'unavailable' }
-        let firstConfig: LlmCallConfig | undefined
-        // The default budget can expand after reasoning exhausts it. Both attempts share the original timeout.
-        for (const budget of budgets) {
-          const { config, preparedCall } = await this.prepareRequest(
-            lastTurn,
-            0,
-            signal,
-            budget,
-            input.preferLowReasoning !== false,
-          )
-          if (!preparedCall?.streamEphemeral || !available()) {
-            return { kind: 'unavailable' }
-          }
-          if (firstConfig === undefined) {
-            firstConfig = config
-          } else if (config.provider !== firstConfig.provider || config.model !== firstConfig.model
-            || (config.maxTokens ?? budget) <= (firstConfig.maxTokens ?? EPHEMERAL_INITIAL_OUTPUT_TOKENS)) {
-            return { kind: 'unavailable' }
-          }
-          let system: string | undefined
-          let userText = input.prompt
-          if (assembly !== undefined && assembleContext !== undefined) {
-            const currentContext = this.loopCtx.systemPrompt.refreshContext(assembly, assembleContext)
-            const renderedPrompt = renderPrompt(currentContext)
-            if (renderedPrompt.length > 0) system = renderedPrompt
-            const runtimeContext = joinContextSections(renderContextSections(currentContext))
-            if (runtimeContext.length > 0) userText = `${runtimeContext}\n\n${input.prompt}`
-          }
-          const messages: GenerateOptions['messages'] = [{ role: 'user', content: [{ type: 'text', text: userText }] }]
-          let text = ''
-          let sawReasoning = false
-          let finish: 'stop' | 'max-tokens' | undefined
-          for await (const chunk of preparedCall.streamEphemeral({
-            ...config,
-            ...(system === undefined ? {} : { system }),
-            messages,
-            signal,
-          })) {
-            if (!available()) return { kind: 'unavailable' }
-            if (chunk.type === 'block-start') {
-              if (chunk.blockType === 'reasoning') sawReasoning = true
-              else if (chunk.blockType !== 'text') return { kind: 'unavailable' }
-            }
-            if (chunk.type === 'text-delta') text += chunk.text
-            if (text.length > 2000) return { kind: 'unavailable' }
-            if (chunk.type === 'finish') {
-              const kind = chunk.reason.kind
-              finish = kind === 'stop' || kind === 'max-tokens' ? kind : undefined
-            }
-          }
-          const answer = text.trim()
-          if (!available()) return { kind: 'unavailable' }
-          if (finish === 'stop' && answer) return { kind: 'text', text: answer }
-          if (finish !== 'max-tokens' || !sawReasoning) break
-        }
-        return { kind: 'unavailable' }
-      } catch (_error) {
-        // Transient generation degrades to unavailable without disturbing foreground Session state.
-        return { kind: 'unavailable' }
-      } finally {
-        release()
-      }
-    })()
-    let onAbort!: () => void
-    const canceled = new Promise<{ kind: 'unavailable' }>((resolve) => {
-      onAbort = () => {
-        release()
-        resolve({ kind: 'unavailable' })
-      }
-      if (signal.aborted) onAbort()
-      else signal.addEventListener('abort', onAbort, { once: true })
-    })
-    try {
-      return await Promise.race([work, canceled])
-    } finally {
-      signal.removeEventListener('abort', onAbort)
-    }
-  }
-
   send(message: UserMessage, target: InboxTarget, wakeup: boolean): void {
-    this.ephemeralAbort?.abort()
     // Waking input cannot join an aborted activity, so it starts the next turn.
     // Captured before the insertion so a reentrant cancel from a splice observer cannot reclassify it.
     const wakingAfterAbort = wakeup && this.phase.kind !== 'idle' && this.phase.abort.signal.aborted
     const resolvedTarget = wakingAfterAbort ? 'next-turn' : target
-    const previous = this.pendingWakes.get(message.id)
-    const wake: PendingWake | undefined = wakeup
-      ? { insertionSeq: this.session.seq, triedBatches: new Set() }
-      : undefined
-    if (wake === undefined) this.pendingWakes.delete(message.id)
-    else this.pendingWakes.set(message.id, wake)
-    try {
-      this.inbox.splice(resolvedTarget, Infinity, 0, [message])
-    } catch (error: unknown) {
-      if (this.pendingWakes.get(message.id) === wake) {
-        if (previous === undefined) this.pendingWakes.delete(message.id)
-        else this.pendingWakes.set(message.id, previous)
-      }
-      throw error
-    }
+    this.inbox.splice(resolvedTarget, Infinity, 0, [message])
     if (wakeup) this.wakeDriver(wakingAfterAbort)
   }
 
@@ -359,19 +186,24 @@ export class ReactLoopAgent implements Agent {
     this.send(input, 'next-step', false)
   }
 
+  wake(): void {
+    if (!this.inbox.hasPending || this.lifetimeSignal.aborted) return
+    this.wakeDriver(this.phase.kind !== 'idle' && this.phase.abort.signal.aborted)
+  }
+
   cancel(cause: AgentCancelCause, options: CancelOptions = {}): void {
-    this.ephemeralAbort?.abort()
-    if (!options.keepInbox) {
-      this.inbox.clear()
+    try {
+      if (!options.keepInbox) this.inbox.clear()
+    } finally {
+      // Queue persistence must not prevent cancellation of admitted work.
+      if (this.phase.kind !== 'idle') {
+        if (!options.keepInbox) this.phase.wakeRequested = false
+        this.phase.abort.abort(cause)
+      }
     }
-    // Park wakes already queued before cancellation; a later send can latch a new wake.
-    if (this.phase.kind !== 'idle') this.phase.wakeRequested = false
-    this.pendingWakes.clear()
-    if (this.phase.kind !== 'idle') this.phase.abort.abort(cause)
   }
 
   runMaintenance<T>(job: (signal: AbortSignal) => Promise<T>): Promise<T> {
-    this.ephemeralAbort?.abort()
     if (this.phase.kind !== 'idle') throw new Error(`agent "${this.id}" already has active work`)
     const done = Promise.withResolvers<void>()
     const maintenance: Phase = {
@@ -403,6 +235,7 @@ export class ReactLoopAgent implements Agent {
    *   the inbox insertion so a reentrant cancel cannot reclassify it.
    */
   private wakeDriver(wakeAfterAbort = false): void {
+    if (this.lifetimeSignal.aborted) return
     if (this.phase.kind !== 'idle') {
       // Maintenance and aborted drivers cannot deliver the wake: latch it for
       // replay at convergence. Live drivers claim queued work themselves;
@@ -421,7 +254,6 @@ export class ReactLoopAgent implements Agent {
       turn: this.phase.lastTurn,
       step: 0,
       wakeRequested: false,
-      rejected: false,
     })
     this.loopCtx.agents.withInitiator(this, () => this.kick()).then(driver.resolve, driver.reject)
   }
@@ -429,8 +261,7 @@ export class ReactLoopAgent implements Agent {
   async whenIdle(): Promise<void> {
     let activity: Promise<void>
     do {
-      activity = this.activityDone
-      await activity
+      await (activity = this.activityDone)
     } while (activity !== this.activityDone)
   }
 
@@ -443,90 +274,37 @@ export class ReactLoopAgent implements Agent {
   }
 
   private async kick(): Promise<void> {
-    let finishedNormally = false
     try {
       while (await this.turn()) {}
-      finishedNormally = true
     } catch (_error) {
       // Reported failures and cancellation are contained at the driver boundary.
     } finally {
       /* v8 ignore next -- kick owns a running phase until this driver boundary */
       if (this.phase.kind === 'running') {
-        const { turn, wakeRequested, rejected, abort } = this.phase
-        const replayRejected = finishedNormally && rejected && !abort.signal.aborted
-        if (!replayRejected && !wakeRequested) this.pendingWakes.clear()
+        const { turn, wakeRequested } = this.phase
         this.setPhase({ kind: 'idle', lastTurn: turn })
-        if (this.status === 'idle'
-          && (wakeRequested ? this.inbox.hasPending : replayRejected && this.takeRejectedWake())) {
-          this.wakeDriver()
-        }
+        if (wakeRequested && this.inbox.hasPending) this.wakeDriver()
       }
     }
-  }
-
-  /** Return the snapshot committed for one waking send, even during reentrant insertion. */
-  private wakeMessage(wake: PendingWake): UserMessage | undefined {
-    // oxlint-disable-next-line typescript/no-deprecated -- The inserted snapshot is the identity of this live send.
-    const event = this.session.snapshotEvents()[wake.insertionSeq]
-    return event?.type === 'agent/inbox/spliced' ? event.data.inserted[0] : undefined
-  }
-
-  /** A discard cannot cancel a newer send reentered with the same message ID. */
-  private isWakeOccurrence(wake: PendingWake, message: UserMessage): boolean {
-    if (this.wakeMessage(wake) === message) return true
-    // oxlint-disable-next-line typescript/no-deprecated -- Restored messages receive a new committed snapshot.
-    const events = this.session.snapshotEvents()
-    for (let index = events.length - 1; index >= wake.insertionSeq; index -= 1) {
-      const event = events[index]
-      if (event?.type === 'agent/inbox/spliced' && event.data.inserted.includes(message)) return true
-    }
-    return false
-  }
-
-  /** Wake pending input in inbox order, without retrying a rejected batch indefinitely. */
-  private takeRejectedWake(): boolean {
-    const pending = [...this.inbox.nextStep, ...this.inbox.nextTurn]
-    const byId = new Map(pending.map(message => [message.id, message]))
-    for (const [id, wake] of this.pendingWakes) {
-      const message = byId.get(id)
-      if (message === undefined || !isDeepStrictEqual(message, this.wakeMessage(wake))) {
-        this.pendingWakes.delete(id)
-      }
-    }
-    const batch = JSON.stringify([...this.inbox.nextStep, ...this.inbox.nextTurn.slice(0, 1)].map(message => message.id))
-    for (const message of pending) {
-      const wake = this.pendingWakes.get(message.id)
-      if (wake === undefined) continue
-      wake.remaining ??= pending.length
-      if (wake.remaining === 0 || wake.triedBatches.has(batch)) {
-        this.loopCtx.logger.warn(`agent "${this.id}": waking input remains queued after rejected pre-step; another wake is required`)
-        this.pendingWakes.delete(message.id)
-        continue
-      }
-      wake.remaining -= 1
-      wake.triedBatches.add(batch)
-      return true
-    }
-    return false
   }
 
   private async preStep(target: InboxTarget, position: { turn: number; step: number }): Promise<PreparedStep> {
     /* v8 ignore next -- private callers establish the running phase before proposing a step */
     if (this.phase.kind !== 'running') throw new Error(`agent "${this.id}": pre-step outside running phase`)
     const signal = this.phase.abort.signal
-    const wakesBeforeClaim = new Map(this.pendingWakes)
     const claimed = this.inbox.claim(target, position.turn)
-    const pendingUserTexts = extractPendingUserTexts(claimed)
-    const assembly = await this.loopCtx.systemPrompt.assemble({
-      ...assembleContextFor(this, signal),
-      ...(pendingUserTexts.length > 0 ? { pendingUserTexts } : {}),
-    })
+    const selection = this.model.current()
+    if (selection === undefined) {
+      throw new Error(`agent "${this.id}" has no provider/model: set AgentOptions.provider and AgentOptions.model or record a model selection`)
+    }
+    const toolStep = ToolStep.capture(this.loopCtx.tools, this)
+    const assembly = await this.loopCtx.systemPrompt.assemble({ ...assembleContextFor(this, signal), modelSelection: selection, toolStep })
     signal.throwIfAborted()
     const decision = await this.dispatch.waterfall(
-      'agent/pre-step', { messages: claimed, ...position, signal },
+      'agent/pre-step', { messages: claimed, ...position, signal, modelSelection: selection },
       (): Promise<PreStepDecision> => {
         const sections = renderContextSections(assembly)
-        const context = this.runtimeContext.project(joinContextSections(sections), sections)
+        const context = this.runtimeContext.project(sections)
         return Promise.resolve<PreStepDecision>({
           kind: 'enter',
           messages: context === undefined ? claimed : [...claimed, context],
@@ -535,59 +313,7 @@ export class ReactLoopAgent implements Agent {
     )
     signal.throwIfAborted()
     if (decision.kind === 'reject') return decision
-    for (const message of claimed) {
-      const wake = wakesBeforeClaim.get(message.id)
-      if (wake !== undefined && this.pendingWakes.get(message.id) === wake
-        && isDeepStrictEqual(message, this.wakeMessage(wake))) this.pendingWakes.delete(message.id)
-    }
-    return { ...decision, assembly }
-  }
-
-  /** Canonical JSON strings for the latest logged header's tools, cached by frozen baseline identity. */
-  private baselineToolJsons(baseline: EpochHeader): readonly string[] {
-    if (this.cachedBaselineHeader !== baseline) {
-      this.cachedBaselineHeader = baseline
-      this.cachedBaselineToolJsons = (baseline.tools ?? []).map(tool => JSON.stringify(tool))
-    }
-    return this.cachedBaselineToolJsons
-  }
-
-  /** Whether `tools` matches `baseline.tools`, memoized per `(baseline, tools)` array identity. */
-  private toolsMatchBaseline(baseline: EpochHeader, tools: readonly ToolSchema[]): boolean {
-    if (this.cachedToolsCheck?.baseline === baseline && this.cachedToolsCheck.tools === tools) {
-      return !this.cachedToolsCheck.changed
-    }
-    const expected = this.baselineToolJsons(baseline)
-    if (tools.length !== expected.length) {
-      this.cachedToolsCheck = { baseline, tools, changed: true }
-      return false
-    }
-    let changed = false
-    for (let i = 0; i < tools.length; i += 1) {
-      if (JSON.stringify(tools[i]) !== expected[i]) {
-        changed = true
-        break
-      }
-    }
-    this.cachedToolsCheck = { baseline, tools, changed }
-    return !changed
-  }
-
-  /** Whether the assembled tool schemas differ from the logged request header's. */
-  private toolsChanged(tools: PromptAssembly['tools']): boolean {
-    const baseline = this.session.requestHeader()
-    if (baseline === undefined) return false
-    return !this.toolsMatchBaseline(baseline, tools)
-  }
-
-  /** Compare a newly constructed canonical header against the logged baseline reusing cached tool signatures. */
-  private headerMatchesBaseline(baseline: EpochHeader, header: EpochHeader, tools: readonly ToolSchema[]): boolean {
-    if (
-      !callConfigEquals(baseline.config, header.config)
-      || baseline.adapterDefaults?.reasoningEffort !== header.adapterDefaults?.reasoningEffort
-      || baseline.adapterDefaults?.maxTokens !== header.adapterDefaults?.maxTokens
-    ) return false
-    return this.toolsMatchBaseline(baseline, tools)
+    return { ...decision, assembly, selection, toolStep }
   }
 
   /** Open one turn before claiming its first proposed step. */
@@ -613,7 +339,6 @@ export class ReactLoopAgent implements Agent {
         const step = phase.step + 1
         const decision = await this.preStep(target, { turn, step })
         if (decision.kind === 'reject') {
-          phase.rejected = true
           turnEnds = { kind: 'blocked' }
           return false
         }
@@ -622,7 +347,7 @@ export class ReactLoopAgent implements Agent {
         // still owns the initial turn boundary, but it spends no model call.
         if (phase.step === 0 && decision.messages.length === 0) {
           turnEnds = { kind: 'completed' }
-          break
+          return false
         }
         signal.throwIfAborted()
         this.session.append('step/start', { turn, step })
@@ -665,18 +390,24 @@ export class ReactLoopAgent implements Agent {
     } catch (error: unknown) {
       // A cause is present exactly while the signal is aborted.
       const cause = abortedCancelCause(signal)
-      if (cause !== undefined) {
-        turnEnds = { kind: 'aborted', reason: cause }
-        throw error
+      // Every failure is structured: an `LlmError` keeps its facts, and
+      // anything else flattens to `errorChain` text under the `UNKNOWN` code.
+      turnEnds = cause === undefined
+        ? {
+          kind: 'error',
+          error: error instanceof LlmError
+            ? error.failure
+            : { message: errorChain(error), code: 'UNKNOWN' },
+        }
+        : { kind: 'aborted', reason: cause }
+      // Before `turn/end` settles the claim, the inbox returns it unless the queue was cleared.
+      try {
+        this.inbox.returnClaims()
+      } catch (returnError: unknown) {
+        // kick() contains only reported failures; the original error is in `turn/end`.
+        this.throwError(returnError)
       }
-      // Every failure is structured: an `LlmError` keeps its facts, anything
-      // else flattens to `errorChain` text under the `UNKNOWN` code.
-      turnEnds = {
-        kind: 'error',
-        error: error instanceof LlmError
-          ? error.failure
-          : { message: errorChain(error), code: 'UNKNOWN' },
-      }
+      if (cause !== undefined) throw error
       this.throwError(error)
     } finally {
       try {
@@ -701,29 +432,21 @@ export class ReactLoopAgent implements Agent {
     signal.throwIfAborted()
 
     const { assembly } = decision
-    const renderedPrompt = renderPrompt(assembly)
     let firstAttempt = true
     while (true) {
-      const { config, preparedCall } = await this.prepareRequest(turn, step, signal)
-      const pendingUserTexts = firstAttempt ? extractPendingUserTexts(decision.messages) : []
+      const { config, preparedCall } = await this.prepareRequest(turn, step, decision.selection, signal)
       const currentContext = this.loopCtx.systemPrompt.refreshContext(assembly, {
-        ...assembleContextFor(this, signal),
-        ...(pendingUserTexts.length > 0 ? { pendingUserTexts } : {}),
+        ...assembleContextFor(this, signal), modelSelection: decision.selection,
       })
       const sections = renderContextSections(currentContext)
-      const context = this.runtimeContext.project(joinContextSections(sections), sections)
+      const context = this.runtimeContext.project(sections)
       signal.throwIfAborted()
       const startsRequestSeries = firstAttempt && decision.startsRequestSeries === true
-      const commits = this.systemPrompt.project(renderedPrompt, {
-        inHistory: preparedCall?.systemPromptUpdate === 'in-history',
-        startsSeries: startsRequestSeries
-          || this.requestSurfaceGeneration !== this.session.surface.contentGeneration
-          || (preparedCall?.toolUpdate === undefined && this.toolsChanged(assembly.tools)),
-      })
-      for (const { message, intent } of commits) {
+      let contextAdmitted = false
+      // A retry writes only the rebuild that an intervening compaction requires.
+      for (const { message, intent } of assembly.systemUpdates(!firstAttempt)) {
         this.session.append('system/message', { turn, step, message }, intent)
       }
-      let contextAdmitted = false
       if (firstAttempt) {
         for (const message of decision.messages) {
           if (message.source.kind === 'runtime-context') {
@@ -750,7 +473,9 @@ export class ReactLoopAgent implements Agent {
         (frame) => { this.dispatch.emit('agent/assistant-stream', { frame }) },
       )
       let started = false
+      let action: RequestFinishAction
       try {
+        const startTime = Date.now()
         const stream = preparedCall?.stream(request) ?? this.loopCtx.llm.stream(request)
         signal.throwIfAborted()
         live.start()
@@ -759,9 +484,33 @@ export class ReactLoopAgent implements Agent {
           signal.throwIfAborted()
           live.push(chunk)
         }
+        const endTime = Math.max(startTime, Date.now())
+        signal.throwIfAborted()
+        const finish = live.finish
+        if (finish.kind === 'error' || finish.kind === 'aborted') {
+          live.settle(
+            'assistant/attempt',
+            () => this.session.append('assistant/attempt', { turn, step, stream: live.stream }).seq,
+          )
+        }
+        action = await this.dispatch.waterfall(
+          'agent/request-finish', {
+            turn,
+            step,
+            attemptId: live.attemptId,
+            config,
+            reason: finish,
+            ...live.usage === undefined ? {} : { usage: live.usage },
+            startTime,
+            endTime,
+            retryPolicy: preparedCall?.retryPolicy,
+            signal,
+          },
+          () => Promise.resolve<RequestFinishAction>(undefined),
+        )
         signal.throwIfAborted()
       } catch (error: unknown) {
-        if (!started) throw error
+        if (!started || live.ended) throw error
         try {
           if (signal.aborted) {
             const content = live.interruptedBlocks()
@@ -803,29 +552,20 @@ export class ReactLoopAgent implements Agent {
         throw error
       }
       try {
-        const finish = live.finish
-        if (finish.kind === 'error' || finish.kind === 'aborted') {
-          live.settle(
-            'assistant/attempt',
-            () => this.session.append('assistant/attempt', { turn, step, stream: live.stream }).seq,
-          )
-          const action = await this.dispatch.waterfall(
-            'agent/request-error', {
-              turn,
-              step,
-              provider: request.provider,
-              failure: finish.failure,
-              retryPolicy: preparedCall?.retryPolicy,
-              signal,
-            },
-            () => Promise.resolve<RequestErrorAction>(undefined),
-          )
-          signal.throwIfAborted()
-          if (action?.kind !== 'retry') {
-            throw new LlmError(finish.failure.message, finish.failure.code, finish.failure)
+        if (action?.kind === 'retry') {
+          if (!live.ended) {
+            live.settle(
+              'assistant/attempt',
+              () => this.session.append('assistant/attempt', { turn, step, stream: live.stream }).seq,
+            )
           }
+          signal.throwIfAborted()
+          await action.beforeResend?.()
+          signal.throwIfAborted()
           continue
         }
+        const finish = live.finish
+        if (finish.kind === 'error' || finish.kind === 'aborted') throw LlmError.fromFailure(finish.failure)
 
         const message = createAssistantMessage({
           content: live.blocks(),
@@ -849,11 +589,23 @@ export class ReactLoopAgent implements Agent {
 
         const toolCalls = message.content.filter(block => block.type === 'tool-call')
         if (toolCalls.length === 0) return { kind: 'completed' }
-        const { concluded } = await executeToolCalls(
-          this.loopCtx, turn, step, toolCalls, signal,
-          context => this.inbox.splice('next-step', this.inbox.nextStep.length, 0, [context]),
-        )
-        return concluded ? { kind: 'completed' } : null
+        const maxParallelToolCalls = this.loopCtx.agentLoop.config.maxParallelToolCalls.get()
+        try {
+          const result = await this.loopCtx.tools.execute({
+            calls: toolCalls, signal, agent: this, log: { turn, step },
+            maxParallelToolCalls, toolStep: decision.toolStep,
+          })
+          for (const context of result.additionalContexts) {
+            this.inbox.splice('next-step', this.inbox.nextStep.length, 0, [context])
+          }
+          return result.concluded ? { kind: 'completed' } : null
+        } catch (error: unknown) {
+          if (!(error instanceof ToolBatchExecutionError)) throw error
+          for (const context of error.partial.additionalContexts) {
+            this.inbox.splice('next-step', this.inbox.nextStep.length, 0, [context])
+          }
+          throw error.cause
+        }
       } catch (error: unknown) {
         if (!live.ended) live.abandon()
         throw error
@@ -861,59 +613,39 @@ export class ReactLoopAgent implements Agent {
     }
   }
 
-  /** Resolve request config and bind its adapter before admitting model-visible input. */
+  /** Resolve request config for the step's selection and bind its adapter before admitting model-visible input. */
   private async prepareRequest(
     turn: number,
     step: number,
+    selection: Readonly<ModelSelection>,
     signal: AbortSignal,
-    maxOutputTokens?: number,
-    preferLowReasoning?: boolean,
   ): Promise<{ config: LlmCallConfig; preparedCall?: PreparedLlmCall }> {
     const { session } = this
 
-    // A loop instance starts from its declared route, restoring only an explicit
-    // effort owned by that exact model. Later steps re-resolve marked defaults.
-    const persistedHeader = session.requestHeader()
-    const persistedConfig = persistedHeader?.config
-    const route = { provider: this.options.provider ?? '', model: this.options.model ?? '' }
-    const persistedReasoningEffort = persistedConfig?.provider === route.provider
-      && persistedConfig.model === route.model
-      && persistedHeader?.adapterDefaults?.reasoningEffort !== true
-      ? persistedConfig.reasoningEffort
-      : undefined
-    const reasoningEffort = this.options.reasoningEffort ?? persistedReasoningEffort
+    // A loop instance seeds output controls from its options until it logs its
+    // own header; later steps re-resolve marked defaults.
     const maxTokens = this.options.maxTokens
-    const seedConfig = deepFreeze(structuredClone(
-      this.requestHeaderLogged
-        // oxlint-disable-next-line typescript/no-non-null-assertion -- the instance logged the header it now folds
-        ? requestProposal(persistedHeader!)
-        : {
-          ...route,
-          ...reasoningEffort === undefined ? {} : { reasoningEffort },
-          ...maxTokens === undefined ? {} : { maxTokens },
-        },
-    ))
-    let proposedConfig = await this.dispatch.waterfall(
+    const persisted: Partial<LlmCallConfig> = this.requestHeaderLogged
+      // oxlint-disable-next-line typescript/no-non-null-assertion -- the instance logged the header it now folds
+      ? requestProposal(session.requestHeader()!)
+      : maxTokens === undefined ? {} : { maxTokens }
+    const { provider: _provider, model: _model, reasoningEffort: _effort, ...controls } = persisted
+    const seedConfig = deepFreeze(structuredClone({ ...controls, ...selection }))
+    const proposedConfig = await this.dispatch.waterfall(
       'agent/request', { turn, step, signal },
       () => Promise.resolve(seedConfig),
     )
     signal.throwIfAborted()
-    if (maxOutputTokens !== undefined) {
-      proposedConfig = { ...proposedConfig, maxTokens: Math.min(proposedConfig.maxTokens ?? maxOutputTokens, maxOutputTokens) }
+    if (proposedConfig.provider !== selection.provider || proposedConfig.model !== selection.model) {
+      throw new Error(`agent "${this.id}": agent/request proposed "${proposedConfig.provider}/${proposedConfig.model}" after step preparation fixed "${selection.provider}/${selection.model}"; use agent.model.select() before step preparation`)
     }
-    if (!proposedConfig.provider || !proposedConfig.model) {
-      throw new Error(`agent "${this.id}" has no provider/model: set AgentOptions.provider and AgentOptions.model or supply both via the agent/request waterfall`)
+    if (proposedConfig.reasoningEffort !== selection.reasoningEffort) {
+      throw new Error(`agent "${this.id}": agent/request proposed reasoning effort "${proposedConfig.reasoningEffort ?? 'adapter default'}" after step preparation fixed "${selection.reasoningEffort ?? 'adapter default'}"; use agent.model.select() before step preparation`)
     }
-    const configure: ConfigureCall | undefined = preferLowReasoning === true
-      ? (controls, modelInfo) => {
-        const lowEffort = pickLowReasoningEffort(modelInfo)
-        return lowEffort === undefined ? { ...controls } : { ...controls, reasoningEffort: lowEffort }
-      }
-      : undefined
     let config: LlmCallConfig
     let preparedCall: PreparedLlmCall | undefined
     try {
-      preparedCall = await this.loopCtx.llm.prepareCall(proposedConfig, signal, configure)
+      preparedCall = await this.loopCtx.llm.prepareCall(proposedConfig, signal)
       config = preparedCall.config
     } catch (error: unknown) {
       // Middleware may serve an unregistered route; terminal dispatch still requires an adapter.
@@ -952,7 +684,7 @@ export class ReactLoopAgent implements Agent {
         ...startsSeries ? { startsSeries: true } : {},
       }).seq
       this.requestHeaderLogged = true
-    } else if (baseline === undefined || !this.headerMatchesBaseline(baseline, header, tools)) {
+    } else if (baseline === undefined || !headerEquals(baseline, header)) {
       headerSeq = this.session.append('request/header', {
         header,
         reason: 'change',
@@ -997,15 +729,7 @@ export class ReactLoopAgent implements Agent {
 
     // canonicalHeader is shallow; append logs a detached snapshot, not these local values.
     deepFreeze(header)
-    // Delegated subagent forks omit inherited parent runtime-context snapshots so
-    // non-inheritable parent runtime facts do not re-enter the subagent request.
-    // Main sessions and user forks keep their snapshots append-only to preserve
-    // the conversation KV prefix cache across dynamic state changes.
-    const surfaceMessages = session.deriveSurfaceMessages()
-    const isSubagent = session.header.origin === 'subagent'
-    const boundaryMessages = surfaceMessages.filter(entry => entry.message.source.kind !== 'runtime-context'
-      || !isSubagent
-      || entry.seq >= session.inheritedEventCount).map(entry => entry.message)
+    const boundaryMessages = session.deriveMessages()
     for (const message of boundaryMessages) {
       if (this.frozenMessages.has(message)) continue
       deepFreeze(message)

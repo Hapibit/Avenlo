@@ -7,11 +7,12 @@ import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
-import * as yaml from 'js-yaml'
+import { parseEntryYaml } from '@deepseek-ai/cordis-plugin-include'
 import { describe, expect, it, vi } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import SubagentRuntime from '@deepseek-ai/dsh-subagent'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import type {
@@ -45,28 +46,22 @@ vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>()
   return {
     ...actual,
-    write(
+    writeFileSync(
       fd: number,
-      buffer: NodeJS.ArrayBufferView,
-      offset: number,
-      length: number,
-      position: number | null,
-      callback: (err: NodeJS.ErrnoException | null, written: number, buffer: NodeJS.ArrayBufferView) => void,
+      value: string | Uint8Array,
     ): void {
       if (fd === 2 && hostStderrWrite.capture) {
-        queueMicrotask(() => {
-          if (hostStderrWrite.failNext) {
-            hostStderrWrite.failNext = false
-            callback(Object.assign(new Error('host stderr broke'), { code: 'EIO' }), 0, buffer)
-            return
-          }
-          const slice = Buffer.from(buffer.buffer, buffer.byteOffset + offset, length)
-          hostStderrWrite.chunks.push(slice)
-          callback(null, length, buffer)
-        })
+        if (hostStderrWrite.failNext) {
+          hostStderrWrite.failNext = false
+          throw Object.assign(new Error('host stderr broke'), { code: 'EIO' })
+        }
+        const bytes = typeof value === 'string'
+          ? Buffer.from(value)
+          : Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+        hostStderrWrite.chunks.push(bytes)
         return
       }
-      actual.write(fd, buffer, offset, length, position, callback)
+      actual.writeFileSync(fd, value)
     },
   }
 })
@@ -411,7 +406,7 @@ describe('task admission and package contracts', () => {
       )
     }
 
-    const parsed = yaml.load(readFileSync(resolve(root, manifest.dsh!.bundle!.patch!), 'utf8'))
+    const parsed = parseEntryYaml(readFileSync(resolve(root, manifest.dsh!.bundle!.patch!), 'utf8'))
     expect(parsed).toEqual([{ insert: [
       { id: 'subagent-codex', name: '@deepseek-ai/dsh-subagent-codex' },
       { id: 'tool-subagent-codex', name: '@deepseek-ai/dsh-tool-subagent', config: {
@@ -435,6 +430,7 @@ describe('task admission and package contracts', () => {
 
   it('registers the default descriptor, validates config, and unregisters on HMR', async () => {
     const ctx = new Context()
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await mountWorkingDirectoryFixture(ctx)
     await ctx.plugin(SubagentRuntime)
@@ -445,14 +441,13 @@ describe('task admission and package contracts', () => {
       name: 'codex',
       capabilities: {
         agentPreset: false,
-        outputSchema: false,
         depthLimit: false,
       },
       inheritsParentContext: false,
     })
-    expect(ctx.subagents.list()).toEqual(['codex'])
+    expect(ctx.subagents.getProvider('codex')).toBeDefined()
     await fiber.dispose()
-    expect(ctx.subagents.list()).toEqual([])
+    expect(ctx.subagents.getProvider('codex')).toBeUndefined()
 
     for (const disposeGraceMs of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
       await expect(ctx.plugin(codex, { disposeGraceMs }))
@@ -465,6 +460,7 @@ describe('task admission and package contracts', () => {
 
   it('keeps named instances, runs, and HMR ownership isolated', async () => {
     const ctx = new Context()
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await mountWorkingDirectoryFixture(ctx)
     await ctx.plugin(SubagentRuntime)
@@ -500,7 +496,8 @@ describe('task admission and package contracts', () => {
       permissionMode: 'dangerously-bypass-approvals-and-sandbox',
       disposeGraceMs: 29,
     })
-    expect(ctx.subagents.list()).toEqual(['codex-safe', 'codex-bypass'])
+    expect(ctx.subagents.getProvider('codex-safe')).toBeDefined()
+    expect(ctx.subagents.getProvider('codex-bypass')).toBeDefined()
     expect(added).toEqual(['codex-safe', 'codex-bypass'])
 
     const safeController = new AbortController()
@@ -527,7 +524,8 @@ describe('task admission and package contracts', () => {
       bypassStarting,
     ])
     await safeFiber.dispose()
-    expect(ctx.subagents.list()).toEqual(['codex-bypass'])
+    expect(ctx.subagents.getProvider('codex-bypass')).toBeDefined()
+    expect(ctx.subagents.getProvider('codex-safe')).toBeUndefined()
     expect(removed).toEqual(['codex-safe'])
     await expect(startExternalActivation(ctx, 'codex-safe', request()))
       .rejects.toMatchObject({ code: 'NO_PROVIDER' })
@@ -569,6 +567,7 @@ describe('task admission and package contracts', () => {
 
   it('rejects duplicate provider names without replacing the first instance', async () => {
     const ctx = new Context()
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await mountWorkingDirectoryFixture(ctx)
     await ctx.plugin(SubagentRuntime)
@@ -582,7 +581,6 @@ describe('task admission and package contracts', () => {
       permissionMode: 'dangerously-bypass-approvals-and-sandbox',
     })).rejects.toMatchObject({ code: 'DUPLICATE_PROVIDER' })
     expect(ctx.subagents.getProvider('codex-duplicate')).toBe(first)
-    expect(ctx.subagents.list()).toEqual(['codex-duplicate'])
     await firstFiber.dispose()
     await ctx.fiber.dispose()
   })
@@ -606,6 +604,7 @@ describe('task admission and package contracts', () => {
 
   it('resolves the safe permission default when apply is called directly', async () => {
     const ctx = new Context()
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await mountWorkingDirectoryFixture(ctx)
     await ctx.plugin(SubagentRuntime)
@@ -703,6 +702,7 @@ describe('task admission and package contracts', () => {
   it.each([false, true])('rejects a missing parent directory before spawning (cancelled: %s)', async (cancelled) => {
     const ctx = new Context()
     try {
+      await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(SessionProjectionRegistry)
       await mountWorkingDirectoryFixture(ctx)
       await ctx.plugin(SubagentRuntime)
@@ -2178,6 +2178,7 @@ describe('run lifecycle and quiescence', () => {
 
   it('uses the registered provider config and logs flattened errors', async () => {
     const ctx = new Context()
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await mountWorkingDirectoryFixture(ctx)
     await ctx.plugin(SubagentRuntime)

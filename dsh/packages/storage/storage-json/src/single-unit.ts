@@ -1,11 +1,7 @@
 /**
- * One opened JSON unit in `single` layout: the whole unit is one document at
- * `<root>/<name>.json`. The in-memory state is authoritative; every write
- * primitive mutates it and republishes the whole file atomically. Writes are
- * NOT queued here — per the backend contract, write ordering belongs to the
- * caller (the domain layer's write chain); this unit only guarantees that
- * each single call publishes a complete, durable file. The `per-record`
- * layout is a separate unit class in `per-record-unit.ts`.
+ * Publishes the entire unit atomically once per operation, including batch deletion. Callers must
+ * serialize writes through the domain.
+ * @see [File formats](../README.md#file-formats)
  * @module @deepseek-ai/dsh-storage-json/src/single-unit
  */
 
@@ -46,22 +42,15 @@ export async function openSingleUnit(
         tables: new Map(descriptor.tables.map(table => [table, new Map<string, unknown>()])),
       }
       : parse(text, descriptor)
+  // Opening leaves the file untouched; the next atomic publish uses the current stamp.
+  state.version = descriptor.version
   return new SingleJsonUnit(descriptor, path, state, onClose)
-}
-
-interface PendingPublish {
-  readonly promise: Promise<void>
-  readonly resolve: () => void
-  readonly reject: (error: unknown) => void
-  readonly rollbacks: Array<() => void>
 }
 
 class SingleJsonUnit implements KvUnit {
   private closed = false
   /** In-flight publishes; close() drains them before releasing the unit. */
   private readonly inFlight = new Set<Promise<void>>()
-  private pendingPublish: PendingPublish | undefined
-  private writeChain: Promise<void> = Promise.resolve()
 
   constructor(
     private readonly descriptor: KvUnitDescriptor,
@@ -88,20 +77,32 @@ class SingleJsonUnit implements KvUnit {
     records.set(key, value)
     // Roll back on a failed publish: memory is authoritative, so a rejected
     // write must not survive in memory (or ride along with the next publish).
-    await this.schedulePublish(() => {
+    await this.publish().catch((error: unknown) => {
       if (hadKey) records.set(key, previous)
       else records.delete(key)
+      throw error
     })
   }
 
-  async deleteRecord(table: string, key: string): Promise<void> {
+  deleteRecord(table: string, key: string): Promise<void> {
+    return this.deleteRecords(table, [key])
+  }
+
+  async deleteRecords(table: string, keys: readonly string[]): Promise<void> {
     this.assertOpen()
     const records = this.records(table)
-    if (!records.has(key)) return
-    const previous = records.get(key)
-    records.delete(key)
-    await this.schedulePublish(() => {
-      records.set(key, previous)
+    const removed = new Map<string, unknown>()
+    for (const key of new Set(keys)) {
+      if (!records.has(key)) continue
+      removed.set(key, records.get(key))
+      records.delete(key)
+    }
+    if (removed.size === 0) return
+    // One atomic publish applies the whole batch; a failed publish restores
+    // every removed entry so memory and the medium stay together.
+    await this.publish().catch((error: unknown) => {
+      for (const [key, value] of removed) records.set(key, value)
+      throw error
     })
   }
 
@@ -112,8 +113,9 @@ class SingleJsonUnit implements KvUnit {
     }
     const previous = this.state.global
     this.state.global = value
-    await this.schedulePublish(() => {
+    await this.publish().catch((error: unknown) => {
       this.state.global = previous
+      throw error
     })
   }
 
@@ -143,42 +145,12 @@ class SingleJsonUnit implements KvUnit {
     return records
   }
 
-  private schedulePublish(rollback: () => void): Promise<void> {
-    if (this.pendingPublish !== undefined) {
-      this.pendingPublish.rollbacks.push(rollback)
-      return this.pendingPublish.promise
-    }
-    const { promise, resolve, reject } = Promise.withResolvers<void>()
-    const pending: PendingPublish = {
-      promise,
-      resolve,
-      reject,
-      rollbacks: [rollback],
-    }
-    this.pendingPublish = pending
-    this.inFlight.add(promise)
-    // Swallow only on the tracking branch: the caller still awaits `promise`
+  private async publish(): Promise<void> {
+    const write = writeAtomic(this.path, serialize(this.descriptor.name, this.state))
+    this.inFlight.add(write)
+    // Swallow only on the tracking branch: the caller still awaits `write`
     // itself, so rejections stay observed exactly once.
-    promise.catch(() => {}).finally(() => this.inFlight.delete(promise))
-    queueMicrotask(() => {
-      this.flushPendingPublish(pending)
-    })
-    return promise
-  }
-
-  private flushPendingPublish(pending: PendingPublish): void {
-    if (this.pendingPublish === pending) this.pendingPublish = undefined
-    const execute = async (): Promise<void> => {
-      try {
-        await writeAtomic(this.path, serialize(this.descriptor.name, this.state))
-        pending.resolve()
-      } catch (error: unknown) {
-        for (let i = pending.rollbacks.length - 1; i >= 0; i -= 1) {
-          pending.rollbacks[i]?.()
-        }
-        pending.reject(error)
-      }
-    }
-    this.writeChain = this.writeChain.then(execute, execute)
+    write.catch(() => {}).finally(() => this.inFlight.delete(write))
+    return write
   }
 }

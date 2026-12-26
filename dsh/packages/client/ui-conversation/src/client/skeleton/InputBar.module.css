@@ -7,12 +7,11 @@
      the sides narrow with the shared width axis); the bottom gradient mask
      is owned by the chat scroller. No top pad: the composer stack's gap owns
      the space above; the status strip still carries its own margin. */
-  padding: 0 var(--dsh-composer-side-clearance) 10px;
+  padding: 0 var(--dsh-composer-side-clearance) 4px;
 }
 
 .dock {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: center;
   gap: 12px;
@@ -20,10 +19,13 @@
   padding-top: 4px;
 }
 
-@media (max-width: 560px) {
-  .dock {
-    gap: 6px 4px;
-  }
+/* The docked composer reserves one statistics row before its readings
+   arrive, so the projections landing never change the composer height. The
+   row height matches the readings: a 20px secondary line plus 1px block
+   padding (ui-chat StatsPills `.pill`, ContextMeter `.trigger`). A minimum,
+   not a fixed height, so taller readings still size the row. */
+.root:not(.hero) > .dock {
+  min-height: calc(22px + var(--dsh-content-font-delta-secondary, 0px));
 }
 
 .hero .dock:empty {
@@ -52,7 +54,6 @@
 .card {
   box-sizing: border-box;
   position: relative; /* overlay anchor positioning context */
-  isolation: isolate;
   display: flex;
   flex-direction: column;
   /* figma Input 75:8208: 12px between the text area and the button row; the
@@ -60,20 +61,15 @@
   gap: 12px;
   width: 100%;
   max-width: var(--dsh-composer-card-max-width);
-  container: composer-card / inline-size;
   padding-top: 8px;
   /* Input stroke: the light neutral (l2, one step above the menus' l1),
      drawn as the elevation hairline so it costs no layout; the shadow is the
-     soft elevation tier paired with sapphire-kissed lift. Fill rides ::before
-     so backdrop-filter never traps fixed-position descendants. */
+     soft elevation tier. Fill: the input surface token (elevated in dark). */
   border: 0;
   --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-xl);
-  background: transparent;
-  box-shadow:
-    var(--dsw-elevation-soft),
-    0 8px 24px -10px color-mix(in oklab, var(--dsw-alias-state-business-primary) 7%, rgba(0, 0, 0, 0.08));
-  transition: box-shadow 180ms var(--dsw-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  border-radius: var(--dsw-radius-panel);
+  background: var(--dsw-specific-input-major);
+  box-shadow: var(--dsw-elevation-soft);
   /* The draft text follows the Settings font-size preference (the textarea,
      mirror, and backdrop all inherit from here, so the three layers stay in
      step); the line height keeps the default 10px leading via the shared px
@@ -89,39 +85,9 @@
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
 }
 
-.card::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  border-radius: inherit;
-  background: rgba(255, 255, 255, 0.96);
-  background-clip: padding-box;
-  backdrop-filter: blur(18px) saturate(150%);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92);
-  pointer-events: none;
-}
-
-:global(body[data-ds-dark-theme]) .card {
-  --dsw-elevation-stroke-color: var(--dsw-alias-border-l3);
-  box-shadow:
-    var(--dsw-elevation-soft),
-    0 12px 32px -12px rgba(0, 0, 0, 0.42);
-}
-
-:global(body[data-ds-dark-theme]) .card::before {
-  background: var(--dsw-specific-input-major);
-  backdrop-filter: blur(18px) saturate(145%);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09);
-}
-
-.card:focus-within {
-  --dsw-elevation-stroke-color: color-mix(in oklab, var(--dsw-alias-state-business-primary) 38%, var(--dsw-alias-border-l2));
-}
-
-@media (forced-colors: active) {
+@media (pointer: coarse) {
   .card {
-    border: 1px solid CanvasText;
+    font-size: max(16px, var(--dsh-content-font-size, 14px));
   }
 }
 
@@ -152,8 +118,10 @@
   pointer-events: none;
 }
 
-.cardWorkspaceTrigger:hover::after {
-  color: var(--dsw-alias-state-business-primary);
+@media (hover: hover) {
+  .cardWorkspaceTrigger:hover::after {
+    color: var(--dsw-alias-state-business-primary);
+  }
 }
 
 .accessory {
@@ -266,8 +234,7 @@
    36px floor. */
 .placeholder {
   position: absolute;
-  inset: 4px 8px auto 12px;
-  padding-left: 2px;
+  inset: 4px 8px auto 14px;
   color: var(--dsw-alias-label-caption);
   white-space: nowrap;
   overflow: hidden;
@@ -304,14 +271,12 @@
 /* Toolbar: attach + Plan + Read-only on the left; model + send on the right
    (figma Input_Bottom chrome). */
 .row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, max-content);
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  /* 2px moved from the bottom pad to the top: the whole control row sits 2px
-     lower in the card (it read too high against the textarea) while the
-     controls' own centering stays untouched. */
-  padding: 2px 8px 6px;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 8px 8px;
   min-width: 0;
   /* Size container so the chips inside can collapse to icon-only when the
      card runs out of row width (PermissionSelect @container rule). Anonymous
@@ -325,25 +290,6 @@
   --dsh-composer-model-icon-display: block;
 }
 
-/* Measure single-line demand before wrapped groups shrink their flex bounding boxes. */
-.row[data-measuring-row] .tools,
-.row[data-measuring-row] .trailing {
-  flex-wrap: nowrap;
-}
-
-/* Avenlo: shrink the 1fr .tools grid item to its intrinsic content width during
-   measurement so empty track space never false-triggers data-model-compact. */
-.row[data-measuring-row] .tools {
-  justify-self: start;
-  width: max-content;
-}
-
-@container composer-card (max-width: 260px) {
-  .row {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
 .tools,
 .modes,
 .trailing {
@@ -352,76 +298,56 @@
   min-width: 0;
 }
 
-/* Additional left-slot controls wrap inside their column and keep Send anchored. */
+/* figma 75:8208 drew 16 between + and the mode chips and 4 between Plan /
+   Read-only; both gaps settled on 12 so the pill chips read as separate
+   controls without drifting from the + control. */
 .tools {
-  flex-wrap: wrap;
-  max-width: 100%;
-  gap: 8px;
+  gap: 12px;
 }
 
 .modes {
-  flex-wrap: wrap;
-  max-width: 100%;
-  gap: 8px 12px;
+  gap: 12px;
 }
 
 .trailing {
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  justify-self: end;
-  max-width: 100%;
-  gap: 8px;
+  flex: none;
+  /* Wrap keeps the left mode chips and the right controls apart when the card
+     runs out of row width: the trailing group (model + send) moves to its own
+     line instead of the left group shrinking until its chip overlaps the
+     model trigger (external:107). The auto margin re-anchors it right on the
+     wrapped line; on a single line space-between already pins it right. */
+  margin-left: auto;
+  gap: 12px;
 }
 
 /* Compact spacing preserves room for the fixed-width controls in narrow cards. */
 @container (max-width: 560px) {
   .tools,
   .modes,
-  .trailing,
-  .standardControls {
-    gap: 6px 8px;
+  .trailing {
+    gap: 8px;
   }
 }
 
-@container (max-width: 460px) {
-  .row {
-    gap: 6px;
-  }
-
-  .tools,
-  .modes,
-  .trailing,
-  .standardControls {
-    gap: 4px 6px;
-  }
-}
-
-/* Attach circle (figma + control): 28px, selector fill, primary glyph. */
+/* The attachment and send controls share a diameter and vertical center. */
 .add {
   display: grid;
   place-items: center;
   flex: none;
-  width: 28px;
-  height: 28px;
+  width: 32px;
+  height: 32px;
   border: none;
   border-radius: 999px;
   corner-shape: round;
-  background: transparent;
-  color: var(--dsw-alias-label-secondary);
-  cursor: pointer;
-  transition:
-    background-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
-    color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
-    transform var(--dsw-duration-micro, 110ms) var(--dsw-ease-tactile, ease-out);
-}
-
-.add:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover);
+  background: var(--dsw-specific-selector);
   color: var(--dsw-alias-label-primary);
+  cursor: pointer;
 }
 
-.add:active:not(:disabled) {
-  transform: scale(0.93);
+@media (hover: hover) {
+  .add:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover-solid);
+  }
 }
 
 .add:disabled {
@@ -436,8 +362,7 @@
   height: 28px;
   padding: 0 20px 0 8px;
   border: none;
-  border-radius: 999px;
-  corner-shape: round;
+  border-radius: var(--dsw-radius-sm);
   outline: none;
   background-color: transparent;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%2381858C' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
@@ -453,13 +378,10 @@
   appearance: none;
 }
 
-.select:hover:not(:disabled) {
-  background-color: var(--dsw-alias-interactive-bg-hover);
-}
-
-.select:focus-visible {
-  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-  outline-offset: 2px;
+@media (hover: hover) {
+  .select:hover:not(:disabled) {
+    background-color: var(--dsw-alias-interactive-bg-hover);
+  }
 }
 
 .select:disabled {
@@ -467,146 +389,59 @@
   cursor: default;
 }
 
-/* Primary send (30px circle): calm neutral well when idle, crisp cobalt fill when ready to send. */
+/* The send control keeps its semantic primary fill in both palettes. */
 .primary {
   display: grid;
   place-items: center;
   flex: none;
-  width: 30px;
-  height: 30px;
-  padding: 0;
+  width: 32px;
+  height: 32px;
   border: none;
   border-radius: 999px;
   corner-shape: round;
-  background: var(--avenlo-gradient-primary, var(--dsw-alias-button-primary-fill));
-  color: var(--dsw-alias-label-primary-foreground, #ffffff);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.24),
-    0 2px 8px -2px color-mix(in srgb, var(--dsw-alias-state-business-primary) 42%, transparent);
+  background: var(--dsw-alias-button-info-fill);
+  /* On-color ink, not the foreground token: the arrow stays white on the blue
+     fill in both themes (design 34:10465). */
+  color: var(--dsw-alias-label-on-color);
   cursor: pointer;
-  transition:
-    background-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
-    color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
-    box-shadow var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
-    transform var(--dsw-duration-micro, 110ms) var(--dsw-ease-tactile, ease-out);
+  transition: background-color 100ms ease;
 }
 
-@media (hover: hover) and (pointer: fine) {
+/* Solid artwork uses a smaller footprint than the thin send arrow. */
+.continueIcon {
+  transform: scale(1.5);
+}
+
+@media (hover: hover) {
   .primary:hover:not(:disabled) {
-    background: var(--avenlo-gradient-primary-hover, var(--dsw-alias-button-primary-hover));
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.28),
-      0 4px 12px -2px color-mix(in srgb, var(--dsw-alias-state-business-primary) 50%, transparent);
-  }
-}
-
-.primary:active:not(:disabled) {
-  transform: scale(0.93);
-}
-
-/* Keep cancellation visually distinct from Send and Hang Up. */
-.primary.stop:not(:disabled) {
-  background: var(--dsw-alias-label-primary);
-  color: var(--dsw-alias-bg-layer-1);
-  box-shadow: none;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .primary.stop:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--dsw-alias-label-primary) 84%, var(--dsw-alias-bg-layer-1));
-  }
-}
-
-.hangUp {
-  background: var(--dsw-alias-state-error-primary);
-  color: var(--dsw-static-neutral-00, #fff);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .hangUp:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 86%, var(--dsw-static-neutral-1000, #000));
-    box-shadow: none;
+    background: var(--dsw-alias-button-info-hover);
   }
 }
 
 .primary:disabled {
-  opacity: 0.5;
+  opacity: 0.4;
   cursor: default;
 }
 
-.primary:disabled:not(.hangUp) {
-  background: var(--avenlo-gradient-primary-soft, color-mix(in srgb, var(--dsw-alias-state-business-primary) 13%, var(--dsw-alias-bg-layer-1)));
-  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--dsw-alias-state-business-primary) 20%, transparent);
-  color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 64%, transparent);
+/* Sending: the message waits for the Host to accept it. The circle keeps its
+   full fill rather than the disabled fade, and an arc turns where the arrow was. */
+.primary[data-sending]:disabled {
   opacity: 1;
+  cursor: progress;
 }
 
-:global(body[data-ds-dark-theme]) .primary:disabled:not(.hangUp) {
-  background: var(--avenlo-gradient-primary-soft, color-mix(in srgb, var(--dsw-alias-state-business-primary) 16%, transparent));
-  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--dsw-alias-state-business-primary) 24%, transparent);
-  color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 72%, #ffffff);
-}
-
-/* Narrow viewports and coarse pointers lift composer hit targets to 40px
-   Apple HIG touch targets on a single row across the full 390px canvas. */
-@media (max-width: 640px), (pointer: coarse) {
-  .root,
-  .hero {
-    padding-left: 12px;
-    padding-right: 12px;
-  }
-
-  .row {
-    gap: 6px;
-    padding: 2px 8px 6px;
-  }
-
-  .tools,
-  .modes,
-  .trailing,
-  .standardControls {
-    gap: 6px;
-  }
-
-  .add,
-  .primary {
-    width: 40px;
-    height: 40px;
-  }
-
-  .select {
-    min-height: 40px;
-    height: 40px;
-  }
-
-  .modes button,
-  .standardControls button,
-  .activity button {
-    min-width: 40px;
-    min-height: 40px;
-  }
-
-  .row[data-model-compact] .standardControls button {
-    justify-content: center;
-  }
+.sendingSpinner {
+  animation: input-sending 800ms linear infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .card,
-  .cardWorkspaceTrigger::after,
-  .add,
-  .primary {
-    transition: background-color 120ms ease-out, color 120ms ease-out;
+  .sendingSpinner {
+    animation-duration: 2400ms;
   }
+}
 
-  .add:active:not(:disabled),
-  .primary:active:not(:disabled) {
-    transform: none;
-  }
-
-  .pending {
-    animation: none;
-  }
+@keyframes input-sending {
+  to { transform: rotate(360deg); }
 }
 
 .retry {

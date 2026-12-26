@@ -1,5 +1,5 @@
 /** Sidebar launcher for Settings, API key setup, Help, Feedback, and About Avenlo. */
-import { useRef, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import {
   Button,
   Checkbox,
@@ -12,8 +12,8 @@ import {
   Modal,
   Toast,
   writeClipboard,
-} from '@deepseek-ai/dsh-client-ui-primitives'
-import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import css from './SupportMenu.module.css'
 
 /** Optional reactive app locale hook supplied by the plugin entry. */
@@ -119,30 +119,30 @@ export function SupportMenu({
   const toastCounter = useRef(0)
   const feedbackSession = useRef(0)
 
-  const showToast = (copy: string, tone?: 'success'): void => {
+  const showToast = useCallback((copy: string, tone?: 'success'): void => {
     toastCounter.current += 1
     setToast({ id: toastCounter.current, copy, ...(tone === undefined ? {} : { tone }) })
-  }
+  }, [])
 
-  const closeModal = (): void => {
+  const closeModal = useCallback((): void => {
     feedbackSession.current += 1
     setCopying(false)
     setActiveModal(null)
-  }
+  }, [])
 
-  const openModelSettings = (): void => {
+  const openModelSettings = useCallback((): void => {
     feedbackSession.current += 1
     setCopying(false)
     setMenuOpen(false)
     setActiveModal(null)
     trigger.current?.focus()
     openOnboarding('models')
-  }
+  }, [openOnboarding])
 
   const hasFeedbackBody = feedbackDraft.trim().length > 0
   const diagnosticsOnly = !hasFeedbackBody && includeDiagnostics
 
-  const copyFeedback = async (): Promise<void> => {
+  const copyFeedback = useCallback(async (): Promise<void> => {
     if (copying || (!hasFeedbackBody && !includeDiagnostics)) return
     const session = feedbackSession.current
     const isDiagnosticsOnly = !hasFeedbackBody && includeDiagnostics
@@ -158,7 +158,35 @@ export function SupportMenu({
     setFeedbackDraft('')
     setActiveModal(null)
     showToast(isDiagnosticsOnly ? t('feedbackDiagnosticsCopied') : t('feedbackCopied'), 'success')
-  }
+  }, [activeLocale, copying, feedbackDraft, hasFeedbackBody, includeDiagnostics, showToast, t])
+
+  const handleCopyFeedbackClick = useCallback((): void => {
+    void copyFeedback()
+  }, [copyFeedback])
+
+  const handleToastDone = useCallback((): void => {
+    setToast(null)
+  }, [])
+
+  const handleMenuClose = useCallback((): void => {
+    setMenuOpen(false)
+  }, [])
+
+  const handleMenuSelect = useCallback((id: string): void => {
+    setMenuOpen(false)
+    // Return focus to the sidebar trigger before opening another dialog/modal layer
+    // so useModalLayer never captures document.body from the unmounting menuitem.
+    trigger.current?.focus()
+    if (id === 'settings') {
+      openSettings()
+    } else if (id === 'help' || id === 'feedback' || id === 'about') {
+      if (id === 'feedback') {
+        feedbackSession.current += 1
+        setCopying(false)
+      }
+      setActiveModal(id)
+    }
+  }, [openSettings])
 
   const diagnosticsPreview = activeModal === 'feedback' && includeDiagnostics
     ? buildDiagnosticsBlock(t, activeLocale)
@@ -173,7 +201,7 @@ export function SupportMenu({
             ? { tone: 'success' as const }
             : { icon: <IconWarningOutlineMedium size={16} /> })}
           text={toast.copy}
-          onDone={() => { setToast(null) }}
+          onDone={handleToastDone}
         />
       )}
       <Menu
@@ -221,22 +249,8 @@ export function SupportMenu({
             icon: <IconInfoOutlineMedium size={16} />,
           },
         ]}
-        onClose={() => { setMenuOpen(false) }}
-        onSelect={(id) => {
-          setMenuOpen(false)
-          // Return focus to the sidebar trigger before opening another dialog/modal layer
-          // so useModalLayer never captures document.body from the unmounting menuitem.
-          trigger.current?.focus()
-          if (id === 'settings') {
-            openSettings()
-          } else if (id === 'help' || id === 'feedback' || id === 'about') {
-            if (id === 'feedback') {
-              feedbackSession.current += 1
-              setCopying(false)
-            }
-            setActiveModal(id)
-          }
-        }}
+        onClose={handleMenuClose}
+        onSelect={handleMenuSelect}
       />
 
       <Modal
@@ -288,7 +302,7 @@ export function SupportMenu({
             <Button
               variant="primary"
               disabled={copying || (!includeDiagnostics && !hasFeedbackBody)}
-              onClick={() => { void copyFeedback() }}
+              onClick={handleCopyFeedbackClick}
             >
               {diagnosticsOnly ? t('feedbackCopyDiagnosticsOnly') : t('feedbackCopy')}
             </Button>

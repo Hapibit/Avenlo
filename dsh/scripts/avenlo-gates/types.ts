@@ -5,6 +5,9 @@
 
 import ts from 'typescript'
 
+/** Ordered upgrade waves for `verify-avenlo-invariants.ts --wave=<0|1|2|3>`. */
+export type AvenloUpgradeWave = 0 | 1 | 2 | 3
+
 /** One executable invariant violation found in source, config, or docs. */
 export interface AvenloInvariantViolation {
   /** Repository-relative path using `/` separators. */

@@ -1,5 +1,5 @@
 ---
-description: "Client command API and global Cmd+K/Ctrl+K CommandPalette for the Web GUI: the / command source, three dispatch kinds, per-session command directory, and popupSelect/action registration; for users and maintainers."
+description: "Client command API for the Web GUI: the / command source, three dispatch kinds, the per-session command directory, and popupSelect and action registration for business packages; for users and maintainers of slash commands."
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Type `/` in the composer to open a `popupSelect` panel (`/model`, `/permission`), trigger a client action, fill a host command's input, or execute directly; a slash command never degrades into a plain prompt. Business packages register or decorate commands via `ctx.commandUi` while keeping host catalog rows and argument claims. Space and Enter resolve commands against the session's directory as `leadingInput`, `popupSelect`, `action`, or `execute`. Press `Cmd+K` or `Ctrl+K` to open `CommandPalette` in `shell.overlay` and search quick actions, panels, workspaces, sessions, slash commands, and themes.
+Typing a `/` command opens a registered popup, a client action, a host command's input, or direct execution; a command line is never silently downgraded to a plain prompt. Business packages register popupSelect specs (`/model`, `/permission`) or actions through `ctx.commandUi`, or decorate existing host commands with either kind while preserving their catalog rows and argument claims. Space and Enter resolve the line against the session's directory: a host descriptor with `input` is `leadingInput`, a registered `CommandUiSpec` is `popupSelect` or `action`, and everything else is `execute`.
 
 ## Table of Contents
 
@@ -25,7 +25,7 @@ Type `/` in the composer to open a `popupSelect` panel (`/model`, `/permission`)
 <a id="use-this-package"></a>
 ## Use this package
 
-Mount this plugin alongside `ui-input-trigger` and `ui-conversation`; the `/` source then appears in the trigger menu, and business packages register their command surfaces through `ctx.commandUi`. Typing `/model` opens the registered popup; a host command with an argument claim opens its input or executes directly. The popup holds composer focus: typing filters the loaded rows locally, `↑`/`↓` walk them, Enter and `Tab` accept the highlighted row, and Escape and `Shift+Tab` return to the composer. The highlight opens on the row the options mark as the session's current value, so accepting on a freshly opened panel confirms it. The composer's `+` button and a typed `/` open the same menu: an Add section (File, Goal, Plan, Feedback) and a Commands section (Compact, Permission, Model, Export) in usage order, each row with a glyph, a localized title and description, and the command name as an alias where the localized title differs from it.
+Mount this plugin alongside `ui-input-trigger` and `ui-conversation`; the `/` source then appears in the trigger menu, and business packages register their command surfaces through `ctx.commandUi`. Typing `/model` opens the registered popup; a host command with an argument claim opens its input or executes directly. The popup automatically focuses its search input on desktop. Phones and tablets require tapping the search input, following the shared [text-input focus policy](../ui-primitives/README.md#use-this-package). With search focused, typing filters the loaded rows locally, `↑`/`↓` walk them, Enter and `Tab` accept the highlighted row, and Escape and `Shift+Tab` return to the composer. The highlight opens on the row the options mark as the session's current value, so accepting on a freshly opened panel confirms it. The composer's `+` button and a typed `/` open the same menu: an Add section (File, Goal, Plan, Feedback) and a Commands section (Compact, Permission, Model, Export) in usage order, each row with a glyph, a localized title and description, and the command name as an alias where the localized title differs from it.
 
 ### Kinds and decorations
 
@@ -35,7 +35,7 @@ A popupSelect spec may supply `searchLabels()` to resolve its placeholder, empty
 
 Options may carry `group: { name, label }`: `name` identifies the group and `label` supplies its localized sticky heading. Equal names share one group; groups retain first-occurrence order in the loaded options, including when a query hides earlier rows. Ungrouped options form one headingless block at their first occurrence. Groups without matching rows are hidden.
 
-The optional `searchMode` defaults to `'substring'`, matching `label` and `detail` case-insensitively without ranking. `'fuzzy-label'` matches only labels as ordered, case-insensitive subsequences and ranks within each group: prefixes first, then alignment score, then original row order. Both modes ignore leading and trailing query spaces; a blank query keeps every row in group order. Rendering, keyboard navigation, and selection use the same filtered order. `/model` opts into `'fuzzy-label'`; other commands retain substring matching unless they opt in.
+Popup search uses the shared [text search](../../util/text-search/README.md): labels match fuzzily, details match as substrings, and rows rank by match within each group. A blank query keeps every row in group order. Rendering, keyboard navigation, and selection use the same filtered order.
 
 ### Built-in row faces
 
@@ -45,29 +45,21 @@ First-party command definitions carry stable `definitionId` values. The client s
 
 When the composer submits with images or generic files, only a host command declaring `input.attachments` proceeds. Every other command route throws the localized `attachmentsUnsupported` refusal, rendered as a transient toast while the draft and attachment cards stay in place. Handler errors preserve the same draft state for retry.
 
-### Global Command Palette (`Cmd+K` / `Ctrl+K`)
-
-[`src/client/CommandPalette.tsx`](src/client/CommandPalette.tsx) mounts into the `shell.overlay` slot (`id: 'command-palette'`, `order: 20`) with zero visual footprint while closed. Pressing `Cmd+K` (macOS) or `Ctrl+K` (Windows/Linux) toggles the modal; it yields `Mod+K` when focus or the event target sits inside `[data-mod-k-owner]` or `<input type="search">` so dedicated search inputs keep their shortcut.
-
-[`src/client/palette-model.ts`](src/client/palette-model.ts) builds live, service-backed entries (zero static placeholders) across six categories — `quick`, `navigation`, `workspaces`, `sessions` (up to 12 non-archived root sessions), `commands` (registered slash commands), and `theme` (`light` / `dark` / `system`) — including active `main` panels, the MCP servers tab (`pluginNavigation.openMcp()` / `plugins.tab` `'mcp-servers'`), and `settings.section` targets. Multi-token fuzzy ranking (`scorePaletteItem`) prioritizes exact matches, prefix hits, word-boundary matches, substrings, and single-word ordered subsequences; `↑`/`↓` walk results, `Enter` executes, and `Escape` closes.
-
 -----
 
 <a id="understand-the-implementation"></a>
 ## Understand the implementation
 
-Popup selection panels fill the composer overlay's width, matching the slash menu. Popup search fields keep transparent backgrounds and borders in both palettes. Grouped options use [ui-primitives](../ui-primitives/README.md#understand-the-implementation)' shared `MenuGroup` headings and `observeStickyMenuGroups`; an ordinary effect owns the asynchronous observation and rebuilds it when rendered groups change. Menus use the shared `MenuSurface` material, including the macOS backing for background blur; custom content follows the [menu rules](../../../docs/web-styling.md#component-rules).
+Popup selection panels fill the composer overlay's width, matching the slash menu. Popup search fields keep transparent backgrounds in both palettes and share their text inset with option rows and group headings. Grouped options use [ui-primitives](../ui-primitives/README.md#understand-the-implementation)' shared `MenuGroup` headings and `observeStickyMenuGroups`; an ordinary effect owns the asynchronous observation and rebuilds it when rendered groups change. Menus use the shared `MenuSurface` material, including the macOS backing for background blur; custom content follows the [menu rules](../../../docs/web-styling.md#component-rules).
 
 <details>
 <summary>Implementation internals — click to expand</summary>
 
-`src/client/contract.ts` defines contribution and decoration registration, plus `dismiss(name)`, which closes that command's open popups and confirmations: dismissal aborts pending option loads, prevents their late results from reopening the popup, and preserves composer drafts. `CommandDirectory` owns the per-session wire cache and resolves typed commands through `resolution.ts`; that module owns first-party identity matching and localized input spellings. `matchSpace` reads the ready cache synchronously, while `matchEnter` waits for readiness and rejects on warmup failure or cancellation. Forwarded catalog and connection events invalidate the cache. After a matched Host execution, this browser emits `command/executed`; other clients observe only the durable command events. `PopupSelectController` owns popup state, and `PopupSelectView` occupies the input overlay. `presentation.ts` owns row labels, icons, and sections; its helpers and the resolution helpers stay internal to the plugin.
+`src/client/contract.ts` defines contribution and decoration registration, plus `dismiss(name)`, which closes that command's open popups and confirmations: dismissal aborts pending option loads, prevents their late results from reopening the popup, and preserves composer drafts. `CommandDirectory` owns the per-session wire cache and resolves typed commands through the shared [`dsh-commands/builtin`](../../interaction/commands/README.md) library. Client dictionaries reuse its English and Chinese tokens; `resolution.ts` selects the localized menu claim. `matchSpace` reads the ready cache synchronously, while `matchEnter` waits for readiness and rejects on warmup failure or cancellation. Forwarded catalog and connection events invalidate the cache. After a matched Host execution, this browser emits `command/executed`; other clients observe only the durable command events. `PopupSelectController` owns popup state, and `PopupSelectView` occupies the input overlay. `presentation.ts` owns row labels, icons, and sections; its helpers and the menu-claim helper stay internal to the plugin.
 
 Each command-directory fetch requires an existing retained Client Session and waits for its initial history open to succeed before sending `commands.list`. A temporary `commandCatalog` reference holds that Session until the fetch settles. An unretained Session or a failed open rejects without sending the RPC, so background catalog refreshes do not reopen closed Sessions. A reloaded draft that opens with a claimed command rebuilds the claim through the `matchClaim` hook, which awaits the same directory and answers only a `leadingInput` claim without invoking or executing anything.
 
 Popup selection uses the [standard menu inset and item radii](../../../docs/ui-radius.md#nested-hover).
-
-`src/client/index.ts` also registers `CommandPalette` into `shell.overlay` (`id: 'command-palette'`, `order: 20`, `shortcutModal="command-palette"`), wired to `createPaletteAdapter()` in `src/client/palette-model.ts` (`buildPaletteItems`, `groupPaletteItems`, `scorePaletteItem`). The adapter queries live Client services (`layout`, `workspaces`, `sessions`, `command`, `pluginNavigation`, `theme`, and active `main` / `settings.section` slots) on demand without caching stale items across session or panel changes.
 
 </details>
 

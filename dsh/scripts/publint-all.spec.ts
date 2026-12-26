@@ -24,9 +24,7 @@ afterEach(async () => {
 })
 
 function fixture(options: {
-  name?: string
   exportPath?: string
-  exports?: Record<string, string>
   indexSource?: string
   files?: Record<string, string>
 } = {}): string {
@@ -35,14 +33,14 @@ function fixture(options: {
   const packageDir = join(root, 'packages/core/probe')
   mkdirSync(join(packageDir, 'lib'), { recursive: true })
   writeFileSync(join(packageDir, 'package.json'), `${JSON.stringify({
-    name: options.name ?? '@deepseek-ai/dsh-probe',
+    name: '@deepseek-ai/dsh-probe',
     version: '0.0.1',
     type: 'module',
     license: 'MIT',
-    engines: { node: '>=22.19' },
+    engines: { node: '^24.22.3 || >=26.13.1' },
     sideEffects: false,
     files: ['lib'],
-    exports: { '.': { default: options.exportPath ?? './lib/index.js' }, ...options.exports },
+    exports: { '.': { default: options.exportPath ?? './lib/index.js' } },
   }, null, 2)}\n`)
   writeFileSync(join(packageDir, 'README.md'), '# Probe\n')
   writeFileSync(join(packageDir, 'lib/index.js'), options.indexSource ?? 'export const probe = true\n')
@@ -163,28 +161,6 @@ describe('publint package runner', () => {
     expect(result.stdout).toContain('missing.js')
   })
 
-  it('projects only the exact checkout aliases off the DSH publication view', async ({ signal }) => {
-    const scripts = { './src/*': './src/*', './examples/*': './examples/*' }
-    const examples = await run(fixture({ name: '@deepseek-ai/dsh-experimental-claude-code-mods', exports: scripts,
-      files: { 'src/probe.ts': 'export {}', 'examples/probe.ts': 'export {}' } }), signal)
-    expect(examples.exitCode).toBe(0)
-    expect(examples.stdout).toContain('All good!')
-
-    const vendorLike = await run(fixture({ name: '@deepseek-ai/other', exports: scripts }), signal)
-    expect(vendorLike.stdout).toContain('pkg.exports["./src/*"]')
-    expect(vendorLike.stdout).toContain('pkg.exports["./examples/*"]')
-  })
-
-  it('keeps a broken public runtime target and unrelated wildcard visible alongside a checkout alias', async ({ signal }) => {
-    const result = await run(fixture({ exports: {
-      './src/*': './src/*', './examples/*': './examples/*', './runtime': './lib/missing.js',
-    } }), signal)
-    expect(result.exitCode).toBe(1)
-    expect(result.stdout).not.toContain('pkg.exports["./src/*"]')
-    expect(result.stdout).toContain('pkg.exports["./examples/*"]')
-    expect(result.stdout).toContain('pkg.exports["./runtime"]')
-  })
-
   it('accepts published relative JavaScript and CSS targets', async ({ signal }) => {
     const result = await run(fixture({
       indexSource: "export { helper } from './helper.js'\nimport './theme.css'\n",
@@ -204,4 +180,72 @@ describe('publint package runner', () => {
     expect(result.stderr).toContain('imports "./missing.js"')
     expect(result.stderr).toContain('imports "./missing.css"')
   })
+
+  it('accepts a chunk request that the package entry file registers', async ({ signal }) => {
+    const result = await run(fixture({ files: {
+      'lib/client.js': [
+        clientRegistration('chunk:`client.shared.js`,', 'return {shared:true}'),
+        clientRegistration('deps:[`./client.shared.js`],', 'return require("./client.shared.js")'),
+      ].join('\n'),
+      'lib/client.lazy.js': clientRegistration('chunk:\'client.lazy.js\',deps:["./client.shared.js"],', 'return require("./client.shared.js")'),
+    } }), signal)
+    expect(result.exitCode, result.stderr).toBe(0)
+  })
+
+  it('rejects a chunk request that neither a published file nor an entry registration satisfies', async ({ signal }) => {
+    const result = await run(fixture({ files: {
+      'lib/client.js': clientRegistration('', 'return [require("./client.missing.js"), require("./client.lazy-only.js")]'),
+      // A chunk script's own registrations are not the entry file's, so they satisfy nothing.
+      'lib/client.lazy.js': [
+        clientRegistration('chunk:`client.lazy.js`,', 'return {}'),
+        clientRegistration('chunk:`client.lazy-only.js`,', 'return {}'),
+      ].join('\n'),
+    } }), signal)
+    expect(result.exitCode).toBe(1)
+    expect(result.stderr).toContain('imports "./client.missing.js"')
+    expect(result.stderr).toContain('imports "./client.lazy-only.js"')
+  })
+
+  it('checks an entry-carried chunk outside a registered factory like any relative request', async ({ signal }) => {
+    const result = await run(fixture({
+      // Node resolves an ESM import itself, so the entry file's registration does not satisfy it.
+      indexSource: "import './client.shared.js'\nexport const probe = true\n",
+      files: { 'lib/client.js': [
+        clientRegistration('chunk:`client.shared.js`,', 'return {shared:true}'),
+        clientRegistration('', 'return require("./client.shared.js")'),
+        'require("./client.shared.js")',
+      ].join('\n') },
+    }), signal)
+    expect(result.exitCode).toBe(1)
+    expect(result.stderr).toContain('lib/index.js:1 imports "./client.shared.js"')
+    expect(result.stderr).toContain('lib/client.js:3 imports "./client.shared.js"')
+    expect(result.stderr).not.toContain('lib/client.js:2')
+  })
+
+  it('accepts a chunk request of a provides function when the package entry file registers the chunk', async ({ signal }) => {
+    const result = await run(fixture({ files: {
+      'lib/client.js': [
+        clientRegistration('chunk:`client.lib.js`,', 'return {lib:true}'),
+        clientRegistration('deps:[`./client.lib.js`],', 'return {}', 'provides:{"lib":require=>require("./client.lib.js")}'),
+      ].join('\n'),
+    } }), signal)
+    expect(result.exitCode, result.stderr).toBe(0)
+  })
+
+  it('rejects a chunk request of a provides function that the package entry file does not register', async ({ signal }) => {
+    const result = await run(fixture({ files: {
+      'lib/client.js': [
+        clientRegistration('chunk:`client.lib.js`,', 'return {lib:true}'),
+        clientRegistration('', 'return {}', 'provides:{"lib":require=>require("./client.lib.js"),"other":require=>require("./client.other.js")}'),
+      ].join('\n'),
+    } }), signal)
+    expect(result.exitCode).toBe(1)
+    expect(result.stderr).toContain('lib/client.js:2 imports "./client.other.js"')
+    expect(result.stderr).not.toContain('imports "./client.lib.js"')
+  })
 })
+
+/** One Client module registration in the minified form the dynamic build emits; `trailing` follows the factory. */
+function clientRegistration(fields: string, body: string, trailing?: string): string {
+  return `window.__ModuleLoader__.load({id:\`@deepseek-ai/dsh-probe\`,${fields}factory:require=>{${body}}${trailing === undefined ? '' : `,${trailing}`}});`
+}

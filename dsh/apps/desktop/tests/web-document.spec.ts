@@ -1,8 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { authenticateWebHost, forwardWebRequest, serveWebDocument } from '../src/web-document.ts'
+import { forwardWebRequest, removeLegacyHostCookies, serveWebDocument } from '../src/web-document.ts'
 
 const roots: string[] = []
 afterEach(async () => {
@@ -19,16 +19,6 @@ it('serves the Web entry and assets without starting or contacting a Host', asyn
   const fetch = vi.fn()
   vi.stubGlobal('fetch', fetch)
   const response = await serveWebDocument(new Request('dsh-app://app/'), root)
-  const policy = response.headers.get('content-security-policy')
-  expect(policy).toContain("object-src 'none'")
-  // Cordis evaluates loader configuration in the application document during startup.
-  expect(policy?.split('; ').find(directive => directive.startsWith('script-src ')))
-    .toBe("script-src 'self' 'unsafe-inline' 'unsafe-eval'")
-  expect(policy).toContain("connect-src 'self' ws: wss:")
-  const frameSrc = policy?.split('; ').find(directive => directive.startsWith('frame-src '))
-  expect(frameSrc).toBe("frame-src 'self' blob: data: about:")
-  expect(frameSrc).not.toContain('https:')
-  expect(frameSrc).not.toContain('http:')
   const html = await response.text()
   expect(html.indexOf('Promise.withResolvers()')).toBeLessThan(html.indexOf('assets/entry.js'))
   expect(await (await serveWebDocument(new Request('dsh-app://app/assets/entry.js'), root)).text()).toContain('entryLoaded')
@@ -37,26 +27,21 @@ it('serves the Web entry and assets without starting or contacting a Host', asyn
   expect((await serveWebDocument(new Request('dsh-app://app/missing.js'), root)).status).toBe(404)
 })
 
-it('requires the Host authentication exchange and retains only its cookie value', async () => {
-  const fetch = vi.fn().mockResolvedValueOnce(new Response(null, { status: 303, headers: { 'set-cookie': 'session=owned; HttpOnly; SameSite=Strict' } }))
-    .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
-  vi.stubGlobal('fetch', fetch)
-  expect(await authenticateWebHost('http://127.0.0.1:1234/?token=owned')).toBe('session=owned')
-  await expect(authenticateWebHost('http://127.0.0.1:1234/')).rejects.toThrow('authentication failed')
-})
-
 it('forwards upload bytes and cancellation with Host credentials while keeping the response streaming', async () => {
   const body = new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode('stream')); controller.close() } })
   const fetch = vi.fn().mockResolvedValue(new Response(body, { headers: { 'content-encoding': 'gzip', 'set-cookie': 'private' } }))
   vi.stubGlobal('fetch', fetch)
   const request = new Request('dsh-app://app/api/upload?name=file', {
-    method: 'POST', body: 'upload bytes', headers: { origin: 'dsh-app://app', cookie: 'untrusted' },
+    method: 'POST', body: 'upload bytes',
+    headers: { origin: 'dsh-app://app', cookie: 'untrusted', host: 'untrusted', 'sec-fetch-site': 'cross-site', accept: 'text/plain' },
   })
-  const response = await forwardWebRequest(request, 'http://127.0.0.1:1234/?token=secret', 'session=owned')
+  const response = await forwardWebRequest(request, 'http://127.0.0.1:1234/', 'dsh-desktop-session=owned')
   const [target, init] = fetch.mock.calls[0] as [URL, RequestInit]
   expect(target.href).toBe('http://127.0.0.1:1234/api/upload?name=file')
-  expect(new Headers(init.headers).get('cookie')).toBe('session=owned')
-  expect(new Headers(init.headers).get('origin')).toBeNull()
+  expect(new Headers(init.headers).get('cookie')).toBe('dsh-desktop-session=owned')
+  for (const name of ['origin', 'host', 'sec-fetch-site']) expect(new Headers(init.headers).get(name)).toBeNull()
+  expect(new Headers(init.headers).get('accept')).toBe('text/plain')
+  expect(request.headers.get('cookie')).toBe('untrusted')
   expect(init.signal).toBe(request.signal)
   expect(init.body).toBe(request.body)
   expect(response.headers.get('set-cookie')).toBeNull()
@@ -97,118 +82,13 @@ it('refuses another page origin without forwarding its request', async () => {
   expect(fetch).not.toHaveBeenCalled()
 })
 
-it('can omit inline boot injection for strict script-src self documents such as pet.html', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'desktop-pet-web-'))
-  roots.push(root)
-  await writeFile(join(root, 'index.html'), '<html><head><title>Pet</title></head><body><script src="pet.js"></script></body></html>')
-
-  const noBoot = await serveWebDocument(new Request('dsh-app://pet/index.html'), root, { injectBootReady: false })
-  const noBootHtml = await noBoot.text()
-  expect(noBootHtml).not.toContain('Promise.withResolvers')
-  expect(noBootHtml).not.toContain('<script>')
-
-  const withBoot = await serveWebDocument(new Request('dsh-app://app/index.html'), root)
-  expect(await withBoot.text()).toContain('Promise.withResolvers')
-})
-
-it('serves .mp3 assets with audio/mpeg, Accept-Ranges, Content-Length, and single-interval 206/416 Range responses', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'desktop-mp3-'))
-  roots.push(root)
-  const audioBytes = Uint8Array.from([0x49, 0x44, 0x33, 0x04, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05])
-  await writeFile(join(root, 'tap-1.mp3'), audioBytes)
-
-  const full = await serveWebDocument(new Request('dsh-app://pet/tap-1.mp3'), root)
-  expect(full.status).toBe(200)
-  expect(full.headers.get('content-type')).toBe('audio/mpeg')
-  expect(full.headers.get('accept-ranges')).toBe('bytes')
-  expect(full.headers.get('content-length')).toBe(String(audioBytes.byteLength))
-  expect(new Uint8Array(await full.arrayBuffer())).toEqual(audioBytes)
-
-  const closedRange = await serveWebDocument(
-    new Request('dsh-app://pet/tap-1.mp3', { headers: { range: 'bytes=2-5' } }),
-    root,
-  )
-  expect(closedRange.status).toBe(206)
-  expect(closedRange.headers.get('content-type')).toBe('audio/mpeg')
-  expect(closedRange.headers.get('accept-ranges')).toBe('bytes')
-  expect(closedRange.headers.get('content-range')).toBe('bytes 2-5/10')
-  expect(closedRange.headers.get('content-length')).toBe('4')
-  expect(new Uint8Array(await closedRange.arrayBuffer())).toEqual(audioBytes.slice(2, 6))
-
-  const openRange = await serveWebDocument(
-    new Request('dsh-app://pet/tap-1.mp3', { headers: { range: 'bytes=7-' } }),
-    root,
-  )
-  expect(openRange.status).toBe(206)
-  expect(openRange.headers.get('content-range')).toBe('bytes 7-9/10')
-  expect(openRange.headers.get('content-length')).toBe('3')
-  expect(new Uint8Array(await openRange.arrayBuffer())).toEqual(audioBytes.slice(7))
-
-  const suffixRange = await serveWebDocument(
-    new Request('dsh-app://pet/tap-1.mp3', { headers: { range: 'bytes=-3' } }),
-    root,
-  )
-  expect(suffixRange.status).toBe(206)
-  expect(suffixRange.headers.get('content-range')).toBe('bytes 7-9/10')
-  expect(new Uint8Array(await suffixRange.arrayBuffer())).toEqual(audioBytes.slice(7))
-
-  const headRange = await serveWebDocument(
-    new Request('dsh-app://pet/tap-1.mp3', { method: 'HEAD', headers: { range: 'bytes=0-3' } }),
-    root,
-  )
-  expect(headRange.status).toBe(206)
-  expect(headRange.headers.get('content-range')).toBe('bytes 0-3/10')
-  expect(headRange.headers.get('content-length')).toBe('4')
-  expect((await headRange.arrayBuffer()).byteLength).toBe(0)
-
-  const clampedRange = await serveWebDocument(
-    new Request('dsh-app://pet/tap-1.mp3', { headers: { range: 'bytes=8-99' } }),
-    root,
-  )
-  expect(clampedRange.status).toBe(206)
-  expect(clampedRange.headers.get('content-range')).toBe('bytes 8-9/10')
-  expect(new Uint8Array(await clampedRange.arrayBuffer())).toEqual(audioBytes.slice(8))
-
-  const outOfBounds = await serveWebDocument(
-    new Request('dsh-app://pet/tap-1.mp3', { headers: { range: 'bytes=10-12' } }),
-    root,
-  )
-  expect(outOfBounds.status).toBe(416)
-  expect(outOfBounds.headers.get('content-range')).toBe('bytes */10')
-
-  const reversedRange = await serveWebDocument(
-    new Request('dsh-app://pet/tap-1.mp3', { headers: { range: 'bytes=6-3' } }),
-    root,
-  )
-  expect(reversedRange.status).toBe(416)
-  expect(reversedRange.headers.get('content-range')).toBe('bytes */10')
-})
-
-it('blocks symlink escapes, maps filesystem errors to HTTP responses, and sandboxes .svg documents', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'desktop-web-sec-'))
-  const outside = await mkdtemp(join(tmpdir(), 'desktop-web-outside-'))
-  roots.push(root, outside)
-  await mkdir(join(root, 'subdir'))
-  await writeFile(join(root, 'icon.svg'), '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
-  await writeFile(join(outside, 'secret.txt'), 'secret')
-
-  const svg = await serveWebDocument(new Request('dsh-app://app/icon.svg'), root)
-  expect(svg.status).toBe(200)
-  expect(svg.headers.get('content-type')).toBe('image/svg+xml')
-  expect(svg.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox")
-
-  expect((await serveWebDocument(new Request('dsh-app://app/subdir'), root)).status).toBe(404)
-  expect((await serveWebDocument(new Request('dsh-app://app/%00'), root)).status).toBe(400)
-  expect([400, 404]).toContain((await serveWebDocument(new Request(`dsh-app://app/${'a'.repeat(5000)}`), root)).status)
-
-  let linked = false
-  try {
-    await symlink(outside, join(root, 'escape'), process.platform === 'win32' ? 'junction' : 'dir')
-    linked = true
-  } catch {
-    // Non-elevated environments without symlink/junction permission skip symlink check.
+it('removes only legacy Host authentication cookies for the Host hostname', async () => {
+  const removed: [string, string][] = []
+  const cookies = {
+    get: vi.fn(async () => [{ name: 'dsh-auth-old' }, { name: 'other-app' }, { name: 'dsh-auth-older' }]),
+    remove: vi.fn(async (url: string, name: string) => { removed.push([url, name]) }),
   }
-  if (linked) {
-    expect((await serveWebDocument(new Request('dsh-app://app/escape/secret.txt'), root)).status).toBe(403)
-  }
+  await removeLegacyHostCookies(cookies, 'http://127.0.0.1:1234/?token=secret')
+  expect(cookies.get).toHaveBeenCalledExactlyOnceWith({ url: 'http://127.0.0.1:1234' })
+  expect(removed).toEqual([['http://127.0.0.1:1234', 'dsh-auth-old'], ['http://127.0.0.1:1234', 'dsh-auth-older']])
 })

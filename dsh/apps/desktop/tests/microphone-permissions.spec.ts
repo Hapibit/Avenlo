@@ -1,7 +1,7 @@
 /** Desktop media permissions exclude external pages, subframes and camera requests. */
-import type { DesktopCapturerSource, Session, WebContents } from 'electron'
+import type { Session, WebContents } from 'electron'
 import { afterEach, expect, it, vi } from 'vitest'
-import { installDisplayMediaPermissions, installMicrophonePermissions } from '../src/microphone-permissions.ts'
+import { installMicrophonePermissions } from '../src/microphone-permissions.ts'
 
 const access = vi.hoisted(() => ({ getMediaAccessStatus: vi.fn(() => 'granted'), askForMediaAccess: vi.fn(async () => true) }))
 vi.mock('electron', () => ({ systemPreferences: access }))
@@ -24,19 +24,6 @@ it('allows only audio checks from the owned primary application frame', () => {
   expect(f.check(f.primary, 'media', 'dsh-app://app', { ...details, isMainFrame: false })).toBe(false)
   expect(f.check(f.primary, 'media', 'dsh-app://app', { ...details, mediaType: 'video' })).toBe(false)
   expect(f.check(f.primary, 'clipboard-sanitized-write', 'dsh-app://app', details)).toBe(true)
-})
-
-it('denies unlisted permissions and prevents other frames from using the application clipboard grant', () => {
-  const f = fixture('win32')
-  const details = { isMainFrame: true, requestingUrl: 'dsh-app://app/' }
-  for (const permission of ['geolocation', 'serial', 'clipboard-read'] as const) {
-    const result = vi.fn<(granted: boolean) => void>()
-    expect(f.check(f.primary, permission, 'dsh-app://app/', details)).toBe(false)
-    f.request(f.primary, permission, result, details)
-    expect(result).toHaveBeenCalledExactlyOnceWith(false)
-  }
-  expect(f.check(f.primary, 'clipboard-sanitized-write', 'dsh-app://app/', { isMainFrame: false })).toBe(false)
-  expect(f.check(f.primary, 'clipboard-sanitized-write', 'https://example.invalid/', details)).toBe(false)
 })
 it.each(['not-determined', 'granted', 'denied', 'restricted', 'unknown'] as const)(
   'reports existing macOS microphone authorization for %s', (status) => {
@@ -79,64 +66,4 @@ it.each(['win32', 'linux'] as const)('leaves system authorization to Chromium on
   f.request(f.primary, 'media', done, { isMainFrame: true, requestingUrl: 'dsh-app://app/', mediaTypes: ['audio'] })
   expect(done).toHaveBeenCalledWith(true)
   expect(access.askForMediaAccess).not.toHaveBeenCalled()
-})
-
-it('grants display-media screen video strictly to the owned primary dsh-app://app main frame', async () => {
-  const setDisplayMediaRequestHandler = vi.fn<Session['setDisplayMediaRequestHandler']>()
-  const mainFrame = { url: 'dsh-app://app/' } as { url: string; top?: unknown }
-  mainFrame.top = mainFrame
-  const primary = { mainFrame } as WebContents
-  const screenSource = { id: 'screen:0:0', name: 'Entire Screen' } as DesktopCapturerSource
-  const getSources = vi.fn(async () => [screenSource])
-  installDisplayMediaPermissions({ setDisplayMediaRequestHandler }, () => primary, getSources)
-  const handler = setDisplayMediaRequestHandler.mock.calls[0]![0]!
-
-  const allowedCb = vi.fn()
-  handler({ frame: mainFrame as never, videoRequested: true, audioRequested: false, securityOrigin: 'dsh-app://app', userGesture: true }, allowedCb)
-  await vi.waitFor(() => { expect(allowedCb).toHaveBeenCalledExactlyOnceWith({ video: screenSource }) })
-
-  // Reject untrusted origin, subframe, and non-video requests immediately.
-  for (const denied of [
-    { frame: { url: 'https://evil.example/', top: undefined }, videoRequested: true },
-    { frame: { url: 'dsh-app://app/', top: {} }, videoRequested: true },
-    { frame: mainFrame, videoRequested: false },
-  ]) {
-    const deniedCb = vi.fn()
-    handler({ frame: denied.frame as never, videoRequested: denied.videoRequested, audioRequested: false, securityOrigin: '', userGesture: true }, deniedCb)
-    expect(deniedCb).toHaveBeenCalledExactlyOnceWith({})
-  }
-})
-
-it('selects the active/primary display_id on asymmetric dual-monitor setups even when DXGI enumerates Monitor 2 first', async () => {
-  const setDisplayMediaRequestHandler = vi.fn<Session['setDisplayMediaRequestHandler']>()
-  const mainFrame = { url: 'dsh-app://app/' } as { url: string; top?: unknown }
-  mainFrame.top = mainFrame
-  const primary = { mainFrame } as WebContents
-  const externalSecondary = { id: 'screen:2:0', display_id: '2528732444', name: 'Display 2' } as DesktopCapturerSource
-  const laptopPrimary = { id: 'screen:1:0', display_id: '2779098405', name: 'Display 1' } as DesktopCapturerSource
-  const getSources = vi.fn(async () => [externalSecondary, laptopPrimary])
-  installDisplayMediaPermissions({ setDisplayMediaRequestHandler }, () => primary, getSources, () => 2779098405)
-  const handler = setDisplayMediaRequestHandler.mock.calls[0]![0]!
-  const cb = vi.fn()
-  handler({ frame: mainFrame as never, videoRequested: true, audioRequested: false, securityOrigin: 'dsh-app://app', userGesture: true }, cb)
-  await vi.waitFor(() => { expect(cb).toHaveBeenCalledExactlyOnceWith({ video: laptopPrimary }) })
-
-  // DM-1 & DM-2: throwing getPreferredDisplayId() or undefined source.display_id still falls back cleanly to first screen source
-  const waylandSource: DesktopCapturerSource = { id: 'screen:0:0', display_id: undefined, name: 'PipeWire' } as never
-  const setHandler2 = vi.fn<Session['setDisplayMediaRequestHandler']>()
-  installDisplayMediaPermissions(
-    { setDisplayMediaRequestHandler: setHandler2 },
-    () => primary,
-    async () => [waylandSource],
-    () => { throw new Error('screen unavailable') },
-  )
-  const cbThrow = vi.fn()
-  setHandler2.mock.calls[0]![0]!({ frame: mainFrame as never, videoRequested: true, audioRequested: false, securityOrigin: 'dsh-app://app', userGesture: true }, cbThrow)
-  await vi.waitFor(() => { expect(cbThrow).toHaveBeenCalledExactlyOnceWith({ video: waylandSource }) })
-
-  const setHandler3 = vi.fn<Session['setDisplayMediaRequestHandler']>()
-  installDisplayMediaPermissions({ setDisplayMediaRequestHandler: setHandler3 }, () => primary, async () => [waylandSource], () => 999)
-  const cbUndefDisplayId = vi.fn()
-  setHandler3.mock.calls[0]![0]!({ frame: mainFrame as never, videoRequested: true, audioRequested: false, securityOrigin: 'dsh-app://app', userGesture: true }, cbUndefDisplayId)
-  await vi.waitFor(() => { expect(cbUndefDisplayId).toHaveBeenCalledExactlyOnceWith({ video: waylandSource }) })
 })

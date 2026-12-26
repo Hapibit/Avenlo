@@ -6,7 +6,6 @@
 
 import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
 import { deepFreeze } from '@deepseek-ai/dsh-util-values'
-import { DEFAULT_PROACTIVE_FOLD_CONFIG, type ResolvedProactiveFoldConfig } from './agent-fold.ts'
 import type {
   BasicCompactionConfig,
   CompactionPolicyConfig,
@@ -15,34 +14,52 @@ import type {
   ResolvedConfig,
   ResolvedRetention,
   ResolvedTargetPolicy,
+  ToolResultLimits,
 } from './types.ts'
 
 /** Default request-pressure fraction for every routed model. */
 const DEFAULT_THRESHOLD_RATIO = 0.8
 
-/** Default pre-threshold pressure fraction for 0-LLM progressive observation masking. */
-export const DEFAULT_PROGRESSIVE_MASK_RATIO = 0.55
-
 /** Default verbatim-tail fraction for every routed model. */
 const DEFAULT_RETAIN_RATIO = 0.16
+
+/** Default window fraction capping a checkpoint's recent dialogue for every routed model. */
+const DEFAULT_QUOTE_RATIO = 0.16
+
+/** Default absolute cap on that dialogue for every routed model. */
+const DEFAULT_QUOTE_TOKENS = 32_768
+
+const DEFAULT_MIN_SUMMARY_TOKENS = 16_384
+const DEFAULT_SUMMARY_TOOL_RESULT_LIMITS = { thresholdChars: 2048, headChars: 1536, tailChars: 448 }
+
+/**
+ * Code-point length of `PRUNE_MARKER` in `dsh-compaction-tool-result-pruner`,
+ * `'\n\n[... tool result middle pruned ...]\n\n'`: 35 characters of text between two pairs of line breaks.
+ * A cut tool result is its kept head, this marker, and its kept tail, so the marker counts toward
+ * `thresholdChars`. The pruner is an optional peer that this package cannot import at runtime, so the
+ * length is repeated here and must stay equal to the pruner's; a package test compares the two checks.
+ */
+const PRUNE_MARKER_CHARS = 39
 
 /** Fields shared by top-level defaults and exact-target overrides. */
 const POLICY_CONFIG_KEYS = [
   'thresholdRatio',
   'headroomTokens',
+  'retainTail',
   'retainRatio',
   'retainTokens',
+  'quoteRatio',
+  'quoteTokens',
+  'quoteBeforeSummary',
+  'includeFailedToolCalls',
   'summarizationProvider',
   'summarizationModel',
   'maxTokens',
-  'compactionRetries',
+  'minSummaryTokens',
+  'maxSummaryOmissions',
+  'summaryToolResultLimits',
+  'maxPressureFailures',
   'maxOverflowRetries',
-  'progressiveMaskRatio',
-  'preCompactRatio',
-  'maxThresholdTokens',
-  'maxReservedCompletionTokens',
-  'maxProgressiveMaskTokens',
-  'maxRetainTokens',
 ] as const
 
 /** Complete public top-level configuration key set. */
@@ -50,16 +67,6 @@ const BASIC_COMPACT_CONFIG_KEYS: ReadonlySet<string> = new Set([
   ...POLICY_CONFIG_KEYS,
   'modelPolicies',
   'auto',
-  'proactiveFold',
-])
-
-/** Validated key set for `proactiveFold`. */
-const PROACTIVE_FOLD_KEYS: ReadonlySet<string> = new Set([
-  'enabled',
-  'triggerRatio',
-  'minSpanTokens',
-  'minToolCalls',
-  'retainRecentSubtasks',
 ])
 
 /** Complete exact-target override key set. */
@@ -96,13 +103,15 @@ export function resolveConfig(config: BasicCompactionConfig = {}): ResolvedConfi
   const maxTokens = config.maxTokens ?? headroomTokens
   assertPositiveInteger('BasicCompactionConfig.maxTokens (explicit or from headroomTokens)', maxTokens)
   const thresholdRatio = config.thresholdRatio ?? DEFAULT_THRESHOLD_RATIO
-  const progressiveMaskRatio = normalizeProgressiveMaskRatio(config.progressiveMaskRatio)
-  const preCompactRatio = config.preCompactRatio
+  const retainTail = config.retainTail ?? false
   const retention = resolveRetention(config, { retainRatio: DEFAULT_RETAIN_RATIO })
-  validateRatioRetention(thresholdRatio, retention, 'BasicCompactionConfig')
-  validateProgressiveMaskRatio(thresholdRatio, progressiveMaskRatio, 'BasicCompactionConfig')
+  if (retainTail) validateRatioRetention(thresholdRatio, retention, 'BasicCompactionConfig')
+  const summaryToolResultLimits = mergeToolResultLimits(
+    DEFAULT_SUMMARY_TOOL_RESULT_LIMITS,
+    config.summaryToolResultLimits,
+  )
+  assertToolResultLimitsFit('BasicCompactionConfig', summaryToolResultLimits)
   const modelPolicies = resolveModelPolicies(config.modelPolicies)
-  const proactiveFold = resolveProactiveFold(config.proactiveFold)
   for (const [index, policy] of modelPolicies.entries()) {
     if (policy.maxTokens === undefined && config.maxTokens === undefined
       && policy.headroomTokens !== undefined) {
@@ -112,44 +121,43 @@ export function resolveConfig(config: BasicCompactionConfig = {}): ResolvedConfi
       `BasicCompactionConfig: modelPolicies[${index}].maxTokens (explicit or from headroomTokens)`,
       policy.maxTokens ?? maxTokens,
     )
-    const policyThresholdRatio = policy.thresholdRatio ?? thresholdRatio
-    validateRatioRetention(
-      policyThresholdRatio,
-      resolveRetention(policy, retention),
+    if (policy.retainTail ?? retainTail) {
+      validateRatioRetention(
+        policy.thresholdRatio ?? thresholdRatio,
+        resolveRetention(policy, retention),
+        `BasicCompactionConfig: modelPolicies[${index}]`,
+      )
+    }
+    policy.minSummaryTokens = resolveMinSummaryTokens(
       `BasicCompactionConfig: modelPolicies[${index}]`,
+      policy.minSummaryTokens ?? config.minSummaryTokens,
+      policy.maxTokens ?? maxTokens,
     )
-    const policyProgressiveMaskRatio = policy.progressiveMaskRatio !== undefined
-      ? normalizeProgressiveMaskRatio(policy.progressiveMaskRatio)
-      : progressiveMaskRatio
-    validateProgressiveMaskRatio(
-      policyThresholdRatio,
-      policyProgressiveMaskRatio,
+    assertToolResultLimitsFit(
       `BasicCompactionConfig: modelPolicies[${index}]`,
+      mergeToolResultLimits(summaryToolResultLimits, policy.summaryToolResultLimits),
     )
   }
 
   return deepFreeze({
     thresholdRatio,
     headroomTokens,
+    retainTail,
     ...retention,
+    quoteRatio: config.quoteRatio ?? DEFAULT_QUOTE_RATIO,
+    quoteTokens: config.quoteTokens ?? DEFAULT_QUOTE_TOKENS,
+    quoteBeforeSummary: config.quoteBeforeSummary ?? false,
+    includeFailedToolCalls: config.includeFailedToolCalls ?? false,
     summarizationProvider: config.summarizationProvider ?? '',
     summarizationModel: config.summarizationModel ?? '',
     maxTokens,
-    compactionRetries: config.compactionRetries ?? 1,
+    minSummaryTokens: resolveMinSummaryTokens('BasicCompactionConfig', config.minSummaryTokens, maxTokens),
+    maxSummaryOmissions: config.maxSummaryOmissions ?? 3,
+    summaryToolResultLimits,
+    maxPressureFailures: config.maxPressureFailures ?? 3,
     maxOverflowRetries: config.maxOverflowRetries ?? 1,
-    ...progressiveMaskRatio === undefined ? {} : { progressiveMaskRatio },
-    ...preCompactRatio === undefined ? {} : { preCompactRatio },
-    ...config.maxThresholdTokens === undefined ? {} : { maxThresholdTokens: config.maxThresholdTokens },
-    ...config.maxReservedCompletionTokens === undefined
-      ? {}
-      : { maxReservedCompletionTokens: config.maxReservedCompletionTokens },
-    ...config.maxProgressiveMaskTokens === undefined
-      ? {}
-      : { maxProgressiveMaskTokens: config.maxProgressiveMaskTokens },
-    ...config.maxRetainTokens === undefined ? {} : { maxRetainTokens: config.maxRetainTokens },
     modelPolicies,
     auto: config.auto ?? true,
-    ...proactiveFold === undefined ? {} : { proactiveFold },
   })
 }
 
@@ -169,32 +177,24 @@ export function resolveTargetPolicy(
   const inheritedRetention: ResolvedRetention = config.retainTokens === undefined
     ? { retainRatio: config.retainRatio }
     : { retainTokens: config.retainTokens }
-  const progressiveMaskRatio = override?.progressiveMaskRatio !== undefined
-    ? normalizeProgressiveMaskRatio(override.progressiveMaskRatio)
-    : config.progressiveMaskRatio
-  const preCompactRatio = override?.preCompactRatio !== undefined
-    ? override.preCompactRatio
-    : config.preCompactRatio
-  const maxThresholdTokens = override?.maxThresholdTokens ?? config.maxThresholdTokens
-  const maxReservedCompletionTokens = override?.maxReservedCompletionTokens ?? config.maxReservedCompletionTokens
-  const maxProgressiveMaskTokens = override?.maxProgressiveMaskTokens ?? config.maxProgressiveMaskTokens
-  const maxRetainTokens = override?.maxRetainTokens ?? config.maxRetainTokens
   return deepFreeze({
     target: { provider: target.provider, model: target.model },
     thresholdRatio: override?.thresholdRatio ?? config.thresholdRatio,
     headroomTokens: override?.headroomTokens ?? config.headroomTokens,
+    retainTail: override?.retainTail ?? config.retainTail,
     ...resolveRetention(override ?? {}, inheritedRetention),
+    quoteRatio: override?.quoteRatio ?? config.quoteRatio,
+    quoteTokens: override?.quoteTokens ?? config.quoteTokens,
+    quoteBeforeSummary: override?.quoteBeforeSummary ?? config.quoteBeforeSummary,
+    includeFailedToolCalls: override?.includeFailedToolCalls ?? config.includeFailedToolCalls,
     summarizationProvider: override?.summarizationProvider ?? config.summarizationProvider,
     summarizationModel: override?.summarizationModel ?? config.summarizationModel,
     maxTokens: override?.maxTokens ?? config.maxTokens,
-    compactionRetries: override?.compactionRetries ?? config.compactionRetries,
+    minSummaryTokens: override?.minSummaryTokens ?? config.minSummaryTokens,
+    maxSummaryOmissions: override?.maxSummaryOmissions ?? config.maxSummaryOmissions,
+    summaryToolResultLimits: mergeToolResultLimits(config.summaryToolResultLimits, override?.summaryToolResultLimits),
+    maxPressureFailures: override?.maxPressureFailures ?? config.maxPressureFailures,
     maxOverflowRetries: override?.maxOverflowRetries ?? config.maxOverflowRetries,
-    ...progressiveMaskRatio === undefined ? {} : { progressiveMaskRatio },
-    ...preCompactRatio === undefined ? {} : { preCompactRatio },
-    ...maxThresholdTokens === undefined ? {} : { maxThresholdTokens },
-    ...maxReservedCompletionTokens === undefined ? {} : { maxReservedCompletionTokens },
-    ...maxProgressiveMaskTokens === undefined ? {} : { maxProgressiveMaskTokens },
-    ...maxRetainTokens === undefined ? {} : { maxRetainTokens },
   })
 }
 
@@ -202,13 +202,14 @@ export function resolveTargetPolicy(
  * Scale one routed policy into concrete token budgets for its model capacity.
  *
  * Pressure is capped by both the window fraction and the capacity remaining
- * after the routed output reservation plus compaction headroom. Retention scales
- * the message budget before headroom is deducted.
+ * after the routed output reservation plus compaction headroom. With
+ * `retainTail` retention scales the message budget before headroom is deducted;
+ * without it the recent-dialogue cap scales with the full window.
  *
  * @param policy - merged policy for the exact routed target.
  * @param contextWindow - positive adapter-owned capacity for that target.
  * @param reservedCompletionTokens - output tokens one routed request reserves.
- * @returns detached immutable pressure and retention budgets.
+ * @returns detached immutable pressure, retention, and recent-dialogue budgets.
  */
 export function resolveCompactSpec(
   policy: ResolvedTargetPolicy,
@@ -229,10 +230,7 @@ export function resolveCompactSpec(
       + 'must be a non-negative integer',
     )
   }
-  const effectiveReservedCompletionTokens = policy.maxReservedCompletionTokens === undefined
-    ? reservedCompletionTokens
-    : Math.min(reservedCompletionTokens, policy.maxReservedCompletionTokens)
-  const messageBudgetTokens = contextWindow - effectiveReservedCompletionTokens
+  const messageBudgetTokens = contextWindow - reservedCompletionTokens
   if (messageBudgetTokens <= 0) {
     throw new TargetPressureConfigError(
       targetKey,
@@ -251,90 +249,42 @@ export function resolveCompactSpec(
       + 'compaction headroomTokens, or configure a larger adapter model contextWindow',
     )
   }
-  const rawThresholdTokens = Math.floor(Math.min(
+  const thresholdTokens = Math.floor(Math.min(
     contextWindow * policy.thresholdRatio,
     pressureBudgetTokens,
   ))
-  const thresholdTokens = policy.maxThresholdTokens === undefined
-    ? rawThresholdTokens
-    : Math.min(rawThresholdTokens, policy.maxThresholdTokens)
-  const effectiveProgressiveMaskRatio = policy.progressiveMaskRatio !== undefined
-    ? policy.progressiveMaskRatio
-    : (DEFAULT_PROGRESSIVE_MASK_RATIO < policy.thresholdRatio ? DEFAULT_PROGRESSIVE_MASK_RATIO : 0)
-  const rawProgressiveMaskTokens = effectiveProgressiveMaskRatio > 0
-    ? Math.floor(Math.min(
-      contextWindow * effectiveProgressiveMaskRatio,
-      pressureBudgetTokens * (effectiveProgressiveMaskRatio / policy.thresholdRatio),
-    ))
-    : 0
-  const cappedProgressiveMaskTokens = policy.maxProgressiveMaskTokens === undefined
-    ? rawProgressiveMaskTokens
-    : Math.min(rawProgressiveMaskTokens, policy.maxProgressiveMaskTokens)
-  const progressiveMaskTokens = effectiveProgressiveMaskRatio > 0 && thresholdTokens > 1
-    ? Math.min(cappedProgressiveMaskTokens, thresholdTokens - 1)
-    : 0
-  const rawPreCompactTokens = typeof policy.preCompactRatio === 'number' && thresholdTokens > 1
-    ? Math.min(Math.floor(thresholdTokens * policy.preCompactRatio), thresholdTokens - 1)
-    : 0
-  const preCompactTokens = rawPreCompactTokens > 0
-    ? Math.min(Math.max(rawPreCompactTokens, progressiveMaskTokens), thresholdTokens - 1)
-    : 0
-  const rawRetainTokens = policy.retainTokens === undefined
-    ? Math.floor(messageBudgetTokens * policy.retainRatio)
-    : policy.retainTokens
-  const retainTokens = policy.maxRetainTokens === undefined
-    ? rawRetainTokens
-    : Math.min(rawRetainTokens, policy.maxRetainTokens)
-  if (retainTokens >= thresholdTokens) {
-    throw new TargetPressureConfigError(
-      targetKey,
-      `BasicCompactionConfig: ${policy.target.provider}/${policy.target.model} retainTokens `
-      + `(${retainTokens}) must be less than threshold tokens ${thresholdTokens}`,
-    )
+  let retainTokens = 0
+  if (policy.retainTail) {
+    retainTokens = policy.retainTokens === undefined
+      ? Math.floor(messageBudgetTokens * policy.retainRatio)
+      : policy.retainTokens
+    if (retainTokens >= thresholdTokens) {
+      throw new TargetPressureConfigError(
+        targetKey,
+        `BasicCompactionConfig: ${policy.target.provider}/${policy.target.model} retainTokens `
+        + `(${retainTokens}) must be less than threshold tokens ${thresholdTokens}`,
+      )
+    }
   }
   return deepFreeze({
     target: { ...policy.target },
     contextWindow,
+    retainTail: policy.retainTail,
     thresholdRatio: policy.thresholdRatio,
     thresholdTokens,
-    progressiveMaskTokens,
-    preCompactTokens,
     retainTokens,
+    quoteTokens: resolveQuoteTokens(policy, contextWindow),
+    quoteBeforeSummary: policy.quoteBeforeSummary,
+    includeFailedToolCalls: policy.includeFailedToolCalls,
     summarizationProvider: policy.summarizationProvider,
     summarizationModel: policy.summarizationModel,
     maxTokens: policy.maxTokens,
-    compactionRetries: policy.compactionRetries,
+    minSummaryTokens: policy.minSummaryTokens,
+    maxSummaryOmissions: policy.maxSummaryOmissions,
+    summaryToolResultLimits: policy.summaryToolResultLimits,
+    maxPressureFailures: policy.maxPressureFailures,
     maxOverflowRetries: policy.maxOverflowRetries,
-    ...policy.progressiveMaskRatio === undefined ? {} : { progressiveMaskRatio: policy.progressiveMaskRatio },
-    ...policy.preCompactRatio === undefined ? {} : { preCompactRatio: policy.preCompactRatio },
-    ...policy.maxThresholdTokens === undefined ? {} : { maxThresholdTokens: policy.maxThresholdTokens },
-    ...policy.maxProgressiveMaskTokens === undefined
-      ? {}
-      : { maxProgressiveMaskTokens: policy.maxProgressiveMaskTokens },
-    ...policy.maxRetainTokens === undefined ? {} : { maxRetainTokens: policy.maxRetainTokens },
   })
-}
-
-/**
- * Resolve the concrete token threshold where opt-in AgentFold proactive subtask folding
- * activates below `thresholdTokens`.
- *
- * Applies the same `thresholdTokens > 1` and strictly-below-threshold invariants as
- * `progressiveMaskTokens` and `preCompactTokens` so tiny budgets never collapse to `0`
- * (matching empty sessions) and floating-point rounding near `1` never equals `thresholdTokens`.
- *
- * @param thresholdTokens - Resolved Layer-2 compaction trigger in tokens.
- * @param proactiveFold - Validated proactive folding configuration, if any.
- * @returns Positive token threshold strictly below `thresholdTokens`, or `undefined` when disabled.
- */
-export function resolveProactiveFoldThresholdTokens(
-  thresholdTokens: number,
-  proactiveFold?: ResolvedProactiveFoldConfig,
-): number | undefined {
-  if (proactiveFold === undefined || !proactiveFold.enabled || thresholdTokens <= 1) {
-    return undefined
-  }
-  return Math.max(1, Math.min(Math.floor(thresholdTokens * proactiveFold.triggerRatio), thresholdTokens - 1))
 }
 
 /** Choose an explicit retention form or inherit the already-resolved fallback. */
@@ -347,7 +297,7 @@ function resolveRetention(
   return fallback
 }
 
-/** Reject a capacity-independent retention conflict at plugin load. */
+/** Reject a capacity-independent `retainTail` retention conflict at plugin load. */
 function validateRatioRetention(
   thresholdRatio: number,
   retention: ResolvedRetention,
@@ -361,63 +311,29 @@ function validateRatioRetention(
   }
 }
 
-/** Normalize optional `progressiveMaskRatio` (`false` maps to disabled `0`). */
-function normalizeProgressiveMaskRatio(value: number | false | undefined): number | undefined {
-  if (value === undefined) return undefined
-  return value === false ? 0 : value
+/**
+ * Scale the recent-dialogue caps to one context window.
+ * @param policy - validated retention form and its absolute and window-fraction caps.
+ * @param contextWindow - positive capacity of the route that continues the conversation; `undefined` when unknown.
+ * @returns the smaller cap in tokens, the absolute cap alone without a window, or `0` with `retainTail`.
+ */
+export function resolveQuoteTokens(
+  policy: Pick<ResolvedConfig, 'retainTail' | 'quoteRatio' | 'quoteTokens'>,
+  contextWindow: number | undefined,
+): number {
+  if (policy.retainTail) return 0
+  if (contextWindow === undefined) return policy.quoteTokens
+  return Math.min(policy.quoteTokens, Math.floor(contextWindow * policy.quoteRatio))
 }
 
-/** Reject an explicit progressive masking ratio at or above `thresholdRatio`. */
-function validateProgressiveMaskRatio(
-  thresholdRatio: number,
-  progressiveMaskRatio: number | undefined,
-  name: string,
-): void {
-  if (progressiveMaskRatio !== undefined && progressiveMaskRatio > 0 && progressiveMaskRatio >= thresholdRatio) {
-    throw new Error(
-      `${name}: progressiveMaskRatio (${progressiveMaskRatio}) must be less than `
-      + `the resolved thresholdRatio (${thresholdRatio})`,
+function resolveMinSummaryTokens(name: string, configured: number | undefined, maxTokens: number): number {
+  if (configured === undefined) return Math.min(DEFAULT_MIN_SUMMARY_TOKENS, maxTokens)
+  if (configured > maxTokens) {
+    throw /* plain-error: Plugin load-time config validation matching sibling checks. */ new Error(
+      `${name}.minSummaryTokens (${configured}) must not exceed maxTokens (${maxTokens})`,
     )
   }
-}
-
-/** Validate and materialize optional AgentFold proactive folding settings. */
-function resolveProactiveFold(configured: unknown): ResolvedProactiveFoldConfig | undefined {
-  if (configured === undefined) return undefined
-  const name = 'BasicCompactionConfig.proactiveFold'
-  if (!isUnknownRecord(configured)) {
-    throw new Error(`${name} must be an object`)
-  }
-  validateKeys(configured, PROACTIVE_FOLD_KEYS, name)
-  if (configured.enabled !== undefined && typeof configured.enabled !== 'boolean') {
-    throw new Error(`${name}.enabled must be a boolean`)
-  }
-  if (configured.triggerRatio !== undefined) {
-    if (typeof configured.triggerRatio !== 'number' || !Number.isFinite(configured.triggerRatio)
-      || configured.triggerRatio <= 0 || configured.triggerRatio >= 1) {
-      const display = typeof configured.triggerRatio === 'number'
-        ? String(configured.triggerRatio)
-        : typeof configured.triggerRatio
-      throw new Error(`${name}.triggerRatio (${display}) must be a number in (0, 1)`)
-    }
-  }
-  if (configured.minSpanTokens !== undefined) {
-    assertPositiveInteger(`${name}.minSpanTokens`, configured.minSpanTokens)
-  }
-  if (configured.minToolCalls !== undefined) {
-    assertNonNegativeInteger(`${name}.minToolCalls`, configured.minToolCalls)
-  }
-  if (configured.retainRecentSubtasks !== undefined) {
-    assertPositiveInteger(`${name}.retainRecentSubtasks`, configured.retainRecentSubtasks)
-  }
-  return {
-    enabled: configured.enabled ?? DEFAULT_PROACTIVE_FOLD_CONFIG.enabled,
-    triggerRatio: configured.triggerRatio ?? DEFAULT_PROACTIVE_FOLD_CONFIG.triggerRatio,
-    minSpanTokens: configured.minSpanTokens ?? DEFAULT_PROACTIVE_FOLD_CONFIG.minSpanTokens,
-    minToolCalls: configured.minToolCalls ?? DEFAULT_PROACTIVE_FOLD_CONFIG.minToolCalls,
-    retainRecentSubtasks: configured.retainRecentSubtasks
-      ?? DEFAULT_PROACTIVE_FOLD_CONFIG.retainRecentSubtasks,
-  }
+  return configured
 }
 
 /** Validate, detach, and reject duplicate exact-target policies. */
@@ -460,48 +376,52 @@ function validatePolicy(
 ): void {
   const thresholdRatio = config.thresholdRatio
   const headroomTokens = config.headroomTokens
+  const retainTail = config.retainTail
   const retainRatio = config.retainRatio
   const retainTokens = config.retainTokens
+  const quoteRatio = config.quoteRatio
+  const quoteTokens = config.quoteTokens
+  const quoteBeforeSummary = config.quoteBeforeSummary
+  const includeFailedToolCalls = config.includeFailedToolCalls
   const maxTokens = config.maxTokens
-  const compactionRetries = config.compactionRetries
+  const minSummaryTokens = config.minSummaryTokens
+  const maxSummaryOmissions = config.maxSummaryOmissions
+  const summaryToolResultLimits = config.summaryToolResultLimits
+  const maxPressureFailures = config.maxPressureFailures
   const maxOverflowRetries = config.maxOverflowRetries
-  const progressiveMaskRatio = config.progressiveMaskRatio
-  const preCompactRatio = config.preCompactRatio
-  const maxThresholdTokens = config.maxThresholdTokens
-  const maxReservedCompletionTokens = config.maxReservedCompletionTokens
-  const maxProgressiveMaskTokens = config.maxProgressiveMaskTokens
-  const maxRetainTokens = config.maxRetainTokens
   if (thresholdRatio !== undefined) assertRatio(`${name}.thresholdRatio`, thresholdRatio)
   if (headroomTokens !== undefined) assertNonNegativeInteger(`${name}.headroomTokens`, headroomTokens)
+  if (retainTail !== undefined) assertBoolean(`${name}.retainTail`, retainTail)
   if (retainRatio !== undefined) assertRatio(`${name}.retainRatio`, retainRatio)
   if (retainTokens !== undefined) assertNonNegativeInteger(`${name}.retainTokens`, retainTokens)
   if (retainRatio !== undefined && retainTokens !== undefined) {
     throw new Error(`${name}: retainRatio and retainTokens are mutually exclusive`)
   }
+  if (quoteRatio !== undefined) assertRatio(`${name}.quoteRatio`, quoteRatio)
+  if (quoteTokens !== undefined) assertNonNegativeInteger(`${name}.quoteTokens`, quoteTokens)
+  if (quoteBeforeSummary !== undefined) assertBoolean(`${name}.quoteBeforeSummary`, quoteBeforeSummary)
+  if (includeFailedToolCalls !== undefined) assertBoolean(`${name}.includeFailedToolCalls`, includeFailedToolCalls)
   if (maxTokens !== undefined) assertPositiveInteger(`${name}.maxTokens`, maxTokens)
-  if (compactionRetries !== undefined) {
-    assertNonNegativeInteger(`${name}.compactionRetries`, compactionRetries)
+  if (minSummaryTokens !== undefined) assertPositiveInteger(`${name}.minSummaryTokens`, minSummaryTokens)
+  if (maxSummaryOmissions !== undefined) {
+    assertNonNegativeInteger(`${name}.maxSummaryOmissions`, maxSummaryOmissions)
   }
+  if (summaryToolResultLimits !== undefined) {
+    if (!isUnknownRecord(summaryToolResultLimits)) {
+      throw /* plain-error: Plugin load-time config validation matching sibling checks. */ new Error(
+        `${name}.summaryToolResultLimits must be an object`,
+      )
+    }
+    const { thresholdChars, headChars, tailChars } = summaryToolResultLimits
+    if (thresholdChars !== undefined) {
+      assertPositiveInteger(`${name}.summaryToolResultLimits.thresholdChars`, thresholdChars)
+    }
+    if (headChars !== undefined) assertNonNegativeInteger(`${name}.summaryToolResultLimits.headChars`, headChars)
+    if (tailChars !== undefined) assertNonNegativeInteger(`${name}.summaryToolResultLimits.tailChars`, tailChars)
+  }
+  if (maxPressureFailures !== undefined) assertPositiveInteger(`${name}.maxPressureFailures`, maxPressureFailures)
   if (maxOverflowRetries !== undefined) {
     assertNonNegativeInteger(`${name}.maxOverflowRetries`, maxOverflowRetries)
-  }
-  if (progressiveMaskRatio !== undefined) {
-    assertProgressiveMaskRatio(`${name}.progressiveMaskRatio`, progressiveMaskRatio)
-  }
-  if (preCompactRatio !== undefined) {
-    assertPreCompactRatio(`${name}.preCompactRatio`, preCompactRatio)
-  }
-  if (maxThresholdTokens !== undefined) {
-    assertPositiveInteger(`${name}.maxThresholdTokens`, maxThresholdTokens)
-  }
-  if (maxReservedCompletionTokens !== undefined) {
-    assertNonNegativeInteger(`${name}.maxReservedCompletionTokens`, maxReservedCompletionTokens)
-  }
-  if (maxProgressiveMaskTokens !== undefined) {
-    assertPositiveInteger(`${name}.maxProgressiveMaskTokens`, maxProgressiveMaskTokens)
-  }
-  if (maxRetainTokens !== undefined) {
-    assertPositiveInteger(`${name}.maxRetainTokens`, maxRetainTokens)
   }
 
   validateSummarizationPair(config, name)
@@ -537,6 +457,28 @@ function validateKeys(config: object, keys: ReadonlySet<string>, name: string): 
   }
 }
 
+/**
+ * Reject budgets the pruner refuses when a summary request needs the cut: the kept head, the
+ * marker, and the kept tail together must not exceed the threshold.
+ */
+function assertToolResultLimitsFit(name: string, limits: ToolResultLimits): void {
+  const keptChars = limits.headChars + PRUNE_MARKER_CHARS + limits.tailChars
+  if (keptChars > limits.thresholdChars) {
+    throw /* plain-error: Plugin load-time config validation matching sibling checks. */ new Error(
+      `${name}.summaryToolResultLimits: headChars + marker + tailChars (${keptChars}) `
+      + `must be at most thresholdChars (${limits.thresholdChars})`,
+    )
+  }
+}
+
+function mergeToolResultLimits(base: ToolResultLimits, override: Partial<ToolResultLimits> | undefined): ToolResultLimits {
+  return {
+    thresholdChars: override?.thresholdChars ?? base.thresholdChars,
+    headChars: override?.headChars ?? base.headChars,
+    tailChars: override?.tailChars ?? base.tailChars,
+  }
+}
+
 function isUnknownRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
@@ -559,22 +501,16 @@ function assertNonNegativeInteger(name: string, value: unknown): asserts value i
   }
 }
 
+function assertBoolean(name: string, value: unknown): asserts value is boolean {
+  if (typeof value !== 'boolean') {
+    throw /* plain-error: plugin load-time config validation matching sibling checks. */ new Error(
+      `${name} (${String(value)}) must be a boolean`,
+    )
+  }
+}
+
 function assertRatio(name: string, value: unknown): asserts value is number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value > 1) {
     throw new Error(`${name} (${String(value)}) must be a number in (0, 1]`)
-  }
-}
-
-function assertProgressiveMaskRatio(name: string, value: unknown): asserts value is number | false {
-  if (value === false) return
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value >= 1) {
-    throw new Error(`${name} (${String(value)}) must be a number in [0, 1) or false`)
-  }
-}
-
-function assertPreCompactRatio(name: string, value: unknown): asserts value is number | false {
-  if (value === false) return
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value >= 1) {
-    throw new Error(`${name} (${String(value)}) must be a number in (0, 1) or false`)
   }
 }

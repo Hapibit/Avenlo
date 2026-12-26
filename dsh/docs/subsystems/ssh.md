@@ -26,8 +26,6 @@ Administrative deadlines bound individual RPC observations; they do not replace 
 
 Headless records and checks Session cwd through the mounted filesystem provider. Remote FS, Bash, terminal, LSP and PTC consumers can therefore share those coordinates. Web workspace views that assume host filesystem access need separate integration; replacing providers alone does not make those views remote-aware.
 
-Each package README in `packages/ssh/` documents runtime options, authentication, and verification obligations.
-
 ## Connection API
 
 ```ts type-equiv

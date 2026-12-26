@@ -1,7 +1,8 @@
-/* Appearance row (figma 'Frame 2117131228': title + cube row, column gap 8,
- * pad 16/0, hairline separator; the section column strips it when last). */
+/* Appearance cards share one row or stack together, based on row width. */
 
 .group {
+  container: appearance / inline-size;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -17,69 +18,43 @@
 }
 
 .cubeRow {
-  display: flex;
-  align-items: stretch;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
-  flex-wrap: wrap;
 }
 
-/* Appearance cube (figma '.Selector Cube' 276x82, pad 20/32, centered
- * icon-over-label column, gap 4); flexed down from the figma width so all
- * three sit on one row in the 800 panel, wrapping when narrower. */
+@container appearance (max-width: 359px) {
+  .cubeRow {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .themeCube {
   box-sizing: border-box;
-  flex: 1 1 180px;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 4px;
-  padding: 20px 32px;
-  border: 0.5px solid var(--dsw-alias-settings-card-stroke, var(--dsw-alias-border-l4));
+  padding: 20px 12px;
+  border: 0.5px solid transparent;
   border-radius: var(--dsw-radius-xl);
-  background: var(--dsw-alias-settings-card-fill, transparent);
+  background: var(--dsw-alias-bg-module-platform);
   font: inherit;
   font-size: 14px;
   line-height: 22px;
   color: var(--dsw-alias-label-primary);
   cursor: pointer;
-  transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out, box-shadow 140ms ease-out;
 }
 
-.themeCube:hover:not(.selected) {
-  border-color: var(--dsw-alias-border-l4);
-  background: var(--dsw-alias-interactive-bg-hover);
+@media (hover: hover) {
+  .themeCube:hover:not(.selected) {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
 }
 
-/* Selected cube: luminous diffuse tint with crisp Apple blue rim and high-contrast ink. */
 .selected {
-  background: var(--avenlo-gradient-primary-soft, var(--dsw-alias-state-business-tertiary));
-  border-color: var(--dsw-alias-state-business-primary);
-  box-shadow:
-    inset 0 0 0 1px var(--dsw-alias-state-business-primary),
-    0 2px 10px -4px color-mix(in oklab, var(--dsw-alias-state-business-primary) 24%, transparent);
-  color: var(--dsw-alias-link);
-  font-weight: 600;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .themeCube {
-    transition: none;
-  }
-}
-
-@media (max-width: 688px) {
-  .group {
-    padding: 10px 0 14px;
-  }
-
-  .cubeRow {
-    flex-wrap: nowrap;
-  }
-
-  .themeCube {
-    flex: 1 1 0;
-    min-width: 0;
-    padding: 10px 8px;
-  }
+  background: var(--dsw-alias-appearance-selected-fill);
+  border-color: var(--dsw-alias-appearance-selected-border);
 }

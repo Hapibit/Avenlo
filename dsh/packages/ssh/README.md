@@ -32,7 +32,6 @@ This family runs files, ordinary processes, terminals and sandbox enforcement on
 ## Related documentation
 
 - [SSH subsystem](../../docs/subsystems/ssh.md) — shared execution coordinates and transport ownership.
-- POSIX SSH decision — alternatives, consequences and verification requirements.
 
 <a id="dev-note"></a>
 ## Dev Note

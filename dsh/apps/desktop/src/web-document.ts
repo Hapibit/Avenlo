@@ -1,102 +1,21 @@
 /** Local Web document and authenticated HTTP forwarding for the application window. */
-import { readFile, realpath } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { extname, resolve, sep } from 'node:path'
 
 const MIME: Readonly<Record<string, string>> = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.json': 'application/json',
-  '.woff2': 'font/woff2', '.png': 'image/png', '.ico': 'image/x-icon', '.wav': 'audio/wav',
-  '.mp3': 'audio/mpeg',
+  '.woff2': 'font/woff2', '.png': 'image/png', '.ico': 'image/x-icon',
 }
 const BOOT = '<script>globalThis.__DSH_BOOT_READY__ = Promise.withResolvers()</script>'
-const APPLICATION_POLICY = [
-  "default-src 'self'",
-  // The packaged Cordis loader evaluates config expressions. Script resources remain limited to this origin.
-  "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
-  "style-src 'self' 'unsafe-inline'",
-  // CSP host expressions cannot match IPv6 literals. The Electron request gate restricts these socket schemes to the owned Host.
-  "connect-src 'self' ws: wss:",
-  "img-src 'self' blob: data: https: http:",
-  "media-src 'self' blob: data:",
-  "font-src 'self' data:",
-  "worker-src 'self' blob:",
-  "frame-src 'self' blob: data: about:",
-  "base-uri 'none'",
-  "object-src 'none'",
-  "form-action 'self'",
-  "frame-ancestors 'none'",
-].join('; ')
-
-const SVG_POLICY = "default-src 'none'; sandbox"
-
-function errnoHttpStatus(error: unknown): 400 | 404 | null {
-  if (typeof error !== 'object' || error === null || !('code' in error)) return null
-  const code = error.code
-  if (code === 'ENOENT' || code === 'EISDIR' || code === 'ENOTDIR') return 404
-  if (code === 'EINVAL' || code === 'ENAMETOOLONG' || code === 'ERR_INVALID_ARG_VALUE') return 400
-  return null
-}
-
-/** Options controlling static local web document responses. */
-export interface ServeWebDocumentOptions {
-  /** Whether to inject `__DSH_BOOT_READY__` into `/index.html` (default `true`). */
-  injectBootReady?: boolean
-}
-
-type ByteRangeResult =
-  | { readonly kind: 'none' }
-  | { readonly kind: 'unsatisfiable' }
-  | { readonly kind: 'range'; readonly start: number; readonly end: number }
-
-const SINGLE_BYTE_RANGE_RE = /^bytes=(\d*)-(\d*)$/iu
-
-function parseSingleByteRange(header: string | null, total: number): ByteRangeResult {
-  if (header === null) return { kind: 'none' }
-  const trimmed = header.trim()
-  if (!/^bytes=/iu.test(trimmed)) return { kind: 'none' }
-  const match = SINGLE_BYTE_RANGE_RE.exec(trimmed)
-  if (match === null) {
-    // Multiple comma-separated ranges fall back to 200 full content per RFC 9110; malformed single range is 416.
-    return trimmed.includes(',') ? { kind: 'none' } : { kind: 'unsatisfiable' }
-  }
-  const startPart = match[1] ?? ''
-  const endPart = match[2] ?? ''
-  if (total <= 0 || (startPart === '' && endPart === '')) {
-    return { kind: 'unsatisfiable' }
-  }
-  if (startPart === '') {
-    const suffix = Number(endPart)
-    if (!Number.isSafeInteger(suffix) || suffix <= 0) return { kind: 'unsatisfiable' }
-    const start = Math.max(0, total - suffix)
-    return { kind: 'range', start, end: total - 1 }
-  }
-  const start = Number(startPart)
-  if (!Number.isSafeInteger(start) || start < 0 || start >= total) {
-    return { kind: 'unsatisfiable' }
-  }
-  if (endPart === '') {
-    return { kind: 'range', start, end: total - 1 }
-  }
-  const requestedEnd = Number(endPart)
-  if (!Number.isSafeInteger(requestedEnd) || requestedEnd < start) {
-    return { kind: 'unsatisfiable' }
-  }
-  return { kind: 'range', start, end: Math.min(requestedEnd, total - 1) }
-}
 
 /**
  * Read an application-owned static asset; the index waits for asynchronous Host injections.
- * Supports `Content-Length`, `Accept-Ranges: bytes`, and single-interval HTTP `Range` (`206`/`416`).
  * @param request - Local application request.
  * @param root - Packaged Web dist directory.
- * @param options - Optional HTML boot-injection controls.
- * @returns Static response, or a missing/invalid/range-error response.
+ * @returns Static response, or a missing/invalid path response.
  */
-export async function serveWebDocument(
-  request: Request,
-  root: string,
-  options?: ServeWebDocumentOptions,
-): Promise<Response> {
+export async function serveWebDocument(request: Request, root: string): Promise<Response> {
   if (!['GET', 'HEAD'].includes(request.method)) return new Response(null, { status: 405 })
   const url = new URL(request.url)
   let pathname: string
@@ -104,82 +23,36 @@ export async function serveWebDocument(
   const target = resolve(root, '.' + (pathname === '/' ? '/index.html' : pathname))
   const directory = resolve(root)
   if (!target.startsWith(directory + sep)) return new Response(null, { status: 403 })
-  let realDirectory: string
-  let realTarget: string
-  try {
-    realDirectory = await realpath(directory)
-    realTarget = await realpath(target)
-  } catch (error) {
-    const status = errnoHttpStatus(error)
-    if (status !== null) return new Response(null, { status })
-    throw error
-  }
-  const realPrefix = realDirectory.endsWith(sep) ? realDirectory : realDirectory + sep
-  const contained = process.platform === 'win32'
-    ? realTarget.toLowerCase().startsWith(realPrefix.toLowerCase())
-    : realTarget.startsWith(realPrefix)
-  if (!contained) return new Response(null, { status: 403 })
   let body: Buffer
-  try { body = await readFile(realTarget) } catch (error) {
-    const status = errnoHttpStatus(error)
-    if (status !== null) return new Response(null, { status })
+  try { body = await readFile(target) } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return new Response(null, { status: 404 })
     throw error
   }
-  const ext = extname(realTarget).toLowerCase()
-  const injectBootReady = options?.injectBootReady !== false
-  const payload: Uint8Array = injectBootReady && (pathname === '/' || pathname === '/index.html')
-    ? Buffer.from(body.toString().replace('<head>', '<head>' + BOOT), 'utf8')
-    : new Uint8Array(body)
-  const total = payload.byteLength
-  const baseHeaders: Record<string, string> = {
-    'content-type': MIME[ext] ?? 'application/octet-stream',
-    'accept-ranges': 'bytes',
-    ...(ext === '.html'
-      ? { 'content-security-policy': APPLICATION_POLICY }
-      : ext === '.svg' ? { 'content-security-policy': SVG_POLICY } : {}),
-  }
-  const parsedRange = parseSingleByteRange(request.headers.get('range'), total)
-  if (parsedRange.kind === 'unsatisfiable') {
-    return new Response(null, {
-      status: 416,
-      headers: {
-        ...baseHeaders,
-        'content-range': `bytes */${String(total)}`,
-        'content-length': '0',
-      },
-    })
-  }
-  if (parsedRange.kind === 'range') {
-    const slice = payload.subarray(parsedRange.start, parsedRange.end + 1)
-    return new Response(request.method === 'HEAD' ? null : new Uint8Array(slice), {
-      status: 206,
-      headers: {
-        ...baseHeaders,
-        'content-length': String(slice.byteLength),
-        'content-range': `bytes ${String(parsedRange.start)}-${String(parsedRange.end)}/${String(total)}`,
-      },
-    })
-  }
-  return new Response(request.method === 'HEAD' ? null : new Uint8Array(payload), {
-    headers: {
-      ...baseHeaders,
-      'content-length': String(total),
-    },
+  const content = pathname === '/' || pathname === '/index.html'
+    ? body.toString().replace('<head>', '<head>' + BOOT) : new Uint8Array(body)
+  return new Response(request.method === 'HEAD' ? null : content, {
+    headers: { 'content-type': MIME[extname(target)] ?? 'application/octet-stream' },
   })
 }
 
+/** Cookie store operations used to remove legacy Host authentication cookies. */
+export interface HostCookieStore {
+  get(filter: { url: string }): Promise<readonly { readonly name: string }[]>
+  remove(url: string, name: string): Promise<void>
+}
+
 /**
- * Exchange the Host launch URL for an authority-bound browser cookie.
- * @param url - Authenticated URL reported by the owned Host process.
- * @returns Cookie header for requests forwarded to that Host.
+ * Remove every `dsh-auth-*` cookie that earlier releases left in a cookie store for the Host's hostname.
+ * Cookies ignore ports, so cookies from earlier random-port Hosts would otherwise travel with every
+ * request to that hostname until they expire.
+ * @param cookies - Electron session cookie store.
+ * @param url - Host URL; cookies for its hostname on every port are removed.
  */
-export async function authenticateWebHost(url: string): Promise<string> {
-  const response = await fetch(url, { redirect: 'manual' })
-  const cookie = response.headers.get('set-cookie')
-  await response.body?.cancel()
-  if (response.status !== 303 || cookie === null) throw new Error('Desktop Host authentication failed')
-  const end = cookie.indexOf(';')
-  return end < 0 ? cookie : cookie.slice(0, end)
+export async function removeLegacyHostCookies(cookies: HostCookieStore, url: string): Promise<void> {
+  const origin = new URL(url).origin
+  for (const { name } of await cookies.get({ url: origin })) {
+    if (name.startsWith('dsh-auth-')) await cookies.remove(origin, name)
+  }
 }
 
 /**
@@ -204,7 +77,7 @@ const PLUGIN_BUNDLE_PATH = /^\/plugins\//u
  * no later launch can reuse.
  * @param request - Request from the application origin.
  * @param host - Owned Host URL.
- * @param cookie - Host-issued authentication cookie.
+ * @param cookie - Desktop-private credential carried in the Cookie header for the owned Host.
  * @returns Host response without connection-level headers.
  */
 export async function forwardWebRequest(request: Request, host: string, cookie: string): Promise<Response> {

@@ -7,7 +7,8 @@
 import { randomUUID } from 'node:crypto'
 import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import { z as zod } from 'zod'
+import { emitAgentEvent, type Agent, type AgentPauseId } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, type ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
 declare module '@deepseek-ai/dsh-llm' {
@@ -17,8 +18,8 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
-import type { Session } from '@deepseek-ai/dsh-session'
-import { SessionSeq } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import type { ProjectionDefinition, ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 
 declare module '@deepseek-ai/cordis' {
@@ -45,183 +46,15 @@ declare module '@deepseek-ai/dsh-session/types' {
   }
 }
 
-import { ApprovalRequestId } from './types.ts'
-import type { ApprovalOutcome, ApprovalRequestEvent, ApprovalResponse } from './types.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { ApprovalRequestId } from './types.ts'
+import type { ApprovalOutcome, ApprovalRequestEvent } from './types.ts'
 
 export { ApprovalRequestId } from './types.ts'
-export type { ApprovalDecisionPayload, ApprovalOutcome, ApprovalResponse } from './types.ts'
+export type { ApprovalOutcome } from './types.ts'
 
 /** Every {@link ApprovalOutcome}, for runtime normalization of answerer returns. */
 const OUTCOMES: readonly ApprovalOutcome[] = ['allowed-once', 'rejected', 'cancelled', 'unavailable']
-
-/** Shell metacharacters that combine commands or redirect streams; never generalized into a prefix grant. */
-const SHELL_COMPOUND_PATTERN = /[;&|`<>()\n\r]|\$\(/
-
-/** High-impact root commands that must match exact text rather than a broad prefix. */
-const EXACT_ONLY_COMMANDS = new Set([
-  'rm',
-  'rmdir',
-  'del',
-  'erase',
-  'sudo',
-  'su',
-  'dd',
-  'mkfs',
-  'fdisk',
-  'format',
-  'diskpart',
-  'shutdown',
-  'reboot',
-  'poweroff',
-  'halt',
-  'kill',
-  'killall',
-  'pkill',
-  'chmod',
-  'chown',
-  'mv',
-])
-
-/** CLIs whose safe prefix includes a subcommand token (e.g. `git status`, `pnpm test`). */
-const SUBCOMMAND_CLIS = new Set([
-  'git',
-  'pnpm',
-  'npm',
-  'yarn',
-  'npx',
-  'bun',
-  'cargo',
-  'go',
-  'docker',
-  'kubectl',
-  'gh',
-  'uv',
-  'pip',
-  'poetry',
-  'python',
-  'python3',
-  'node',
-  'deno',
-  'dotnet',
-  'mvn',
-  'gradle',
-])
-
-/** Destructive two-word subcommands kept exact-match only. */
-const EXACT_ONLY_SUBCOMMANDS = new Set([
-  'git push',
-  'git reset',
-  'git clean',
-  'git rebase',
-  'git checkout',
-  'docker rm',
-  'docker rmi',
-  'docker system',
-  'docker exec',
-  'kubectl delete',
-  'kubectl apply',
-  'npm publish',
-  'pnpm publish',
-  'yarn publish',
-  'cargo publish',
-])
-
-interface ResolvedDecision {
-  readonly outcome: ApprovalOutcome
-  readonly grantSession?: boolean
-  readonly scope?: 'session'
-  readonly feedback?: string
-}
-
-function normalizeCommandScope(command: string): string | undefined {
-  const trimmed = command.trim().replace(/\s+/g, ' ')
-  if (trimmed.length === 0) return undefined
-  if (SHELL_COMPOUND_PATTERN.test(command)) return `cmd-exact:${trimmed}`
-  const tokens = trimmed.split(' ')
-  const first = tokens[0]?.toLowerCase()
-  if (first === undefined || first.length === 0) return undefined
-  if (EXACT_ONLY_COMMANDS.has(first)) return `cmd-exact:${trimmed}`
-  const second = tokens[1]
-  if (SUBCOMMAND_CLIS.has(first) && second !== undefined && /^[a-zA-Z0-9][a-zA-Z0-9:_-]*$/.test(second)) {
-    const pair = `${first} ${second.toLowerCase()}`
-    if (EXACT_ONLY_SUBCOMMANDS.has(pair)) return `cmd-exact:${trimmed}`
-    return `cmd-prefix:${pair}`
-  }
-  return `cmd-prefix:${first}`
-}
-
-function escalationModeOf(reason: string | undefined): string | undefined {
-  if (reason === undefined) return undefined
-  const match = /^escalate sandbox to ([a-z-]+):/.exec(reason)
-  return match?.[1]
-}
-
-function findToolCallArgs(session: Session, callId: ToolCallId | undefined): Record<string, unknown> | undefined {
-  if (callId === undefined) return undefined
-  for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
-    // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-    const event = session.eventAt(SessionSeq(seq))
-    if (event?.type !== 'tool/call') continue
-    if (event.data.callId !== callId) continue
-    try {
-      const parsed: unknown = JSON.parse(event.data.arguments)
-      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>
-      }
-    } catch {
-      return undefined
-    }
-    return undefined
-  }
-  return undefined
-}
-
-function approvalScopeKey(req: ApprovalRequest, session: Session): string {
-  const mode = escalationModeOf(req.reason)
-  const modeSuffix = mode === undefined ? '' : `|mode:${mode}`
-  const args = findToolCallArgs(session, req.callId)
-  if (args !== undefined) {
-    const command = args['command']
-    if (typeof command === 'string') {
-      const commandScope = normalizeCommandScope(command)
-      if (commandScope !== undefined) {
-        return `tool:${req.toolName}|${commandScope}${modeSuffix}`
-      }
-    }
-    const action = args['action']
-    if (typeof action === 'string' && action.trim().length > 0) {
-      return `tool:${req.toolName}|action:${action.trim()}${modeSuffix}`
-    }
-  }
-  return `tool:${req.toolName}${modeSuffix}`
-}
-
-function normalizeResponse(raw: unknown): ResolvedDecision {
-  if (raw === 'allowed-session') {
-    return { outcome: 'allowed-once', grantSession: true, scope: 'session' }
-  }
-  if (typeof raw === 'string') {
-    return OUTCOMES.includes(raw as ApprovalOutcome)
-      ? { outcome: raw as ApprovalOutcome }
-      : { outcome: 'unavailable' }
-  }
-  if (raw !== null && typeof raw === 'object') {
-    const record = raw as Record<string, unknown>
-    if (record['outcome'] === 'allowed-once') {
-      return { outcome: 'allowed-once' }
-    }
-    if (record['outcome'] === 'allowed-session') {
-      return { outcome: 'allowed-once', grantSession: true, scope: 'session' }
-    }
-    if (record['outcome'] === 'rejected') {
-      const feedback = typeof record['feedback'] === 'string' ? record['feedback'].trim() : ''
-      return feedback.length > 0
-        ? { outcome: 'rejected', feedback }
-        : { outcome: 'rejected' }
-    }
-  }
-  return { outcome: 'unavailable' }
-}
 
 /**
  * A session's approval policy — what happens to an {@link ApprovalService}
@@ -241,28 +74,44 @@ export const APPROVAL_POLICIES: readonly ApprovalPolicy[] = ['ask', 'never']
 /** Model-facing statement for the deterministic `'never'` policy. */
 const NEVER_SENTENCE = 'Approval prompts are disabled in this session: actions that require approval are rejected automatically — do not request sandbox escalation (do not set `sandbox_permissions`).'
 /** Model-facing statement for an interactive policy that may still fail closed. */
-const ASK_SENTENCE = 'Approval policy: ask. Operations that require approval may ask through the configured answerers; without an available answerer, the request fails closed.'
-
-/**
- * Whether the log currently sits inside an open turn (a `turn/start` not yet
- * closed by a `turn/end`) — the {@link ApprovalService.request} precondition.
- * The audit pair must be turn-enclosed: the turn is the durable log's
- * commit/replay boundary, so a bare event appended between turns is
- * indistinguishable from a crash tail and silently dropped on reload.
- */
-function hasOpenTurn(session: Session): boolean {
-  for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
-    // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-    const type = session.eventAt(SessionSeq(seq))?.type
-    if (type === 'turn/start') return true
-    if (type === 'turn/end') return false
-  }
-  return false
+const ASK_SENTENCE = 'Approval prompts are enabled in this session: operations that require approval may ask through the configured answerers; without an available answerer, the request fails closed.'
+/** Model-facing policy names in switch notices; a bare `never` reads as "approval is never granted". */
+const POLICY_NOTICE_NAMES: Readonly<Record<ApprovalPolicy, string>> = {
+  ask: 'ask the user for approval',
+  never: 'never ask the user for approval',
 }
+
+interface ApprovalState {
+  policy: ApprovalPolicy | null
+  // Mirrors AgentRegistry's turn enclosure without requiring an agent registry.
+  turnOpen: boolean
+}
+
+const approvalStateDefinition = {
+  key: 'approvalState',
+  stateVersion: 1,
+  stateSchema: zod.object({
+    policy: zod.enum(['ask', 'never']).nullable(),
+    turnOpen: zod.boolean(),
+  }),
+  init: (): ApprovalState => ({ policy: null, turnOpen: false }),
+  apply(state: ApprovalState, event: SessionEvent): ApprovalState {
+    switch (event.type) {
+      case 'approval/policy':
+        return state.policy === event.data.policy ? state : { ...state, policy: event.data.policy }
+      case 'turn/start':
+        return state.turnOpen ? state : { ...state, turnOpen: true }
+      case 'turn/end':
+        return state.turnOpen ? { ...state, turnOpen: false } : state
+      default:
+        return state
+    }
+  },
+} satisfies ProjectionDefinition<'approvalState', ApprovalState>
 
 /**
  * Append the sole durable representation of a session policy override. Invalid
- * values throw before the log changes; consumers fold the new value on each read.
+ * values throw before the log changes; projected state follows the committed record.
  * @param session - the session the override belongs to.
  * @param policy - the policy in effect until the next switch.
  */
@@ -317,25 +166,28 @@ export interface Config {
  * changes to the model through the runtime-context snapshot and switch notices.
  */
 export class ApprovalService extends Service {
+  static inject = ['sessionProjections']
+
   static Config: z<Config> = z.object({
     policy: z.union(['ask', 'never'] as const).default('ask'),
   })
 
-  /**
-   * Ephemeral per-session memory cache of user-granted tool/command prefixes.
-   * Keyed by the live {@link Session} instance so switching sessions or
-   * restarting automatically drops all cached grants without persisting state.
-   */
-  private readonly sessionGrants = new WeakMap<Session, Set<string>>()
+  private approvalProjectionHandle!: ProjectionHandle<ApprovalState>
 
   constructor(ctx: Context, public config: Config) {
     super(ctx, 'approval')
+  }
+
+  protected async [Service.init](): Promise<void> {
+    this.approvalProjectionHandle = await this.ctx.sessionProjections.register(approvalStateDefinition)
+    // Registration can finish after an unload has started. Do not add effects then.
+    if (this.ctx.fiber.uid === null) return
 
     const effective = (agent: Agent): ApprovalPolicy => this.effectivePolicy(agent.session)
 
     // The complete current value travels after retained history, so switching
     // policy does not rewrite the stable system-prompt cache prefix.
-    ctx.inject(['systemPrompt'], (scope: Context) => {
+    await this.ctx.inject(['systemPrompt'], (scope: Context) => {
       scope.systemPrompt.context({
         name: 'approval:policy',
         order: scope.systemPrompt.getContextOrder('APPROVAL_POLICY'),
@@ -360,23 +212,14 @@ export class ApprovalService extends Service {
   setPolicy(agent: Agent, policy: ApprovalPolicy): void {
     const previous = this.effectivePolicy(agent.session)
     if (previous === policy) return
-    if (policy === 'never') this.sessionGrants.delete(agent.session)
     setApprovalPolicy(agent.session, policy)
     agent.inject(createUserMessage({
       content: [{
         type: 'text',
-        text: `The approval policy changed from "${previous}" to "${policy}" (changed by the user).`,
+        text: `The user changed the approval policy from "${POLICY_NOTICE_NAMES[previous]}" to "${POLICY_NOTICE_NAMES[policy]}".`,
       }],
       source: { kind: 'user-approval' },
     }))
-  }
-
-  /**
-   * Clear all in-memory session-scoped approval grants for one session.
-   * @param session - session whose temporary allowlist should be cleared.
-   */
-  clearSessionGrants(session: Session): void {
-    this.sessionGrants.delete(session)
   }
 
   /**
@@ -399,54 +242,27 @@ export class ApprovalService extends Service {
    */
   async request(req: ApprovalRequest): Promise<ApprovalOutcome> {
     const session = req.agent.session
-    if (!hasOpenTurn(session)) {
+    if (!this.approvalStateOf(session).turnOpen) {
       throw new Error(
         'approval.request() outside an open turn: the approval/asked + approval/decided audit pair '
         + 'must be turn-enclosed (a bare event between turns is crash-tail garbage on reload). '
         + 'Ask from inside the turn that needs the decision.',
       )
     }
-    const id = ApprovalRequestId(randomUUID())
+    const id = brandString<ApprovalRequestId>(randomUUID())
     session.append('approval/asked', {
       id,
       toolName: req.toolName,
       ...req.callId !== undefined ? { callId: req.callId } : {},
       ...req.reason !== undefined ? { reason: req.reason } : {},
     })
-    const scopeKey = approvalScopeKey(req, session)
-    const resolution = await this.decide(req, session, scopeKey)
-    if (resolution.grantSession) {
-      let grants = this.sessionGrants.get(session)
-      if (grants === undefined) {
-        grants = new Set<string>()
-        this.sessionGrants.set(session, grants)
-      }
-      grants.add(scopeKey)
-    }
-    session.append('approval/decided', {
-      id,
-      outcome: resolution.outcome,
-      ...resolution.scope !== undefined ? { scope: resolution.scope } : {},
-      ...resolution.feedback !== undefined ? { feedback: resolution.feedback } : {},
-    })
-    if (
-      resolution.outcome === 'rejected'
-      && resolution.feedback !== undefined
-      && typeof req.agent.inject === 'function'
-    ) {
-      req.agent.inject(createUserMessage({
-        content: [{
-          type: 'text',
-          text: `The user rejected tool "${req.toolName}" with the following guidance: ${resolution.feedback}`,
-        }],
-        source: { kind: 'user-approval' },
-      }))
-    }
-    return resolution.outcome
+    const outcome = await this.decide(req, session)
+    session.append('approval/decided', { id, outcome })
+    return outcome
   }
 
   /**
-   * The session's effective policy: its own `approval/policy` fold, else the
+   * The session's effective policy: its projected override, else the
    * configured default (the schema already defaulted an omitted policy to
    * `'ask'`; the `??` only narrows the optional-input TYPE).
    * @param session - the exact accepted session whose policy applies.
@@ -462,64 +278,70 @@ export class ApprovalService extends Service {
    * @returns the last logged policy, or `undefined` without one.
    */
   overrideOf(session: Session): ApprovalPolicy | undefined {
-    for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
-      // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-      const event = session.eventAt(SessionSeq(seq))
-      if (event?.type === 'approval/policy') return event.data.policy
-    }
-    return undefined
+    return this.approvalStateOf(session).policy ?? undefined
+  }
+
+  private approvalStateOf(session: Session): ApprovalState {
+    return this.approvalProjectionHandle.stateOf(session)
   }
 
   /**
    * Dispatch the waterfall, contained and raced against the request signal.
    * @param req - the borrowed public request.
-   * @param session - the request agent's session used for policy and cache lookup.
-   * @param scopeKey - session-scoped tool/command key for in-memory grant lookup.
-   * @returns the normalized closed decision.
+   * @param session - the request agent's session used for policy lookup.
+   * @returns the normalized closed outcome.
    */
-  private async decide(req: ApprovalRequest, session: Session, scopeKey: string): Promise<ResolvedDecision> {
+  private async decide(req: ApprovalRequest, session: Session): Promise<ApprovalOutcome> {
     const signal = req.signal
-    if (signal?.aborted) return { outcome: 'cancelled' }
+    if (signal?.aborted) return 'cancelled'
     // The 'never' policy is decided HERE, before any dispatch: a listener
     // registered with `prepend: true` after this service mounts would sit
     // ahead of any gate LISTENER, so a listener-shaped gate cannot keep the
     // documented promise that 'never' rejects deterministically regardless
     // of registration order — only the service's own request path can.
-    if (this.effectivePolicy(session) === 'never') return { outcome: 'rejected' }
-    if (this.sessionGrants.get(session)?.has(scopeKey)) {
-      return { outcome: 'allowed-once', scope: 'session' }
-    }
-    // Enter the promise chain BEFORE dispatching: a listener that throws
-    // SYNCHRONOUSLY (before its first await) must land in the same rejection
-    // path as an async one — `Promise.resolve(call())` would let it escape
-    // the containment into the caller.
-    const answer: Promise<ResolvedDecision> = Promise.resolve().then(
-      () => this.ctx.waterfall(
-        scopeTarget(req.agent, req.agent), 'approval/request', req,
-        () => Promise.resolve<ApprovalResponse>('unavailable'),
-      ),
-    ).then(
-      // Normalize a rogue (non-vocabulary) answerer return to the fail-closed
-      // outcome instead of leaking it into callers' closed-union switches.
-      outcome => normalizeResponse(outcome),
-      // A throwing answerer must fail the QUESTION closed, not the caller's
-      // tool call open — the seam contains its callbacks.
-      () => ({ outcome: 'unavailable' }),
-    )
-    if (signal === undefined) return answer
-    return await new Promise<ResolvedDecision>((resolve) => {
-      const onAbort = () => {
-        signal.removeEventListener('abort', onAbort)
-        resolve({ outcome: 'cancelled' })
-      }
-      signal.addEventListener('abort', onAbort, { once: true })
-      void answer.then((decision) => {
-        signal.removeEventListener('abort', onAbort)
-        // After an abort won the race this resolve is a settled-promise no-op:
-        // the late answer is discarded by construction.
-        resolve(decision)
+    if (this.effectivePolicy(session) === 'never') return 'rejected'
+    const pauseId = brandString<AgentPauseId>(randomUUID())
+    emitAgentEvent(this.ctx, req.agent, 'agent/paused', { id: pauseId })
+    try {
+      // A listener of `agent/paused` may abort the signal before the waterfall starts.
+      if (signal?.aborted) return 'cancelled'
+      // Enter the promise chain BEFORE dispatching: a listener that throws
+      // SYNCHRONOUSLY (before its first await) must land in the same rejection
+      // path as an async one — `Promise.resolve(call())` would let it escape
+      // the containment into the caller.
+      const answer: Promise<ApprovalOutcome> = Promise.resolve().then(
+        () => this.ctx.waterfall(
+          scopeTarget(req.agent, req.agent), 'approval/request', req,
+          () => Promise.resolve<ApprovalOutcome>('unavailable'),
+        ),
+      ).then(
+        // Normalize a rogue (non-vocabulary) answerer return to the fail-closed
+        // outcome instead of leaking it into callers' closed-union switches.
+        outcome => OUTCOMES.includes(outcome) ? outcome : 'unavailable',
+        // A throwing answerer must fail the QUESTION closed, not the caller's
+        // tool call open — the seam contains its callbacks.
+        () => 'unavailable',
+      )
+      if (signal === undefined) return await answer
+      return await new Promise<ApprovalOutcome>((resolve) => {
+        const onAbort = () => {
+          signal.removeEventListener('abort', onAbort)
+          resolve('cancelled')
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+        void answer.then((outcome) => {
+          signal.removeEventListener('abort', onAbort)
+          // After an abort won the race this resolve is a settled-promise no-op:
+          // the late answer is discarded by construction.
+          resolve(outcome)
+        })
       })
-    })
+    } finally {
+      emitAgentEvent(this.ctx, req.agent, 'agent/resumed', {
+        id: pauseId,
+        ...(signal?.aborted ? { cancelled: true } : {}),
+      })
+    }
   }
 }
 

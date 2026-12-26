@@ -9,24 +9,17 @@
 
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
-import type { CommandId } from '@deepseek-ai/dsh-commands/brand'
-import type { CompactionResult, ManualCompactionOptions } from './types.ts'
-import type { CompactionCheckpointSource } from './checkpoint.ts'
+import type { CommandId } from '@deepseek-ai/dsh-commands/types'
+import type { CompactionResult } from './types.ts'
 
-export type { CompactionResult, ManualCompactionOptions } from './types.ts'
+export type { CompactionResult } from './types.ts'
 export { CompactionId } from './brand.ts'
 export { toolPairingBalancedAfter, toolPairingBalancedBefore } from './tool-pairing.ts'
-// The checkpoint source constructor and predicate are declared on the cordis-free
-// `./checkpoint` leaf so client and wire programs can name them without this
-// root's Context merge; the root stays the host-side entry point for both.
+// The checkpoint source constructor and predicate live on the cordis-free
+// `./checkpoint` leaf; client programs name the checkpoint type and message
+// source vocabulary through the type-only `./types` leaf.
 export { compactCheckpointSource, isCompactCheckpointSource } from './checkpoint.ts'
-export type { CompactionCheckpointSource } from './checkpoint.ts'
-
-declare module '@deepseek-ai/dsh-llm' {
-  interface MessageSourceMap {
-    'compact-checkpoint': CompactionCheckpointSource
-  }
-}
+export type { CompactionCheckpointSource } from './types.ts'
 
 /** Why automatic policy is asking a backend to consider compaction. */
 export type CompactionTrigger = 'pressure' | 'context-overflow'
@@ -153,7 +146,6 @@ export abstract class CompactionEngine extends Service {
    * @param agent - idle agent whose durable history should be compacted.
    * @param signal - cancellation scoped to this compaction request.
    * @param sourceCommandId - initiating command identity for a manual compaction.
-   * @param options - optional manual compaction parameters, such as a user-supplied focus directive.
    * @returns the compaction result, or `null` when no safe useful range exists.
    * @throws {@link ManualCompactionError} for expected busy, agent-cancellation,
    * changed-span, summarization/shrink, commit-stage, or persistence failures;
@@ -164,11 +156,11 @@ export abstract class CompactionEngine extends Service {
     agent: ManualCompactAgentContext,
     signal: AbortSignal,
     sourceCommandId?: CommandId,
-    options?: ManualCompactionOptions,
   ): Promise<CompactionResult | null>
 
   /**
-   * Forcibly compact a range of surface nodes into a single summary node.
+   * Compact a balanced range of conversation nodes into a single summary node.
+   * The initial system node, when present, lies outside the selected range.
    * `start` and `end` name an inclusive span by surface position, not numeric seq
    * order; replacements can make visible seqs non-monotonic. Both edges must be
    * balanced so assistant tool calls remain paired with their results. A model-

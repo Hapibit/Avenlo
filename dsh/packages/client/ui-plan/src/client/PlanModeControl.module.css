@@ -13,7 +13,7 @@
   height: 28px;
   min-width: 34px;
   padding: 0 8px;
-  border: 0.5px solid transparent;
+  border: none;
   border-radius: var(--dsw-radius-sm);
   background: var(--dsw-alias-state-business-tertiary);
   color: var(--dsw-alias-state-business-primary);
@@ -21,30 +21,15 @@
   font-weight: 500;
   line-height: 20px;
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.chip:active:not(:disabled) {
-  transform: scale(0.97);
-}
-
-@media (hover: hover) and (pointer: fine) {
+@media (hover: hover) {
   .chip:hover:not(:disabled) {
     background: color-mix(
-      in oklab,
+      in srgb,
       var(--dsw-alias-state-business-tertiary),
       var(--dsw-alias-state-business-primary) 6%
     );
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .chip {
-    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
-  }
-
-  .chip:active:not(:disabled) {
-    transform: none;
   }
 }
 
@@ -59,7 +44,7 @@
 }
 
 /* One 14px glyph slot ahead of the label (the access-mode trigger's layout):
-   the plan glyph at rest, the circled close while the active chip is hovered
+   the plan glyph at rest, the circled close while the enabled chip is hovered
    or keyboard-focused, marking the pending click as turning plan mode off. */
 .glyph {
   display: inline-flex;
@@ -70,14 +55,24 @@
 }
 
 .hoverGlyph,
-.chip:hover:not(:disabled) .restGlyph,
 .chip:focus-visible .restGlyph {
   display: none;
 }
 
-.chip:hover:not(:disabled) .hoverGlyph,
+@media (hover: hover) {
+  .chip:hover:not(:disabled) .restGlyph {
+    display: none;
+  }
+}
+
 .chip:focus-visible .hoverGlyph {
   display: block;
+}
+
+@media (hover: hover) {
+  .chip:hover:not(:disabled) .hoverGlyph {
+    display: block;
+  }
 }
 
 .error {

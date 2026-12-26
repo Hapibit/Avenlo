@@ -216,50 +216,39 @@ describe('HTTP bridge abort', () => {
     expect(destroyed).toEqual([true])
   })
 
-  it('ignores trailing chunks without ERR_INVALID_STATE when a streaming body is cancelled mid-upload', async () => {
-    const destroyed: true[] = []
-    const request = new Readable({ read() {} }) as IncomingMessage
-    Object.assign(request, {
-      url: '/api/avenlo/knowledge/upload?workspaceId=w1&name=big.pdf',
-      method: 'POST',
-      headers: { 'content-type': 'application/octet-stream' },
-      destroy: () => { destroyed.push(true) },
-    })
-    let status: number | undefined
-    let headers: unknown
-    const responseBytes: Uint8Array[] = []
-    const response: ServerResponse = Object.assign(new EventEmitter(), {
-      writableEnded: false,
-      writeHead(code: number, values?: unknown) { status = code; headers = values; return this },
-      write(chunk: Uint8Array) { responseBytes.push(chunk); return true },
-      end(this: { writableEnded: boolean }) { this.writableEnded = true; return this },
-    }) as never
+  it('forwards GET and HEAD on a streaming route without attaching a request body', async () => {
+    for (const method of ['GET', 'HEAD', 'get'] as const) {
+      const destroyed: true[] = []
+      const request = Readable.from([]) as IncomingMessage
+      Object.assign(request, {
+        url: '/api/session.export?sessionId=s1',
+        method,
+        headers: {},
+        destroy: () => { destroyed.push(true) },
+      })
+      let status: number | undefined
+      let headers: Record<string, string> | undefined
+      const responseBytes: Uint8Array[] = []
+      const response = Object.assign(new EventEmitter(), {
+        destroyed: false,
+        writableEnded: false,
+        writeHead(code: number, values?: Record<string, string>) { status = code; headers = values; return this },
+        write(chunk: Uint8Array) { responseBytes.push(chunk); return true },
+        end() { this.writableEnded = true; return this },
+      })
 
-    let readerRef: ReadableStreamDefaultReader<Uint8Array> | undefined
-    const pending = bridge(request, response, {
-      requestBodyMode: () => 'streaming',
-      fetch: async (input) => {
-        if (input.body === null) throw new Error('missing body')
-        readerRef = input.body.getReader()
-        const first = await readerRef.read()
-        expect(first.value).toEqual(Uint8Array.of(1, 2))
-        await readerRef.cancel()
-        readerRef.releaseLock()
-        request.push(Buffer.from([3, 4]))
-        queueMicrotask(() => { request.push(Buffer.from([5, 6])) })
-        return Response.json({ ok: false, error: { code: 'knowledge/file-too-large' } })
-      },
-    }, PEER, 1)
-
-    request.push(Buffer.from([1, 2]))
-    await pending
-    await new Promise((resolve) => { setTimeout(resolve, 10) })
-    expect(status).toBe(200)
-    expect(headers).toMatchObject({ connection: 'close' })
-    expect(JSON.parse(Buffer.concat(responseBytes).toString())).toEqual({
-      ok: false,
-      error: { code: 'knowledge/file-too-large' },
-    })
-    expect(destroyed).toEqual([true])
+      await bridge(request, response, {
+        requestBodyMode: () => 'streaming',
+        fetch: async (input) => {
+          expect(input.method).toBe(method.toUpperCase())
+          expect(input.body).toBeNull()
+          return new Response(method.toUpperCase() === 'HEAD' ? null : 'ok')
+        },
+      }, PEER)
+      expect(status).toBe(200)
+      expect(headers?.connection).toBeUndefined()
+      expect(destroyed).toEqual([])
+      if (method.toUpperCase() === 'GET') expect(Buffer.concat(responseBytes).toString()).toBe('ok')
+    }
   })
 })

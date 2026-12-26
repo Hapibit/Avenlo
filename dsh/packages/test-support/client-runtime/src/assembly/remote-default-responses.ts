@@ -15,10 +15,17 @@ export const remoteDefaultResponses: RemoteTable = {
     'session/list': ok({ items: [] }),
     // ui-workspace startup with no entries; first-use initialization is ineligible.
     'workspace/initializeDefault': ok(undefined),
+    // The Session panel's folder rows ask on mount; nothing is unavailable unless a case says so.
+    'workspace/checkResources': ok({ unavailable: [] }),
     // ui-settings `mirror.ensure()` at apply and again on `connection/reset`.
     'settings/describe': ok({ writable: true, hasDocument: false, namespaces: [] }),
+    // remote-connection reads the advertised address when its settings section registers.
+    'remoteConnection/status': ok({ url: 'http://localhost:3000/', availability: 'unreachable-host', loginUrlAllowed: true, ticket: 'none', pollIntervalMs: 1000 }),
+    'remoteConnection/loginUrl': { ok: false, error: { code: 'remote-connection/token-unavailable', message: 'Token login is not enabled for this Host.', details: {} } },
+    // Device Hub reports the available page details after browser presence opens.
+    'deviceHub/reportBrowserDetails': ok(undefined),
     // ui-model-selection `ModelDirectoryResolver` constructor.
-    'session/modelCatalog': ok({
+    'models/catalog': ok({
       default: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
       routableProviders: [],
       groups: [],
@@ -30,24 +37,21 @@ export const remoteDefaultResponses: RemoteTable = {
     'dynamicCordisRunner/syncInspectManifest': ok(null),
     // ui-cordis inventory at apply and on `connection/reset`.
     'dynamicCordisRunner/inventory': ok([]),
-    // ui-settings-plugins web-search card `readCredential()` when the settings mirror first publishes.
+    // ui-settings-web-search page `readCredential()` when the settings mirror first publishes.
     'credentials/describe': ok({}),
+    // ui-settings-web-search page provider options at apply and on `connection/reset`.
+    'web/listProviders': ok({ search: [], fetch: [] }),
     // ui-permission-presets `PermissionCatalogDirectory` on its first read for a connection generation.
     'permissionPresets/catalog': ok({ options: [] }),
     // ui-settings-account refreshes details after a stored-grant snapshot.
     'account/getProfile': ok(null),
     'account/getBalance': ok(null),
     // ui-settings-account bonus notice read and acknowledgement at signing in.
-    'account/getUnnotifiedBonuses': ok(null),
-    'account/ackBonusNotified': ok(true),
-    // Avenlo: ui-avenlo-pet reads companion mood/vitals snapshot on boot (`ok({})` keeps all fields safely optional).
-    'avenloCompanion/globalCurrent': ok({}),
-    // Avenlo: ui-avenlo-pet reads bodyOverview on boot.
-    'avenloCompanion/bodyOverview': ok({ simulated: true, state: [] }),
-    // Avenlo: ui-settings-models loads registered LLM providers during API-key-only boot onboarding.
-    'llm/listProviders': ok([]),
-    // Avenlo: ui-settings-models loads configurable LLM providers during API-key-only boot onboarding.
-    'llm/listConfigurableProviders': ok([]),
+    'account/getNotifications': ok(null),
+    'account/getNotificationContent': ok(null),
+    'account/reportNotificationEvent': ok(true),
+    // cua reads which native Computer Use providers the Host enabled, on every Host and connection.
+    'pluginInventory/list': ok({ entries: [] }),
   },
   // Stream endpoints the roster opens later than boot; declared so a spec that forgets the script gets a stream miss.
   streams: [
@@ -55,21 +59,26 @@ export const remoteDefaultResponses: RemoteTable = {
     'session/follow',
   ],
   stream: {
+    // Product analytics observes the Host policy at boot. Tests opt into reporting explicitly.
+    'productAnalytics/watchPolicy': openStream([false]),
+    // Device Hub keeps each authenticated page present until its transport closes.
+    'deviceHub/presence': openStream([{ hostId: '5964e2cf-4718-499e-ba65-ca4bfba61c33', recognition: null }]),
+    'sessionStatus/follow': openStream([{ type: 'baseline', items: [] }]),
     // api-session-controller client `apply`: the control stream's opening baseline, then open.
     'session/control': openStream([{ type: 'baseline', value: { projections: {} } }]),
     // ui-settings-account shares the account snapshot across settings and the sidebar menu.
-    'account/watch': openStream([{ status: 'signed-out', attempt: null, links: { usageUrl: 'https://platform.deepseek.com/usage', topUpUrl: 'https://platform.deepseek.com/top_up' } }]),
+    'account/watch': openStream([{ type: 'snapshot', state: { status: 'signed-out', attempt: null, links: { usageUrl: 'https://platform.deepseek.com/usage', topUpUrl: 'https://platform.deepseek.com/top_up' } } }]),
     // api-workspace-controller client `apply`: the follow stream's opening baseline, then open.
-    'workspace/follow': openStream([{ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } }]),
+    'workspace/follow': openStream([{
+      type: 'baseline', value: { items: [], environments: [], archivedSessionIds: [], pinnedSessionIds: [] },
+    }]),
     // api-remote-access client `mountAccess`: the owner's access snapshot, then open.
     'remoteAccess/follow': openStream([{ type: 'baseline', owner: true }]),
-    // ui-avenlo-pet client `mountPetUi`: watches registered desktop pet entries at startup.
-    'avenloPet/watchPets': openStream([{ revision: 1, pets: [] }]),
-    // ui-avenlo-pet also watches the default Companion's initial expression state.
-    'avenloCompanion/watchExpression': openStream([{ silent: false, moodLabel: '平静' }]),
-    // Avenlo: ui-avenlo-pet watches companion ambient activity on boot.
-    'avenloCompanion/watchAmbient': openStream([{ simulated: true, activity: '', location: '', start: '', end: '', resting: 'awake', duePromises: [], timeline: [], summary: '' }]),
-    // Avenlo: ui-avenlo-memory and ui-avenlo-pet watch companion settings revisions on boot.
-    'avenloCompanion/watchSettingsChanges': openStream([]),
+    // ui-sidebar-terminal header entry `agent-terminals`: the displayed Session's terminal roster, then open.
+    'terminal/watch': openStream([[]]),
+    // ui-connector-account `apply`: the registered connector accounts, none in a default composition, then open.
+    'connectorAccounts/watch': openStream([{ accounts: [] }]),
+    // client-hmr browser `apply`: open without a baseline, so the page keeps the boot graph the harness composed.
+    'pluginEvents/follow': openStream(),
   },
 }

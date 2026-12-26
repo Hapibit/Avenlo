@@ -9,8 +9,8 @@
   en: d1e83d1d335479f8
   zh: 747c5b2af42365a3
 /deepseek-ai-dsh-compaction-tool-result-pruner/summary:
-  en: 7fdf48d3532a42d6
-  zh: 0ead7fa7d0a2d45d
+  en: a711510ce8293003
+  zh: 0150d10c05bc2e59
 /deepseek-ai-dsh-compaction-tool-result-pruner/table-of-contents:
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
@@ -21,14 +21,14 @@
   en: 55eadf840a54d2f8
   zh: cc6bf82f58058c7b
 /deepseek-ai-dsh-compaction-tool-result-pruner/use-this-package/what-gets-trimmed:
-  en: 95670b751ee5fa17
-  zh: 06b3f082b21e2263
+  en: a5cb5c94edcd91e3
+  zh: ed95adc91d11bbda
 /deepseek-ai-dsh-compaction-tool-result-pruner/use-this-package/setting-the-size-limits:
   en: 9a357040ff261f6e
   zh: 7434bb64ca9bd094
 /deepseek-ai-dsh-compaction-tool-result-pruner/use-this-package/when-trimming-runs:
-  en: 401b370b3093dfc1
-  zh: ce876260f69c1cd7
+  en: d72e0074faebe148
+  zh: dfb484a385a7ebbf
 /deepseek-ai-dsh-compaction-tool-result-pruner/understand-the-implementation:
   en: 57aaa53880042873
   zh: 667f54624411c37d
@@ -36,11 +36,11 @@
   en: 5adff8207c6294e0
   zh: ccba42d804989abb
 /deepseek-ai-dsh-compaction-tool-result-pruner/understand-the-implementation/pruning-mechanics:
-  en: 9813749e4f016897
-  zh: f2b2b5d6e5e8977a
+  en: 11de705d4bcfc205
+  zh: b456b5bc1e0b884b
 /deepseek-ai-dsh-compaction-tool-result-pruner/understand-the-implementation/source-map:
-  en: b2994c2536a5f089
-  zh: ed7c889126e83b8c
+  en: 4544e91902960a0e
+  zh: 0b07cb7e3d96267b
 /deepseek-ai-dsh-compaction-tool-result-pruner/further-exploration:
   en: 3253e154e7610bbd
   zh: ba28c7411fd5c8bb
@@ -51,11 +51,11 @@
   en: 0b0dfb7ec1bf906f
   zh: 68f70bde796751cd
 /deepseek-ai-dsh-compaction-tool-result-pruner/model-experience/pruned-tool-result/what-the-model-sees:
-  en: f2f10103d2b8a7c7
-  zh: 665910392c8c2e67
+  en: 8514b5a6586bd65d
+  zh: 2a0648bea6cb81b6
 /deepseek-ai-dsh-compaction-tool-result-pruner/model-experience/pruned-tool-result/token-effect:
-  en: 1b11d405468e8d5d
-  zh: 06dc9aef281c776d
+  en: 7dcf8188826b39dc
+  zh: a83c23deb7fdf262
 /deepseek-ai-dsh-compaction-tool-result-pruner/model-experience/pruned-tool-result/kv-cache-effect:
   en: aac7de507412ba39
   zh: bdd8f391ad9c9a81

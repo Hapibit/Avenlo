@@ -18,12 +18,21 @@ async function drain(source: AsyncIterable<unknown>): Promise<unknown[]> {
 
 describe('remoteNamespacesOf', () => {
   it('collects remote.<ns> injects in both inject forms plus the namespaces of registered endpoints, skipping Gateway-internal ones', () => {
-    const modules: ClientPluginModule[] = [
-      { apply() {}, inject: ['slots', 'remote.settings', 'remote'] },
-      { apply() {}, inject: { 'remote.session': { required: true }, connection: { required: false } } },
-      { apply() {} },
-    ]
+    const modules = new Map<string, ClientPluginModule>([
+      ['a', { apply() {}, inject: ['slots', 'remote:settings', 'remote', 'remote:remoteConnection'] }],
+      ['b', { apply() {}, inject: { 'remote:session': { required: true }, connection: { required: false } } }],
+      ['c', { apply() {} }],
+    ])
     const mock = RemoteMock.create().unary('goals/create', ok({ id: 'g' })).stream('workspace/follow', openStream())
+      .stream('pluginEvents/follow', openStream())
+      .unary('remoteConnection/status', ok({ ticket: 'none' }))
+    expect(remoteNamespacesOf(modules, mock)).toEqual(['goals', 'pluginEvents', 'remoteConnection', 'session', 'settings', 'workspace'])
+    modules.set('@deepseek-ai/dsh-client-hmr', { apply() {} })
+    expect(remoteNamespacesOf(modules, mock)).toEqual(['goals', 'remoteConnection', 'session', 'settings', 'workspace'])
+    modules.set('@deepseek-ai/dsh-client-remote-connection', { apply() {} })
+    mock.stream('deviceHub/presence', openStream())
+    expect(remoteNamespacesOf(modules, mock)).toEqual(['deviceHub', 'goals', 'session', 'settings', 'workspace'])
+    modules.set('@deepseek-ai/dsh-device-hub', { apply() {} })
     expect(remoteNamespacesOf(modules, mock)).toEqual(['goals', 'session', 'settings', 'workspace'])
   })
 })
@@ -31,13 +40,13 @@ describe('remoteNamespacesOf', () => {
 describe('remote proxies over a booted client', () => {
   it('boots the Office Remote subset from source and routes calls through its mock', async () => {
     const name = '@deepseek-ai/dsh-api-remotes'
-    const mock = RemoteMock.create().load(remoteDefaultResponses).unary('officeToPdf/render', ok({ bytes: 3 }))
+    const mock = RemoteMock.create().load(remoteDefaultResponses).unary('officeKit/render', ok({ bytes: 3 }))
     const client = await TestClient.start({ roster: webApp.closure([name]) }, mock)
     onTestFinished(() => client.dispose())
     expect([...client.ctx.loader.entries()].map(entry => entry.options.name)).not.toContain(name)
     const remote = (client.ctx as unknown as { remote: RemoteFace }).remote
-    await expect(remote.officeToPdf!.render!({ path: 'report.docx' })).resolves.toEqual(ok({ bytes: 3 }))
-    expect(mock.log.calls('officeToPdf/render').map(call => call.args)).toEqual([[{ path: 'report.docx' }]])
+    await expect(remote.officeKit!.render!({ path: 'report.docx' })).resolves.toEqual(ok({ bytes: 3 }))
+    expect(mock.log.calls('officeKit/render').map(call => call.args)).toEqual([[{ path: 'report.docx' }]])
   })
 
   async function booted(configure: (mock: RemoteMock) => void = () => {}) {
@@ -100,23 +109,5 @@ describe('remote proxies over a booted client', () => {
     await expect(drain(remote.session!.follow!({ address: { kind: 'session', sessionId: 's1' } }, signal) as AsyncIterable<unknown>))
       .resolves.toEqual([{ type: 'a' }, { type: 'b' }])
     await expect(drain(remote.session!.control!({}) as AsyncIterable<unknown>)).rejects.toThrow('flap')
-  })
-
-  it('supplies the default Companion expression through the streaming transport', async () => {
-    const { mock, remote } = await booted()
-    const endpoint = 'avenloCompanion/watchExpression'
-    expect(mock.modeOf(endpoint)).toBe('stream')
-    const controller = new AbortController()
-    const stream = remote.avenloCompanion!.watchExpression!(controller.signal) as AsyncIterable<unknown>
-    const iterator = stream[Symbol.asyncIterator]()
-    try {
-      await expect(iterator.next()).resolves.toEqual({
-        done: false, value: { silent: false, moodLabel: '平静' },
-      })
-      expect(mock.log.streams(endpoint)).toHaveLength(1)
-    } finally {
-      controller.abort()
-      await iterator.return?.()
-    }
   })
 })

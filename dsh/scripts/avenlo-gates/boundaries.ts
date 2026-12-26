@@ -10,7 +10,12 @@
  */
 
 import ts from 'typescript'
-import { avenloHostPackageName } from './corpus.ts'
+import { avenloHostPackageName, classifyAvenloFile } from './corpus.ts'
+import {
+  findPlanModeViolationsFromAst,
+  resolveStaticStringExpr,
+  unwrapTypeWrappers,
+} from './plan-mode-dominance.ts'
 import {
   collectStringConstants,
   containsIdentifier,
@@ -27,31 +32,37 @@ export const ALLOWED_PLUGIN_STATE_DOMAINS: Readonly<Record<string, readonly stri
   graph: ['avenlo-graph-selection'],
   observation: ['avenlo-observation'],
   pet: ['avenlo-pet'],
-  practice: ['avenlo-practice'],
   voice: ['avenlo-voice'],
+}
+
+function parseTs(file: string, source: string): { readonly norm: string; readonly sf: ts.SourceFile } {
+  const norm = normalizePosix(file)
+  return { norm, sf: ts.createSourceFile(norm, source, ts.ScriptTarget.Latest, true) }
+}
+
+function addViolation(
+  out: AvenloInvariantViolation[],
+  norm: string,
+  sf: ts.SourceFile,
+  node: ts.Node | number,
+  rule: string,
+  what: string,
+): void {
+  out.push({ file: norm, line: typeof node === 'number' ? node : lineOf(sf, node), rule, what })
 }
 
 type TrackedServiceKey = 'sessionController' | 'pluginState' | 'systemPrompt'
 
 function extractDirectServiceAccess(expr: ts.Expression): TrackedServiceKey | undefined {
-  const inner = unwrapParens(expr)
-  if (ts.isNonNullExpression(inner) || ts.isAsExpression(inner)) {
-    return extractDirectServiceAccess(inner.expression)
-  }
+  const inner = unwrapTypeWrappers(expr)
   if (ts.isPropertyAccessExpression(inner)) {
     const prop = inner.name.text
     if (prop === 'sessionController' || prop === 'pluginState' || prop === 'systemPrompt') return prop
   }
-  if (
-    ts.isCallExpression(inner)
-    && ts.isPropertyAccessExpression(inner.expression)
-    && inner.expression.name.text === 'get'
-    && inner.arguments.length === 1
-  ) {
+  if (ts.isCallExpression(inner) && ts.isPropertyAccessExpression(inner.expression) && inner.expression.name.text === 'get' && inner.arguments.length === 1) {
     const arg = inner.arguments[0]
-    if (arg !== undefined && ts.isStringLiteralLike(arg)) {
-      const key = arg.text
-      if (key === 'sessionController' || key === 'pluginState' || key === 'systemPrompt') return key
+    if (arg !== undefined && ts.isStringLiteralLike(arg) && (arg.text === 'sessionController' || arg.text === 'pluginState' || arg.text === 'systemPrompt')) {
+      return arg.text
     }
   }
   return undefined
@@ -66,13 +77,10 @@ function collectServiceAliases(sf: ts.SourceFile): Map<string, TrackedServiceKey
         if (direct !== undefined) aliases.set(node.name.text, direct)
       } else if (ts.isObjectBindingPattern(node.name)) {
         for (const el of node.name.elements) {
-          const propName = el.propertyName !== undefined
-            ? (ts.isIdentifier(el.propertyName) || ts.isStringLiteralLike(el.propertyName) ? el.propertyName.text : undefined)
-            : (ts.isIdentifier(el.name) ? el.name.text : undefined)
-          if (
-            (propName === 'sessionController' || propName === 'pluginState' || propName === 'systemPrompt')
-            && ts.isIdentifier(el.name)
-          ) {
+          let propName: string | undefined
+          if (el.propertyName === undefined) propName = ts.isIdentifier(el.name) ? el.name.text : undefined
+          else if (ts.isIdentifier(el.propertyName) || ts.isStringLiteralLike(el.propertyName)) propName = el.propertyName.text
+          if ((propName === 'sessionController' || propName === 'pluginState' || propName === 'systemPrompt') && ts.isIdentifier(el.name)) {
             aliases.set(el.name.text, propName)
           }
         }
@@ -101,8 +109,8 @@ function resolveTrackedService(
 }
 
 /**
- * Check plugin-state domain isolation, forbidden `MODEL_CONTEXT` access, and forbidden
- * `sessionController.prompt()` spoofing (including `ctx.get(...)` and destructured aliases).
+ * Check plugin-state domain isolation, forbidden `MODEL_CONTEXT` access (outside `plugin-state`
+ * itself), and forbidden `sessionController.prompt()` spoofing (including `ctx.get(...)` and aliases).
  */
 export function findPluginStateViolationsFromAst(
   norm: string,
@@ -116,13 +124,8 @@ export function findPluginStateViolationsFromAst(
   const violations: AvenloInvariantViolation[] = []
 
   const visit = (node: ts.Node): void => {
-    if (ts.isIdentifier(node) && node.text === 'MODEL_CONTEXT') {
-      violations.push({
-        file: norm,
-        line: lineOf(sf, node),
-        rule: 'plugin-state-no-model-context',
-        what: 'Avenlo plugins must not access internal kernel symbol MODEL_CONTEXT',
-      })
+    if (pkgName !== 'plugin-state' && ts.isIdentifier(node) && node.text === 'MODEL_CONTEXT') {
+      addViolation(violations, norm, sf, node, 'plugin-state-no-model-context', 'Avenlo plugins must not access internal plugin-state symbol MODEL_CONTEXT')
     }
 
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
@@ -130,22 +133,12 @@ export function findPluginStateViolationsFromAst(
       const service = resolveTrackedService(node.expression.expression, aliases)
 
       if (prop === 'prompt' && service === 'sessionController') {
-        violations.push({
-          file: norm,
-          line: lineOf(sf, node),
-          rule: 'no-direct-session-prompt',
-          what: 'Avenlo plugins must not call sessionController.prompt() directly (including via ctx.get or aliases) for non-human inputs',
-        })
+        addViolation(violations, norm, sf, node, 'no-direct-session-prompt', 'Avenlo plugins must not call sessionController.prompt() directly (including via ctx.get or aliases) for non-human inputs')
       }
 
       if (prop === 'register' && service === 'pluginState') {
         if (pkgName === 'knowledge') {
-          violations.push({
-            file: norm,
-            line: lineOf(sf, node),
-            rule: 'knowledge-not-in-plugin-state',
-            what: 'packages/avenlo/knowledge must remain an independent plugin and never register into pluginState',
-          })
+          addViolation(violations, norm, sf, node, 'knowledge-not-in-plugin-state', 'packages/avenlo/knowledge must remain an independent plugin and never register into pluginState')
         } else if (pkgName !== undefined) {
           const allowed = ALLOWED_PLUGIN_STATE_DOMAINS[pkgName] ?? []
           const firstArg = node.arguments[0]
@@ -155,12 +148,14 @@ export function findPluginStateViolationsFromAst(
             else if (ts.isIdentifier(firstArg)) domain = localConstants.get(firstArg.text)
           }
           if (domain === undefined || !allowed.includes(domain)) {
-            violations.push({
-              file: norm,
-              line: lineOf(sf, node),
-              rule: 'plugin-state-domain-ownership',
-              what: `package "${pkgName}" registered unapproved pluginState domain "${domain ?? firstArg?.getText(sf) ?? '<missing>'}" (allowed: ${allowed.join(', ') || 'none'})`,
-            })
+            addViolation(
+              violations,
+              norm,
+              sf,
+              node,
+              'plugin-state-domain-ownership',
+              `package "${pkgName}" registered unapproved pluginState domain "${domain ?? firstArg?.getText(sf) ?? '<missing>'}" (allowed: ${allowed.join(', ') || 'none'})`,
+            )
           }
         }
       }
@@ -179,17 +174,18 @@ export function findPluginStateViolations(
   source: string,
   packageConstants: ReadonlyMap<string, string> = new Map(),
 ): AvenloInvariantViolation[] {
-  const norm = normalizePosix(file)
-  const sf = ts.createSourceFile(norm, source, ts.ScriptTarget.Latest, true)
+  const { norm, sf } = parseTs(file, source)
   return findPluginStateViolationsFromAst(norm, sf, packageConstants)
 }
 
 /**
  * Verify every `systemPrompt.context({ ... })` call (including `ctx.get('systemPrompt')` and aliases)
- * sets `required: true` and `interpolate: false`, and never leaks `avenloMemoryDigest` into expression.
+ * sets `required: true` (except optional `plugin-state:current` inside `packages/avenlo/plugin-state`)
+ * and `interpolate: false`, and never leaks `avenloMemoryDigest` into expression.
  */
 export function findProtectedContextViolationsFromAst(norm: string, sf: ts.SourceFile): AvenloInvariantViolation[] {
   const aliases = collectServiceAliases(sf)
+  const pkgName = avenloHostPackageName(norm)
   const violations: AvenloInvariantViolation[] = []
 
   const visit = (node: ts.Node): void => {
@@ -201,46 +197,22 @@ export function findProtectedContextViolationsFromAst(norm: string, sf: ts.Sourc
     ) {
       const arg = node.arguments[0]
       if (arg === undefined || !ts.isObjectLiteralExpression(arg)) {
-        violations.push({
-          file: norm,
-          line: lineOf(sf, node),
-          rule: 'protected-context-options',
-          what: 'systemPrompt.context() must receive an object literal with required: true and interpolate: false',
-        })
+        addViolation(violations, norm, sf, node, 'protected-context-options', 'systemPrompt.context() must receive an object literal with required: true and interpolate: false')
       } else {
+        const nameInit = getObjectProperty(arg, 'name')
+        const contextName = nameInit !== undefined && ts.isStringLiteralLike(nameInit) ? nameInit.text : undefined
+        const isOptionalPluginStateCurrent = pkgName === 'plugin-state' && contextName === 'plugin-state:current'
         const requiredInit = getObjectProperty(arg, 'required')
         const interpolateInit = getObjectProperty(arg, 'interpolate')
-        if (requiredInit?.kind !== ts.SyntaxKind.TrueKeyword) {
-          violations.push({
-            file: norm,
-            line: lineOf(sf, node),
-            rule: 'protected-context-required',
-            what: 'systemPrompt.context() in Avenlo must set required: true so compaction/suppression cannot drop live state',
-          })
+        if (!isOptionalPluginStateCurrent && requiredInit?.kind !== ts.SyntaxKind.TrueKeyword) {
+          addViolation(violations, norm, sf, node, 'protected-context-required', 'systemPrompt.context() in Avenlo must set required: true so compaction/suppression cannot drop live state')
         }
         if (interpolateInit?.kind !== ts.SyntaxKind.FalseKeyword) {
-          violations.push({
-            file: norm,
-            line: lineOf(sf, node),
-            rule: 'protected-context-interpolate',
-            what: 'systemPrompt.context() in Avenlo must set interpolate: false to prevent template injection',
-          })
+          addViolation(violations, norm, sf, node, 'protected-context-interpolate', 'systemPrompt.context() in Avenlo must set interpolate: false to prevent template injection')
         }
-        const nameInit = getObjectProperty(arg, 'name')
         const textInit = getObjectProperty(arg, 'text')
-        if (
-          nameInit !== undefined
-          && ts.isStringLiteralLike(nameInit)
-          && nameInit.text === 'avenlo-companion:expression'
-          && textInit !== undefined
-          && containsIdentifier(textInit, 'avenloMemoryDigest')
-        ) {
-          violations.push({
-            file: norm,
-            line: lineOf(sf, textInit),
-            rule: 'expression-no-memory-digest',
-            what: 'avenlo-companion:expression must not inject avenloMemoryDigest into main session context',
-          })
+        if (contextName === 'avenlo-companion:expression' && textInit !== undefined && containsIdentifier(textInit, 'avenloMemoryDigest')) {
+          addViolation(violations, norm, sf, textInit, 'expression-no-memory-digest', 'avenlo-companion:expression must not inject avenloMemoryDigest into main session context')
         }
       }
     }
@@ -253,8 +225,7 @@ export function findProtectedContextViolationsFromAst(norm: string, sf: ts.Sourc
 
 /** Check `systemPrompt.context(...)` invariants in one file. */
 export function findProtectedContextViolations(file: string, source: string): AvenloInvariantViolation[] {
-  const norm = normalizePosix(file)
-  const sf = ts.createSourceFile(norm, source, ts.ScriptTarget.Latest, true)
+  const { norm, sf } = parseTs(file, source)
   return findProtectedContextViolationsFromAst(norm, sf)
 }
 
@@ -266,21 +237,21 @@ export function findCompanionBoundaryViolationsFromAst(norm: string, sf: ts.Sour
 
   if (norm === 'packages/avenlo/companion/src/store.ts') {
     const visitStore = (node: ts.Node, currentMethod?: string): void => {
-      const nextMethod = ts.isMethodDeclaration(node) && ts.isIdentifier(node.name)
-        ? node.name.text
-        : currentMethod
+      const nextMethod = ts.isMethodDeclaration(node) && ts.isIdentifier(node.name) ? node.name.text : currentMethod
       if (
         ts.isCallExpression(node)
         && ts.isIdentifier(node.expression)
         && node.expression.text === 'applyBase'
         && (nextMethod === undefined || !ALLOWED_APPLY_BASE_METHODS.has(nextMethod))
       ) {
-        violations.push({
-          file: norm,
-          line: lineOf(sf, node),
-          rule: 'companion-persona-cas-boundary',
-          what: `applyBase() called inside "${nextMethod ?? '<top-level>'}" bypasses previewPersona/updatePersona CAS confirmation`,
-        })
+        addViolation(
+          violations,
+          norm,
+          sf,
+          node,
+          'companion-persona-cas-boundary',
+          `applyBase() called inside "${nextMethod ?? '<top-level>'}" bypasses previewPersona/updatePersona CAS confirmation`,
+        )
       }
       ts.forEachChild(node, (child) => { visitStore(child, nextMethod) })
     }
@@ -297,12 +268,7 @@ export function findCompanionBoundaryViolationsFromAst(norm: string, sf: ts.Sour
       ) {
         const bodyText = node.body.getText(sf)
         if (!bodyText.includes('\'subagent\'') && !bodyText.includes('"subagent"')) {
-          violations.push({
-            file: norm,
-            line: lineOf(sf, node),
-            rule: 'companion-root-session-subagent-guard',
-            what: 'assertLiveRootSession must reject agents with session.header.origin === \'subagent\'',
-          })
+          addViolation(violations, norm, sf, node, 'companion-root-session-subagent-guard', 'assertLiveRootSession must reject agents with session.header.origin === \'subagent\'')
         }
       }
       ts.forEachChild(node, visitRemote)
@@ -315,16 +281,12 @@ export function findCompanionBoundaryViolationsFromAst(norm: string, sf: ts.Sour
 
 /** Check companion boundary invariants in one file. */
 export function findCompanionBoundaryViolations(file: string, source: string): AvenloInvariantViolation[] {
-  const norm = normalizePosix(file)
-  const sf = ts.createSourceFile(norm, source, ts.ScriptTarget.Latest, true)
+  const { norm, sf } = parseTs(file, source)
   return findCompanionBoundaryViolationsFromAst(norm, sf)
 }
 
 function isReflectGetCall(expr: ts.Expression): expr is ts.CallExpression {
-  let inner: ts.Expression = expr
-  while (ts.isParenthesizedExpression(inner) || ts.isAsExpression(inner) || ts.isNonNullExpression(inner)) {
-    inner = inner.expression
-  }
+  const inner = unwrapTypeWrappers(expr)
   return ts.isCallExpression(inner)
     && ts.isPropertyAccessExpression(inner.expression)
     && ts.isIdentifier(inner.expression.expression)
@@ -336,7 +298,6 @@ function isReflectGetCall(expr: ts.Expression): expr is ts.CallExpression {
 export function findReflectAndToolArgViolationsFromAst(norm: string, sf: ts.SourceFile): AvenloInvariantViolation[] {
   const violations: AvenloInvariantViolation[] = []
   const toolArgParamStack: string[] = []
-
   const visit = (node: ts.Node): void => {
     if (ts.isCallExpression(node) && isReflectGetCall(node.expression)) {
       violations.push({
@@ -346,15 +307,7 @@ export function findReflectAndToolArgViolationsFromAst(norm: string, sf: ts.Sour
         what: 'do not invoke Reflect.get(obj, method)(...) directly without binding `this`; use Reflect.apply(fn, obj, [...])',
       })
     }
-
-    if (
-      toolArgParamStack.length > 0
-      && ts.isCallExpression(node)
-      && ts.isPropertyAccessExpression(node.expression)
-      && ts.isIdentifier(node.expression.expression)
-      && node.expression.expression.text === 'Reflect'
-      && node.expression.name.text === 'get'
-    ) {
+    if (toolArgParamStack.length > 0 && ts.isCallExpression(node) && isReflectGetCall(node)) {
       const targetArg = node.arguments[0]
       if (targetArg !== undefined && ts.isIdentifier(targetArg) && toolArgParamStack.includes(targetArg.text)) {
         violations.push({
@@ -365,106 +318,46 @@ export function findReflectAndToolArgViolationsFromAst(norm: string, sf: ts.Sour
         })
       }
     }
-
-    if (
-      ts.isCallExpression(node)
-      && ts.isIdentifier(node.expression)
-      && node.expression.text === 'defineTool'
-      && node.arguments[0] !== undefined
-      && ts.isObjectLiteralExpression(node.arguments[0])
-    ) {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'defineTool' && node.arguments[0] !== undefined && ts.isObjectLiteralExpression(node.arguments[0])) {
       for (const prop of node.arguments[0].properties) {
-        const isExecMethod = ts.isMethodDeclaration(prop)
-          && (ts.isIdentifier(prop.name) || ts.isStringLiteralLike(prop.name))
-          && prop.name.text === 'execute'
-        const isExecProp = ts.isPropertyAssignment(prop)
-          && (ts.isIdentifier(prop.name) || ts.isStringLiteralLike(prop.name))
-          && prop.name.text === 'execute'
-          && (ts.isArrowFunction(prop.initializer) || ts.isFunctionExpression(prop.initializer))
-        if (isExecMethod) {
-          const firstParam = prop.parameters[0]
-          if (firstParam !== undefined && ts.isIdentifier(firstParam.name)) {
-            toolArgParamStack.push(firstParam.name.text)
-            ts.forEachChild(prop, visit)
-            toolArgParamStack.pop()
-            continue
-          }
-        } else if (isExecProp) {
-          const fn = prop.initializer
-          const firstParam = fn.parameters[0]
-          if (firstParam !== undefined && ts.isIdentifier(firstParam.name)) {
-            toolArgParamStack.push(firstParam.name.text)
-            ts.forEachChild(prop, visit)
-            toolArgParamStack.pop()
-            continue
-          }
+        const isExecName = (ts.isMethodDeclaration(prop) || ts.isPropertyAssignment(prop))
+          && (ts.isIdentifier(prop.name) || ts.isStringLiteralLike(prop.name)) && prop.name.text === 'execute'
+        let execFn: ts.FunctionLikeDeclaration | undefined
+        if (isExecName && ts.isMethodDeclaration(prop)) execFn = prop
+        else if (isExecName && ts.isPropertyAssignment(prop)
+          && (ts.isArrowFunction(prop.initializer) || ts.isFunctionExpression(prop.initializer))) {
+          execFn = prop.initializer
+        }
+        const firstParam = execFn?.parameters[0]
+        if (firstParam !== undefined && ts.isIdentifier(firstParam.name)) {
+          toolArgParamStack.push(firstParam.name.text)
+          ts.forEachChild(prop, visit)
+          toolArgParamStack.pop()
+          continue
         }
         visit(prop)
       }
       return
     }
-
     ts.forEachChild(node, visit)
   }
-
   visit(sf)
   return violations
 }
 
 /** Check `Reflect.get` and tool-arg contract hygiene in one file. */
 export function findReflectAndToolArgViolations(file: string, source: string): AvenloInvariantViolation[] {
-  const norm = normalizePosix(file)
-  const sf = ts.createSourceFile(norm, source, ts.ScriptTarget.Latest, true)
+  const { norm, sf } = parseTs(file, source)
   return findReflectAndToolArgViolationsFromAst(norm, sf)
 }
 
-function resolveStaticStringExpr(expr: ts.Expression, constants: ReadonlyMap<string, string>): string | undefined {
-  let inner: ts.Expression = expr
-  while (ts.isParenthesizedExpression(inner) || ts.isAsExpression(inner) || ts.isSatisfiesExpression(inner)) {
-    inner = inner.expression
-  }
-  if (ts.isStringLiteral(inner) || ts.isNoSubstitutionTemplateLiteral(inner)) return inner.text
-  if (ts.isIdentifier(inner)) return constants.get(inner.text)
-  if (ts.isBinaryExpression(inner) && inner.operatorToken.kind === ts.SyntaxKind.PlusToken) {
-    const left = resolveStaticStringExpr(inner.left, constants)
-    const right = resolveStaticStringExpr(inner.right, constants)
-    return left !== undefined && right !== undefined ? left + right : undefined
-  }
-  if (
-    ts.isCallExpression(inner)
-    && ts.isPropertyAccessExpression(inner.expression)
-    && inner.expression.name.text === 'join'
-    && ts.isArrayLiteralExpression(inner.expression.expression)
-  ) {
-    const sepArg = inner.arguments[0]
-    const sep = sepArg === undefined ? ',' : resolveStaticStringExpr(sepArg, constants)
-    if (sep === undefined) return undefined
-    const parts: string[] = []
-    for (const el of inner.expression.expression.elements) {
-      if (ts.isSpreadElement(el)) return undefined
-      const resolved = resolveStaticStringExpr(el, constants)
-      if (resolved === undefined) return undefined
-      parts.push(resolved)
-    }
-    return parts.join(sep)
-  }
-  return undefined
-}
-
 function collectStaticToolNames(expr: ts.Expression, constants: ReadonlyMap<string, string>): string[] {
-  let inner: ts.Expression = expr
-  while (ts.isParenthesizedExpression(inner) || ts.isAsExpression(inner) || ts.isSatisfiesExpression(inner)) {
-    inner = inner.expression
-  }
+  const inner = unwrapTypeWrappers(expr)
   const single = resolveStaticStringExpr(inner, constants)
   if (single !== undefined) return [single]
-  if (ts.isConditionalExpression(inner)) {
-    return [
-      ...collectStaticToolNames(inner.whenTrue, constants),
-      ...collectStaticToolNames(inner.whenFalse, constants),
-    ]
-  }
-  return []
+  return ts.isConditionalExpression(inner)
+    ? [...collectStaticToolNames(inner.whenTrue, constants), ...collectStaticToolNames(inner.whenFalse, constants)]
+    : []
 }
 
 /** Validate `defineTool({...})` descriptions, non-empty enums, and unique `avenlo_*` names. */
@@ -497,21 +390,11 @@ export function findToolContractViolationsFromAst(
       }
 
       if (descProp === undefined) {
-        violations.push({
-          file: norm,
-          line: lineOf(sf, obj),
-          rule: 'no-empty-tool-description',
-          what: 'defineTool({...}) must declare a non-empty description so the model understands when and how to call the tool',
-        })
+        addViolation(violations, norm, sf, obj, 'no-empty-tool-description', 'defineTool({...}) must declare a non-empty description so the model understands when and how to call the tool')
       } else {
         for (const staticDesc of collectStaticToolNames(descProp.initializer, constants)) {
           if (staticDesc.trim().length < 10) {
-            violations.push({
-              file: norm,
-              line: lineOf(sf, descProp),
-              rule: 'no-empty-tool-description',
-              what: `defineTool description is too short (${String(staticDesc.trim().length)} chars); provide a clear, actionable contract`,
-            })
+            addViolation(violations, norm, sf, descProp, 'no-empty-tool-description', `defineTool description is too short (${String(staticDesc.trim().length)} chars); provide a clear, actionable contract`)
             break
           }
         }
@@ -524,12 +407,7 @@ export function findToolContractViolationsFromAst(
           if (!toolName.startsWith('avenlo_')) continue
           const prev = seenToolNames.get(toolName)
           if (prev !== undefined) {
-            violations.push({
-              file: norm,
-              line,
-              rule: 'no-duplicate-avenlo-tool-names',
-              what: `duplicate avenlo tool name "${toolName}" (first declared at ${prev.file}:${String(prev.line)})`,
-            })
+            addViolation(violations, norm, sf, line, 'no-duplicate-avenlo-tool-names', `duplicate avenlo tool name "${toolName}" (first declared at ${prev.file}:${String(prev.line)})`)
           } else {
             seenToolNames.set(toolName, { file: norm, line })
           }
@@ -543,17 +421,9 @@ export function findToolContractViolationsFromAst(
             && (ts.isIdentifier(pNode.name) || ts.isStringLiteralLike(pNode.name))
             && pNode.name.text === 'enum'
           ) {
-            let enumInit: ts.Expression = pNode.initializer
-            while (ts.isParenthesizedExpression(enumInit) || ts.isAsExpression(enumInit) || ts.isSatisfiesExpression(enumInit)) {
-              enumInit = enumInit.expression
-            }
+            const enumInit = unwrapTypeWrappers(pNode.initializer)
             if (ts.isArrayLiteralExpression(enumInit) && enumInit.elements.length === 0) {
-              violations.push({
-                file: norm,
-                line: lineOf(sf, pNode),
-                rule: 'no-empty-tool-param-enum',
-                what: 'tool parameter enum must not be empty (an empty enum makes the tool uncallable)',
-              })
+              addViolation(violations, norm, sf, pNode, 'no-empty-tool-param-enum', 'tool parameter enum must not be empty (an empty enum makes the tool uncallable)')
             }
           }
           ts.forEachChild(pNode, scanParams)
@@ -588,63 +458,8 @@ export function findToolContractViolations(
   return violations
 }
 
-function containsServiceForPlanMode(node: ts.Node): boolean {
-  let found = false
-  const visit = (child: ts.Node): void => {
-    if (found) return
-    if (
-      ts.isCallExpression(child)
-      && ts.isPropertyAccessExpression(child.expression)
-      && child.expression.name.text === 'serviceFor'
-      && child.arguments.some(arg => ts.isStringLiteralLike(arg) && arg.text === 'planMode')
-    ) {
-      found = true
-      return
-    }
-    if (ts.isFunctionLike(child) && child !== node) return
-    ts.forEachChild(child, visit)
-  }
-  visit(node)
-  return found
-}
-
-function isPlanModeGetDominatedByServiceFor(call: ts.CallExpression): boolean {
-  let child: ts.Node = call
-  for (let parent: ts.Node = call.parent; ; child = parent, parent = parent.parent) {
-    // Pattern 1: right-hand fallback of `presets?.serviceFor(agent, 'planMode') ?? ctx.get('planMode')`
-    if (
-      ts.isBinaryExpression(parent)
-      && (
-        parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken
-        || parent.operatorToken.kind === ts.SyntaxKind.BarBarToken
-      )
-      && parent.right === child
-      && containsServiceForPlanMode(parent.left)
-    ) {
-      return true
-    }
-    // Pattern 2: follows an earlier sequential statement in the same block that resolves via `serviceFor(..., 'planMode')`
-    if (ts.isBlock(parent) || ts.isSourceFile(parent) || ts.isCaseClause(parent) || ts.isDefaultClause(parent)) {
-      const statements = parent.statements
-      const idx = statements.indexOf(child as ts.Statement)
-      if (idx > 0) {
-        for (let i = 0; i < idx; i += 1) {
-          const earlier = statements[i]
-          if (earlier !== undefined && containsServiceForPlanMode(earlier)) return true
-        }
-      }
-    }
-    if (ts.isFunctionLike(parent) || ts.isSourceFile(parent)) break
-  }
-  return false
-}
-
-const AVENLO_SRC_FILE_RE = /^packages\/avenlo\/[^/]+\/src\/.+\.tsx?$/u
-const TEST_FILE_RE = /(?:\.spec|\.test)\.tsx?$/u
-
 /** Explicit allowlist for legitimate non-service dynamic JS `Reflect.apply` dispatch. */
 const REFLECT_APPLY_ALLOWLIST = new Set<string>([
-  'packages/avenlo/explain/src/tool-deferral-search.ts', // toJSON on untrusted objects
   'packages/avenlo/voice/src/local-sapi-tts.ts', // Node handle ref/unref
 ])
 
@@ -680,37 +495,19 @@ export function findPotetoBoundaryViolationsFromAst(
 
   // 1. Dominance-checked preset-isolated planMode guard (P1-H3)
   if (norm.startsWith('packages/avenlo/') || norm.startsWith('packages/api/session-controller/src/')) {
-    const scanPlan = (node: ts.Node): void => {
-      if (
-        ts.isCallExpression(node)
-        && ts.isPropertyAccessExpression(node.expression)
-        && node.expression.name.text === 'get'
-        && node.arguments.length === 1
-      ) {
-        const firstArg = node.arguments[0]
-        if (firstArg !== undefined && ts.isStringLiteralLike(firstArg) && firstArg.text === 'planMode') {
-          if (!isPlanModeGetDominatedByServiceFor(node)) {
-            violations.push({
-              file: norm,
-              line: lineOf(sf, node),
-              rule: 'no-raw-ctx-plan-mode',
-              what: 'Do not read preset-isolated planMode via raw ctx.get(\'planMode\') without a dominating agentPresets.serviceFor(agent, \'planMode\') lookup first (see packages/api/session-controller/src/control.ts readPlanModeSeam)',
-            })
-          }
-        }
-      }
-      ts.forEachChild(node, scanPlan)
-    }
-    scanPlan(sf)
+    violations.push(...findPlanModeViolationsFromAst(norm, sf))
   }
 
   // 2. WebRTC fixed-timeout unmute guard (P1-V5)
   if (norm.startsWith('packages/avenlo/voice/src/')) {
     const scanTimers = (node: ts.Node): void => {
       if (ts.isCallExpression(node)) {
-        const callee = ts.isIdentifier(node.expression)
-          ? node.expression.text
-          : ts.isPropertyAccessExpression(node.expression) ? node.expression.name.text : undefined
+        let callee: string | undefined
+        if (ts.isIdentifier(node.expression)) {
+          callee = node.expression.text
+        } else if (ts.isPropertyAccessExpression(node.expression)) {
+          callee = node.expression.name.text
+        }
         if (callee === 'setTimeout' && node.arguments[0] !== undefined) {
           const checkBody = (inner: ts.Node): void => {
             if (
@@ -720,12 +517,14 @@ export function findPotetoBoundaryViolationsFromAst(
               && inner.left.name.text === 'muted'
               && inner.right.kind === ts.SyntaxKind.FalseKeyword
             ) {
-              violations.push({
-                file: norm,
-                line: lineOf(sf, inner),
-                rule: 'no-timed-webrtc-unmute',
-                what: 'Do not unmute WebRTC audio inside a fixed setTimeout; gate unmute on fresh response.create/created/output_audio_buffer.started while !muted (see packages/avenlo/voice/src/client/aliyun-webrtc.ts)',
-              })
+              addViolation(
+                violations,
+                norm,
+                sf,
+                inner,
+                'no-timed-webrtc-unmute',
+                'Do not unmute WebRTC audio inside a fixed setTimeout; gate unmute on fresh response.create/created/output_audio_buffer.started while !muted (see packages/avenlo/voice/src/client/aliyun-webrtc.ts)',
+              )
             }
             ts.forEachChild(inner, checkBody)
           }
@@ -755,30 +554,29 @@ export function findPotetoBoundaryViolationsFromAst(
     }
     scanExhaustive(sf)
     if (!keyState.hasExhaustiveCheck) {
-      violations.push({
-        file: norm,
-        line: 1,
-        rule: 'memory-content-keys-exhaustive',
-        what: 'packages/avenlo/memory/src/store-usage.ts must define CONTENT_KEY_MODES with a `satisfies` constraint over `keyof MemoryRecord` so new MemoryRecord fields never silently bypass revision diffs',
-      })
+      addViolation(
+        violations,
+        norm,
+        sf,
+        1,
+        'memory-content-keys-exhaustive',
+        'packages/avenlo/memory/src/store-usage.ts must define CONTENT_KEY_MODES with a `satisfies` constraint over `keyof MemoryRecord` so new MemoryRecord fields never silently bypass revision diffs',
+      )
     }
   }
 
   // 4. Cross-service Reflect.apply ban (Phase A lesson)
-  if (
-    AVENLO_SRC_FILE_RE.test(norm)
-    && !TEST_FILE_RE.test(norm)
-    && !norm.includes('/__tests__/')
-    && !REFLECT_APPLY_ALLOWLIST.has(norm)
-  ) {
+  if (classifyAvenloFile(norm) === 'host' && !norm.includes('/__tests__/') && !REFLECT_APPLY_ALLOWLIST.has(norm)) {
     const scanReflectApply = (node: ts.Node): void => {
       if (ts.isCallExpression(node) && isReflectApplyCall(node)) {
-        violations.push({
-          file: norm,
-          line: lineOf(sf, node),
-          rule: 'no-cross-service-reflect-apply',
-          what: 'Do not use Reflect.apply(...) in Avenlo source; use typed structural service guards (service-contracts.ts / `value is ServicePort` + `ctx.get(...)`) instead',
-        })
+        addViolation(
+          violations,
+          norm,
+          sf,
+          node,
+          'no-cross-service-reflect-apply',
+          'Do not use Reflect.apply(...) in Avenlo source; use typed structural service guards (service-contracts.ts / `value is ServicePort` + `ctx.get(...)`) instead',
+        )
       }
       ts.forEachChild(node, scanReflectApply)
     }
@@ -790,7 +588,6 @@ export function findPotetoBoundaryViolationsFromAst(
 
 /** Check Poteto Layer-2 guiding invariants for one source file. */
 export function findPotetoBoundaryViolations(file: string, source: string): AvenloInvariantViolation[] {
-  const norm = normalizePosix(file)
-  const sf = ts.createSourceFile(norm, source, ts.ScriptTarget.Latest, true)
+  const { norm, sf } = parseTs(file, source)
   return findPotetoBoundaryViolationsFromAst(norm, sf)
 }

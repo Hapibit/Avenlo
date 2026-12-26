@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Plugin market",
-    "description": "Provides configured plugin market indexes for the Discover page and agent tools."
+    "title": "Plugin indexes",
+    "description": "Manage configured plugin indexes for plugin discovery and the plugin_market tool."
   }
 }

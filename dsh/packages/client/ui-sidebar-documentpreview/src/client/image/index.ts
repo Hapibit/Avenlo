@@ -1,13 +1,14 @@
 /** Builtin image metadata and keyed document-body registration. */
+import type {} from '@deepseek-ai/dsh-client-ui-file-drag/client'
 import type { Context } from '@deepseek-ai/cordis'
 import type { BoundActions } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {} from '../index.ts'
-import type { DocumentPreviewDefinition } from '../contract/document.ts'
-import type { ZoomInjected, ZoomStore } from '../contract/zoom.ts'
-import { retainDocumentTabs } from '../tab-lifetime.ts'
-import { ImageBody, type ImageZoomPresentation } from './ImageBody.tsx'
-import { en, zh } from './locales.ts'
+import type { DocumentPreviewDefinition } from '../document/registry.ts'
+import { retainDocumentTabs } from '../document/tab-lifetime.ts'
+import { createZoomStore, type ZoomStore } from '../zoom/store.ts'
+import { ImageBody, type ImageBodyInjected } from './ImageBody.tsx'
+import { en, ja, es, fr, de, ru, pt, zh } from './locales.ts'
 
 /** Image implementation identity, shared by metadata and the keyed slot. */
 export const IMAGE_BODY_ID = '@deepseek-ai/dsh-client-ui-sidebar-documentpreview/image'
@@ -38,19 +39,17 @@ export function imageBodyDefinition(title: () => string): DocumentPreviewDefinit
 /**
  * Register the image dictionary, metadata, and body with reversible effects.
  * @param ctx - owning plugin context.
- * @param createStore - factory for the Image registration's private viewing state.
- * @param presentation - viewport, surface class, and initial preference supplied by assembly.
  */
-export function apply(ctx: Context, createStore: () => ZoomStore, presentation: ImageZoomPresentation): void {
+export function apply(ctx: Context): void {
   const t = ctx.locale.bind('sidebarImage')
-  ctx.effect(() => ctx.locale.register('sidebarImage', { zh, en }), 'document-image: dictionaries')
+  ctx.effect(() => ctx.locale.register('sidebarImage', { zh, en, ja, es, fr, de, ru, pt }), 'document-image: dictionaries')
   ctx.effect(() => ctx.documentPreviews.register(imageBodyDefinition(() => t('title'))), 'document-image: metadata')
-  const store = createStore()
+  const store = createZoomStore()
   const retainTab = retainDocumentTabs(ctx)
   ctx.effect(() => ctx.slots.inject('sidebar.right.tab.document', () => ctx.slots.register({
     name: 'sidebar.right.tab.document', key: IMAGE_BODY_ID, locale: 'sidebarImage', store,
-    inject: (_sessionId: SessionId, actions: BoundActions<ZoomStore>): ZoomInjected & ImageZoomPresentation => ({
-      ...presentation,
+    inject: (_sessionId: SessionId, actions: BoundActions<ZoomStore>): ImageBodyInjected => ({
+      fileDrag: ctx.fileDrag.actions,
       retainTab: (tabId, signal) => { retainTab(tabId, signal, actions.forget) },
     }),
   }, ImageBody)), 'document-image: body')

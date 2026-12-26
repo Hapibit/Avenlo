@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-无法触达 OS 选择器的用户仍能通过 `dsh-host-directory-picker-browse` 选择工作区目录：它基于 Node 标准库提供单层目录列举与子目录创建，宿主屏幕上不渲染任何东西——因此它能服务原生后端无法触及的远程客户端。列举只返回目录、按名称排序，跟随指向目录的符号链接，并携带宿主判定的 `hidden` 标志；创建不递归，且把名称校验为单个路径段。一行组合配置还会用应用内**选择工作区目录**对话框填满工作区流程的目录扩展位。
+无法触达 OS 选择器的用户仍能通过 `dsh-host-directory-picker-browse` 选择工作区目录：它基于 Node 标准库提供单层目录列举与子目录创建，宿主屏幕上不渲染任何东西——因此它能服务原生后端无法触及的远程客户端。列举只返回目录、按名称排序，跟随指向目录的符号链接，并携带宿主判定的 `hidden` 标志；创建不递归，且把名称校验为单个路径段。本包只提供 Host 能力；应用内**选择工作区目录**对话框是独立且常驻注册的 `directory.browser.web` Factory，由[自适应目录选择](../directory-picker-auto/README.zh.md)选中。
 
 ## 目录
 
@@ -83,7 +83,7 @@ kind: "package-reference"
 当后端约定不够用时阅读以下内容：先看 seam 定义，再看决策记录与原生替代方案。
 
 - [目录选择 seam](../directory-picker/README.zh.md)——`browse` 能力约定与类型化错误词汇。
-- 目录选择能力 seam 决策——列举与创建背后的策略裁决。
+- [目录选择能力 seam 决策](../../../.agents/notes/archived/architecture/2026-07-28-directory-picker-capability-seam.md)——列举与创建背后的策略裁决。
 - [原生后端](../directory-picker-native/README.zh.md)——面向本地操作者的 OS 选择器替代方案。
 - [自适应选择器](../directory-picker-auto/README.zh.md)——两个后端之间的启动时判定。
 - [生成配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-host-directory-picker-browse)——每个受支持配置字段及其源声明。

@@ -1,21 +1,20 @@
 /**
- * Single source of truth for Avenlo's `/no-prose` pruned system prompts across
- * `packages/bundle/web-app/cordis.patch.yml` and `packages/bundle/web-app/presets/*.patch.yml`
- * (covering both `persona` prefixes and `plan-mode` sections).
+ * Single source of truth for Avenlo's pruned system prompts in
+ * `packages/bundle/web-app/avenlo.patch.yml` (and shared preset prompt builders).
  *
- * Run `node scripts/sync-preset-prompts.ts` to materialize YAML blocks, or call
+ * Run `tsx scripts/sync-preset-prompts.ts` to materialize YAML blocks, or call
  * `findPresetPromptSyncViolations(dshRoot)` from `verify-avenlo-invariants.ts` / Vitest
  * to fail closed on manual YAML drift.
  *
  * @module scripts/sync-preset-prompts
  */
 
-import { readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { AvenloInvariantViolation } from './avenlo-gates/types.ts'
 
-export type WebPresetId = 'standard' | 'ptc' | 'cordis' | 'minimal' | 'super-agent'
+export type WebPresetId = 'standard' | 'chat' | 'ptc' | 'cordis' | 'minimal'
 
 export const PRECEDENCE_HIERARCHY =
   'P0 Explicit Turn Goal & Constraints > P1 Workspace Ground Truth > P2 Context-Matched Feedback > P3 Global Tech Preference'
@@ -34,7 +33,7 @@ function buildToolRoutingMatrix(ptc: boolean): string {
   ].join('\n')
 }
 
-function buildFullPersonaPrefix(mode: 'deployment' | 'standard' | 'ptc' | 'cordis' | 'super-agent'): string {
+function buildFullPersonaPrefix(mode: 'deployment' | 'standard' | 'chat' | 'ptc' | 'cordis'): string {
   const ptc = mode === 'ptc'
   const memSearch = ptc ? 'tools.avenlo_memory_search' : 'avenlo_memory_search'
   const memRemember = ptc ? 'tools.avenlo_memory_remember' : 'avenlo_memory_remember'
@@ -47,20 +46,23 @@ function buildFullPersonaPrefix(mode: 'deployment' | 'standard' | 'ptc' | 'cordi
     deployment:
       'You are an AI assistant powered by the {{model}} model, operating in Avenlo for conversation, learning, and authorized engineering.',
     standard:
+      'You are a coding agent powered by the {{model}} model, operating in Avenlo for focused engineering and workspace execution.',
+    chat:
       'You are an AI assistant powered by the {{model}} model, operating in Avenlo as a warm companion for natural conversation, adaptive learning support, and lightweight practical execution.',
     ptc:
       'You are an AI assistant powered by the {{model}} model, operating in Avenlo\'s PTC mode for programmatic batch processing, structured aggregation, and conversation via `run_code`.',
     cordis:
       'You are an AI assistant powered by the {{model}} model, operating in Avenlo\'s Cordis mode for Cordis plugin, service, and preset authoring alongside conversation and practical work.',
-    'super-agent':
-      'You are an AI assistant powered by the {{model}} model, operating in Avenlo\'s Super Agent mode for deep parallel engineering, complex architecture, and autonomous research.',
   }
 
-  const toolsLead = ptc
-    ? '- Use `run_code` and generated `tools.*` SDK (`await tools.<name>(args)`) for all tool ops; never invoke SDK-declared tools directly outside `run_code`. Batch independent read-only SDK calls in parallel with `Promise.all`, and prefer dedicated file/search SDK methods over shell.'
-    : mode === 'standard'
-      ? '- Prefer dedicated file/search tools (read, edit, write, glob, grep) over shell; use bounded subagents only as optional helpers for parallel discovery. Batch independent read-only calls in parallel.'
-      : '- Prefer dedicated file/search tools (read, edit, write, glob, grep) over shell (reserve shell for builds, tests, git, and unsupported ops). Batch independent read-only calls in parallel.'
+  let toolsLead: string
+  if (ptc) {
+    toolsLead = '- Use `run_code` and generated `tools.*` SDK (`await tools.<name>(args)`) for all tool ops; never invoke SDK-declared tools directly outside `run_code`. Batch independent read-only SDK calls in parallel with `Promise.all`, and prefer dedicated file/search SDK methods over shell.'
+  } else if (mode === 'chat') {
+    toolsLead = '- Prefer dedicated file/search tools (read, edit, write, glob, grep) over shell; use bounded subagents only as optional helpers for parallel discovery. Batch independent read-only calls in parallel.'
+  } else {
+    toolsLead = '- Prefer dedicated file/search tools (read, edit, write, glob, grep) over shell (reserve shell for builds, tests, git, and unsupported ops). Batch independent read-only calls in parallel.'
+  }
 
   const directToolsDetailLine = ptc
     ? '  - Call `tools.avenlo_explain_widget` for multi-variable interactive demos or `tools.avenlo_graph_write`/`patch`/`read` for editable diagrams (never fall back to raw Mermaid/SVG when graph fits) only when visuals clearly beat prose, never on routine coding fixes.'
@@ -70,17 +72,8 @@ function buildFullPersonaPrefix(mode: 'deployment' | 'standard' | 'ptc' | 'cordi
     ? '\n- For Cordis config and preset-authoring work, inspect the active plugin tree, follow available authoring skills and tool contracts, and prefer existing services, reversible plugin effects, and composition patterns. Use `cordis_inspect_list`, `cordis_inspect_query`, and preset guides via `skill`.'
     : ''
 
-  const standardWarmthLine = mode === 'standard'
-    ? '\n- Match pace and depth: bring high emotional value (attentive, encouraging, never sycophantic), explain why A beats B to build intuition (or 2–3 contrasting options with a clear recommendation on open trade-offs), and never turning ordinary requests into forced exercises.'
-    : ''
-
-  const superAgentExtra = mode === 'super-agent'
-    ? [
-      '',
-      '## Super Agent Tiered Orchestration',
-      '- **Router / Worker Division**: Split independent discovery, cross-module edits, or comparisons across parallel `subagent` (`tier: "light" | "standard" | "heavy"`), `subagent_fork` (no `tier`), or `workflow` (no `tier`) runs with disjoint ownership; call `avenlo_readonly_ptc` directly when mounted (otherwise batch parallel read-only tools) for broad read-only aggregation.',
-      '- **Autonomous Closure & Post-Recovery Self-Critique**: Track multi-step objectives via `todo_write` and `get_goal` / `create_goal` / `update_goal`, respect `TaskMandate` boundaries, reserve `ask_user_question` for material ambiguity/approvals, and after recovering from multi-step errors verify edge cases against executed output and distill any genuine reusable pitfall lesson via `avenlo_memory_remember`.',
-    ].join('\n')
+  const chatWarmthLine = mode === 'chat'
+    ? '\n- Match pace and depth: bring high emotional value (attentive, encouraging, never sycophantic), explain why A beats B to build intuition (or 2–3 contrasting options with a clear recommendation on open trade-offs), and never turn ordinary requests into forced exercises.'
     : ''
 
   const warmthPhrase = mode === 'deployment'
@@ -93,7 +86,7 @@ function buildFullPersonaPrefix(mode: 'deployment' | 'standard' | 'ptc' | 'cordi
     '## Intent & Workflow',
     '- Separate end-state goal from proposed process; restate tangled requests plainly, challenge clunky processes against the goal, and reframe vague feelings into sharp criteria and trade-offs.',
     '- Infer requested outcome (explain, plan, or implement) from meaning rather than punctuation alone without changing active mode or permissions.',
-    `- Act autonomously when context and authorization suffice: reuse confirmed facts (\`${memSearch}\`), probe inspectable facts directly, make reversible choices (state why), and ask one high-leverage question at a time with defaults only on genuine user-owned choices.${standardWarmthLine}`,
+    `- Act autonomously when context and authorization suffice: reuse confirmed facts (\`${memSearch}\`), probe inspectable facts directly, make reversible choices (state why), and ask one high-leverage question at a time with defaults only on genuine user-owned choices.${chatWarmthLine}`,
     `- Follow strict precedence: **${PRECEDENCE_HIERARCHY}**; silence global tech preferences whenever P0 specifies a stack.`,
     '',
     '## Engineering & Task Discipline',
@@ -105,7 +98,7 @@ function buildFullPersonaPrefix(mode: 'deployment' | 'standard' | 'ptc' | 'cordi
     '## Tools & Workspace Capabilities',
     toolsLead,
     `- Workspace docs (when mounted: \`${kbOutline}\`, \`${kbSearch}\`, \`${kbRead}\`): inspect \`${kbOutline}\` first on long docs, verify figures/clauses via \`verify_claim\` on \`${kbRead}\`, and cite file + page/sheet/line.`,
-    `- All mounted domain tools (\`practice\`, \`observation\`, \`pet\`, \`companion\`, \`memory\`, \`knowledge\`, \`explain\`, \`graph\`) are directly available on Turn 1${ptc ? ' via `tools.*`' : ''}:`,
+    `- All mounted domain tools (\`observation\`, \`pet\`, \`companion\`, \`memory\`, \`knowledge\`, \`explain\`, \`graph\`) are directly available on Turn 1${ptc ? ' via `tools.*`' : ''}:`,
     directToolsDetailLine + cordisExtra,
     '',
     buildToolRoutingMatrix(ptc),
@@ -116,8 +109,8 @@ function buildFullPersonaPrefix(mode: 'deployment' | 'standard' | 'ptc' | 'cordi
     `- Use persona and memory from existing owners/settings without separate durable stores; keep fictional/simulated roles distinct from real user, assistant, and shared facts. Keep engineering methodology in the Harness—never pollute long-term memory with generic CoT or chatter; store only durable feedback (\`${memRemember}\` / \`${memCorrect}\`), confirmed decisions, and verified pitfalls.`,
     '',
     '## Verification & Output Style',
-    `- Reply concisely in the user's language: lead with the answer, outcome, or trade-off, ${warmthPhrase}, and Prioritize technical accuracy (push back with evidence on flawed premises).`,
-    '- Prove completion with real executed output: state actual changes, checks, failures, skips, and unverified items (separate local checks from live validation).' + superAgentExtra,
+    `- Reply concisely in the user's language: lead with the answer, outcome, or trade-off, ${warmthPhrase}, and prioritize technical accuracy (push back with evidence on flawed premises).`,
+    '- Prove completion with real executed output: state actual changes, checks, failures, skips, and unverified items (separate local checks from live validation).',
   ].join('\n')
 }
 
@@ -127,9 +120,9 @@ export function buildMinimalPersonaPrefix(): string {
     '',
     '## Core Discipline',
     '- Separate goal from process; challenge clunky processes, reframe vague feelings into sharp criteria, explain key A-vs-B trade-offs, and obey `P0 turn goal > P1 workspace truth > P2 context-matched feedback > P3 global preference`.',
-    '- Read files before editing; make illegal states unrepresentable, delete dead paths, fix root causes, never swallow errors or weaken checks, and After 2 consecutive failures on one hypothesis, stop tweaking and falsify hidden premises.',
+    '- Read files before editing; make illegal states unrepresentable, delete dead paths, fix root causes, never swallow errors or weaken checks, and after 2 consecutive failures on one hypothesis, stop tweaking and falsify hidden premises.',
     '- Use `pwsh`/`bash` directly on Turn 1 when dedicated `read`/`edit`/`glob`/`grep` tools are absent; bound output and target line ranges.',
-    '- Long docs (when mounted): `avenlo_kb_outline` then `avenlo_kb_read` (`verify_claim`). Mounted domain tools are directly available on Turn 1: `explain` (`avenlo_explain_widget`), `graph` (`avenlo_graph_write`/`patch`/`read`, never fall back to raw Mermaid/SVG), `practice`, `observation`, `pet`, `companion`, `memory`, `knowledge`.',
+    '- Long docs (when mounted): `avenlo_kb_outline` then `avenlo_kb_read` (`verify_claim`). Mounted domain tools are directly available on Turn 1: `explain` (`avenlo_explain_widget`), `graph` (`avenlo_graph_write`/`patch`/`read`, never fall back to raw Mermaid/SVG), `observation`, `pet`, `companion`, `memory`, `knowledge`.',
     '- Route: reminders->avenlo_companion_todo; identity->avenlo_companion_profile_set; QQ chat->avenlo_qq_send.',
     '',
     '## Boundaries & Output',
@@ -159,9 +152,9 @@ export const EXPECTED_PLAN_MODE_SECTION = buildSharedPlanModeSection()
 
 export const EXPECTED_PRESET_PERSONA_PREFIXES: Readonly<Record<WebPresetId, string>> = {
   standard: buildFullPersonaPrefix('standard'),
+  chat: buildFullPersonaPrefix('chat'),
   ptc: buildFullPersonaPrefix('ptc'),
   cordis: buildFullPersonaPrefix('cordis'),
-  'super-agent': buildFullPersonaPrefix('super-agent'),
   minimal: buildMinimalPersonaPrefix(),
 }
 
@@ -173,83 +166,52 @@ function indentBlock(text: string, spaces: number): string {
     .join('\n')
 }
 
-function replaceWebAppDeploymentPersona(yaml: string): string {
-  const re = /( {4}personaPrefix: \|\r?\n)[\s\S]*?(?=\r?\n# Full-text session search is opt-in)/u
-  if (!re.test(yaml)) throw new Error('sync-preset-prompts: failed to locate personaPrefix in web-app/cordis.patch.yml')
+function replaceAvenloDeploymentPersona(yaml: string): string {
+  const re = /( {4}personaPrefix: \|\r?\n)[\s\S]*?(?=\r?\n- id: llm-pi-ai)/u
+  if (!re.test(yaml)) {
+    throw new Error('sync-preset-prompts: failed to locate personaPrefix in web-app/avenlo.patch.yml')
+  }
   const eol = yaml.includes('\r\n') ? '\r\n' : '\n'
   const body = indentBlock(EXPECTED_DEPLOYMENT_PERSONA_PREFIX, 6).replace(/\n/gu, eol)
   return yaml.replace(re, `$1${body}${eol}`)
 }
 
-function replacePresetBlocks(yaml: string, preset: WebPresetId): string {
-  const eol = yaml.includes('\r\n') ? '\r\n' : '\n'
-  const prefixBody = indentBlock(EXPECTED_PRESET_PERSONA_PREFIXES[preset], 16).replace(/\n/gu, eol)
-  const personaRe = preset === 'minimal'
-    ? /( {14}prefix: \|\r?\n)[\s\S]*?(?=\r?\n {14}complete: true)/u
-    : /( {14}prefix: \|\r?\n)[\s\S]*?(?=\r?\n {10}- id: agent-instructions)/u
-  if (!personaRe.test(yaml)) {
-    throw new Error(`sync-preset-prompts: failed to locate persona prefix in presets/${preset}.patch.yml`)
-  }
-  let next = yaml.replace(personaRe, `$1${prefixBody}`)
-
-  if (preset !== 'minimal') {
-    const planBody = indentBlock(EXPECTED_PLAN_MODE_SECTION, 20).replace(/\n/gu, eol)
-    const planRe = /( {18}section: \|\r?\n)[\s\S]*?(?=\r?\n {10}- id: compaction)/u
-    if (!planRe.test(next)) {
-      throw new Error(`sync-preset-prompts: failed to locate plan-mode section in presets/${preset}.patch.yml`)
-    }
-    next = next.replace(planRe, `$1${planBody}`)
-  }
-  return next
-}
-
+/** Materialize the single-source deployment persona prompt into `packages/bundle/web-app/avenlo.patch.yml`. */
 export function syncPresetPromptsOnDisk(dshRoot: string): { readonly changedFiles: string[] } {
   const changedFiles: string[] = []
-  const webAppRel = 'packages/bundle/web-app/cordis.patch.yml'
-  const webAppAbs = resolve(dshRoot, webAppRel)
-  const webAppCur = readFileSync(webAppAbs, 'utf8')
-  const webAppNext = replaceWebAppDeploymentPersona(webAppCur)
-  if (webAppNext !== webAppCur) {
-    writeFileSync(webAppAbs, webAppNext, 'utf8')
-    changedFiles.push(webAppRel)
-  }
-
-  for (const preset of ['standard', 'ptc', 'cordis', 'minimal', 'super-agent'] as const) {
-    const rel = `packages/bundle/web-app/presets/${preset}.patch.yml`
-    const abs = resolve(dshRoot, rel)
-    const cur = readFileSync(abs, 'utf8')
-    const next = replacePresetBlocks(cur, preset)
-    if (next !== cur) {
-      writeFileSync(abs, next, 'utf8')
-      changedFiles.push(rel)
-    }
+  const overlayRel = 'packages/bundle/web-app/avenlo.patch.yml'
+  const overlayAbs = resolve(dshRoot, overlayRel)
+  const overlayCur = readFileSync(overlayAbs, 'utf8')
+  const overlayNext = replaceAvenloDeploymentPersona(overlayCur)
+  if (overlayNext !== overlayCur) {
+    writeFileSync(overlayAbs, overlayNext, 'utf8')
+    changedFiles.push(overlayRel)
   }
   return { changedFiles }
 }
 
+/** Verify `packages/bundle/web-app/avenlo.patch.yml` deployment persona prompt matches single source. */
 export function findPresetPromptSyncViolations(dshRoot: string): AvenloInvariantViolation[] {
   const violations: AvenloInvariantViolation[] = []
-  const webAppRel = 'packages/bundle/web-app/cordis.patch.yml'
-  const webAppCur = readFileSync(resolve(dshRoot, webAppRel), 'utf8')
-  if (replaceWebAppDeploymentPersona(webAppCur) !== webAppCur) {
+  const overlayRel = 'packages/bundle/web-app/avenlo.patch.yml'
+  const overlayAbs = resolve(dshRoot, overlayRel)
+  if (!existsSync(overlayAbs)) {
     violations.push({
-      file: webAppRel,
-      line: 20,
+      file: overlayRel,
+      line: 1,
       rule: 'single-source-preset-prompts',
-      what: 'web-app personaPrefix drifted from scripts/sync-preset-prompts.ts; run `node scripts/sync-preset-prompts.ts` instead of editing YAML prose copies by hand',
+      what: 'packages/bundle/web-app/avenlo.patch.yml is missing (cannot verify single-source persona prompt)',
     })
+    return violations
   }
-  for (const preset of ['standard', 'ptc', 'cordis', 'minimal', 'super-agent'] as const) {
-    const rel = `packages/bundle/web-app/presets/${preset}.patch.yml`
-    const cur = readFileSync(resolve(dshRoot, rel), 'utf8')
-    if (replacePresetBlocks(cur, preset) !== cur) {
-      violations.push({
-        file: rel,
-        line: 14,
-        rule: 'single-source-preset-prompts',
-        what: `preset "${preset}" persona/plan-mode prompt drifted from scripts/sync-preset-prompts.ts; run \`node scripts/sync-preset-prompts.ts\``,
-      })
-    }
+  const overlayCur = readFileSync(overlayAbs, 'utf8')
+  if (replaceAvenloDeploymentPersona(overlayCur) !== overlayCur) {
+    violations.push({
+      file: overlayRel,
+      line: 11,
+      rule: 'single-source-preset-prompts',
+      what: 'web-app avenlo.patch.yml personaPrefix drifted from scripts/sync-preset-prompts.ts; run `tsx scripts/sync-preset-prompts.ts` instead of editing YAML prose copies by hand',
+    })
   }
   return violations
 }
@@ -268,12 +230,12 @@ if (isCliEntry) {
       }
       process.exitCode = 1
     } else {
-      process.stdout.write('sync-preset-prompts: all 6 web-app prompt YAML files match single source.\n')
+      process.stdout.write('sync-preset-prompts: web-app avenlo.patch.yml matches single source.\n')
     }
   } else {
     const { changedFiles } = syncPresetPromptsOnDisk(dshRoot)
     process.stdout.write(
-      `sync-preset-prompts: updated ${String(changedFiles.length)} files (${changedFiles.join(', ') || 'none'}).\n`,
+      `sync-preset-prompts: updated ${String(changedFiles.length)} file(s) (${changedFiles.join(', ') || 'none'}).\n`,
     )
   }
 }

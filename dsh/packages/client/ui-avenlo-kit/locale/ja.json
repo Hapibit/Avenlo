@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Avenlo UI キット",
+    "description": "Avenlo 向けの共通ブラウザ UI コントロール、Mermaid・KaTeX ヘルパー、クライアント Hooks を提供します。"
+  }
+}

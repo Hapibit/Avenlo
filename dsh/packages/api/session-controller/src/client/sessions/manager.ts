@@ -2,9 +2,8 @@
 
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import { SessionSeq, type SessionId, type SessionSeqCursor } from '@deepseek-ai/dsh-session/types'
-import type { SessionProjectionMap } from '@deepseek-ai/dsh-session-projection/types'
+import type { SessionProjectionMap, SessionProjectionViewValues } from '@deepseek-ai/dsh-session-projection/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
-import { isControllerSessionId } from '../../types.ts'
 import type {
   SessionControlBaseline,
   SessionControlFrame,
@@ -59,9 +58,14 @@ export interface SessionListSnapshot {
 
 }
 
-/** Shared projection values and the lifecycle of their explicit baseline read. */
+/**
+ * Every projection value the store currently holds, with the summary mark
+ * stripped, and the lifecycle of its explicit baseline read. This is the full
+ * attached-Session set, not a list row's summary contract (see
+ * `SessionListEntry.projectionValues`).
+ */
 export interface SessionProjectionSnapshot {
-  readonly values: Readonly<Partial<SessionProjectionMap>>
+  readonly values: Readonly<Partial<SessionProjectionViewValues>>
   readonly state: 'idle' | 'loading' | 'ready' | 'migration-required' | 'error'
   readonly error: RemoteFailure | null
 }
@@ -80,17 +84,6 @@ type SessionListMutation =
   | { kind: 'activity'; sessionId: SessionId; updatedAt: number }
   /** Local first-send flip: the sender clears blank without waiting for a host frame. */
   | { kind: 'engaged'; sessionId: SessionId }
-
-const DEFAULT_MAX_TERMINAL_SUBAGENT_STORES = 64
-const DEFAULT_TERMINAL_SUBAGENT_STORE_TTL_MS = 15 * 60 * 1000
-
-/** Tuning options for bounded retention of settled subagent projection caches. */
-export interface SessionManagerOptions {
-  /** Maximum number of settled durable subagent projection stores retained in memory (default: 64). */
-  readonly maxTerminalSubagentStores?: number
-  /** Idle TTL in ms before a settled durable subagent projection store is evicted (default: 15 minutes; 0 disables TTL). */
-  readonly terminalSubagentStoreTtlMs?: number
-}
 
 /** Instance cluster + frame entry + the session list. */
 export class SessionManager {
@@ -111,10 +104,6 @@ export class SessionManager {
    *  is instantiated (list rows read the 'title' key), and an instantiated Session adopts the
    *  same store so history-baseline seeding and frames converge on one row set. */
   private readonly projectionStores = new Map<SessionId, ProjectionValueStore>()
-  /** Bounded LRU+TTL index of settled durable subagent stores eligible for eviction (`sessionId -> settledAtMs`). */
-  private readonly terminalSubagentStores = new Map<SessionId, number>()
-  private readonly maxTerminalSubagentStores: number
-  private readonly terminalSubagentStoreTtlMs: number
   private summaries: SessionSummary[] = []
   private listState: 'idle' | 'loading' | 'error' = 'idle'
   /** Arrival phase; the pending → ready edge fires on the first successful pull (see SessionListPhase). */
@@ -126,7 +115,6 @@ export class SessionManager {
   private readonly addresses = new Map<SessionId, SubagentAddress>()
   private readonly projectionLoads = new Map<SessionId, ProjectionLoad>()
   private readonly projectionInflight = new Map<SessionId, ProjectionInflight>()
-  private readonly controlSubagentCounts = new Map<SessionId, number>()
 
 
   private listSnapshotCache: SessionListSnapshot
@@ -139,19 +127,8 @@ export class SessionManager {
     this.listSnapshotCache = this.buildListSnapshot()
   })
 
-  /**
-   * @param remote - generated Remote namespaces used by catalog and history readers.
-   * @param options - optional cache-eviction bounds for settled durable subagent stores.
-   */
-  constructor(private readonly remote: SessionRemotes, options: SessionManagerOptions = {}) {
-    this.maxTerminalSubagentStores = Math.max(
-      0,
-      Math.trunc(options.maxTerminalSubagentStores ?? DEFAULT_MAX_TERMINAL_SUBAGENT_STORES),
-    )
-    this.terminalSubagentStoreTtlMs = Math.max(
-      0,
-      Math.trunc(options.terminalSubagentStoreTtlMs ?? DEFAULT_TERMINAL_SUBAGENT_STORE_TTL_MS),
-    )
+  /** @param remote - generated Remote namespaces used by catalog and history readers. */
+  constructor(private readonly remote: SessionRemotes) {
     this.listSnapshotCache = this.buildListSnapshot()
   }
 
@@ -170,12 +147,7 @@ export class SessionManager {
       throw new Error(`sessions.retain: unknown session ${id}`)
     }
     if (address !== undefined) this.addresses.set(id, address)
-    this.sessions.get(id)?.configureSubagent(
-      address,
-      address === undefined
-        ? undefined
-        : this.agentAvailable(address.parentSessionId),
-    )
+    this.sessions.get(id)?.configureSubagent(address)
     return id
   }
 
@@ -220,12 +192,7 @@ export class SessionManager {
     const session = this.sessions.get(sessionId)
     if (session !== expected) return Promise.resolve()
     this.sessions.delete(sessionId)
-    if (this.projectionStores.has(sessionId) && this.isDurableSubagentId(sessionId)) {
-      const summary = this.summaries.find(item => item.sessionId === sessionId)
-      if (summary === undefined || (!summary.running && !summary.agentAvailable)) {
-        this.touchTerminalSubagentStore(sessionId)
-      }
-    }
+    if (session.getSnapshot().removed) this.discardRemovedProjections(sessionId)
     this.addresses.delete(sessionId)
     this.pruneEngagement(sessionId, this.retainedIds(this.summaries))
     return this.startSessionDisposal(session)
@@ -240,7 +207,6 @@ export class SessionManager {
     this.listMutations = null
     this.listInflight = null
     this.engagedSessions.clear()
-    this.terminalSubagentStores.clear()
     const reads = [...this.projectionInflight.values()]
     for (const { controller } of reads) controller.abort()
     this.projectionInflight.clear()
@@ -276,7 +242,6 @@ export class SessionManager {
    * @returns the resident instance.
    */
   get(sessionId: SessionId): Session {
-    this.terminalSubagentStores.delete(sessionId)
     let session = this.sessions.get(sessionId)
     if (session === undefined) {
       session = this.createSession(sessionId)
@@ -287,10 +252,7 @@ export class SessionManager {
       if (summary !== undefined) {
         session.handleBlank(this.effectiveBlank(summary))
         session.handleRunning(summary.running)
-        session.handleActiveSubagentCount(this.effectiveSubagentCount(sessionId, summary))
       } else {
-        const controlCount = this.controlSubagentCounts.get(sessionId)
-        if (controlCount !== undefined) session.handleActiveSubagentCount(controlCount)
         const address = this.addresses.get(sessionId)
         const child = address === undefined ? undefined : this.projectionStores.get(address.parentSessionId)?.values().subagentCatalog
           ?.find(entry => entry.id === sessionId)
@@ -310,14 +272,8 @@ export class SessionManager {
 
   private createSession(sessionId: SessionId): Session {
     const address = this.addresses.get(sessionId)
-    const parentAvailable = address === undefined
-      ? undefined
-      : this.agentAvailable(address.parentSessionId)
     return new Session(sessionId, this.remote, {
-      ...(address === undefined ? {} : {
-        address,
-        ...parentAvailable === undefined ? {} : { parentAvailable },
-      }),
+      ...(address === undefined ? {} : { address }),
       // The sender's local first-send flip mirrors into the list row so the
       // session surfaces (lists filter on blank) before any host frame lands.
       onEngaged: (engaged) => {
@@ -377,47 +333,6 @@ export class SessionManager {
     return store
   }
 
-  private isDurableSubagentId(sessionId: SessionId): boolean {
-    return this.subagentAddress(sessionId) !== undefined
-      || this.summaries.some(summary => summary.sessionId === sessionId && summary.origin === 'subagent')
-  }
-
-  private evictSubagentProjectionStore(sessionId: SessionId): void {
-    this.terminalSubagentStores.delete(sessionId)
-    const deleted = this.projectionStores.delete(sessionId)
-    this.projectionLoads.delete(sessionId)
-    this.controlSubagentCounts.delete(sessionId)
-    if (deleted) this.notifier.markDirty()
-  }
-
-  private touchTerminalSubagentStore(sessionId: SessionId, now = Date.now()): void {
-    if (this.sessions.has(sessionId) || this.projectionInflight.has(sessionId)) {
-      this.terminalSubagentStores.delete(sessionId)
-      return
-    }
-    if (!this.projectionStores.has(sessionId)) return
-    this.terminalSubagentStores.delete(sessionId)
-    this.terminalSubagentStores.set(sessionId, now)
-    this.evictTerminalSubagentStores(now)
-  }
-
-  private evictTerminalSubagentStores(now = Date.now()): void {
-    for (const [id, settledAt] of this.terminalSubagentStores) {
-      if (this.sessions.has(id) || this.projectionInflight.has(id) || !this.projectionStores.has(id)) {
-        this.terminalSubagentStores.delete(id)
-        continue
-      }
-      if (this.terminalSubagentStoreTtlMs > 0 && now - settledAt >= this.terminalSubagentStoreTtlMs) {
-        this.evictSubagentProjectionStore(id)
-      }
-    }
-    while (this.terminalSubagentStores.size > this.maxTerminalSubagentStores) {
-      const oldest = this.terminalSubagentStores.keys().next()
-      if (oldest.done) break
-      this.evictSubagentProjectionStore(oldest.value)
-    }
-  }
-
   /**
    * Read projections without starting migration; retry failed or migration-deferred reads.
    * @param sessionId - Session to inspect without opening its conversation.
@@ -475,18 +390,6 @@ export class SessionManager {
     return operation
   }
 
-  private agentAvailable(sessionId: SessionId): boolean | undefined {
-    return this.summaries.find(summary => summary.sessionId === sessionId)?.agentAvailable
-      ?? (this.listPhase === 'ready' ? false : undefined)
-  }
-
-  private updateParentAvailability(): void {
-    for (const [childId, address] of this.addresses) {
-      const available = this.agentAvailable(address.parentSessionId)
-      if (available !== undefined) this.sessions.get(childId)?.handleSubagentParentAvailable(available)
-    }
-  }
-
   // ---- List API ----
 
   /** Full refresh via session.list (single-flight within one Host generation). */
@@ -506,11 +409,6 @@ export class SessionManager {
           const baseline: SessionSummary[] = this.listPhase === 'pending'
             ? [...result.value.items]
             : mergeOrderedBaseline(established, result.value.items, summary => summary.sessionId)
-          // Controller operations are explicitly retained, but omitted from the public Host catalog.
-          for (const row of established) {
-            if (isControllerSessionId(row.sessionId) && this.sessions.has(row.sessionId)
-              && !baseline.some(item => item.sessionId === row.sessionId)) baseline.push(row)
-          }
           // A removal supersedes running observed in the pull, including after re-addition.
           const removedSincePull = new Set<SessionId>()
           for (const mutation of mutations) {
@@ -526,14 +424,14 @@ export class SessionManager {
           for (const sessionId of this.engagedSessions) this.pruneEngagement(sessionId, retained)
           this.listState = 'idle'
           this.listPhase = 'ready'
-          this.updateParentAvailability()
+
           // Resident Sessions and list rows share one display blank, reconciled with the metadata projection.
           for (const s of this.summaries) {
             const session = this.sessions.get(s.sessionId)
             if (session === undefined) continue
+            session.handleRemoved(false)
             session.handleBlank(this.effectiveBlank(s))
             session.handleRunning(s.running)
-            session.handleActiveSubagentCount(this.effectiveSubagentCount(s.sessionId, s))
           }
           // Land each row's projection block in the per-session value store
           // (cold titles surface without opening the session). A list block is
@@ -541,18 +439,7 @@ export class SessionManager {
           // clears; how the present keys merge depends on the block's kind.
           for (const s of result.value.items) {
             if (s.projections !== undefined) this.applyListBlock(s.sessionId, s.projections)
-            if (
-              s.origin === 'subagent'
-              && !s.running
-              && !s.agentAvailable
-              && this.projectionStores.has(s.sessionId)
-              && !this.sessions.has(s.sessionId)
-              && !this.terminalSubagentStores.has(s.sessionId)
-            ) {
-              this.terminalSubagentStores.set(s.sessionId, Date.now())
-            }
           }
-          this.evictTerminalSubagentStores()
         } else {
           this.listState = 'error'
           this.listError = result.error
@@ -608,13 +495,11 @@ export class SessionManager {
       cwd?: string
       sessionId?: SessionId
       agentPreset?: string
-      inheritModelFrom?: SessionId
     } = {},
   ): Promise<RemoteResult<{ sessionId: SessionId }>> {
     const shared = {
       ...(opts.sessionId === undefined ? {} : { sessionId: opts.sessionId }),
       ...(opts.agentPreset === undefined ? {} : { agentPreset: opts.agentPreset }),
-      ...(opts.inheritModelFrom === undefined ? {} : { inheritModelFrom: opts.inheritModelFrom }),
     }
     const payload = opts.workspaceId !== undefined
       ? { workspaceId: opts.workspaceId, ...shared }
@@ -646,8 +531,8 @@ export class SessionManager {
    * Contract session.fork; on success merge the child into summaries
    * immediately (same synchronous-addressability guarantee as create).
    * Blankness starts provisionally true so the authoritative Host summary can
-   * preserve it or lower it after an exact cut before the first `turn/start`;
-   * lineage rides parentSessionId. A child published before Workspace
+   * preserve it or lower it after an exact cut before the first `turn/start`.
+   * The child records no source. A child published before Workspace
    * attachment fails is also reconciled into the list.
    * @param opts - source session, optional exact inclusive boundary seq, and permission to start migration.
    * @returns the fork result (the child session id).
@@ -667,7 +552,6 @@ export class SessionManager {
     if (childId !== undefined) {
       this.recordMutation({ kind: 'placeholder', summary: { agentAvailable: true,
         sessionId: childId, updatedAt: Date.now(), running: false, blank: true,
-        parentSessionId: opts.sessionId,
         ...(source?.cwd !== undefined ? { cwd: source.cwd } : {}),
       } })
     }
@@ -694,7 +578,6 @@ export class SessionManager {
    */
   private mergeSummary(summary: SessionSummary): void {
     this.recordMutation({ kind: 'upsert', summary })
-    this.updateParentAvailability()
   }
 
   /** Apply immediately and retain for replay when a list response is in flight. */
@@ -731,82 +614,34 @@ export class SessionManager {
    * @returns current values, or undefined before any projection store exists.
    */
   projectionValues(sessionId: SessionId): Readonly<Partial<SessionProjectionMap>> | undefined {
-    if (this.terminalSubagentStores.has(sessionId)) {
-      this.touchTerminalSubagentStore(sessionId)
-    }
     return this.projectionStores.get(sessionId)?.values()
   }
 
   // ---- Live control and Host-event sinks ----
 
   /**
-   * Apply a complete control baseline or one later replacement frame.
-   * @param frame - baseline or live control replacement from Session Controller.
+   * Apply a complete control baseline or one later per-event projection frame.
+   * @param frame - baseline or live per-event projection change from Session Controller.
    */
   handleControlFrame(frame: SessionControlFrame): void {
     if (frame.type === 'baseline') {
       this.replaceControlBaseline(frame.value)
       return
     }
-    if (frame.type === 'subagent-activity') {
-      const normalized = frame.activeSubagentCount > 0 ? Math.trunc(frame.activeSubagentCount) : 0
-      this.controlSubagentCounts.set(frame.sessionId, normalized)
-      this.sessions.get(frame.sessionId)?.handleActiveSubagentCount(normalized)
-      this.notifier.markDirty()
-      return
-    }
-    this.projectionStore(frame.sessionId).apply(
-      frame.key,
-      frame.value,
-      sessionSeqCursor(frame.seq),
-      frame.revision,
-    )
-    if (this.terminalSubagentStores.has(frame.sessionId)) {
-      this.touchTerminalSubagentStore(frame.sessionId)
-    }
+    const store = this.projectionStore(frame.sessionId)
+    const seq = SessionSeq(frame.seq)
+    for (const change of frame.changes) store.apply(change.key, change.val, seq)
     this.notifier.markDirty()
   }
 
   private replaceControlBaseline(baseline: SessionControlBaseline): void {
-    this.controlSubagentCounts.clear()
-    if (baseline.activeSubagentCounts !== undefined) {
-      for (const [sessionId, count] of Object.entries(baseline.activeSubagentCounts)) {
-        const normalized = count > 0 ? Math.trunc(count) : 0
-        this.controlSubagentCounts.set(sessionId as SessionId, normalized)
-      }
-    }
-    const summaryById = new Map(this.summaries.map(summary => [summary.sessionId, summary]))
+
     for (const [sessionId, block] of Object.entries(baseline.projections)) {
-      const typedId = sessionId as SessionId
-      const store = this.projectionStore(typedId)
+      const store = this.projectionStore(sessionId as SessionId)
       const asOfSeq = sessionSeqCursor(block.asOfSeq)
       store.seed({ ...block, asOfSeq })
-      if (!this.controlSubagentCounts.has(typedId)) {
-        this.controlSubagentCounts.set(typedId, 0)
-      }
-      const summary = summaryById.get(typedId)
-      if (
-        summary !== undefined
-        && summary.origin === 'subagent'
-        && !summary.running
-        && !summary.agentAvailable
-      ) {
-        this.touchTerminalSubagentStore(typedId)
-      }
-    }
-    for (const [sessionId, session] of this.sessions) {
-      const summary = summaryById.get(sessionId)
-      session.handleActiveSubagentCount(this.effectiveSubagentCount(sessionId, summary))
     }
     this.notifier.markDirty()
-  }
-
-  private effectiveSubagentCount(sessionId: SessionId, summary: SessionSummary | undefined): number {
-    if (this.controlSubagentCounts.has(sessionId)) {
-      return this.controlSubagentCounts.get(sessionId) ?? 0
-    }
-    const fromSummary = summary?.activeSubagentCount ?? 0
-    return fromSummary > 0 ? Math.trunc(fromSummary) : 0
   }
 
   /**
@@ -817,14 +652,9 @@ export class SessionManager {
     this.mergeSummary(summary)
     if (!this.disposed && summary.running) this.engagedSessions.add(summary.sessionId)
     const session = this.sessions.get(summary.sessionId)
+    session?.handleRemoved(false)
     session?.handleBlank(this.effectiveBlank(summary))
-    session?.handleActiveSubagentCount(this.effectiveSubagentCount(summary.sessionId, summary))
     if (summary.projections !== undefined) this.applyListBlock(summary.sessionId, summary.projections)
-    if (summary.running || summary.agentAvailable) {
-      this.terminalSubagentStores.delete(summary.sessionId)
-    } else if (summary.origin === 'subagent' && this.projectionStores.has(summary.sessionId)) {
-      this.touchTerminalSubagentStore(summary.sessionId)
-    }
   }
 
   /**
@@ -856,30 +686,32 @@ export class SessionManager {
    * @param sessionId - removed Session identity.
    */
   handleSessionRemoved(sessionId: SessionId): void {
-    const durableSubagent = this.isDurableSubagentId(sessionId)
+    const durableSubagent = this.subagentAddress(sessionId) !== undefined
+      || this.summaries.some(summary => summary.sessionId === sessionId && summary.origin === 'subagent')
     this.recordMutation(durableSubagent
       ? { kind: 'status', sessionId, running: false, agentAvailable: false }
       : { kind: 'remove', sessionId })
     if (durableSubagent) this.sessions.get(sessionId)?.handleRunning(false)
-    else this.sessions.get(sessionId)?.handleRemoved()
-    this.controlSubagentCounts.delete(sessionId)
-    this.sessions.get(sessionId)?.handleActiveSubagentCount(0)
-    const catalog = this.projectionStores.get(sessionId)?.values().subagentCatalog
-    if (!durableSubagent && (catalog === undefined || catalog.length === 0)) {
-      this.projectionStores.delete(sessionId)
-      this.terminalSubagentStores.delete(sessionId)
-    } else if (durableSubagent) {
-      this.touchTerminalSubagentStore(sessionId)
-    }
+    else this.sessions.get(sessionId)?.handleRemoved(true)
+    if (!durableSubagent) this.discardRemovedProjections(sessionId)
     this.pruneEngagement(sessionId, this.retainedIds(this.summaries))
     this.projectionInflight.get(sessionId)?.controller.abort()
     this.projectionInflight.delete(sessionId)
     this.projectionLoads.delete(sessionId)
-    for (const [childId, address] of this.addresses) {
-      if (address.parentSessionId === sessionId) {
-        this.sessions.get(childId)?.handleSubagentParentAvailable(false)
-      }
-    }
+  }
+
+  /**
+   * Discard the projections of a removed Session unless they hold a subagent catalog, which keeps its children addressable.
+   * A resident Session and its subscribers hold the store, so it is emptied in place and deleted when
+   * {@link drop} releases that Session.
+   */
+  private discardRemovedProjections(sessionId: SessionId): void {
+    const store = this.projectionStores.get(sessionId)
+    const catalog = store?.values().subagentCatalog
+    if (catalog !== undefined && catalog.length > 0) return
+    if (this.sessions.has(sessionId)) store?.clear()
+    else this.projectionStores.delete(sessionId)
+    this.notifier.markDirty()
   }
 
   /**
@@ -889,9 +721,7 @@ export class SessionManager {
    */
   handleSessionStatus(sessionId: SessionId, running: boolean): void {
     if (!this.disposed && running) this.engagedSessions.add(sessionId)
-    if (running) this.terminalSubagentStores.delete(sessionId)
     this.recordMutation({ kind: 'status', sessionId, running, agentAvailable: true })
-    this.updateParentAvailability()
     this.sessions.get(sessionId)?.handleRunning(running)
   }
 
@@ -921,9 +751,6 @@ export class SessionManager {
    */
   handleConnected(): void {
     for (const store of this.projectionStores.values()) store.clear()
-    this.terminalSubagentStores.clear()
-    this.controlSubagentCounts.clear()
-    for (const session of this.sessions.values()) session.handleActiveSubagentCount(0)
     this.listMutations = null
     this.listInflight = null
     void this.refreshList()
@@ -939,18 +766,15 @@ export class SessionManager {
   }
 
   private buildListSnapshot(): SessionListSnapshot {
-    const merged: TitledSessionSummary[] = this.summaries.filter(row => !isControllerSessionId(row.sessionId)).map((summary) => {
+    const merged: TitledSessionSummary[] = this.summaries.map((summary) => {
       // List rows read the generic 'title' projection key (host-computed unit
       // value; there is no dedicated title frame).
       const projectionStore = this.projectionStores.get(summary.sessionId)
       const title = projectionStore?.get('title')
       const projectionValues = projectionStore?.values()
       const metadata = projectionValues?.sessionListMetadata
-      const activeSubagentCount = this.effectiveSubagentCount(summary.sessionId, summary)
-      const { activeSubagentCount: _summaryCount, ...restSummary } = summary
       return {
-        ...restSummary,
-        ...(activeSubagentCount > 0 ? { activeSubagentCount } : {}),
+        ...summary,
         // Cached list hints can precede a history opening or control update.
         blank: this.effectiveBlank(summary) && metadata?.blank !== false,
         updatedAt: Math.max(summary.updatedAt, metadata?.lastPromptAt ?? 0),
@@ -963,7 +787,6 @@ export class SessionManager {
       const prev = this.entryCache.get(entry.sessionId)
       if (
         prev !== undefined && prev.updatedAt === entry.updatedAt && prev.running === entry.running
-        && prev.activeSubagentCount === entry.activeSubagentCount
         && prev.blank === entry.blank
         && prev.parentSessionId === entry.parentSessionId && prev.cwd === entry.cwd
         && prev.origin === entry.origin && prev.title === entry.title && prev.depth === entry.depth
@@ -984,12 +807,10 @@ export class SessionManager {
       state: this.listState,
       phase: this.listPhase,
       error: this.listError,
-      projectionsBySession: Object.fromEntries([...this.projectionStores]
-        .filter(([id]) => !isControllerSessionId(id))
-        .map(([sessionId, store]) => [
-          sessionId,
-          { values: store.values(), state: 'idle', error: null, ...this.projectionLoads.get(sessionId) },
-        ])),
+      projectionsBySession: Object.fromEntries([...this.projectionStores].map(([sessionId, store]) => [
+        sessionId,
+        { values: store.values(), state: 'idle', error: null, ...this.projectionLoads.get(sessionId) },
+      ])),
     }
   }
 }
@@ -1001,15 +822,8 @@ function applyMutation(summaries: readonly SessionSummary[], mutation: SessionLi
     case 'placeholder': {
       const existing = summaries.find(summary => summary.sessionId === mutation.summary.sessionId)
       if (existing === undefined) return [mutation.summary, ...summaries]
-      const { activeSubagentCount: _prevCount, ...existingBase } = existing
-      const nextSubagentCount = mutation.kind === 'upsert'
-        ? mutation.summary.activeSubagentCount
-        : existing.activeSubagentCount
       const filled: SessionSummary = {
-        ...existingBase,
-        ...(nextSubagentCount !== undefined && nextSubagentCount > 0
-          ? { activeSubagentCount: nextSubagentCount }
-          : {}),
+        ...existing,
         // Blank only lowers: a stale true (session-added racing the local
         // first send) never re-hides an already-surfaced session.
         blank: existing.blank && mutation.summary.blank,
@@ -1027,7 +841,6 @@ function applyMutation(summaries: readonly SessionSummary[], mutation: SessionLi
       if (filled.cwd === existing.cwd && filled.parentSessionId === existing.parentSessionId
         && filled.origin === existing.origin && filled.blank === existing.blank
         && filled.agentAvailable === existing.agentAvailable && filled.running === existing.running
-        && filled.activeSubagentCount === existing.activeSubagentCount
         && filled.formatStatus === existing.formatStatus
       ) return [...summaries]
       return summaries.map(summary => summary.sessionId === mutation.summary.sessionId ? filled : summary)
@@ -1053,7 +866,7 @@ function applyMutation(summaries: readonly SessionSummary[], mutation: SessionLi
   }
 }
 
-/** Extract the session ID carried by a `session/workspace-attach-failed` error, if any. */
+/** Temporary source-plane bridge while the Host contract and client project build independently. */
 function workspaceAttachSessionId(error: RemoteFailure): SessionId | undefined {
   return error.code === 'session/workspace-attach-failed' ? error.details.sessionId : undefined
 }

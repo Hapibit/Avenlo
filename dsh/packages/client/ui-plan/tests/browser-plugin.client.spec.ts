@@ -36,20 +36,14 @@ function providePreview(ctx: Context) {
   const openResourceIn = vi.fn<Context['sidebarRight']['openResourceIn']>()
   const openResource = vi.fn<Context['sidebarRight']['openResource']>()
   const mounted = createSnapshotStore<SessionId | undefined>(undefined)
-  const subagentAddress = vi.fn<
-    (id: SessionId) => { readonly parentSessionId: SessionId; readonly childSessionId: SessionId; readonly mode: 'continuable' | 'oneshot' } | undefined
-  >(() => undefined)
+  const subagentAddress = vi.fn<Context['sessions']['subagentAddress']>(() => undefined)
   const binding = vi.fn<() => object | undefined>(() => ({}))
   ctx.provide('sessions', { subagentAddress, binding })
   ctx.provide('resources', { register: vi.fn(() => removeResources) })
   ctx.provide('sidebarRightTabs', { register: registerType })
   ctx.provide('sidebarRight', { openResourceIn, openResource, mounted })
-  const prompt = vi.fn(() => Promise.resolve({ ok: true, value: { accepted: true as const } }))
-  ctx.provide('remote.session', { prompt })
-  return {
-    events, removeResources, removeType, registerType, openResourceIn, openResource,
-    mounted, subagentAddress, chat, binding, prompt,
-  }
+  ctx.provide('remote:session', {})
+  return { events, removeResources, removeType, registerType, openResourceIn, openResource, mounted, subagentAddress, chat, binding }
 }
 
 const SID = 's-plan' as SessionId
@@ -72,8 +66,8 @@ async function bench() {
   const execute = vi.fn((_sessionId: SessionId, _line: string) =>
     Promise.resolve({ ok: true, value: { commandId: 'c1', result: { kind: 'success' as const } } }))
   const commandsRemote = { execute }
-  ctx.provide('remote', { commands: commandsRemote, session: { prompt: preview.prompt } })
-  ctx.provide('remote.commands', commandsRemote)
+  ctx.provide('remote', { commands: commandsRemote })
+  ctx.provide('remote:commands', commandsRemote)
   ctx.provide('locale', new LocaleRuntime(ctx))
   return { ctx, slots, execute, ...preview }
 }
@@ -150,7 +144,7 @@ describe('ui-plan browser apply', () => {
   })
 
   it('declares every service it binds', () => {
-    expect(inject).toEqual(['slots', 'remote', 'remote.commands', 'remote.session', 'sessions', 'locale', 'uiConversation', 'resources', 'sidebarRight', 'sidebarRightTabs'])
+    expect(inject).toEqual(['slots', 'remote', 'remote:commands', 'remote:session', 'sessions', 'locale', 'uiConversation', 'resources', 'sidebarRight', 'sidebarRightTabs'])
   })
 
   it('node-half apply is an intentional no-op', () => {
@@ -162,7 +156,7 @@ describe('ui-plan browser apply', () => {
     providePreview(ctx)
     await ctx.plugin(SlotRegistry).await()
     ctx.provide('remote', { commands: {} })
-    ctx.provide('remote.commands', {})
+    ctx.provide('remote:commands', {})
     ctx.provide('locale', new LocaleRuntime(ctx))
     const fiber = ctx.plugin({ inject: [...inject], apply })
     await fiber.await()
@@ -184,18 +178,6 @@ describe('ui-plan browser apply', () => {
 
     await expect(injected.exitPlanMode()).resolves.toBeNull()
     expect(b.execute).toHaveBeenLastCalledWith(SID, '/plan off', [])
-
-    const previewEntry = b.slots.entries('sidebar.right.pane.tab')[0]!
-    const injectPreview = previewEntry.inject as never as (id: SessionId) => {
-      submitFeedback: (text: string) => Promise<string | null>
-    }
-    const previewInjected = injectPreview(SID)
-    await expect(previewInjected.submitFeedback('Add benchmarks')).resolves.toBeNull()
-    expect(b.prompt).toHaveBeenCalledWith(expect.objectContaining({
-      sessionId: SID,
-      mode: 'queue',
-      content: [{ type: 'text', text: 'Add benchmarks' }],
-    }))
 
     // Business failure folds to the composer-visible line: the generated method
     // reports the RPC failure in its error branch.

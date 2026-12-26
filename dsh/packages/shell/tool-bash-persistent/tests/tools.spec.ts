@@ -1,8 +1,12 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { provideWorkingDirectoryFixture, unsupportedInbox } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { createUnpublishedSession, MemorySessionDataService, unsupportedModel, provideWorkingDirectoryFixture, unsupportedInbox, registerTestAgent } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { SESSION_FORMAT_VERSION, type SessionId } from '@deepseek-ai/dsh-session'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import TerminalSessionService from '@deepseek-ai/dsh-terminal'
@@ -19,9 +23,18 @@ import type {
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import * as ToolBashPersistent from '@deepseek-ai/dsh-tool-bash-persistent'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 const contexts: Context[] = []
 let callNumber = 0
+
+/** A fresh Memory-backed provider owned by the calling test. */
+async function memoryFixtureContext(): Promise<Context> {
+  const fixtureCtx = new Context()
+  onTestFinished(() => fixtureCtx.fiber.dispose())
+  await fixtureCtx.plugin(MemorySessionDataService)
+  return fixtureCtx
+}
 
 afterEach(async () => {
   for (const ctx of contexts.splice(0)) await ctx.fiber.dispose()
@@ -29,32 +42,35 @@ afterEach(async () => {
 })
 
 async function agent(ctx: Context, cwd: string | undefined): Promise<Agent> {
-  const id = SessionId(`persistent-bash-owner-${callNumber}`)
+  const id = brandString<SessionId>(`persistent-bash-owner-${callNumber}`)
   const scope = ctx.plugin(() => {})
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 0,
-    isSeeded: false,
-    ...cwd === undefined ? {} : { cwd },
+  const session = await createUnpublishedSession(await memoryFixtureContext(), {
+    id, seed: [], header: {
+      version: SESSION_FORMAT_VERSION,
+      id,
+      createdAt: 0,
+      isSeeded: false,
+      ...cwd === undefined ? {} : { cwd },
+    },
   })
   const value: Agent = {
     id,
     options: {},
     session,
+    model: unsupportedModel(),
     inbox: unsupportedInbox(),
     status: 'idle',
     ctx: scope.ctx,
     send: () => {},
     followup: () => {},
+    wake: () => {},
     steer: () => ({ outcome: Promise.resolve({ status: 'rejected' as const }) }),
     inject: () => {},
     cancel() {},
     runMaintenance: task => task(new AbortController().signal),
     whenIdle: () => Promise.resolve(),
-    tryGenerateEphemeral: async () => ({ kind: 'unavailable' as const }),
   }
-  await ctx.agents.register(value)
+  await registerTestAgent(ctx, value)
   return value
 }
 
@@ -68,9 +84,9 @@ function call(
   command: string,
   signal = new AbortController().signal,
 ) {
-  return ctx.tools.execute({
+  return executeToolFixture(ctx, {
     signal,
-    callId: ToolCallId(`persistent-bash-${++callNumber}`),
+    callId: brandString<ToolCallId>(`persistent-bash-${++callNumber}`),
     name: 'bash',
     arguments: { command },
     ...owner === undefined ? {} : { agent: owner },
@@ -306,8 +322,11 @@ async function setup(
   const ctx = new Context()
   provideWorkingDirectoryFixture(ctx)
   contexts.push(ctx)
+  await ctx.plugin(PersistedSessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(TerminalSessionService)
   const stub = stubBackend(initialMode)
@@ -322,8 +341,8 @@ describe('tool-bash-persistent', () => {
       backendType: 'stub',
       description: 'deployment-specific persistent shell',
     })
-    const schema = ctx.tools.schemas()[0]
-    expect(ctx.tools.schemas().map(item => item.name)).toEqual(['bash'])
+    const schema = ctx.tools.getAll()[0]
+    expect(ctx.tools.getAll().map(item => item.name)).toEqual(['bash'])
     expect(schema?.description).toBe('deployment-specific persistent shell')
     expect(schema?.parameters).toMatchObject({
       required: ['command'],
@@ -342,7 +361,7 @@ describe('tool-bash-persistent', () => {
     expect(stub.sessions).toHaveLength(2)
 
     await fiber.dispose()
-    expect(ctx.tools.schemas()).toEqual([])
+    expect(ctx.tools.getAll()).toEqual([])
     expect(ctx.tools.get('bash')).toBeUndefined()
   })
 
@@ -355,55 +374,37 @@ describe('tool-bash-persistent', () => {
     const session = stub.sessions[0]!
 
     session.mode = 'idle-then-normal'
-    const idleThenNormal = text(await call(ctx, owner, 'silent then complete'))
-    expect(idleThenNormal).toContain('hel')
-    expect(idleThenNormal).toContain('om stub')
-    expect(idleThenNormal).toContain('<response clipped>')
+    expect(text(await call(ctx, owner, 'silent then complete'))).toContain('hello from')
 
     session.mode = 'incremental-fallback'
     session.scrollback = ''
-    const incrementalResult = text(await call(ctx, owner, 'incremental fallback'))
-    expect(incrementalResult).toContain('inc')
-    expect(incrementalResult).toContain('stub>')
-    expect(incrementalResult).toContain('<response clipped>')
+    expect(text(await call(ctx, owner, 'incremental fallback'))).toContain('increment')
 
     session.mode = 'prompt-only'
     const promptFallback = text(await call(ctx, owner, 'bad {'))
-    expect(promptFallback).toContain('bas')
-    expect(promptFallback).toContain('stub>')
-    expect(promptFallback).toContain('<response clipped>')
+    expect(promptFallback).toContain('bash: synt')
 
     session.mode = 'prompt-crlf'
     session.scrollback = ''
     const crlfPromptFallback = text(await call(ctx, owner, 'bad {'))
-    expect(crlfPromptFallback).toContain('bas')
-    expect(crlfPromptFallback).toContain('stub>')
-    expect(crlfPromptFallback).toContain('<response clipped>')
+    expect(crlfPromptFallback).toContain('bash: synt')
 
     session.mode = 'end-only'
     session.scrollback = ''
     const missingStart = text(await call(ctx, owner, 'recover marker'))
-    expect(missingStart).toContain('rec')
-    expect(missingStart).toContain(' output')
+    expect(missingStart).toContain('recovered')
     expect(missingStart).toContain('beginning of this command output was dropped')
     expect(missingStart).toContain('<response clipped>')
-    expect(missingStart).toContain('scrollback prefix truncated')
-    expect(missingStart).not.toContain('Select-String')
-    expect(missingStart).not.toContain('grep -n')
 
     session.mode = 'large'
-    const largeResult = text(await call(ctx, owner, 'large'))
-    expect(largeResult).toContain('<response clipped>')
-    expect(largeResult).not.toContain('Select-String')
-    expect(largeResult).not.toContain('grep -n')
+    expect(text(await call(ctx, owner, 'large'))).toContain('<response clipped>')
 
     session.mode = 'nonzero'
     expect(text(await call(ctx, owner, 'false'))).toBe('[Command finished with exit code 7]')
 
     session.mode = 'exit'
     const exited = text(await call(ctx, owner, 'exit'))
-    expect(exited).toContain('hel')
-    expect(exited).toContain('om stub')
+    expect(exited).toContain('hello from')
     expect(exited).toContain('[shell exited: code 9]')
     expect(exited).not.toContain('[Command finished with exit code 9]')
     expect(exited).toContain('next bash call starts from the workspace')
@@ -425,68 +426,18 @@ describe('tool-bash-persistent', () => {
     expect(stub.sessions[2]?.closed).toEqual(['external cleanup'])
   })
 
-  it('clips a split surrogate pair at both head and tail boundaries without leaving a lone half', async () => {
+  it('clips a split surrogate pair instead of leaving a lone half', async () => {
     const { ctx, owner, stub } = await setup({ backendType: 'stub', maxOutputChars: 10 })
     await call(ctx, owner, 'warm up')
     const session = stub.sessions[0]!
     session.mode = 'large'
-    // Head budget is 3 (splits the first 😀 at indices 2..3) and tail budget is 7
-    // (18 - 7 = 11 lands on the low surrogate of the second 😀 at indices 10..11).
-    session.largeOutput = 'xx😀middle😀zzzzzz'
+    // The tenth code unit is the emoji's high surrogate.
+    session.largeOutput = `${'x'.repeat(9)}😀tail`
 
     const rendered = text(await call(ctx, owner, 'emoji'))
 
-    expect(rendered.startsWith('xx\n\n<response clipped>')).toBe(true)
-    expect(rendered).toContain('\n\nzzzzzz\n[Command finished with exit code 0]')
-    expect(rendered).toContain('Omitted 1 lines (10 chars); showing head 2 chars (30%) and tail 6 chars (70%).')
+    expect(rendered.startsWith(`${'x'.repeat(9)}<response clipped>`)).toBe(true)
     expect(rendered).not.toContain('\uD83D')
-    expect(rendered).not.toContain('\uDE00')
-  })
-
-  it('retains head 30% and tail 70% with omission statistics to preserve trailing error stacks', async () => {
-    const { ctx, owner, stub } = await setup({ backendType: 'stub', maxOutputChars: 200 })
-    await call(ctx, owner, 'warm up')
-    const session = stub.sessions[0]!
-    session.mode = 'large'
-    const header = 'START_BANNER: initializing workspace pipeline\n'
-    const middleLines = Array.from({ length: 20 }, (_, i) => `step ${i + 1}: processing intermediate artifact item`).join('\n')
-    const stackTrace = [
-      'Error: FATAL_BUILD_FAILURE in module bundler',
-      '    at compileModule (src/compiler.ts:42:11)',
-      '    at runBuild (src/cli.ts:18:5)',
-    ].join('\n')
-    session.largeOutput = `${header}${middleLines}\n${stackTrace}`
-
-    const rendered = text(await call(ctx, owner, 'build'))
-
-    expect(rendered.startsWith(header)).toBe(true)
-    expect(rendered).toContain(stackTrace)
-    expect(rendered).toContain('<response clipped><NOTE>Omitted ')
-    expect(rendered).toContain('showing head 60 chars (30%) and tail 140 chars (70%).')
-    expect(rendered).not.toContain('Select-String')
-    expect(rendered).not.toContain('grep -n')
-  })
-
-  it('handles maybeTruncate edge cases, CRLF omission counts, and neutral scrollback notes', () => {
-    expect(ToolBashPersistent.maybeTruncate('abcdef', 0)).toBe('')
-    expect(ToolBashPersistent.maybeTruncate('abcdef', -4)).toBe('')
-    expect(ToolBashPersistent.maybeTruncate('', 10, true)).toBe(
-      '<response clipped><NOTE>The beginning of this command output was dropped by the terminal scrollback limit.</NOTE>',
-    )
-    const shortIncomplete = ToolBashPersistent.maybeTruncate('short', 10, true)
-    expect(shortIncomplete).toBe(
-      'short<response clipped><NOTE>The beginning of this command output was dropped by the terminal scrollback limit.</NOTE>',
-    )
-    expect(shortIncomplete).not.toContain('Select-String')
-    expect(shortIncomplete).not.toContain('grep -n')
-
-    const crlfOmitted = ToolBashPersistent.maybeTruncate('AAAa\r\nb\rcZZZZZZZ', 10)
-    expect(crlfOmitted).toContain('Omitted 3 lines (6 chars); showing head 3 chars (30%) and tail 7 chars (70%).')
-
-    // Exercise non-surrogate-pair boundaries at tailStart (10 -> head 3, tail 7):
-    expect(ToolBashPersistent.maybeTruncate('aaabbb\uE000zzzzzz', 10)).toContain('\n\n\uE000zzzzzz')
-    expect(ToolBashPersistent.maybeTruncate('aaabbbx\uDE00zzzzzz', 10)).toContain('\n\n\uDE00zzzzzz')
-    expect(ToolBashPersistent.maybeTruncate('aaabbb\uDE00\uDE00zzzzzz', 10)).toContain('\n\n\uDE00zzzzzz')
   })
 
   it('waits for status digits after a torn completion marker', async () => {
@@ -757,7 +708,10 @@ describe('tool-bash-persistent', () => {
     'fails initialization and closes the unusable shell for %s',
     async (mode) => {
       const { ctx, owner, stub } = await setup({ backendType: 'stub' }, mode)
-      expect((await call(ctx, owner, 'pwd')).isError).toBe(true)
+      expect(await call(ctx, owner, 'pwd')).toMatchObject({
+        isError: true,
+        error: { info: { name: 'TerminalError', code: 'INIT_REJECTED' } },
+      })
       expect(stub.sessions[0]?.closed).toContain('persistent bash initialization failed')
     },
   )
@@ -782,8 +736,11 @@ describe('tool-bash-persistent', () => {
     const ctx = new Context()
     provideWorkingDirectoryFixture(ctx)
     contexts.push(ctx)
+    await ctx.plugin(PersistedSessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AgentRegistry)
     await ctx.plugin(TerminalSessionService)
     const spawnStarted = Promise.withResolvers<undefined>()
@@ -813,8 +770,13 @@ describe('tool-bash-persistent', () => {
 
   it('rejects invalid config and invalid calls', async () => {
     const { ctx, owner, stub } = await setup()
-    expect((await call(ctx, undefined, 'pwd')).isError).toBe(true)
-    expect(text(await call(ctx, owner, ' '))).toContain('command must be a non-empty string')
+    expect(await call(ctx, undefined, 'pwd')).toMatchObject({
+      isError: true,
+      error: { info: { name: 'ToolContextUnavailableError', code: 'TOOL_CONTEXT_UNAVAILABLE' } },
+    })
+    const blank = await call(ctx, owner, ' ')
+    expect(text(blank)).toContain('command must be a non-empty string')
+    expect(blank).toMatchObject({ isError: true, error: { info: { name: 'ToolArgsError', code: 'INVALID_ARGS' } } })
 
     const controller = new AbortController()
     controller.abort(new Error('caller stopped'))

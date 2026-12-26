@@ -1,12 +1,10 @@
 /**
  * One opened SQLite KV unit: prepared per-table statements over the
  * `u_<unit>_<table>` record tables plus this unit's row in the shared
- * `unit_globals` table. Single-record primitives execute as one prepared
- * statement, while {@link SqliteKvUnit.putRecords} and
- * {@link SqliteKvUnit.transaction} batch multiple writes inside an explicit
- * `BEGIN IMMEDIATE` transaction (and savepoints when nested). Write ordering
- * across concurrent callers remains the caller's responsibility per the KV
- * contract.
+ * `unit_globals` table. The first mutation of an accepted older version commits
+ * its data and current version stamp in one transaction. Batch deletes also
+ * use one transaction; other writes remain single statements. Write ordering
+ * belongs to the caller per the KV contract.
  * @module @deepseek-ai/dsh-storage-sqlite/unit
  */
 
@@ -22,37 +20,6 @@ interface TableStatements {
   selectAll: StatementSync
 }
 
-/** Synchronous write scope passed to {@link SqliteKvUnit.transaction}. */
-export interface SqliteKvTransaction {
-  /**
-   * Upsert one record inside the active transaction.
-   * @param table - Declared table name.
-   * @param key - Record key.
-   * @param value - JSON-serializable record value.
-   */
-  putRecord(table: string, key: string, value: unknown): void
-
-  /**
-   * Upsert multiple records in one declared table inside the active transaction.
-   * @param table - Declared table name.
-   * @param entries - Iterable of `[key, value]` pairs.
-   */
-  putRecords(table: string, entries: Iterable<readonly [string, unknown]>): void
-
-  /**
-   * Delete one record inside the active transaction.
-   * @param table - Declared table name.
-   * @param key - Record key.
-   */
-  deleteRecord(table: string, key: string): void
-
-  /**
-   * Replace the unit's global singleton inside the active transaction.
-   * @param value - JSON-serializable global value.
-   */
-  setGlobal(value: unknown): void
-}
-
 /**
  * The SQLite {@link KvUnit}. Constructed by the backend AFTER the unit's
  * record tables exist; statements are prepared once here and reused for every
@@ -62,19 +29,26 @@ export class SqliteKvUnit implements KvUnit {
   private readonly tables = new Map<string, TableStatements>()
   private readonly globalUpsert: StatementSync | undefined
   private readonly globalSelect: StatementSync | undefined
-  private transactionDepth = 0
+  private needsVersionStamp: boolean
   private closed = false
 
   /**
    * @param db - Open database handle owned by the backend (never closed here).
    * @param descriptor - Validated descriptor whose record tables already exist.
+   * @param storedVersion - Accepted unit version currently saved on the medium.
    * @param onClose - Backend callback releasing this unit's open-name slot.
+   * @param ensureBackendUsable - Rejects use of a connection whose rollback failed.
+   * @param onRollbackFailure - Retains the failure on the backend before this call rejects.
    */
   constructor(
     private readonly db: DatabaseSync,
     private readonly descriptor: KvUnitDescriptor,
+    storedVersion: number,
     private readonly onClose: () => void,
+    private readonly ensureBackendUsable: () => void,
+    private readonly onRollbackFailure: (error: StorageError) => void,
   ) {
+    this.needsVersionStamp = storedVersion !== descriptor.version
     for (const table of descriptor.tables) {
       // Both name segments are validated against UNIT_NAME_RE by the backend,
       // so the physical identifier is safe to interpolate into statement text.
@@ -133,76 +107,28 @@ export class SqliteKvUnit implements KvUnit {
 
   putRecord(table: string, key: string, value: unknown): Promise<void> {
     return this.settle(() => {
-      this.statementsFor(table).upsert.run(key, JSON.stringify(value))
+      const statement = this.statementsFor(table).upsert
+      const text = JSON.stringify(value)
+      this.write(() => statement.run(key, text).changes)
     })
-  }
-
-  /**
-   * Upsert multiple records into one declared table inside a single atomic
-   * `BEGIN IMMEDIATE` transaction.
-   * @param table - Declared table name.
-   * @param entries - Iterable of `[key, value]` pairs to upsert.
-   * @returns resolution once the transaction commits.
-   */
-  putRecords(table: string, entries: Iterable<readonly [string, unknown]>): Promise<void> {
-    return this.settle(() => {
-      const statements = this.statementsFor(table)
-      const iterator = entries[Symbol.iterator]()
-      const first = iterator.next()
-      if (first.done) return
-      this.runInTransaction(() => {
-        statements.upsert.run(first.value[0], JSON.stringify(first.value[1]))
-        for (let next = iterator.next(); !next.done; next = iterator.next()) {
-          statements.upsert.run(next.value[0], JSON.stringify(next.value[1]))
-        }
-      })
-    })
-  }
-
-  /**
-   * Execute a synchronous batch of writes inside one atomic `BEGIN IMMEDIATE`
-   * transaction (or nested savepoint). Any throw rolls back every write in the
-   * batch and rejects the returned promise.
-   * @param fn - Synchronous callback receiving the transactional write scope.
-   * @returns the value returned by `fn` once the transaction commits.
-   */
-  transaction<T>(fn: (tx: SqliteKvTransaction) => T): Promise<T> {
-    return this.settle(() => this.runInTransaction(() => {
-      const tx: SqliteKvTransaction = {
-        putRecord: (table, key, value) => {
-          this.ensureOpen()
-          this.statementsFor(table).upsert.run(key, JSON.stringify(value))
-        },
-        putRecords: (table, entries) => {
-          this.ensureOpen()
-          const statements = this.statementsFor(table)
-          for (const [key, value] of entries) {
-            statements.upsert.run(key, JSON.stringify(value))
-          }
-        },
-        deleteRecord: (table, key) => {
-          this.ensureOpen()
-          this.statementsFor(table).remove.run(key)
-        },
-        setGlobal: (value) => {
-          this.ensureOpen()
-          if (this.globalUpsert === undefined) {
-            throw new Error(`kv unit '${this.descriptor.name}' declared no global slot`)
-          }
-          this.globalUpsert.run(this.descriptor.name, JSON.stringify(value))
-        },
-      }
-      const result = fn(tx)
-      if (isThenable(result)) {
-        throw new Error(`kv unit '${this.descriptor.name}' transaction callback must be synchronous`)
-      }
-      return result
-    }))
   }
 
   deleteRecord(table: string, key: string): Promise<void> {
     return this.settle(() => {
-      this.statementsFor(table).remove.run(key)
+      const statement = this.statementsFor(table).remove
+      this.write(() => statement.run(key).changes)
+    })
+  }
+
+  deleteRecords(table: string, keys: readonly string[]): Promise<void> {
+    return this.settle(() => {
+      const remove = this.statementsFor(table).remove
+      if (keys.length === 0) return
+      this.write(() => {
+        let changes = 0
+        for (const key of new Set(keys)) changes += Number(remove.run(key).changes)
+        return changes
+      }, true)
     })
   }
 
@@ -211,8 +137,42 @@ export class SqliteKvUnit implements KvUnit {
       if (this.globalUpsert === undefined) {
         throw new Error(`kv unit '${this.descriptor.name}' declared no global slot`)
       }
-      this.globalUpsert.run(this.descriptor.name, JSON.stringify(value))
+      const statement = this.globalUpsert
+      const text = JSON.stringify(value)
+      this.write(() => statement.run(this.descriptor.name, text).changes)
     })
+  }
+
+  /** Commit batches and version updates atomically; missing-key deletes leave the stamp unchanged. */
+  private write(operation: () => number | bigint, transactional = false): void {
+    if (!this.needsVersionStamp && !transactional) {
+      operation()
+      return
+    }
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const changed = operation() > 0
+      if (this.needsVersionStamp && changed) {
+        this.db.prepare('UPDATE units SET version = ? WHERE name = ?').run(this.descriptor.version, this.descriptor.name)
+      }
+      this.db.exec('COMMIT')
+      if (changed) this.needsVersionStamp = false
+    } catch (error) {
+      if (this.db.isTransaction) {
+        try {
+          this.db.exec('ROLLBACK')
+        } catch (rollbackError) {
+          const failure = new StorageError(
+            'unknown-state',
+            `kv unit '${this.descriptor.name}' write and rollback failed; the backend is unusable and must be closed and reopened`,
+            { cause: new AggregateError([error, rollbackError], 'write and rollback failed', { cause: error }) },
+          )
+          this.onRollbackFailure(failure)
+          throw failure
+        }
+      }
+      throw error
+    }
   }
 
   close(): Promise<void> {
@@ -242,6 +202,7 @@ export class SqliteKvUnit implements KvUnit {
     if (this.closed) {
       throw new StorageError('closed', `kv unit '${this.descriptor.name}' is closed`)
     }
+    this.ensureBackendUsable()
   }
 
   private statementsFor(table: string): TableStatements {
@@ -251,48 +212,4 @@ export class SqliteKvUnit implements KvUnit {
     }
     return statements
   }
-
-  private runInTransaction<T>(body: () => T): T {
-    const depth = this.transactionDepth
-    const savepoint = depth > 0 ? `sp_${depth}` : undefined
-    let began = false
-    try {
-      if (savepoint === undefined) {
-        this.db.exec('BEGIN IMMEDIATE')
-      } else {
-        this.db.exec(`SAVEPOINT ${savepoint}`)
-      }
-      began = true
-      this.transactionDepth = depth + 1
-      const result = body()
-      if (savepoint === undefined) {
-        this.db.exec('COMMIT')
-      } else {
-        this.db.exec(`RELEASE SAVEPOINT ${savepoint}`)
-      }
-      return result
-    } catch (error) {
-      if (began) {
-        try {
-          if (savepoint === undefined) {
-            this.db.exec('ROLLBACK')
-          } else {
-            this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`)
-            this.db.exec(`RELEASE SAVEPOINT ${savepoint}`)
-          }
-        } catch {
-          // The original SQLite or callback failure remains the actionable cause.
-        }
-      }
-      throw error
-    } finally {
-      this.transactionDepth = depth
-    }
-  }
-}
-
-function isThenable(value: unknown): boolean {
-  return value !== null
-    && (typeof value === 'object' || typeof value === 'function')
-    && typeof (value as { then?: unknown }).then === 'function'
 }

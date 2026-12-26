@@ -11,7 +11,7 @@
  */
 
 import { globSync, readFileSync } from 'node:fs'
-import { dirname, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { Script } from 'node:vm'
 import ts from 'typescript'
 import type { DshBundleManifest } from '../packages/util/package-manifest/src/types.ts'
@@ -40,62 +40,35 @@ const appOverlayFiles = new Set([
 ])
 const metadataFields = ['id', 'name', 'group', 'inject', 'intercept', 'isolate'] as const
 
-/** The adaptive directory-picker chooser package (mounts a backend row at boot). */
+/** The adaptive directory picker package (mounts a backend row at boot). */
 const CHOOSER_PACKAGE = '@deepseek-ai/dsh-host-directory-picker-auto'
 
 /**
  * The packages the chooser mounts by runtime string (mirror of its exported
- * `BACKEND_PACKAGES` and `SURFACE_PACKAGES`), invisible to yml-row scanning: a
- * composition mounting the chooser must resolve every one, or keyless Linux CI
- * (which only ever resolves `browse`) hides a dropped `-native` dependency
- * until a macOS boot.
+ * `BACKEND_PACKAGES`), invisible to yml-row scanning: a composition mounting
+ * the chooser must resolve every one, or keyless Linux CI (which only ever
+ * resolves `browse`) hides a dropped `-native` dependency until a macOS boot.
+ * The chooser's browser face mounts no package by name; both picking surfaces
+ * are ordinary roster rows the yml scan already sees.
  */
 const CHOOSER_BACKEND_PACKAGES = [
   '@deepseek-ai/dsh-host-directory-picker-native',
   '@deepseek-ai/dsh-host-directory-picker-browse',
-  '@deepseek-ai/dsh-client-ui-directory-picker-browse',
-  '@deepseek-ai/dsh-client-ui-directory-picker-native',
 ]
+/** The shipped compositions that mount agent presets: bundle package directories in layer order. */
+const PRESET_COMPOSITIONS: readonly (readonly string[])[] = [
+  ['packages/bundle/base', 'packages/bundle/web-app'],
+  ['packages/bundle/base', 'packages/bundle/sdk-app', 'packages/bundle/sdk-preset'],
+]
+
 const errors: string[] = []
 const pluginReferences: PluginReference[] = []
 
-interface CordisConfigCache {
-  readonly yamlDocs: Map<string, unknown>
-  readonly manifests: Map<string, PackageManifest>
-  readonly configFiles: readonly string[]
-  packageManifestPaths?: string[]
-}
-
-function loadCordisYamlCached(file: string, cache?: CordisConfigCache): unknown {
-  if (cache !== undefined && cache.yamlDocs.has(file)) {
-    return cache.yamlDocs.get(file)
-  }
-  const document = loadCordisYaml(readFileSync(resolve(root, file), 'utf8'))
-  cache?.yamlDocs.set(file, document)
-  return document
-}
-
-function allPackageManifestPaths(repoRoot: string, cache?: CordisConfigCache): readonly string[] {
-  if (repoRoot === root && cache?.packageManifestPaths !== undefined) {
-    return cache.packageManifestPaths
-  }
-  const paths = globSync('packages/*/*/package.json', { cwd: repoRoot })
-  if (repoRoot === root && cache !== undefined) {
-    cache.packageManifestPaths = paths
-  }
-  return paths
-}
-
 if (import.meta.main) {
   const files = cordisConfigFiles(root)
-  const cache: CordisConfigCache = {
-    yamlDocs: new Map(),
-    manifests: new Map(),
-    configFiles: files,
-  }
 
   for (const file of files) {
-    const document = loadCordisYamlCached(file, cache)
+    const document = loadCordisYaml(readFileSync(resolve(root, file), 'utf8'))
     if (!isUnknownArray(document)) {
       errors.push(`${file}: root must be a Loader entry array`)
       continue
@@ -105,12 +78,12 @@ if (import.meta.main) {
     }
   }
 
-  errors.push(...validateAppResolution(cache))
-  errors.push(...validatePackageTestResolution(cache))
-  errors.push(...packageTestFixtureDependencyErrorsWithCache(root, cache))
-  errors.push(...validateSourcePlaneResolution(cache))
-  errors.push(...validatePresetPlaneSeparation(cache))
-  errors.push(...validateClientHalvesDeclared(cache))
+  errors.push(...validateAppResolution())
+  errors.push(...validatePackageTestResolution())
+  errors.push(...packageTestFixtureDependencyErrors())
+  errors.push(...validateSourcePlaneResolution())
+  errors.push(...validatePresetPlaneSeparation())
+  errors.push(...validateClientHalvesDeclared())
 
   if (errors.length > 0) {
     console.error('verify-cordis-config: invalid Loader metadata or plugin package resolution:')
@@ -135,26 +108,24 @@ if (import.meta.main) {
  * @returns one violation per client package whose `./client` export and
  * `dsh.client` declaration disagree.
  */
-function validateClientHalvesDeclared(cache?: CordisConfigCache): string[] {
-  return allPackageManifestPaths(root, cache)
-    .filter(path => /^packages\/client\/[^/]+\/package\.json$/.test(path.replaceAll('\\', '/')))
-    .flatMap((manifestPath) => {
-      const normalized = manifestPath.replaceAll('\\', '/')
-      const manifest = readManifest(normalized, root, cache) as PackageManifest & {
-        exports?: Record<string, unknown>
-        dsh?: { client?: unknown }
-      }
-      const shipsClient = manifest.exports !== undefined && Object.hasOwn(manifest.exports, './client')
-      const declaresClient = manifest.dsh?.client !== undefined
-      if (shipsClient === declaresClient) return []
-      return [shipsClient
-        ? `${normalized}: exports "./client" but declares no dsh.client, so its browser half is never served`
-        : `${normalized}: declares dsh.client but exports no "./client" entry to serve`]
-    })
+function validateClientHalvesDeclared(): string[] {
+  return globSync('packages/client/*/package.json', { cwd: root }).flatMap((manifestPath) => {
+    const manifest = readManifest(manifestPath) as PackageManifest & {
+      exports?: Record<string, unknown>
+      dsh?: { client?: unknown }
+    }
+    const shipsClient = manifest.exports !== undefined && Object.hasOwn(manifest.exports, './client')
+    const declaresClient = manifest.dsh?.client !== undefined
+    if (shipsClient === declaresClient) return []
+    return [shipsClient
+      ? `${manifestPath}: exports "./client" but declares no dsh.client, so its browser half is never served`
+      : `${manifestPath}: declares dsh.client but exports no "./client" entry to serve`]
+  })
 }
 
 /**
- * No shipped agent preset may repeat a row the host composition still runs.
+ * No shipped agent preset may repeat an unscoped row the host composition still runs.
+ * Root tool registries select through the mounting scope and may appear on both planes.
  *
  * A preset contributes what ONE session adds to the host's registries. A row
  * active on both planes is therefore mounted twice — once per process and once
@@ -171,32 +142,37 @@ function validateClientHalvesDeclared(cache?: CordisConfigCache): string[] {
  * four is the normal failure.
  * @returns one diagnostic per preset row that is also active on the host plane.
  */
-function validatePresetPlaneSeparation(cache?: CordisConfigCache): string[] {
-  const problems: string[] = []
-  // The shipped Web surface is two bundle layers over an empty root; the web
-  // layer is its host patch followed by one patch file per shipped preset.
-  const hostFile = 'packages/bundle/base/cordis.patch.yml'
-  const overlayDir = 'packages/bundle/web-app'
-  const overlayManifest = readManifest(`${overlayDir}/package.json`, root, cache) as { dsh: { bundle: DshBundleManifest } }
-  const overlayFiles = bundlePatchFiles(overlayManifest.dsh.bundle).map(file => `${overlayDir}/${file.replace(/^\.\//, '')}`)
-  const disabled = new Set<string>()
-  const overlayRows = new Set<string>()
-  const entriesByFile = new Map<string, unknown[]>()
-  for (const file of overlayFiles) {
-    const entries = loadEntries(file, cache)
-    entriesByFile.set(file, entries)
-    for (const entry of entries) {
-      if (!isRecord(entry)) continue
-      if (entry.disabled === true && typeof entry.id === 'string') disabled.add(entry.id)
+function validatePresetPlaneSeparation(): string[] {
+  return PRESET_COMPOSITIONS.flatMap(presetPlaneProblems)
+}
+
+/** The patch files one bundle package applies, repository-relative and in application order. */
+function bundleFiles(directory: string): string[] {
+  const manifest = JSON.parse(readFileSync(resolve(root, directory, 'package.json'), 'utf8')) as { dsh: { bundle: DshBundleManifest } }
+  return bundlePatchFiles(manifest.dsh.bundle).map(file => `${directory}/${file.replace(/^\.\//, '')}`)
+}
+
+/**
+ * Find the preset rows one composition also runs on its host plane.
+ * @param layers - bundle package directories in layer order.
+ * @returns one diagnostic per preset row that is also active on the host plane.
+ */
+export function presetPlaneProblems(layers: readonly string[]): string[] {
+  const files = layers.flatMap(bundleFiles)
+  // Every layer inserts host-plane rows; a later patch by id switches one off or back on.
+  const active = new Set<string>()
+  for (const file of files) {
+    for (const id of rowIds(file)) active.add(id)
+    for (const entry of loadEntries(file)) {
+      if (!isRecord(entry) || typeof entry.id !== 'string') continue
+      if (entry.disabled === true) active.delete(entry.id)
+      else if (entry.disabled === false) active.add(entry.id)
     }
-    for (const id of collectRowIds(entries)) overlayRows.add(id)
   }
-  // The overlay's own inserts are host-plane too; its disables take them back out.
-  const active = new Set([...rowIds(hostFile, cache), ...overlayRows].filter(id => !disabled.has(id)))
-  for (const file of overlayFiles) {
-    const entries = entriesByFile.get(file) ?? loadEntries(file, cache)
-    for (const definition of presetDefinitions(entries)) {
-      for (const id of collectRowIds(definition.plugins)) {
+  const problems: string[] = []
+  for (const file of files) {
+    for (const definition of presetDefinitions(loadEntries(file))) {
+      for (const id of exclusivePlaneRowIds(definition.plugins)) {
         if (active.has(id)) problems.push(`${file}#${definition.id}: row "${id}" is also active in the host composition; a row belongs to exactly one plane`)
       }
     }
@@ -205,8 +181,8 @@ function validatePresetPlaneSeparation(cache?: CordisConfigCache): string[] {
 }
 
 /** Every entry of one config file, or an empty list when it is not an entry array. */
-function loadEntries(file: string, cache?: CordisConfigCache): unknown[] {
-  const document = loadCordisYamlCached(file, cache)
+function loadEntries(file: string): unknown[] {
+  const document = loadCordisYaml(readFileSync(resolve(root, file), 'utf8'))
   return isUnknownArray(document) ? document : []
 }
 
@@ -214,14 +190,18 @@ function loadEntries(file: string, cache?: CordisConfigCache): unknown[] {
  * Row ids declared anywhere in one config file, including inside group `config`
  * lists — a preset nests most of its rows in `isolate` groups.
  * @param file - repository-relative config path.
- * @param cache - optional per-run YAML cache.
  * @returns the declared ids.
  */
-function rowIds(file: string, cache?: CordisConfigCache): Set<string> {
-  return collectRowIds(loadEntries(file, cache))
+function rowIds(file: string): Set<string> {
+  return exclusivePlaneRowIds(loadEntries(file))
 }
 
-function collectRowIds(rows: unknown): Set<string> {
+/**
+ * Collect rows that cannot be shared between the host and a preset.
+ * @param rows - parsed Loader entries, including inserts and groups.
+ * @returns ids excluding the executor plugins whose registrations are scope-owned.
+ */
+export function exclusivePlaneRowIds(rows: unknown): Set<string> {
   const ids = new Set<string>()
   const walk = (value: unknown): void => {
     if (isUnknownArray(value)) {
@@ -229,7 +209,9 @@ function collectRowIds(rows: unknown): Set<string> {
       return
     }
     if (!isRecord(value)) return
-    if (typeof value.id === 'string' && typeof value.name === 'string') ids.add(value.id)
+    if (typeof value.id === 'string' && typeof value.name === 'string'
+      && value.name !== '@deepseek-ai/dsh-tool-registry-native'
+      && value.name !== '@deepseek-ai/dsh-tool-registry-ptc') ids.add(value.id)
     walk(value.insert)
     if (isCordisGroupEntry(value)) walk(value.config)
   }
@@ -277,22 +259,19 @@ function recordPlugin(entry: Record<string, unknown>, file: string): void {
   if (typeof entry.name === 'string') pluginReferences.push({ file, name: entry.name })
 }
 
-function validateAppResolution(cache?: CordisConfigCache): string[] {
+function validateAppResolution(): string[] {
   const violations: string[] = []
-  const bundleManifests = bundleManifestPathsWithCache(root, cache)
+  const bundleManifests = bundleManifestPaths()
   // App overlays (and any config left under apps/cli/config) resolve from the
   // dsh app's own dependency surface — the runtime resolution mirrors it.
-  const appManifest = readManifest('apps/cli/package.json', root, cache)
-  const bundleDirPaths = allPackageManifestPaths(root, cache)
-    .map(path => path.replaceAll('\\', '/'))
-    .filter(path => /^packages\/bundle\/[^/]+\/package\.json$/.test(path))
+  const appManifest = readManifest('apps/cli/package.json')
   const appDependencies = {
     ...appManifest.dependencies,
     // Runtime resolution includes every in-box bundle's own dependencies.
     // Optional Profile bundles stay outside the app installation until that
     // Profile installs them.
-    ...Object.fromEntries(bundleDirPaths
-      .flatMap(file => Object.entries(readManifest(file, root, cache).dependencies ?? {}))),
+    ...Object.fromEntries(globSync('packages/bundle/*/package.json', { cwd: root })
+      .flatMap(file => Object.entries(readManifest(file).dependencies ?? {}))),
   }
   const shipped = new Set(globSync('*.cordis.yml', { cwd: resolve(root, 'apps/cli/config') })
     .map(file => `apps/cli/config/${file}`))
@@ -312,7 +291,7 @@ function validateAppResolution(cache?: CordisConfigCache): string[] {
   // per-layer resolution anchors on the bundle package directory.
   for (const manifestPath of bundleManifests) {
     const bundleDir = manifestPath.replace(/\/package\.json$/, '')
-    const manifest = readManifest(manifestPath, root, cache)
+    const manifest = readManifest(manifestPath)
     const bundle = manifest.dsh?.bundle
     if (bundle === undefined) continue
     const patchFiles = new Set(bundlePatchPaths(resolve(root, bundleDir), bundle)
@@ -328,7 +307,7 @@ function validateAppResolution(cache?: CordisConfigCache): string[] {
  * dependency surface, not from a repository-level test umbrella.
  * @returns one violation per configured package absent from the owner manifest.
  */
-function validatePackageTestResolution(cache?: CordisConfigCache): string[] {
+function validatePackageTestResolution(): string[] {
   const referencesByManifest = new Map<string, PluginReference[]>()
   for (const reference of pluginReferences) {
     const manifestPath = packageTestManifestPath(reference.file)
@@ -338,7 +317,7 @@ function validatePackageTestResolution(cache?: CordisConfigCache): string[] {
     referencesByManifest.set(manifestPath, references)
   }
   return [...referencesByManifest].flatMap(([manifestPath, references]) =>
-    packageTestPluginDependencyErrors(manifestPath, readManifest(manifestPath, root, cache), references))
+    packageTestPluginDependencyErrors(manifestPath, readManifest(manifestPath), references))
 }
 
 /**
@@ -362,12 +341,15 @@ export function packageTestPluginDependencyErrors(
   )
 }
 
-function packageTestFixtureDependencyErrorsWithCache(
-  repoRoot: string,
-  cache?: CordisConfigCache,
-): string[] {
-  const configFiles = cache?.configFiles ?? cordisConfigFiles(repoRoot)
-  const fixtureDirectories = new Set(configFiles
+/**
+ * Validate imports made by fixture modules adjacent to package-owned Loader
+ * configs. These files execute as plain Node/tsx children, so a stale root
+ * `node_modules` link must not hide an undeclared dependency.
+ * @param repoRoot Repository root to scan.
+ * @returns Missing dependency diagnostics.
+ */
+export function packageTestFixtureDependencyErrors(repoRoot: string = root): string[] {
+  const fixtureDirectories = new Set(cordisConfigFiles(repoRoot)
     .filter(file => packageTestManifestPath(file) !== undefined)
     .map(file => dirname(file).replaceAll('\\', '/')))
   if (fixtureDirectories.size === 0) {
@@ -398,20 +380,9 @@ function packageTestFixtureDependencyErrorsWithCache(
   return [...referencesByManifest].flatMap(([manifestPath, references]) =>
     packageTestPluginDependencyErrors(
       manifestPath,
-      readManifest(manifestPath, repoRoot, cache),
+      readManifest(manifestPath, repoRoot),
       references,
     ))
-}
-
-/**
- * Validate imports made by fixture modules adjacent to package-owned Loader
- * configs. These files execute as plain Node/tsx children, so a stale root
- * `node_modules` link must not hide an undeclared dependency.
- * @param repoRoot Repository root to scan.
- * @returns Missing dependency diagnostics.
- */
-export function packageTestFixtureDependencyErrors(repoRoot: string = root): string[] {
-  return packageTestFixtureDependencyErrorsWithCache(repoRoot)
 }
 
 /** Owner manifest for a package-local test path. */
@@ -420,20 +391,16 @@ function packageTestManifestPath(file: string): string | undefined {
   return match?.[1] === undefined ? undefined : `${match[1]}/package.json`
 }
 
-function bundleManifestPathsWithCache(repoRoot: string, cache?: CordisConfigCache): string[] {
-  return allPackageManifestPaths(repoRoot, cache)
-    .filter(path => readManifest(path, repoRoot, cache).dsh?.bundle?.patch !== undefined)
-    .map(path => path.replaceAll('\\', '/'))
-    .sort()
-}
-
 /**
  * Discover workspace Bundle packages from their manifest declaration.
  * @param repoRoot Repository root to scan.
  * @returns Sorted slash-normalized repository-relative package manifest paths.
  */
 export function bundleManifestPaths(repoRoot: string = root): string[] {
-  return bundleManifestPathsWithCache(repoRoot)
+  return globSync('packages/*/*/package.json', { cwd: repoRoot })
+    .filter(path => readManifest(path, repoRoot).dsh?.bundle?.patch !== undefined)
+    .map(path => path.replaceAll('\\', '/'))
+    .sort()
 }
 
 /**
@@ -451,23 +418,40 @@ export function bundlePluginDependencyErrors(
   return missingPluginDependencies(
     // A Bundle may mount its own package (for example, its provider or runtime row).
     references.filter(reference => packageNameFromSpecifier(reference.name) !== manifest.name),
-    manifest.dependencies ?? {},
-    `${manifestPath} dependencies`,
+    { ...manifest.dependencies, ...manifest.optionalDependencies },
+    `${manifestPath} dependencies or optionalDependencies`,
   )
 }
 
 /**
+ * Decide whether one resolved configured specifier stays in the source plane.
+ * @param packageDirectory - Absolute directory of the workspace package the specifier names.
+ * @param resolvedFileName - File the tsconfig `paths` facade resolved the specifier to, or undefined when it did not resolve.
+ * @returns Whether the file is a `.ts`/`.tsx` source of that package or any file under its `src/`, such as the
+ *   hand-written `src/index.js` Host entry that tsx loads for a package root mapped to `src`; a declaration or
+ *   JavaScript file under built `lib/`, or a file of another package, is the artifact-plane fallback.
+ */
+export function resolvesToPackageSource(packageDirectory: string, resolvedFileName: string | undefined): boolean {
+  if (resolvedFileName === undefined) return false
+  const inside = (directory: string): boolean => {
+    const path = relative(directory, resolvedFileName)
+    return path !== '' && !path.startsWith('..') && !isAbsolute(path)
+  }
+  if (!inside(packageDirectory)) return false
+  return inside(join(packageDirectory, 'src')) || (/\.tsx?$/u.test(resolvedFileName) && !resolvedFileName.endsWith('.d.ts'))
+}
+
+/**
  * Every configured specifier of a local workspace package must resolve through
- * the tsconfig `paths` facade to a `.ts`/`.tsx` source file. The `dsh` source
+ * the tsconfig `paths` facade into that package's `src/`. The `dsh` source
  * launch (tsx) and vitest resolve in the source plane; without a `paths` match
  * they fall back to package `exports`, which reach built `lib/` — present on a
  * built dev tree, absent on a clean one — so a missing mapping boots locally
- * yet breaks every clean checkout. Anything but a `.ts`/`.tsx` hit (a `.d.ts`
- * or `.js` under built `lib/`) is that artifact-plane fallback, not source.
+ * yet breaks every clean checkout.
  */
-function validateSourcePlaneResolution(cache?: CordisConfigCache): string[] {
+function validateSourcePlaneResolution(): string[] {
   const violations: string[] = []
-  const localPackages = localPackageDirectories(cache)
+  const localPackages = localPackageDirectories()
   const config = ts.readConfigFile(resolve(root, 'tsconfig.base.json'), path => ts.sys.readFile(path))
   if (config.error !== undefined) {
     throw new Error(ts.flattenDiagnosticMessageText(config.error.messageText, '\n'))
@@ -489,19 +473,19 @@ function validateSourcePlaneResolution(cache?: CordisConfigCache): string[] {
     directoryExists: path => ts.sys.directoryExists(path),
     getCurrentDirectory: () => root,
   }
-  const sourceExtensions = new Set<string>([ts.Extension.Ts, ts.Extension.Tsx])
   const containingFile = resolve(root, 'scripts/verify-cordis-config.ts')
-  const locationsBySpecifier = new Map<string, Set<string>>()
+  const locationsBySpecifier = new Map<string, { readonly directory: string; readonly files: Set<string> }>()
   for (const reference of pluginReferences) {
     const packageName = packageNameFromSpecifier(reference.name)
-    if (packageName === undefined || !localPackages.has(packageName)) continue
-    const locations = locationsBySpecifier.get(reference.name) ?? new Set<string>()
-    locations.add(reference.file)
+    const directory = packageName === undefined ? undefined : localPackages.get(packageName)
+    if (directory === undefined) continue
+    const locations = locationsBySpecifier.get(reference.name) ?? { directory, files: new Set<string>() }
+    locations.files.add(reference.file)
     locationsBySpecifier.set(reference.name, locations)
   }
-  for (const [specifier, locations] of locationsBySpecifier) {
+  for (const [specifier, { directory, files: locations }] of locationsBySpecifier) {
     const resolved = ts.resolveModuleName(specifier, containingFile, options, host).resolvedModule
-    if (resolved !== undefined && sourceExtensions.has(resolved.extension)) continue
+    if (resolvesToPackageSource(directory, resolved?.resolvedFileName)) continue
     violations.push(`${[...locations].join(', ')}: ${specifier} does not resolve to workspace source through tsconfig.base.json paths (add a mapping so the tsx source launch does not depend on built lib/)`)
   }
   return violations
@@ -531,23 +515,15 @@ function missingPluginDependencies(
     : `${[...locations].join(', ')}: ${packageName} must be declared in ${dependencyOwner}`)
 }
 
-function readManifest(path: string, repoRoot: string = root, cache?: CordisConfigCache): PackageManifest {
-  const absPath = resolve(repoRoot, path)
-  const cached = cache?.manifests.get(absPath)
-  if (cached !== undefined) return cached
-  const parsed = JSON.parse(readFileSync(absPath, 'utf8')) as PackageManifest
-  cache?.manifests.set(absPath, parsed)
-  return parsed
+function readManifest(path: string, repoRoot: string = root): PackageManifest {
+  return JSON.parse(readFileSync(resolve(repoRoot, path), 'utf8')) as PackageManifest
 }
 
-function localPackageDirectories(cache?: CordisConfigCache): Map<string, string> {
-  const manifests = [
-    ...allPackageManifestPaths(root, cache),
-    ...globSync('vendor/*/package.json', { cwd: root }),
-  ]
+function localPackageDirectories(): Map<string, string> {
+  const manifests = globSync(['packages/*/*/package.json', 'vendor/*/package.json', 'vendor/im/*/package.json'], { cwd: root })
   const packages = new Map<string, string>()
   for (const manifestPath of manifests) {
-    const manifest = readManifest(manifestPath, root, cache)
+    const manifest = readManifest(manifestPath)
     if (manifest.name !== undefined) packages.set(manifest.name, resolve(root, dirname(manifestPath)))
   }
   return packages

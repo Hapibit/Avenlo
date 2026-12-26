@@ -42,8 +42,8 @@ function mount(overrides: Partial<FeedbackDialogState> = {}) {
 
 describe('FeedbackDialog', () => {
   it('owns the conversation-log disclosure and stability category in both supported locales', () => {
-    expect(zh['dialog.hint']).toBe('填写详情以帮助我们改进体验，反馈仅保存在本机，不会上传。')
-    expect(en['dialog.hint']).toBe('Add details to help us improve. Feedback is saved locally on this device and never uploaded.')
+    expect(zh['dialog.hint']).toBe('填写详情以帮助我们改进体验，提交内容会包括当前对话的日志')
+    expect(en['dialog.hint']).toBe('Add details to help us improve. Your submission will include the current conversation log.')
     expect(zh['category.service-stability']).toBe('稳定性和速度')
     expect(en['category.service-stability']).toBe('Stability and speed')
   })
@@ -92,16 +92,12 @@ describe('FeedbackDialog', () => {
 
     fireEvent.click(ui.getByRole('button', { name: commonZh.close }))
     expect(ui.dismiss).toHaveBeenCalledTimes(1)
-
-    fireEvent.click(ui.getByRole('button', { name: commonZh.cancel }))
-    expect(ui.dismiss).toHaveBeenCalledTimes(2)
   })
 
-  it('disables Submit, Cancel, and the chips while a submission is in flight', () => {
+  it('disables Submit and the chips while a submission is in flight', () => {
     const ui = mount({ submitting: true })
 
     expect(ui.getByRole('button', { name: commonZh.submitting }).hasAttribute('disabled')).toBe(true)
-    expect(ui.getByRole('button', { name: commonZh.cancel }).hasAttribute('disabled')).toBe(true)
     const chips = ui.getByRole('group', { name: zh['dialog.categories'] }).querySelectorAll('button')
     expect([...chips].every(chip => chip.hasAttribute('disabled'))).toBe(true)
   })

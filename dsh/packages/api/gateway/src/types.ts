@@ -4,8 +4,8 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import type { PeerScope, RemoteInvocation, RemoteUplinkWindow, TypertResourceReader } from '@deepseek-ai/dsh-typert-protocol'
-import type { RemoteEventHostInfo } from './stream-protocol.ts'
+import type { PeerScope, RemoteUplinkWindow, TypertResourceReader } from '@deepseek-ai/dsh-typert-protocol'
+import type { RemoteEventAgentId, RemoteEventHostInfo } from './stream-protocol.ts'
 
 /** One Remote method request after a carrier has decoded its envelope. */
 export interface InvokeRemoteRequest {
@@ -144,31 +144,25 @@ export type TypertGatewayErrorCode =
   | 'gateway/signature-invalid'
   | 'gateway/uplink-overflow'
 
+/** Public metadata of one unsettled forwarded Remote event. */
+export interface PendingRemoteEventInfo {
+  readonly event: string
+  readonly agentId: RemoteEventAgentId
+}
+
 /** Host dispatcher consumed by Connection adapters. */
 export interface TypertGateway {
   /** Carrier adapter shared by WebSocket and in-process transports. */
   readonly wireStream: TypertGatewayWireStream
 
   /**
-   * Check this Gateway's exact, currently executing, non-cancelled unary invocation.
-   * @param invocation - context object presented by a host consumer.
-   * @returns Whether this Gateway is executing that invocation now.
-   */
-  isActiveUnaryInvocation(invocation: RemoteInvocation): boolean
-
-  /**
-   * Check a live unary call admitted by this Host's authenticated browser HTTP route.
-   * Same-process plugins are trusted and are not sandboxed by this check.
-   * @param invocation - context object presented by a host consumer.
-   * @returns Whether the exact invocation retains its current browser HTTP admission.
-   */
-  isActiveBrowserInvocation(invocation: RemoteInvocation): boolean
-
-  /**
    * Check for an active owner Client event stream, the only kind that can answer forwarded waterfalls.
    * @returns whether an owner stream is open and has not been cancelled.
    */
   hasLiveClient(): boolean
+
+  /** @returns detached metadata for all unsettled forwarded events in arrival order. */
+  getPendingRemoteEvents(): readonly PendingRemoteEventInfo[]
 
   /**
    * Register the application-selected forwarded-event source.

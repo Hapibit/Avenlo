@@ -2,7 +2,8 @@
 import type { EventEmitter } from 'node:events'
 import { createHash, randomUUID } from 'node:crypto'
 import { WebContentsView, session, shell, type Session, type View, type WebFrameMain } from 'electron'
-import { mergePlatformCookies, platformClientHeaders, type PlatformSession } from '@deepseek-ai/dsh-deepseek-account'
+import type { PlatformSession } from '@deepseek-ai/dsh-deepseek-account'
+import { mergePlatformCookies, platformClientHeaders } from '@deepseek-ai/dsh-deepseek-account/client-metadata'
 import { desktopClientMetadata } from './client-metadata.ts'
 
 import { PLATFORM_IPC, type PlatformLocale } from './platform-ipc.ts'
@@ -37,16 +38,6 @@ type PlatformOwner = Pick<EventEmitter, 'on' | 'removeListener'> & {
 
 type PlatformSender = { sender: object; senderFrame: Pick<WebFrameMain, 'url'> | null }
 
-function parseUrl(raw: string): URL | null {
-  try { return new URL(raw) } catch { return null }
-}
-
-function clearWebRequestHandlers(browserSession: Session): void {
-  browserSession.webRequest.onBeforeSendHeaders(null)
-  browserSession.webRequest.onCompleted(null)
-  browserSession.webRequest.onErrorOccurred(null)
-}
-
 /** Native view and its credential snapshot are discarded together. */
 export class DesktopPlatformView {
   private account: PlatformSession | null = null
@@ -61,9 +52,10 @@ export class DesktopPlatformView {
    * @param preload - bundled sandboxed Platform preload path.
    * @param getLocale - current resolved Desktop language.
    * @param platform - operating system this shell runs on, reported to Platform.
+   * @param blocked - Whether shell policy or an update prompt prevents opening a product view.
    */
   constructor(private readonly preload: string, private readonly getLocale: () => PlatformLocale,
-    private readonly platform: 'darwin' | 'win32') {}
+    private readonly platform: 'darwin' | 'win32' | 'linux', private readonly blocked: (owner: PlatformOwner) => boolean) {}
 
   /** @param next - private Host credentials; identity enrichment preserves an already open temporary document. */
   setSession(next: PlatformSession | null): void {
@@ -85,9 +77,11 @@ export class DesktopPlatformView {
    * @param page - explicit supported Platform page.
    * @param bounds - owned renderer rectangle.
    * @returns when loading finishes, or without a document when superseded or the owner closes or navigates.
+   * @throws When a shell update prompt blocks admission, including after storage cleanup.
    */
   async open(owner: PlatformOwner, page: 'usage' | 'top-up', bounds: PlatformBounds): Promise<void> {
     if (this.disposed) throw new Error('Platform view disposed')
+    if (this.blocked(owner)) throw new Error('Platform view blocked by update prompt')
     this.close()
     const account = this.account
     if (account === null) throw new Error('Platform account unavailable')
@@ -114,6 +108,7 @@ export class DesktopPlatformView {
     // Sanitize persisted authentication even after an unclean previous process exit.
     const failure = await this.cleanStorage(browserSession)
     if (generation !== this.generation) return
+    if (this.blocked(owner)) { this.close(); throw new Error('Platform view blocked by update prompt') }
     if (failure !== null) {
       this.close()
       throw failure.error
@@ -129,7 +124,7 @@ export class DesktopPlatformView {
     browserSession.webRequest.onErrorOccurred((details) => { injectedRequests.delete(details.id) })
     browserSession.webRequest.onBeforeSendHeaders((details, callback) => {
       let headers = Object.fromEntries(Object.entries(details.requestHeaders).map(([name, value]) => [name.toLowerCase(), value]))
-      if (parseUrl(details.url)?.origin === account.origin) {
+      if (new URL(details.url).origin === account.origin) {
         injectedRequests.add(details.id)
         // The document identifies the UI that is asking, so language and UTC offset are sampled now.
         const injected = {
@@ -145,32 +140,27 @@ export class DesktopPlatformView {
       }
       callback({ requestHeaders: headers })
     })
-    let view: WebContentsView
-    try {
-      view = new WebContentsView({ webPreferences: {
-        session: browserSession, preload: this.preload, sandbox: true, contextIsolation: true,
-        additionalArguments: [`--dsh-platform-origin=${account.origin}`],
-        nodeIntegration: false, webSecurity: true,
-      } })
-    } catch (error) {
-      clearWebRequestHandlers(browserSession)
-      this.close()
-      throw error
-    }
+    const view = new WebContentsView({ webPreferences: {
+      session: browserSession, preload: this.preload, sandbox: true, contextIsolation: true,
+      additionalArguments: [`--dsh-platform-origin=${account.origin}`],
+      nodeIntegration: false, webSecurity: true,
+    } })
     this.view = view
     // External payment and documentation pages open without the embedded session or token.
     view.webContents.setWindowOpenHandler(({ url }) => {
-      const destination = parseUrl(url)
-      if (destination?.protocol === 'https:' && !destination.username && !destination.password) {
-        void shell.openExternal(url).catch((error: unknown) => {
-          console.debug('[avenlo-desktop] external link launch failed:', error instanceof Error ? error.message : error)
+      const destination = new URL(url)
+      if (destination.protocol === 'https:' && !destination.username && !destination.password) {
+        void shell.openExternal(url).catch(() => {
+          // An OS browser-launch failure leaves the embedded page available for retry.
         })
       }
       return { action: 'deny' }
     })
     const allowNavigation = (url: string): boolean => {
-      const parsed = parseUrl(url)
-      return parsed !== null && parsed.origin === account.origin && !parsed.username && !parsed.password
+      try {
+        const parsed = new URL(url)
+        return parsed.origin === account.origin && !parsed.username && !parsed.password
+      } catch { return false }
     }
     view.webContents.on('will-navigate', (event, url) => { if (!allowNavigation(url)) event.preventDefault() })
     view.webContents.on('will-redirect', (event, url) => { if (!allowNavigation(url)) event.preventDefault() })
@@ -209,7 +199,7 @@ export class DesktopPlatformView {
     const view = this.view
     const account = this.account
     if (view === undefined || account === null || event.sender !== view.webContents
-      || event.senderFrame !== view.webContents.mainFrame || parseUrl(event.senderFrame.url)?.origin !== account.origin) {
+      || event.senderFrame !== view.webContents.mainFrame || new URL(event.senderFrame.url).origin !== account.origin) {
       throw new Error('Rejected Platform bootstrap')
     }
     return { origin: account.origin, token: account.token, locale: this.getLocale() }
@@ -242,7 +232,9 @@ export class DesktopPlatformView {
         view.webContents.close({ waitForBeforeUnload: false })
       }
     })
-    clearWebRequestHandlers(browserSession)
+    browserSession.webRequest.onBeforeSendHeaders(null)
+    browserSession.webRequest.onCompleted(null)
+    browserSession.webRequest.onErrorOccurred(null)
     browserSession.flushStorageData()
     void this.cleanStorage(browserSession, destroyed)
   }
@@ -264,7 +256,6 @@ export class DesktopPlatformView {
 
   private cleanStorage(browserSession: Session, destroyed: Promise<void> = Promise.resolve()): Promise<{ error: unknown } | null> {
     const previous = this.storageCleanup.get(browserSession)
-    let succeeded = false
     const cleanup = Promise.all([previous, destroyed]).then(async () => {
       await browserSession.closeAllConnections()
       const results = await Promise.allSettled([
@@ -275,13 +266,8 @@ export class DesktopPlatformView {
       ])
       const failures = results.filter(result => result.status === 'rejected')
       if (failures.length > 0) throw new AggregateError(failures.map((result): unknown => result.reason), 'Platform storage cleanup failed')
-    }).then(() => { succeeded = true; return null }, (error: unknown) => ({ error }))
+    }).then(() => null, (error: unknown) => ({ error }))
     this.storageCleanup.set(browserSession, cleanup)
-    void cleanup.finally(() => {
-      if (succeeded && this.storageCleanup.get(browserSession) === cleanup) {
-        this.storageCleanup.delete(browserSession)
-      }
-    })
     return cleanup
   }
 }

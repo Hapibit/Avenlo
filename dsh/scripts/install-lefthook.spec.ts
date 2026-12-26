@@ -213,6 +213,8 @@ function runInstaller(
 // Windows coverage lane passes as --testTimeout: a describe value overrides that
 // flag rather than yielding to it, so a smaller one here lowers what the lane
 // grants every case in this file, none of which carries an allowance of its own.
+// Rationale and the paired hook budget are in
+// .agents/notes/archived/testing/2026-08-29-windows-lane-hook-and-lefthook-budget.md.
 describe('worktree-local Lefthook installer', { timeout: 90_000 }, () => {
   for (const [label, extraEnv] of [
     ['CI', { CI: 'true' }],
@@ -876,39 +878,5 @@ syncBuiltinESMExports()
     expect(result.stderr).toContain('Git 2.26 or newer is required')
     expect(gitResult(fixture, fixture.main, ['config', '--get', 'extensions.worktreeConfig']).status).toBe(1)
     expect(existsSync(hooksPath(fixture, fixture.main))).toBe(false)
-  })
-
-  it('installs hooks on an outer repository when lefthook lives under nested dsh/node_modules', async () => {
-    const container = mkdtempSync(join(tmpdir(), 'dsh-lefthook-nested-'))
-    fixtures.push(container)
-    const outer = join(container, 'outer')
-    const nestedDsh = join(outer, 'dsh')
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      CI: 'false',
-      GITHUB_ACTIONS: 'false',
-      GIT_AUTHOR_EMAIL: 'hooks@example.test',
-      GIT_AUTHOR_NAME: 'Hooks Test',
-      GIT_COMMITTER_EMAIL: 'hooks@example.test',
-      GIT_COMMITTER_NAME: 'Hooks Test',
-      GIT_CONFIG_GLOBAL: join(container, 'global.gitconfig'),
-      GIT_CONFIG_NOSYSTEM: '1',
-      HOME: container,
-      XDG_CONFIG_HOME: join(container, '.config'),
-    }
-    const fixture: Fixture = { container, env, linked: outer, main: outer }
-    mkdirSync(nestedDsh, { recursive: true })
-    git(fixture, container, ['init', outer])
-    write(join(outer, 'README.md'), '# outer\n')
-    write(join(outer, 'lefthook.yml'), 'outer-avenlo-config\n')
-    installFakeLefthook(nestedDsh)
-    git(fixture, outer, ['add', 'README.md', 'lefthook.yml'])
-    git(fixture, outer, ['commit', '-m', 'init outer'])
-
-    const result = await runInstaller(fixture, nestedDsh)
-    expect(result.status).toBe(0)
-    const installedHooks = hooksPath(fixture, outer)
-    expect(git(fixture, outer, ['config', '--worktree', '--get', 'core.hooksPath'])).toBe(installedHooks)
-    expect(readFileSync(join(installedHooks, 'pre-commit'), 'utf8')).toContain('# config=outer-avenlo-config')
   })
 })

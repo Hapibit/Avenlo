@@ -23,9 +23,9 @@ import {
   parseDesktopCorePackageSet,
   type DesktopCorePackageRecord,
 } from '../src/core-package-set.ts'
-import { packedManifest, tarballFiles } from '../../../scripts/release/tarball.ts'
-import { bundlePatchFiles, PROFILE_TEMPLATES } from '../../../packages/boot/app-boot/src/profile.ts'
-import { resolveDesktopTargetBuildPaths } from './desktop-build-paths.mjs'
+import { capture } from '../../../scripts/release/process.ts'
+import { tarballFiles } from '../../../scripts/release/tarball.ts'
+import { desktopTargetPlatform, resolveDesktopBuildTarget, resolveDesktopTargetBuildPaths } from './desktop-build-paths.mjs'
 
 const DSH_PACKAGE = '@deepseek-ai/dsh'
 const ROOT_PACKAGES = [DSH_PACKAGE, DESKTOP_HOST_PACKAGE] as const
@@ -41,6 +41,17 @@ export interface PackedDesktopPackage {
   readonly manifest: Readonly<Record<string, unknown>>
 }
 
+function supportsTarget(manifest: Readonly<Record<string, unknown>>, field: 'os' | 'cpu', target: string): boolean {
+  const values = manifest[field]
+  if (values === undefined) return true
+  if (!Array.isArray(values) || !values.every((value): value is string => typeof value === 'string')) {
+    throw new Error(`desktop package set: ${String(manifest.name)} has invalid ${field}`)
+  }
+  if (values.includes(`!${target}`)) return false
+  return values.length === 0 || (values.length === 1 && values[0] === 'any') || values.includes(target)
+    || values.every(value => value.startsWith('!'))
+}
+
 function dependencyNames(manifest: Readonly<Record<string, unknown>>, section: string): string[] {
   const value = manifest[section]
   if (value === undefined) return []
@@ -54,10 +65,12 @@ function dependencyNames(manifest: Readonly<Record<string, unknown>>, section: s
  * Select workspace dependencies rooted at dsh and its private Host; npm resolves external packages.
  * Reads the repository workspace manifest and package manifests to distinguish required local packages from npm-resolved externals.
  * @param available - Packed packages indexed by package name.
+ * @param target - Platform and architecture of the installer payload.
  * @returns Selected packages sorted by name.
  */
 export function selectDesktopPackageClosure(
   available: ReadonlyMap<string, PackedDesktopPackage>,
+  target: ReturnType<typeof desktopTargetPlatform>,
 ): PackedDesktopPackage[] {
   const workspace = yaml.load(readFileSync(join(REPOSITORY_ROOT, 'pnpm-workspace.yaml'), 'utf8')) as { packages: string[] }
   const workspaceNames = new Set(globSync(workspace.packages.map(pattern => `${pattern}/package.json`), { cwd: REPOSITORY_ROOT })
@@ -77,7 +90,9 @@ export function selectDesktopPackageClosure(
       }
     }
     for (const dependency of dependencyNames(packed.manifest, OPTIONAL_DEPENDENCY_SECTION)) {
-      if (available.has(dependency)) visit(dependency)
+      const optional = available.get(dependency)
+      if (optional && supportsTarget(optional.manifest, 'os', target.platform)
+        && supportsTarget(optional.manifest, 'cpu', target.arch)) visit(dependency)
     }
   }
   for (const name of ROOT_PACKAGES) {
@@ -85,6 +100,14 @@ export function selectDesktopPackageClosure(
     visit(name)
   }
   return [...selected.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([, packed]) => packed)
+}
+
+function packedManifest(tarball: string): Record<string, unknown> {
+  const value: unknown = JSON.parse(capture('tar', ['-xOzf', tarball, 'package/package.json']))
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`desktop package set: ${tarball} has no package manifest`)
+  }
+  return value as Record<string, unknown>
 }
 
 function packedPackages(inputs: readonly string[]): Map<string, PackedDesktopPackage> {
@@ -120,44 +143,18 @@ export function assertDesktopHostPackageFiles(files: readonly string[]): void {
 }
 
 /**
- * Require the profile bundle declaration and every patch it references in its own tarball.
- * @param packed - Package selected by the default Desktop profile.
- * @param files - Tarball paths rooted at `package/`.
+ * Prepare a package set from release tarball directories.
+ * @param inputs - Release tarball directories.
+ * @param output - Destination package-set directory.
+ * @param target - Platform and architecture of the installer payload.
  */
-export function assertDesktopProfileBundleFiles(packed: PackedDesktopPackage, files: readonly string[]): void {
-  const dsh = packed.manifest.dsh as { bundle?: Parameters<typeof bundlePatchFiles>[0] } | undefined
-  const bundle = dsh?.bundle
-  const name = String(packed.manifest.name)
-  if (bundle === undefined || bundle === null || typeof bundle !== 'object') {
-    throw new Error(`desktop package set: ${name} has no dsh.bundle.patch; repack the current DSH release inputs`)
-  }
-  const available = new Set(files)
-  const missing = bundlePatchFiles(bundle).filter(file => !available.has(`package/${file.replace(/^\.\//u, '')}`))
-  if (missing.length > 0) {
-    throw new Error(`desktop package set: ${name} tarball omits profile patch(es): ${missing.join(', ')}`)
-  }
-}
-
-/** Prepare a package set from release tarball directories. */
-export function prepareDesktopPackageSet(inputs: readonly string[], output: string): void {
-  const selected = selectDesktopPackageClosure(packedPackages(inputs))
+export function prepareDesktopPackageSet(
+  inputs: readonly string[], output: string, target: ReturnType<typeof desktopTargetPlatform>,
+): void {
+  const selected = selectDesktopPackageClosure(packedPackages(inputs), target)
   const host = selected.find(packed => packed.manifest.name === DESKTOP_HOST_PACKAGE)
   if (host === undefined) throw new Error(`desktop package set: selected closure omits ${DESKTOP_HOST_PACKAGE}`)
   assertDesktopHostPackageFiles(tarballFiles(host.tarball))
-  const dsh = selected.find(packed => packed.manifest.name === DSH_PACKAGE)
-  if (dsh === undefined) throw new Error(`desktop package set: selected closure omits ${DSH_PACKAGE}`)
-  const dshDependencies = new Set(dependencyNames(dsh.manifest, 'dependencies'))
-  const workspace = yaml.load(readFileSync(join(REPOSITORY_ROOT, 'pnpm-workspace.yaml'), 'utf8')) as { packages: string[] }
-  const workspaceNames = new Set(globSync(workspace.packages.map(pattern => `${pattern}/package.json`), { cwd: REPOSITORY_ROOT })
-    .map(path => (JSON.parse(readFileSync(join(REPOSITORY_ROOT, path), 'utf8')) as { name: string }).name))
-  for (const name of PROFILE_TEMPLATES.web!.bundles) {
-    const bundle = selected.find(packed => packed.manifest.name === name)
-    if (bundle === undefined) {
-      if (!workspaceNames.has(name) && dshDependencies.has(name)) continue
-      throw new Error(`desktop package set: selected closure omits default Desktop bundle ${name}; repack the current DSH release inputs`)
-    }
-    assertDesktopProfileBundleFiles(bundle, tarballFiles(bundle.tarball))
-  }
   rmSync(output, { recursive: true, force: true })
   const packageDir = join(output, DESKTOP_PACKAGES_DIR)
   mkdirSync(packageDir, { recursive: true })
@@ -196,7 +193,7 @@ function main(): void {
   })
   const inputs = (values.from ?? defaultInputs).map(path => resolve(REPOSITORY_ROOT, path))
   const output = values.out === undefined ? buildPaths.packageSet : resolve(REPOSITORY_ROOT, values.out)
-  prepareDesktopPackageSet(inputs, output)
+  prepareDesktopPackageSet(inputs, output, desktopTargetPlatform(resolveDesktopBuildTarget()))
   console.log(`desktop package set: prepared ${output}`)
 }
 

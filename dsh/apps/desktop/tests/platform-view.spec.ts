@@ -6,7 +6,6 @@ import { DesktopPlatformView, platformBounds } from '../src/platform-view.ts'
 const state = vi.hoisted(() => ({
   views: [] as unknown[], sessions: [] as unknown[], openExternal: vi.fn(async () => {}),
   loadFailure: undefined as Error | undefined, loadBarrier: undefined as Promise<void> | undefined,
-  constructFailure: undefined as Error | undefined,
 }))
 vi.mock('electron', () => ({
   shell: { openExternal: state.openExternal },
@@ -35,7 +34,6 @@ vi.mock('electron', () => ({
     setVisible = vi.fn()
     setBounds = vi.fn()
     constructor(options: { webPreferences: { session: object } }) {
-      if (state.constructFailure !== undefined) throw state.constructFailure
       this.webContents.session = options.webPreferences.session
       state.views.push(this)
     }
@@ -45,17 +43,17 @@ vi.mock('electron', () => ({
 beforeEach(() => { vi.stubEnv('DSH_CLIENT_VERSION', '1.2.3') })
 afterEach(() => {
   state.views.length = 0; state.sessions.length = 0; state.loadFailure = undefined; state.loadBarrier = undefined
-  state.constructFailure = undefined
   vi.clearAllMocks(); vi.unstubAllEnvs()
 })
-function setup() {
+function setup(platform: 'darwin' | 'win32' | 'linux' = 'darwin') {
+  let blocked = false
   const removeChildView = vi.fn()
   const owner = Object.assign(new EventEmitter(), {
     webContents: new EventEmitter(), contentView: { addChildView: vi.fn(), removeChildView }, isDestroyed: () => false,
   })
-  const manager = new DesktopPlatformView('/bundled/preload.cjs', () => 'en_US', 'darwin')
+  const manager = new DesktopPlatformView('/bundled/preload.cjs', () => 'en_US', platform, () => blocked)
   manager.setSession({ origin: 'https://platform.deepseek.com', userId: 'fixture-user' as AccountUserId, token: 'fixture-secret' })
-  return { manager, owner, removeChildView }
+  return { manager, owner, removeChildView, block: () => { blocked = true } }
 }
 
 /** Invoke the first registered header interceptor for one request. */
@@ -136,15 +134,15 @@ it('blocks cross-origin navigation and redirects', async () => {
   manager.close()
 })
 
-it('injects the deployment and client identity headers only at the Platform origin', async () => {
-  const { manager, owner } = setup()
+it.each([['darwin', 'desktop-mac'], ['win32', 'desktop-win'], ['linux', 'desktop-linux']] as const)('injects %s client identity headers only at the Platform origin', async (platform, header) => {
+  const { manager, owner } = setup(platform)
   manager.setSession({ origin: 'https://platform.deepseek.com', userId: null, token: 'fixture-secret',
     requestHeaders: { cookie: 'gate=synthetic', 'x-deployment': 'harness' } })
   await manager.open(owner, 'usage', bounds)
   const request = { Cookie: 'route=user', 'x-client-platform': 'stale', 'x-deployment': 'stale' }
   expect(interceptHeaders(1, 'https://platform.deepseek.com/api/v0/users/current', request)).toEqual({
     'x-deployment': 'harness', cookie: 'route=user; gate=synthetic', 'x-client-bundle-id': '',
-    'x-client-platform': 'desktop-mac', 'x-client-version': '1.2.3', 'x-client-locale': 'en_US',
+    'x-client-platform': header, 'x-client-version': '1.2.3', 'x-client-locale': 'en_US',
     'x-client-timezone-offset': String(-new Date().getTimezoneOffset() * 60),
   })
   // A redirect to another origin keeps the injected headers out of the follow-up request.
@@ -157,7 +155,7 @@ it('samples the language and UTC offset on every Platform request', async () => 
   const owner = Object.assign(new EventEmitter(), {
     webContents: new EventEmitter(), contentView: { addChildView: vi.fn(), removeChildView: vi.fn() }, isDestroyed: () => false,
   })
-  const manager = new DesktopPlatformView('/bundled/preload.cjs', () => locale, 'darwin')
+  const manager = new DesktopPlatformView('/bundled/preload.cjs', () => locale, 'darwin', () => false)
   manager.setSession({ origin: 'https://platform.deepseek.com', userId: null, token: 'fixture-secret' })
   await manager.open(owner, 'usage', bounds)
   const offset = vi.spyOn(Date.prototype, 'getTimezoneOffset').mockReturnValue(480)
@@ -317,7 +315,7 @@ it('does not reveal a pending view after the owner reloads or remove a replaceme
 it('bootstraps the current language and updates an open view without reloading', async () => {
   const { owner } = setup()
   let locale: 'en_US' | 'zh_CN' = 'zh_CN'
-  const manager = new DesktopPlatformView('/bundled/preload.cjs', () => locale, 'win32')
+  const manager = new DesktopPlatformView('/bundled/preload.cjs', () => locale, 'win32', () => false)
   manager.setSession({ origin: 'https://platform.deepseek.com', userId: 'fixture-user' as AccountUserId, token: 'fixture-secret' })
   manager.notifyLocaleChanged()
   await manager.open(owner, 'usage', bounds)
@@ -494,32 +492,24 @@ it('keeps an open temporary document when its credential gains a stable identity
   await manager.dispose()
 })
 
-it('handles malformed URLs, clears webRequest listeners on WebContentsView construction failure, and evicts settled cleanups', async () => {
-  const { manager, owner } = setup()
-  await manager.open(owner, 'usage', bounds)
-  const activeSession = browserSession()
-  expect(interceptHeaders(9, 'https://platform.deepseek.com/api', { Cookie: 'a=1' })).toMatchObject({ cookie: 'a=1' })
-  expect(interceptHeaders(9, 'not-a-valid-url', { 'x-client-platform': 'desktop-mac', accept: 'application/json' })).toEqual({
-    accept: 'application/json',
-  })
-  const openHandler = view().webContents.setWindowOpenHandler.mock.calls[0]![0] as (details: { url: string }) => { action: string }
-  expect(openHandler({ url: '::malformed::' })).toEqual({ action: 'deny' })
-  expect(state.openExternal).not.toHaveBeenCalled()
-  manager.close()
-  await vi.waitFor(() => {
-    const cleanupMap: unknown = Reflect.get(manager, 'storageCleanup')
-    expect(cleanupMap).toBeInstanceOf(Map)
-    expect((cleanupMap as Map<unknown, unknown>).size).toBe(0)
-  })
-  activeSession.webRequest.onBeforeSendHeaders.mockClear()
-  activeSession.webRequest.onCompleted.mockClear()
-  activeSession.webRequest.onErrorOccurred.mockClear()
 
-  state.constructFailure = new Error('view init failed')
-  await expect(manager.open(owner, 'usage', bounds)).rejects.toThrow('view init failed')
-  expect(activeSession.webRequest.onBeforeSendHeaders).toHaveBeenLastCalledWith(null)
-  expect(activeSession.webRequest.onCompleted).toHaveBeenLastCalledWith(null)
-  expect(activeSession.webRequest.onErrorOccurred).toHaveBeenLastCalledWith(null)
-  expect(owner.listenerCount('closed')).toBe(0)
-  await manager.dispose()
+it('refuses Platform admission while an update prompt is blocking', async () => {
+  const f = setup()
+  f.block()
+  await expect(f.manager.open(f.owner, 'usage', { x: 0, y: 0, width: 400, height: 300 })).rejects.toThrow(/blocked/)
+  expect(state.views).toHaveLength(0)
+  expect(state.sessions).toHaveLength(0)
+  await f.manager.dispose()
+})
+
+it('refuses a pending Platform view if update blocking starts during storage cleanup', async () => {
+  const f = setup()
+  const pending = f.manager.open(f.owner, 'usage', { x: 0, y: 0, width: 400, height: 300 })
+  expect(state.sessions).toHaveLength(1)
+  f.block()
+  await expect(pending).rejects.toThrow(/blocked/)
+  expect(state.views).toHaveLength(0)
+  expect(f.owner.contentView.addChildView).not.toHaveBeenCalled()
+  expect(f.owner.listenerCount('closed')).toBe(0)
+  await f.manager.dispose()
 })

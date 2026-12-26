@@ -10,7 +10,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   Button, IconWarningOutlineRegular, Modal, Toast,
-} from '@deepseek-ai/dsh-client-ui-primitives'
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { FeedbackCategory } from '@deepseek-ai/dsh-command-feedback/types'
 import type { FeedbackDialogProps } from './slots.ts'
 import css from './FeedbackDialog.module.css'
@@ -60,6 +60,7 @@ export function FeedbackDialog({
   const failureCode = state.failure
   const failure = failureCode === null ? null : t(FAILURE_COPY[failureCode] ?? 'error.generic')
   const onFailureDone = useCallback(() => { dismissFailure() }, [dismissFailure])
+  const onSubmit = useCallback((): void => { void submit() }, [submit])
 
   return (
     <>
@@ -90,24 +91,14 @@ export function FeedbackDialog({
         onClose={dismiss}
         className={css.dialog as string}
         footer={(
-          <>
-            <Button
-              variant="outline"
-              className={css.cancel}
-              disabled={state.submitting}
-              onClick={dismiss}
-            >
-              {t('cancel')}
-            </Button>
-            <Button
-              variant="primary"
-              className={css.submit}
-              disabled={state.submitting}
-              onClick={() => { void submit() }}
-            >
-              {state.submitting ? t('submitting') : t('submit')}
-            </Button>
-          </>
+          <Button
+            variant="primary"
+            className={css.submit}
+            disabled={state.submitting}
+            onClick={onSubmit}
+          >
+            {state.submitting ? t('submitting') : t('submit')}
+          </Button>
         )}
       >
         <div className={css.categories} role="group" aria-label={t('dialog.categories')}>

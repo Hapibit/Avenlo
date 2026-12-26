@@ -1,7 +1,17 @@
 !include "LogicLib.nsh"
+!include "${__FILEDIR__}\restart-banner.nsh"
 !include "FileFunc.nsh"
 !define INSTALLER_SOURCE_DIR "${__FILEDIR__}\..\installer"
-!define /ifndef INSTALLER_BUILD_DIR "${__FILEDIR__}\..\.desktop-build\targets\win-x64\installer-ui"
+!ifdef APP_ARM64 & APP_64
+  !error "Windows installers require exactly one target architecture"
+!endif
+!ifdef APP_ARM64
+  !define /ifndef INSTALLER_BUILD_DIR "${__FILEDIR__}\..\.desktop-build\targets\win-arm64\installer-ui"
+!else ifdef APP_64
+  !define /ifndef INSTALLER_BUILD_DIR "${__FILEDIR__}\..\.desktop-build\targets\win-x64\installer-ui"
+!else
+  !error "Windows installers require APP_64 or APP_ARM64"
+!endif
 
 ManifestDPIAware true
 !ifndef BUILD_UNINSTALLER
@@ -9,7 +19,7 @@ ManifestDPIAware true
 !endif
 
 !macro customHeader
-  !define /ifndef INSTALLER_STRINGS_FILE "${INSTALLER_SOURCE_DIR}\strings.nsh"
+  !define /ifndef INSTALLER_STRINGS_FILE "${INSTALLER_BUILD_DIR}\strings.nsh"
   !include "${INSTALLER_STRINGS_FILE}"
   !ifdef BUILD_UNINSTALLER
     BrandingText " "
@@ -67,13 +77,18 @@ ManifestDPIAware true
   File "/oname=$PLUGINSDIR\brand-dark-2x.bmp" "${INSTALLER_BUILD_DIR}\brand-dark-2x.bmp"
   File "/oname=$PLUGINSDIR\window-frame.dll" "${INSTALLER_BUILD_DIR}\window-frame.dll"
   ${If} ${Silent}
+  ${AndIf} ${isUpdated}
+  ${AndIf} ${isForceRun}
+    !insertmacro ShowRestartBanner
+  ${EndIf}
+  Call InstallerCheckAppRunning
+  ${If} ${Silent}
     Call InstallerPreflight
     ${If} $InstallerError != ""
       SetErrorLevel 2
       Quit
     ${EndIf}
   ${EndIf}
-  Call InstallerCheckAppRunning
 !macroend
 
 !macro customInstallMode
@@ -88,22 +103,19 @@ ManifestDPIAware true
 !macroend
 
 !macro customUnInstall
+  Call un.BeginCleanup
+  Call un.CleanRegistration
   Call un.CleanData
 !macroend
 
 !macro customPageAfterChangeDir
-  !ifdef MUI_PAGE_CUSTOMFUNCTION_PRE
-    !undef MUI_PAGE_CUSTOMFUNCTION_PRE
-  !endif
   !define MUI_PAGE_CUSTOMFUNCTION_PRE InstallerBeforeInstall
-  !ifdef MUI_PAGE_CUSTOMFUNCTION_SHOW
-    !undef MUI_PAGE_CUSTOMFUNCTION_SHOW
-  !endif
   !define MUI_PAGE_CUSTOMFUNCTION_SHOW InstallerProgressShow
+  !define MUI_PAGE_CUSTOMFUNCTION_LEAVE InstallerProgressLeave
 !macroend
 
 !macro customFinishPage
-  Page custom InstallerFinish InstallerFinishLeave
+  ; The final instfiles page keeps its controls until the user dismisses it.
 !macroend
 
 ; Installation work publishes stage changes without disturbing the NSIS caller.
@@ -172,6 +184,10 @@ ManifestDPIAware true
 
 !macro customCheckAppRunning
   !ifdef BUILD_UNINSTALLER
+    ; Manual uninstall reports deletion errors with retry and a saveable report.
+    ${If} ${isUpdated}
+  !endif
+  !ifdef BUILD_UNINSTALLER
     InitPluginsDir
     File "/oname=$PLUGINSDIR\window-frame.dll" "${INSTALLER_BUILD_DIR}\window-frame.dll"
   !endif
@@ -199,6 +215,9 @@ ManifestDPIAware true
     SetErrorLevel 2
     Quit
   ${EndIf}
+  !ifdef BUILD_UNINSTALLER
+    ${EndIf}
+  !endif
 !macroend
 
 !macro customInstallerDirectoryFailed
@@ -244,6 +263,11 @@ ManifestDPIAware true
   ${EndIf}
   !insertmacro InstallerPublishStage 4
   !insertmacro dshFinishDirectories
+  ${If} $RestartStatusJob != ""
+  ${AndIf} $RestartStatusJob != 0
+    System::Call 'kernel32::CloseHandle(p $RestartStatusJob)'
+    StrCpy $RestartStatusJob 0
+  ${EndIf}
   ; Standard uninstall-entry metadata read by inventory tools; the upstream template records it only under its private key.
   WriteRegStr SHELL_CONTEXT "${UNINSTALL_REGISTRY_KEY}" InstallLocation "$INSTDIR"
   ${If} $0 == 1

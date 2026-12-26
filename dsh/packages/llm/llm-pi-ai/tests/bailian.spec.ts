@@ -121,7 +121,7 @@ describe('Bailian model route', () => {
       max_completion_tokens: 4096,
       tools: [{ type: 'function', function: tool }],
       messages: [
-        { role: 'user', content: '查资料查到的设备编号是多少？' },
+        { role: 'user', content: [{ type: 'text', text: '查资料查到的设备编号是多少？' }] },
         { role: 'assistant', tool_calls: [{ id: 'call_search', type: 'function', function: { name: tool.name, arguments: '{"query":"设备编号"}' } }] },
         { role: 'tool', tool_call_id: 'call_search', content: '编号 XQ-3917' },
       ],
@@ -200,16 +200,162 @@ describe('Bailian model route', () => {
   })
 
   it('does not use the saved voice key to probe a draft model discovery endpoint', async () => {
-    const fetch = vi.fn(async () => new Response(null, { status: 500 }))
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(null, { status: 500 }))
     vi.stubGlobal('fetch', fetch)
     await ctx.credentials.modifyRecord(voiceRecord, async () => ({ kind: 'api-key', key: 'test-voice-key' }))
     await mount(sharedBase)
 
+    // Matching endpoint still refuses to fall back to the saved voice key.
+    await expect(ctx.llm.discoverModels('llm-pi-ai', {
+      provider: route,
+      baseURL: sharedBase,
+      api: 'openai-completions',
+    })).rejects.toMatchObject({ code: 'MISSING_CREDENTIAL' })
+    expect(fetch).not.toHaveBeenCalled()
+
+    // Mismatched endpoint probes without touching stored credentials at all.
     await expect(ctx.llm.discoverModels('llm-pi-ai', {
       provider: route,
       baseURL: 'https://custom.example/v1',
       api: 'openai-completions',
-    })).rejects.toMatchObject({ code: 'MISSING_CREDENTIAL' })
-    expect(fetch).not.toHaveBeenCalled()
+    })).rejects.toMatchObject({ code: 'DISCOVERY_FAILED' })
+    expect(fetch).toHaveBeenCalledTimes(1)
+    const headers = new Headers(fetch.mock.calls[0]?.[1]?.headers)
+    expect(headers.has('authorization')).toBe(false)
   })
+
+  it('does not forward stored API keys or headers to a mismatched discovery baseURL', async () => {
+    const seen: { url: string; headers: Headers }[] = []
+    vi.stubGlobal('fetch', (async (input: string | URL | Request, init?: RequestInit) => {
+      seen.push({
+        url: input instanceof Request ? input.url : String(input),
+        headers: new Headers(init?.headers),
+      })
+      return new Response(JSON.stringify({ data: [{ id: model }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }) satisfies typeof fetch)
+    await ctx.credentials.set(credential, 'test-models-key')
+    await ctx.plugin(LlmPiAi, {
+      providers: {
+        [route]: {
+          api: 'openai-completions',
+          apiKeyEnv: 'DASHSCOPE_API_KEY',
+          baseURL: sharedBase,
+          headers: { 'X-Tenant': 'secret-tenant' },
+          models: [{ id: model, name: 'Qwen Plus', contextWindow: 1_000_000 }],
+        },
+      },
+    })
+
+    for (const mismatched of [
+      'https://custom.example/v1',
+      'https://dashscope.aliyuncs.com/compatible-mode/v1-other',
+      'http://dashscope.aliyuncs.com/compatible-mode/v1',
+      `${sharedBase}?evil=1`,
+      `${sharedBase}?`,
+      `${sharedBase}#frag`,
+      `${sharedBase}/..%2f..%2fother`,
+      `${sharedBase}/%252e%252e/other`,
+      `${sharedBase}/%2e%2e/other`,
+      `${sharedBase}/%5cother`,
+      'file:///compatible-mode/v1',
+    ]) {
+      await ctx.llm.discoverModels('llm-pi-ai', {
+        provider: route,
+        baseURL: mismatched,
+        api: 'openai-completions',
+      })
+    }
+    for (const matching of [sharedBase, `${sharedBase}/`]) {
+      await ctx.llm.discoverModels('llm-pi-ai', {
+        provider: route,
+        baseURL: matching,
+        api: 'openai-completions',
+      })
+    }
+
+    expect(seen).toHaveLength(13)
+    for (const entry of seen.slice(0, 11)) {
+      expect(entry.headers.has('authorization')).toBe(false)
+      expect(entry.headers.has('x-tenant')).toBe(false)
+    }
+    for (const entry of seen.slice(11)) {
+      expect(entry.headers.get('authorization')).toBe('Bearer test-models-key')
+      expect(entry.headers.get('x-tenant')).toBe('secret-tenant')
+    }
+  })
+
+  it('does not reuse stored discovery credentials on non-http(s) file: endpoints even when strings match', async () => {
+    const seen: Headers[] = []
+    vi.stubGlobal('fetch', (async (_input: string | URL | Request, init?: RequestInit) => {
+      seen.push(new Headers(init?.headers))
+      return new Response(JSON.stringify({ data: [{ id: model }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }) satisfies typeof fetch)
+    await ctx.credentials.set(credential, 'test-models-key')
+    await ctx.plugin(LlmPiAi, {
+      providers: {
+        'local-file-route': {
+          api: 'openai-completions',
+          apiKeyEnv: 'DASHSCOPE_API_KEY',
+          baseURL: 'file:///compatible-mode/v1',
+          headers: { 'X-Tenant': 'secret-tenant' },
+          models: [{ id: model, name: 'Qwen Plus', contextWindow: 1_000_000 }],
+        },
+      },
+    })
+
+    await ctx.llm.discoverModels('llm-pi-ai', {
+      provider: 'local-file-route',
+      baseURL: 'file:///compatible-mode/v1',
+      api: 'openai-completions',
+    })
+
+    expect(seen).toHaveLength(1)
+    expect(seen[0]?.has('authorization')).toBe(false)
+    expect(seen[0]?.has('x-tenant')).toBe(false)
+  })
+
+  it.each([
+    ['openai-completions', 'authorization', 'Bearer test-models-key'],
+    ['anthropic-messages', 'x-api-key', 'test-models-key'],
+    ['google-generative-ai', 'x-goog-api-key', 'test-models-key'],
+  ] as const)(
+    'blocks cross-origin 307 redirects during %s model discovery without leaking %s or custom headers',
+    async (api, authHeader, expectedAuthValue) => {
+      const target = await mockServer([{ body: JSON.stringify({ data: [{ id: 'leaked' }] }) }])
+      const source = await mockServer([{
+        status: 307,
+        headers: { location: `${target.url}/stolen` },
+      }])
+      await ctx.credentials.set(credential, 'test-models-key')
+      await ctx.plugin(LlmPiAi, {
+        providers: {
+          [route]: {
+            api,
+            apiKeyEnv: 'DASHSCOPE_API_KEY',
+            baseURL: source.url,
+            headers: { 'X-Tenant': 'secret-tenant' },
+            models: [{ id: model, name: 'Qwen Plus', contextWindow: 1_000_000 }],
+          },
+        },
+      })
+
+      await expect(ctx.llm.discoverModels('llm-pi-ai', {
+        provider: route,
+        baseURL: source.url,
+        api,
+      })).rejects.toMatchObject({ code: 'DISCOVERY_FAILED' })
+
+      expect(source.headers).toHaveLength(1)
+      expect(source.headers[0]?.[authHeader]).toBe(expectedAuthValue)
+      expect(source.headers[0]?.['x-tenant']).toBe('secret-tenant')
+      expect(target.paths).toEqual([])
+      expect(target.headers).toEqual([])
+    },
+  )
 })

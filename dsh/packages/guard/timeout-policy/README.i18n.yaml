@@ -30,11 +30,11 @@
   en: 9bdd0f9388915825
   zh: c101ec504869d187
 /deepseek-ai-dsh-tool-call-timeout-policy/understand-the-implementation/design-philosophy:
-  en: dcfe9d19bd6d1823
-  zh: bdc6f14832fa2f9c
+  en: 4265245bce315d12
+  zh: 483b4f4b20fb50d0
 /deepseek-ai-dsh-tool-call-timeout-policy/understand-the-implementation/how-a-deadline-is-armed-and-mapped:
-  en: 4c2f31d760d5ad4b
-  zh: 42e5c42675c32dcc
+  en: 372ae838ab14b29a
+  zh: e5420a9dd35ca8b7
 /deepseek-ai-dsh-tool-call-timeout-policy/understand-the-implementation/composing-with-other-wrappers:
   en: 09fba7333cf511f6
   zh: 965c60634d370287
@@ -42,8 +42,8 @@
   en: 1fa5646d5e9d18eb
   zh: d09dfc46cbc654f4
 /deepseek-ai-dsh-tool-call-timeout-policy/further-exploration:
-  en: abae94bb4391281b
-  zh: a1979b7a0bd12e2a
+  en: fb859105fdbe8b64
+  zh: fa826270e7e4bcc8
 /deepseek-ai-dsh-tool-call-timeout-policy/model-experience:
   en: 215e7ba838619b7b
   zh: a311da3843709f90
@@ -63,5 +63,5 @@
   en: 8b51b07b2fc6d1bc
   zh: f65e3760a6ea5f2f
 /deepseek-ai-dsh-tool-call-timeout-policy/known-limitations-and-deferred-work/dev-note:
-  en: a96c1599e8e1be7c
-  zh: 911725476cfbc2d0
+  en: 93e2b2a5ae84f266
+  zh: 63283f6b1b2da63f

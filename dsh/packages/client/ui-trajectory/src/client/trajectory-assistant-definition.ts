@@ -14,7 +14,7 @@ import {
 } from './trajectory-event-projection.ts'
 
 /* jscpd:ignore-start -- Target-owned Definitions intentionally keep their event
- * state machines independent; see ../../../../../docs/subsystems/conversation.md. */
+ * state machines independent. See ../../../../../docs/subsystems/conversation.md. */
 interface UsageValue {
   readonly inputTokens: number
   readonly outputTokens: number

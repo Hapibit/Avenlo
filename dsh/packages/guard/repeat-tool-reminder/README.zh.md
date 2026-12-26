@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-本包为 agent 轮次提供建议性的循环卫生、反复改写、上下文压力与完成前验证提醒，绝不否决工具调用。在 `tools/post-execute` 阶段，它标记连续相同调用、`A->B->A->B` 两步振荡、同工具或跨工具连续报错及单轮同文件改写抖动；同时可选在 `agent/pre-step` 注入 `[Context Meter]` 压力提示（`>=72%`、`>=88%`），并在 `agent/turn-stopping` 触发符合 Freehand 规范的验证引导。每条 agent 状态在收到新用户消息时重置；`dsh` 基础包默认启用重复阈值 `[3, 5, 8]` 与文件改写阈值 `[4, 7]`。
+本包帮助模型跳出以相同参数反复调用同一工具却没有进展的循环。达到配置的重复次数时，它会要求模型检查上一次结果并改变方法或结束任务。提醒只是建议，绝不会阻止或延迟合理的重复调用。每个 agent 的重复分别跟踪，新的用户消息会清除计数。`dsh` 基础组合包默认启用本包，并在重复 3、5、8 次时提醒。
 
 ## 目录
 
@@ -29,7 +29,7 @@ kind: "package-reference"
 
 ### 何时选择
 
-当模型长时间自主工作，希望用建议而非强制来打破工具调用死循环、`A -> B -> A -> B` 两步振荡、连续报错、同文件反复修补抖动、高上下文压力或修改后未验证即结束时，选择它。当合理的幂等轮询不应被打扰时，用 `exclude` 排除对应工具；对于未报错且非文件改写的调用，精确重复与两步振荡检测仍基于规范化参数比对，而非模糊匹配。
+当模型长时间自主工作、且卡住的循环是你想用建议而非强制来打破的失败模式时，选择它。当相同的重复是合理且必须不受打扰地运行时——guard 只会提醒，提醒只是重复调用之后的一条小消息——以及必须捕获近似变体时（因为只有精确重复——同一工具、同一参数且与属性顺序无关——才会被检测到），避免使用它。
 
 ### 设置阈值与范围
 
@@ -38,45 +38,26 @@ kind: "package-reference"
 ```yaml
 - name: '@deepseek-ai/dsh-repeat-tool-reminder'
   config:
-    thresholds: [3, 5, 8]              # remind at 3, 5, and 8 consecutive repeats or same-tool errors
-    include: []                        # track every tool; list patterns to track only some
-    exclude: [todo_write]              # never track these tools
-    argumentsPreviewChars: 500         # cap on arguments shown in the detailed reminder
-    crossToolErrorThresholds: [3, 5]   # optional cross-tool consecutive error thresholds (default [])
-    fileEditThresholds: [4, 7]         # per-turn same-file edit-thrash thresholds (default [4, 7], [] disables)
-    preCompletionVerify: false         # optional one-shot pre-completion verification steer on agent/turn-stopping
-    contextPressureMeter: false        # optional coarse [Context Meter] notice at >= 72% / >= 88%
+    thresholds: [3, 5, 8]        # remind at 3, 5, and 8 consecutive repeats
+    include: []                  # track every tool; list patterns to track only some
+    exclude: [todo_write]        # never track these tools
+    restartCountAfter: [wait_agent] # these calls restart the count without counting
+    argumentsPreviewChars: 500   # cap on arguments shown in the detailed reminder
 ```
 
 | 字段 | 默认值 | 含义 |
 |---|---|---|
-| `thresholds` | `[3, 5, 8]` | 触发提醒的连续精确重复次数（同时用于同工具连续错误计数） |
+| `thresholds` | `[3, 5, 8]` | 触发提醒的重复次数 |
 | `include` | `[]` | 只跟踪这些工具；空表示所有工具 |
 | `exclude` | `[]` | 绝不跟踪这些工具；对它们的调用既不计数也不重置 |
+| `restartCountAfter` | `[]` | 对这些工具的成功调用会结束当前计数且自身不计数，失败的调用照常计数；`dsh` 基础组合包列出 `wait_agent`、`job_output` 和 `ask_user_question`，因此等待 subagent、后台任务或用户回答不会收到提醒 |
 | `argumentsPreviewChars` | `500` | 详细提醒中显示多少字符的重复参数 |
-| `crossToolErrorThresholds` | `[]` | 跨*不同*工具的连续错误（`isError === true`）阈值；空数组表示禁用 |
-| `fileEditThresholds` | `[4, 7]` | 单轮内对同一文件路径的改写抖动阈值（覆盖 `edit`、`write`、`edit_file`、`write_file`、`str_replace_editor`、`avenlo_graph_write`、`avenlo_graph_patch`）；传 `[]` 禁用 |
-| `preCompletionVerify` | `false` | 设为 `true` 时监听 `agent/turn-stopping`，若本轮发生写入／改写但之后未通过验证检查，每轮至多触发一次 `agent.steer` 提醒 |
-| `contextPressureMeter` | `false` | 设为 `true` 时在 `agent/pre-step` 注入缓存友好的单行 `[Context Meter]` 提示，每个压缩代际下每个压力档位（`>= 72%`、`>= 88%`）至多提示一次 |
 
 无效配置会在启动时以清晰错误失败——空的 `thresholds` 列表、小于 2 的重复次数或重复值——绝不会静默改变行为。生成的[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-repeat-tool-reminder)记录每个受支持的值。
 
 ### 你会得到什么
 
-在 `tools/post-execute` 上，每次工具调用按严格优先级至多发出一条提醒（绝不叠加）：
-
-1. **连续精确重复（`thresholds`）**：首次阈值（`3`）发出温和提醒，后续阈值（`5`、`8`）发出包含工具名、次数与截断规范参数的详细提醒。
-2. **两步交替振荡（`A -> B -> A -> B`）**：维护容量为 6 的滑动窗口，在完整交替周期 `>= 2`（即第 4、6、… 次交替调用）时提醒。
-3. **同工具连续错误（`thresholds`）**：同一工具连续返回 `isError === true`（即使微调了参数）且达到 `thresholds` 时触发诊断提醒。
-4. **跨工具连续错误（`crossToolErrorThresholds`）**：启用后，跨多个不同工具连续失败（`anyErrorStreak > errorCount`）达到阈值时提醒停下重新审视前提。
-5. **同文件反复改写抖动（`fileEditThresholds`）**：按规范化路径统计单轮内文件／图谱变更工具的改写次数（默认 `[4, 7]`），提醒重读完整上下文并定位根因，避免补丁叠补丁。
-
-此外还提供两个可选生命周期钩子：
-
-- **`[Context Meter]`（`contextPressureMeter: true`）**：在 `agent/pre-step` 中对照 `min(compactionBudget, contextWindow)`（或 `contextWindow`）衡量用量，每个压缩代际（`surface.replaceGeneration`）内对 `>= 72%`（1 档）与 `>= 88%`（2 档）各自至多追加一条单行 `[Context Meter]` 提示。
-- **完成前验证门禁（`preCompletionVerify: true`）**：在 `agent/turn-stopping` 上符合 Freehand 规范地运行，当本轮修改了文件／图谱节点但此后没有通过的验证调用（shell／测试／类型检查／构建／回读等）或最近一次验证失败时，每轮至多通过 `agent.steer(...)` 引导一次。
-
-新的用户消息会清空该 agent 的循环、振荡、错误与改写计数（保留当前压缩代际的 `[Context Meter]` 档位状态）；非用户发起的轮次（`pet`/`voice`/`goal`/`schedule`）在 `step === 1` 时重置本轮改写抖动与完成前验证状态。提醒均以 `{ kind: 'repeat-tool-reminder', form: 'notice' }` 归属呈现。
+按默认值，以相同参数重复同一调用的模型会在第三次重复时收到简短提醒——先分析上一次结果再调用——并在第五次和第八次收到详细提醒，列出工具与重复参数，使其决定改变方法、收集更多证据还是结束任务。只统计模型直接发起的调用，包括 `run_code`；PTC 程序内部的调用既不递增也不重置计数。新的用户消息会清零计数，因此全新指令绝不会被当作循环。`dsh` 基础组合包还把 `wait_agent`、`job_output` 和 `ask_user_question` 列入 `restartCountAfter`，因此反复等待 subagent、后台任务或用户回答不会收到提醒；并把 `todo_write`、`team_task_update` 和 `update_goal` 列入 `exclude`，因此穿插在重复调用之间的这些更新不会掩盖循环。提醒出现在重复调用的结果之后、归属于插件，模型像阅读任何其他消息一样阅读它。
 
 -----
 
@@ -101,15 +82,16 @@ guard 建立在四项承诺之上：
 
 每个 agent 的链以「`(tool name, canonical arguments)`」为键——同一工具且规范化后参数相同（忽略属性顺序）的两次调用计为连续，换成另一条受跟踪调用则把计数重置为 1。链保存在 `WeakMap<Agent, Chain>` 中。
 
+- **`restartCountAfter` 调用会结束链。** 匹配 `restartCountAfter` 的成功调用会在 `include`／`exclude` 生效前删除该 agent 的链，且自身从不计数，因此 `list_agents → wait_agent → list_agents` 在每次等待后重新计数。失败或被拒绝的调用照常进入链，因此反复读取不存在的 job id 仍会收到提醒。
 - **不受跟踪的调用对链透明。** 被 `include`／`exclude` 排除的调用既不递增也不重置计数器，因此 `grep X → todo_write → grep X` 在 `todo_write` 被排除时仍算作连续两次 `grep X`——穿插进循环的记录类工具不能掩盖循环。
 - **被拒绝的调用也计数。** 检测位于 `tools/post-execute`，被 `tools/pre-execute` 监听器拒绝的调用同样会经过它；模型反复尝试被拒绝的调用，恰恰是需要打破的循环。
-- **忽略没有 agent 的调用。** 直接调用 `ctx.tools.execute()` 的调用方没有需要提醒的模型，也没有可作为键的活跃 agent 对象。
+- **忽略内部子调用和没有 agent 的调用。** 带有 `exec.parent` 的调用既不递增也不重置链；没有 agent 的调用没有需要提醒的模型，也没有可作为键的活跃 agent 对象。
 - **按 agent 分键，用户提示词时重置。** 一个 agent 的重复绝不会触发另一个 agent 的提醒；用户提示词（`agent/pre-step`）会删除提交该提示词的 agent 链，对象生命周期限制弱引用条目的寿命，无需 dispose（资源释放）监听器。
 - **仅驻留内存。** 从持久化恢复的会话以全新链开始——guard 是启发式提醒，而非记录在案的不变量，因此恢复后的提醒延后是可接受的代价。
 
 ### 提醒传递
 
-提醒随 post-execute 决策的 `additionalContexts`（来源为 `{kind: 'repeat-tool-reminder', form: 'notice', summary: '<tool> × <count>'}`）传递，绝不替换 `content`：用于审计的 `tool/result` 事件仍保留工具自己的输出。循环会缓冲这段上下文，并在该步骤的工具结果之后作为注入的 `user/message` 追加，会话将其渲染为普通的合成用户消息——模型可见、带有来源归属，且无需新会话事件即可从会话日志重建。guard 始终通过 `next()` 委派，并把提醒放在下游决策的上下文数组之前，因此两种决策变体（包括被阻止的调用）都会收到提醒，同时每个条目保留自己的来源与元数据。
+提醒随 post-execute 决策的 `additionalContexts`（来源为 `{kind: 'repeat-tool-reminder', form: 'notice', summary: '<tool> × <count>'}`）传递，绝不替换 `content`：用于审计的 `tool/result` 事件仍保留工具自己的输出。循环会缓冲这段上下文，并在该步骤的工具结果之后作为注入的 `user/message` 追加，会话将其渲染为普通的合成用户消息——模型可见、带有来源归属，且无需新会话事件即可从会话日志重建。guard 始终通过 `next()` 委派，并把提醒放在下游决策的上下文数组之前，因此两种决策变体（包括被阻止的调用）都会收到提醒，同时每个条目保留自己的来源与元数据，下游阻止也保留其反馈与结构化错误标识。
 
 ### 源码地图
 
@@ -186,11 +168,12 @@ The repeated calls are not making progress. Do not call this tool with these exa
 
 这些限制说明 guard 何时不合适。它们是当前包约束，不是任务积压。
 
-- **非错误重复与振荡采用精确规范匹配**——精确重复与两步振荡键基于深度键排序规范化，未报错且微调参数的调用会绕过这两项检测（而同工具连续错误、跨工具连续错误与同文件改写抖动仍可捕获微调参数后的重试／改写循环）。
-- **压缩（compaction）不会重置重复链**——跨越压缩检查点的重复链会继续计数（而 `[Context Meter]` 档位会随 `surface.replaceGeneration` 前进而自动重置）。
+- **仅精确匹配检测**——规范化是深度键排序，因此近似变体（稍作修改的路径、值内多余的空白）会绕过链；在没有需求证据前，不采用模糊匹配。
+- **压缩（compaction）不会重置链**——跨越压缩检查点的链会继续计数。
 - **仅提供建议**——尚未实现高阈值时升级为阻止形式，但 `PostToolDecision` 已支持阻止。
 - **subagent 之间不共享链**——链始终按 agent 隔离；父 agent 与其 subagent 重复相同调用也绝不合并。
-- **合理的幂等轮询超过阈值后仍会收到提醒**——可通过 `thresholds`／`exclude` 配置释放压力。
+- **合理的幂等轮询超过阈值后仍会收到提醒**，除非其工具列在 `restartCountAfter` 中——可通过 `thresholds`／`exclude`／`restartCountAfter` 配置释放压力。
+- **`restartCountAfter` 只匹配工具名**——列出 `job_output` 也会停止对重复非阻塞读取（未设置 `wait`）的提醒，jobs 提示词已劝阻这种用法。
 - **超过最高阈值后链不再提醒**——提醒只在精确达到所配置的次数时触发，超过后不会继续发送。
 
 <a id="dev-note"></a>
@@ -199,6 +182,8 @@ The repeated calls are not making progress. Do not call this tool with these exa
 <details>
 <summary>维护者的工作上下文——点击展开</summary>
 
-本开发备注是维护者的工作上下文：开放问题与尚未决定的探索方向。它明确不具权威性——已交付的行为与限制以上文和 `src/index.ts` 为准。
+本开发备注是维护者的工作上下文：开放问题与尚未决定的探索方向。它明确不具权威性——已交付的行为、限制与既定理由以上文、包代码和相关 Agent Note 为准。
+
+[repeat-tool-guard Agent Note](../../../.agents/notes/archived/feature/2026-07-08-repeat-tool-guard.md) 以旧包名记录了原始设计与备选方案；[改名台账](../../../.agents/notes/archived/architecture/2026-08-11-repository-naming-contract-and-rename-ledger.md) 记录了改名为 `repeat-tool-reminder` 及其原因。
 
 </details>

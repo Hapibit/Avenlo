@@ -11,12 +11,13 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { sep } from 'node:path'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import { ToolArgsError, defineTool } from '@deepseek-ai/dsh-tools'
 import type { GenericCallView, SearchResultView, ToolResult } from '@deepseek-ai/dsh-tools'
 import type { SpillRef } from '@deepseek-ai/dsh-spill'
-import { runRipgrep, toWorkdirRelative, trySaveFormattedResult } from './search-core.ts'
+import { classifySearchRun, runRipgrep, toWorkdirRelative, trySaveFormattedResult, withPartialDiagnostics } from './search-core.ts'
 import { globSearchMeta, searchViewFromMeta } from './presentation.ts'
 import { acceptedDirectCallValue } from './direct-call.ts'
+import { createExecHostSearch } from './exec-host.ts'
 
 /**
  * Default cap on paths retained inline by one `glob` call (the `globMaxResults`
@@ -35,129 +36,6 @@ export const GLOB_MAX_RESULTS = 100
  * alone never matches.
  */
 export const GLOB_VCS_EXCLUDES: readonly string[] = ['.git', '.svn', '.hg', '.bzr', '.jj', '.sl']
-
-/**
- * Default dependency, build-output, and tool-cache directory names excluded
- * under `--no-ignore --hidden` unless explicitly targeted by `input.path` or an
- * exact literal segment in `input.pattern`.
- */
-export const GLOB_DEFAULT_DIR_EXCLUDES: readonly string[] = [
-  'node_modules',
-  'dist',
-  'build',
-  'out',
-  '.dsh-build',
-  '.next',
-  '.nuxt',
-  '.svelte-kit',
-  '.output',
-  '.turbo',
-  '.cache',
-  '.parcel-cache',
-  '.vite',
-  'coverage',
-  'target',
-  '.gradle',
-  '__pycache__',
-  '.pytest_cache',
-  '.mypy_cache',
-  '.ruff_cache',
-  '.venv',
-  'venv',
-  '.tox',
-]
-
-const MAX_BRACE_EXPANSIONS = 256
-
-function splitTopLevelAlternatives(body: string): string[] {
-  const parts: string[] = []
-  let depth = 0
-  let start = 0
-  for (let i = 0; i < body.length; i++) {
-    const ch = body.charAt(i)
-    if (ch === '{') depth += 1
-    else if (ch === '}' && depth > 0) depth -= 1
-    else if (ch === ',' && depth === 0) {
-      parts.push(body.slice(start, i))
-      start = i + 1
-    }
-  }
-  parts.push(body.slice(start))
-  return parts
-}
-
-function findOuterBracePair(pattern: string): { open: number; close: number } | undefined {
-  let open = -1
-  let depth = 0
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern.charAt(i)
-    if (ch === '{') {
-      if (depth === 0) open = i
-      depth += 1
-    } else if (ch === '}' && depth > 0) {
-      depth -= 1
-      if (depth === 0) return { open, close: i }
-    }
-  }
-  return undefined
-}
-
-function expandBraces(pattern: string, remainingBudget = MAX_BRACE_EXPANSIONS): string[] {
-  const pair = findOuterBracePair(pattern)
-  if (pair === undefined || remainingBudget <= 1) return [pattern]
-  const prefix = pattern.slice(0, pair.open)
-  const body = pattern.slice(pair.open + 1, pair.close)
-  const suffix = pattern.slice(pair.close + 1)
-  const out: string[] = []
-  for (const alt of splitTopLevelAlternatives(body)) {
-    const budgetLeft = remainingBudget - out.length
-    if (budgetLeft <= 0) break
-    for (const expanded of expandBraces(`${prefix}${alt}${suffix}`, budgetLeft)) {
-      out.push(expanded)
-      if (out.length >= remainingBudget) break
-    }
-  }
-  return out
-}
-
-function normalizeSegments(raw: string): string[] {
-  const normalized = raw.replaceAll('\\', '/')
-  const isWinDrive = /^[A-Za-z]:(?:\/|$)/.test(normalized)
-  const isRooted = normalized.startsWith('/') || isWinDrive
-  const stack: string[] = []
-  for (const [index, seg] of normalized.split('/').entries()) {
-    if (index === 0 && isWinDrive) continue
-    if (seg.length === 0 || seg === '.') continue
-    if (seg === '..') {
-      const top = stack.at(-1)
-      if (top !== undefined && top !== '..') {
-        stack.pop()
-      } else if (!isRooted) {
-        stack.push('..')
-      }
-      continue
-    }
-    stack.push(seg)
-  }
-  return stack
-}
-
-function isDirExplicitlyTargeted(dirName: string, input: GlobInput): boolean {
-  if (input.path !== undefined) {
-    const isWin32 = process.platform === 'win32'
-    const lowerDir = dirName.toLowerCase()
-    for (const seg of normalizeSegments(input.path)) {
-      if (seg === dirName || (isWin32 && seg.toLowerCase() === lowerDir)) return true
-    }
-  }
-  for (const expanded of expandBraces(input.pattern)) {
-    for (const seg of normalizeSegments(expanded)) {
-      if (seg.includes('*') || seg.includes('?') || seg.includes('[')) continue
-      if (seg === dirName) return true
-    }
-  }
-  return false
-}
 
 /** Resolved glob-tool caps — plugin config after defaulting (see `Config` in index.ts). */
 export interface GlobToolCaps {
@@ -183,17 +61,25 @@ export interface GlobInput {
   path?: string
 }
 
+/** The canonical `glob` value a direct call produced, read back for over-cap staging. */
+interface GlobValue {
+  root: string
+  paths: string[]
+  /** Diagnostics of a partial search; absent when every path was searched. */
+  incomplete?: string
+}
+
 /**
  * Validate value constraints the schema DSL can't express: a non-blank
- * `pattern`, and a non-blank `path` when given. Throws a plain `Error` (an
- * ordinary tool argument error) otherwise.
+ * `pattern`, and a non-blank `path` when given. Throws `ToolArgsError`
+ * (`INVALID_ARGS`) otherwise.
  *
  * @param args - the schema-validated `glob` arguments.
  * @returns the accepted input, unchanged.
  */
 export function parseGlobArgs(args: { pattern: string; path?: string }): GlobInput {
-  if (args.pattern.trim().length === 0) throw new Error('pattern must be a non-empty string')
-  if (args.path !== undefined && args.path.trim().length === 0) throw new Error('path must be a non-empty string when given')
+  if (args.pattern.trim().length === 0) throw new ToolArgsError(['pattern must be a non-empty string'])
+  if (args.path !== undefined && args.path.trim().length === 0) throw new ToolArgsError(['path must be a non-empty string when given'])
   return { pattern: args.pattern, ...args.path !== undefined ? { path: args.path } : {} }
 }
 
@@ -204,28 +90,38 @@ export function parseGlobArgs(args: { pattern: string; path?: string }): GlobInp
  * search root rides behind `--` so a leading-dash path can never be parsed as
  * a flag. `--sort=modified` orders by modification time, `--no-ignore
  * --hidden` searches ignored and hidden files, and
- * {@link GLOB_VCS_EXCLUDES} keeps VCS metadata out.
+ * {@link GLOB_VCS_EXCLUDES} keeps VCS metadata out. Simple directory prefixes
+ * prune unrelated subtrees through directory-name globs without changing the
+ * search root, path separators, or symlink handling. The last matching glob
+ * wins. A fixed 8 KiB budget bounds added argv bytes; larger additions retain
+ * the original traversal, since even linear growth can exceed command-line limits.
  *
  * @param input - the validated arguments.
  * @returns the complete ripgrep argument vector (excluding the binary itself).
  */
 export function buildGlobCommand(input: GlobInput): string[] {
-  const defaultDirExcludes = GLOB_DEFAULT_DIR_EXCLUDES.filter(name => !isDirExplicitlyTargeted(name, input))
+  const directories = input.pattern.split('/').slice(0, -1)
+  const pruning: string[] = []
+  if (input.path === undefined && directories.length > 0
+    && directories.every(part => /^[\w .-]+$/.test(part) && part !== '.' && part !== '..' && !GLOB_VCS_EXCLUDES.includes(part))) {
+    // Trailing slashes admit directories only, never files with the same names.
+    const directoryGlob = `--glob={${[...new Set(directories)].join(',')}}/`
+    if (directoryGlob.length + '--glob=!**'.length + 2 <= 8 * 1024) {
+      pruning.push('--glob=!**', directoryGlob)
+    }
+  }
   const parts = [
     '--files',
+    ...pruning,
     `--glob=${input.pattern}`,
     '--sort=modified',
     '--no-ignore',
     '--hidden',
-    // Two negated globs per excluded name: the bare form prunes the directory
+    // Two negated globs per VCS name: the bare form prunes the directory
     // during traversal; the /** form still excludes the contents when the
     // search root is AT or INSIDE the directory (where the bare form,
     // matched against root-prefixed paths, never fires).
     ...GLOB_VCS_EXCLUDES.flatMap(name => [
-      `--glob=!**/${name}`,
-      `--glob=!**/${name}/**`,
-    ]),
-    ...defaultDirExcludes.flatMap(name => [
       `--glob=!**/${name}`,
       `--glob=!**/${name}/**`,
     ]),
@@ -337,37 +233,34 @@ export function sampleAcrossTopLevel(paths: readonly string[], maxItems: number,
  * @param seen - how many paths the complete result holds; always more than the page.
  * @param spillRef - the saved complete-result reference, or `undefined` when unsaved.
  * @returns the model-facing text.
- * @param readOnly Whether the operation must preserve the existing state.
  */
-export function formatGlobOutput(sample: GlobSample, seen: number, spillRef: SpillRef | undefined, readOnly = false): string {
+export function formatGlobOutput(sample: GlobSample, seen: number, spillRef: SpillRef | undefined): string {
   const basis = sample.total === seen
     ? '.'
     : `, sampled across ${sample.shown} of the ${sample.total} top-level entries this pattern matched instead of taken in modification-time order.`
       + (sample.shown < sample.total ? ' Narrow path to inspect a specific subtree.' : '')
-  return formatGlobPage(sample.items, seen, spillRef, basis, readOnly)
+  return formatGlobPage(sample.items, seen, spillRef, basis)
 }
 
 /** Format one bounded page and the recovery path for its complete sorted result. */
-function formatGlobPage(items: readonly string[], seen: number, spillRef: SpillRef | undefined, basis: string, readOnly = false): string {
+function formatGlobPage(items: readonly string[], seen: number, spillRef: SpillRef | undefined, basis: string): string {
   const body = items.join('\n')
   const recovery = spillRef !== undefined
     ? `Full sorted result stored at: ${spillRef.locator}. ${spillRef.retrievalHint}`
-    : readOnly
-      ? 'The complete result was not saved in read-only mode; narrow pattern or path to see more.'
-      : 'The complete result could not be saved; narrow pattern or path to see more.'
+    : 'The complete result could not be saved; narrow pattern or path to see more.'
   return `${body}\n\n(Showing ${items.length} of ${seen} paths${basis} ${recovery})`
 }
 
 /** Bound and format one canonical path list for the Native surface relative to its search root. */
-function renderGlobPaths(paths: string[], caps: GlobToolCaps, root: string, spillRef?: SpillRef, readOnly = false): string {
+function renderGlobPaths(paths: string[], caps: GlobToolCaps, root: string, spillRef?: SpillRef): string {
   if (paths.length === 0) return 'No files found'
   // A result that fits is shown whole, untouched: modification-time order is the
   // tool's contract, and over a complete result it is what answers age questions.
   if (paths.length <= caps.maxResults) return paths.join('\n')
   if (!caps.sampleOverCapGlobResults) {
-    return formatGlobPage(paths.slice(0, caps.maxResults), paths.length, spillRef, '.', readOnly)
+    return formatGlobPage(paths.slice(0, caps.maxResults), paths.length, spillRef, '.')
   }
-  return formatGlobOutput(sampleAcrossTopLevel(paths, caps.maxResults, root), paths.length, spillRef, readOnly)
+  return formatGlobOutput(sampleAcrossTopLevel(paths, caps.maxResults, root), paths.length, spillRef)
 }
 
 /**
@@ -418,26 +311,22 @@ export function presentGlobResult(_args: { pattern: string; path?: string }, res
 }
 
 /**
- * Register the `glob` tool and its scope-aware system-prompt guidance.
+ * Register the `glob` tool and its system-prompt guidance with the same lifetime.
  *
  * @param ctx - the plugin context; registrations are effects scoped to it, and
  *   execution uses its `subprocess` service.
  * @param caps - the deployment's resolved glob caps (plugin config after defaulting).
  */
 export function applyGlobTool(ctx: Context, caps: GlobToolCaps): void {
-  ctx.systemPrompt.section({
-    name: 'tool:glob',
-    order: ctx.systemPrompt.getSectionOrder('TOOL_GLOB'),
-    text: ({ scope }) => ctx.tools.get('glob', scope) === undefined
-      ? ''
-      : 'Use the glob tool — not shell find — to discover files by path pattern.',
-  })
-
+  const searchExecHost = createExecHostSearch(ctx)
   const overCapDescription = caps.sampleOverCapGlobResults ? 'is sampled across top-level entries' : 'keeps the first paths'
   const tool = defineTool({
     name: 'glob',
-    planAccess: 'read',
-    isConcurrencySafe: () => true,
+    guidance: {
+      order: 'TOOL_GLOB',
+      text: 'Use the glob tool — not shell find — to discover files by path pattern.',
+      retirement: 'The glob tool is no longer available. Its guidance no longer applies.',
+    },
     description: 'Find files, not directories, whose paths match a glob pattern, including hidden and ignored files. '
       + `Returns up to ${caps.maxResults} paths in modification-time order; a larger result ${overCapDescription} `
       + 'and reports where the complete list was saved.',
@@ -451,6 +340,9 @@ export function applyGlobTool(ctx: Context, caps: GlobToolCaps): void {
       path: { type: 'string', description: 'Directory to search in. Defaults to the session workspace; a relative path resolves against it.' },
     },
     timeoutMs: caps.timeoutMs,
+    host: 'bound',
+    // Path listing records no file observation; over-cap spilling runs in model-ordered post-execute.
+    isConcurrencySafe: () => true,
     output: {
       schema: {
         type: 'object',
@@ -458,9 +350,18 @@ export function applyGlobTool(ctx: Context, caps: GlobToolCaps): void {
         properties: {
           root: { type: 'string', required: true },
           paths: { type: 'array', required: true, items: { type: 'string' } },
+          incomplete: {
+            type: 'string',
+            description: "Ripgrep's diagnostics for what it could not search, present only when part of the search "
+              + 'failed; the paths are everything ripgrep found in the paths it could search. Empty when ripgrep '
+              + 'printed no diagnostics.',
+          },
         },
       },
-      render: (_args, value) => [{ type: 'text', text: renderGlobPaths(value.paths, caps, value.root) }],
+      render: (_args, value) => [{
+        type: 'text',
+        text: withPartialDiagnostics(renderGlobPaths(value.paths, caps, value.root), value.incomplete),
+      }],
       presentationMeta: (_args, value) => {
         const page = globCardPage(value.paths, caps, value.root)
         return globSearchMeta({ items: page.items, truncated: page.truncated, seen: value.paths.length }, caps.maxMetaBytes)
@@ -468,9 +369,11 @@ export function applyGlobTool(ctx: Context, caps: GlobToolCaps): void {
     },
     async execute(args, exec) {
       const input = parseGlobArgs(args)
-      const run = await runRipgrep(ctx, exec, 'glob', buildGlobCommand(input), caps.rawOutputMaxBytes, caps.graceMs, caps.stderrMaxBytes)
+      const argv = buildGlobCommand(input)
+      const run = exec.host === undefined
+        ? await runRipgrep(ctx, exec, 'glob', argv, caps.rawOutputMaxBytes, caps.graceMs, caps.stderrMaxBytes)
+        : await searchExecHost(exec, exec.host, 'glob', argv, caps.rawOutputMaxBytes)
       const root = input.path === undefined ? '.' : toWorkdirRelative(input.path, run.workdir)
-      if (run.noMatches) return { root, paths: [] }
 
       const all: string[] = []
       for (const line of run.stdout.split('\n')) {
@@ -478,7 +381,9 @@ export function applyGlobTool(ctx: Context, caps: GlobToolCaps): void {
         const displayPath = toWorkdirRelative(line, run.workdir)
         all.push(displayPath)
       }
-      return { root, paths: all }
+      const outcome = classifySearchRun('glob', run, all.length)
+      if (outcome.error !== undefined) throw outcome.error
+      return { root, paths: all, ...outcome.incomplete !== undefined ? { incomplete: outcome.incomplete } : {} }
     },
     presentCall: presentGlobCall,
     presentResult: presentGlobResult,
@@ -487,15 +392,17 @@ export function applyGlobTool(ctx: Context, caps: GlobToolCaps): void {
 
   ctx.on('tools/post-execute', async (exec, result, next) => {
     const decision = await next()
-    const value = acceptedDirectCallValue(ctx, tool, exec, result, decision) as { root: string; paths: string[] } | undefined
+    const value = acceptedDirectCallValue(tool, exec, result, decision) as GlobValue | undefined
     if (value === undefined) return decision
     const paths = value.paths
     if (paths.length <= caps.maxResults) return decision
-    const readOnly = ctx.tools.isReadOnly(exec)
-    const spillRef = readOnly ? undefined : await trySaveFormattedResult(ctx, exec, 'glob-results.txt', paths.join('\n'))
+    const spillRef = await trySaveFormattedResult(ctx, exec, 'glob-results.txt', paths.join('\n'))
     return {
       kind: 'accept',
-      content: [{ type: 'text', text: renderGlobPaths(paths, caps, value.root, spillRef, readOnly) }],
+      content: [{
+        type: 'text',
+        text: withPartialDiagnostics(renderGlobPaths(paths, caps, value.root, spillRef), value.incomplete),
+      }],
       ...decision.additionalContexts !== undefined ? { additionalContexts: decision.additionalContexts } : {},
     }
   })

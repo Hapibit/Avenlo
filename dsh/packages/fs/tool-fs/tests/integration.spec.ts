@@ -4,24 +4,30 @@
  * policy-service dependency. Assertions read files back byte-for-byte rather than trusting tool
  * messages.
  */
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { executeToolFixture, executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 
+import * as PtcToolRegistry from '@deepseek-ai/dsh-tool-registry-ptc'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { mountAgentLoopTestDependencies, provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import { PtcRuntime, type PtcRunRequest, type PtcRunResult, type PtcRunSpec } from '@deepseek-ai/dsh-ptc-runtime'
+import { PtcInspectableValue, PtcRuntime, type PtcRunRequest, type PtcRunResult, type PtcRunSpec } from '@deepseek-ai/dsh-ptc-runtime'
 import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy'
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { FsVersion } from '@deepseek-ai/dsh-fs'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { TOOL_ABORTED_BEFORE_DISPATCH } from '@deepseek-ai/dsh-tools'
 import { LocalFileSystem } from '@deepseek-ai/dsh-fs-local'
 import * as FsPolicy from '@deepseek-ai/dsh-fs-observation-policy'
 import * as ToolFs from '@deepseek-ai/dsh-tool-fs'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 const testToolSignal = new AbortController().signal
 
@@ -33,9 +39,9 @@ const session = { header: { get cwd() { return dir } } }
 
 let callCounter = 0
 function call(name: string, args: unknown) {
-  return ctx.tools.execute({
+  return executeToolFixture(ctx, {
     signal: testToolSignal,
-    callId: ToolCallId(`call-${++callCounter}`),
+    callId: brandString<ToolCallId>(`call-${++callCounter}`),
     name,
     arguments: args,
     agent: { session } as never,
@@ -56,15 +62,18 @@ afterEach(async () => {
 })
 
 // --------------------------------------------------------------------------
-// DEFAULT deployment: the policy gate plugin is loaded.
+// GUARDED deployment: the policy gate plugin is loaded (shipped compositions leave it disabled).
 // --------------------------------------------------------------------------
-describe('default deployment (with dsh-fs-observation-policy)', () => {
+describe('guarded deployment (with dsh-fs-observation-policy)', () => {
   beforeEach(async () => {
     dir = await mkdtemp(join(tmpdir(), 'dsh-tool-fs-'))
     ctx = new Context()
     provideWorkingDirectoryFixture(ctx)
+    await ctx.plugin(PersistedSessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(LocalFileSystem, { cwd: dir })
     await ctx.plugin(FsPolicy)
     fiber = await ctx.plugin(ToolFs)
@@ -241,48 +250,6 @@ describe('default deployment (with dsh-fs-observation-policy)', () => {
       const result = await call('edit', { file_path: 'a.txt', old_string: 'two', new_string: 'three' })
       expect(result.isError).toBe(false)
       expect(await readFile(join(dir, 'a.txt'), 'utf8')).toBe('one three')
-      expect(text(result)).toBe(`The file ${join(dir, 'a.txt')} has been updated successfully (line 1).`)
-    })
-
-    it('reports modified line-range receipts for multi-line, deletion, and CRLF-normalized no-op edits', async () => {
-      await writeFile(join(dir, 'multi.txt'), 'l1\nl2\nl3\nl4\n')
-      await call('read', { file_path: 'multi.txt' })
-      const multi = await call('edit', { file_path: 'multi.txt', old_string: 'l2\nl3', new_string: 'L2\nL3' })
-      expect(multi.isError).toBe(false)
-      expect(text(multi)).toBe(`The file ${join(dir, 'multi.txt')} has been updated successfully (lines 2–3).`)
-
-      const del1 = await call('edit', { file_path: 'multi.txt', old_string: 'l1\n', new_string: '' })
-      expect(del1.isError).toBe(false)
-      expect(text(del1)).toBe(`The file ${join(dir, 'multi.txt')} has been updated successfully (at line 1).`)
-
-      await writeFile(join(dir, 'crlf.txt'), 'alpha\r\nbeta\r\n')
-      await call('read', { file_path: 'crlf.txt' })
-      const noop = await call('edit', { file_path: 'crlf.txt', old_string: 'alpha\r\nbeta', new_string: 'alpha\nbeta' })
-      expect(noop.isError).toBe(false)
-      expect(text(noop)).toBe(`The file ${join(dir, 'crlf.txt')} has been updated successfully.`)
-    })
-
-    it('surfaces self-correcting FS_EDIT_NOT_FOUND diagnostics for CRLF, lone CR, indentation, and nearest lines', async () => {
-      await writeFile(join(dir, 'crlf.txt'), '  const value = 1\r\n  const other = 2\r\n')
-      await call('read', { file_path: 'crlf.txt' })
-      const wsFail = await call('edit', { file_path: 'crlf.txt', old_string: 'const value = 1\nconst other = 2', new_string: 'const value = 2\nconst other = 2' })
-      expect(wsFail.isError).toBe(true)
-      expect(wsFail.error).toMatchObject({ info: { code: 'FS_EDIT_NOT_FOUND' } })
-      expect(text(wsFail)).toContain('Indentation or whitespace mismatch at lines 1–2')
-      expect(text(wsFail)).toContain('(file uses CRLF line endings)')
-
-      const nearFail = await call('edit', { file_path: 'crlf.txt', old_string: 'const value = 99', new_string: 'const value = 2' })
-      expect(nearFail.isError).toBe(true)
-      expect(nearFail.error).toMatchObject({ info: { code: 'FS_EDIT_NOT_FOUND' } })
-      expect(text(nearFail)).toContain('Nearest similar content near line 1')
-      expect(text(nearFail)).toContain('(file uses CRLF line endings)')
-
-      await writeFile(join(dir, 'lone-cr.txt'), 'alpha\rbeta\rgamma')
-      await call('read', { file_path: 'lone-cr.txt' })
-      const crFail = await call('edit', { file_path: 'lone-cr.txt', old_string: 'alpha\nbeta', new_string: 'ALPHA\nBETA' })
-      expect(crFail.isError).toBe(true)
-      expect(crFail.error).toMatchObject({ info: { code: 'FS_EDIT_NOT_FOUND' } })
-      expect(text(crFail)).toContain('lone \\r line endings prevented a literal match at lines 1–2')
     })
   })
 
@@ -372,15 +339,18 @@ describe('default deployment (with dsh-fs-observation-policy)', () => {
 })
 
 // --------------------------------------------------------------------------
-// BARE deployment: the tool suite WITHOUT the policy gate.
+// BARE deployment: the tool suite WITHOUT the policy gate, as the shipped compositions run.
 // --------------------------------------------------------------------------
 describe('bare provider (no dsh-fs-observation-policy)', () => {
   beforeEach(async () => {
     dir = await mkdtemp(join(tmpdir(), 'dsh-tool-fs-bare-'))
     ctx = new Context()
     provideWorkingDirectoryFixture(ctx)
+    await ctx.plugin(PersistedSessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(LocalFileSystem, { cwd: dir })
     fiber = await ctx.plugin(ToolFs)
   })
@@ -390,6 +360,27 @@ describe('bare provider (no dsh-fs-observation-policy)', () => {
     const result = await call('read', { file_path: 'a.txt' })
     expect(result.isError).toBe(false)
     expect(text(result)).toContain('1: alpha')
+  })
+
+  it('reports a host metadata fault as a typed filesystem failure', async () => {
+    await symlink(join(dir, 'loop'), join(dir, 'loop'))
+    const result = await call('read', { file_path: 'loop' })
+    expect(result.isError).toBe(true)
+    expect(result.error?.info).toEqual({ name: 'FsError', code: 'FS_IO_ERROR' })
+  })
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('reports unreadable content as FS_PERMISSION_DENIED', async () => {
+    const file = join(dir, 'locked.txt')
+    await writeFile(file, 'secret')
+    await chmod(file, 0o000)
+    try {
+      const result = await call('read', { file_path: 'locked.txt' })
+      expect(result.isError).toBe(true)
+      expect(result.error?.info).toEqual({ name: 'FsError', code: 'FS_PERMISSION_DENIED' })
+      expect(text(result)).toContain('permission denied')
+    } finally {
+      await chmod(file, 0o600)
+    }
   })
 
   it('write unconditionally creates a new file', async () => {
@@ -448,8 +439,11 @@ describe('per-session cwd', () => {
     sessionDir = await mkdtemp(join(tmpdir(), 'dsh-tool-fs-session-'))
     ctx = new Context()
     provideWorkingDirectoryFixture(ctx)
+    await ctx.plugin(PersistedSessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(LocalFileSystem, { cwd: dir }) // config.cwd = dir, NOT sessionDir
     await ctx.plugin(FsPolicy)
     fiber = await ctx.plugin(ToolFs)
@@ -457,9 +451,9 @@ describe('per-session cwd', () => {
   afterEach(async () => { await rm(sessionDir, { recursive: true, force: true }) })
 
   const callIn = (sessionObj: object, name: string, args: unknown) =>
-    ctx.tools.execute({
+    executeToolFixture(ctx, {
       signal: testToolSignal,
-      callId: ToolCallId(`call-${++callCounter}`),
+      callId: brandString<ToolCallId>(`call-${++callCounter}`),
       name,
       arguments: args,
       agent: { session: sessionObj } as never,
@@ -487,15 +481,18 @@ describe('per-session cwd', () => {
 
 // --------------------------------------------------------------------------
 // Abort-through-the-tool, tool-tier concurrency, and the fs/observed contract —
-// all through ctx.tools.execute() against the REAL backend + policy.
+// all through executeToolFixture() against the REAL backend + policy.
 // --------------------------------------------------------------------------
 describe('signal, concurrency, and the fs/observed contract', () => {
   beforeEach(async () => {
     dir = await mkdtemp(join(tmpdir(), 'dsh-tool-fs-'))
     ctx = new Context()
     provideWorkingDirectoryFixture(ctx)
+    await ctx.plugin(PersistedSessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(LocalFileSystem, { cwd: dir })
     await ctx.plugin(FsPolicy)
     fiber = await ctx.plugin(ToolFs)
@@ -503,9 +500,9 @@ describe('signal, concurrency, and the fs/observed contract', () => {
 
   const session = { header: { get cwd() { return dir } } }
   const callSig = (signal: AbortSignal, name: string, args: unknown) =>
-    ctx.tools.execute({ callId: ToolCallId(`c-${++callCounter}`), name, arguments: args, agent: { session } as never, signal })
+    executeToolFixture(ctx, { callId: brandString<ToolCallId>(`c-${++callCounter}`), name, arguments: args, agent: { session } as never, signal })
   const callOwned = (name: string, args: unknown) =>
-    ctx.tools.execute({ signal: testToolSignal, callId: ToolCallId(`c-${++callCounter}`), name, arguments: args, agent: { session } as never })
+    executeToolFixture(ctx, { signal: testToolSignal, callId: brandString<ToolCallId>(`c-${++callCounter}`), name, arguments: args, agent: { session } as never })
 
   it('a pre-aborted registry call skips read/write/edit with ABORTED_BEFORE_DISPATCH', async () => {
     await writeFile(join(dir, 'a.txt'), 'hello')
@@ -602,7 +599,7 @@ describe('signal, concurrency, and the fs/observed contract', () => {
 
 
 describe('current working directory', () => {
-  it('routes subsequent files to the new directory while keeping the original permission root', async () => {
+  it('routes subsequent files to the new directory, and the permission root follows the directory there and back', async () => {
     dir = await mkdtemp(join(tmpdir(), 'dsh-tool-fs-current-'))
     const next = join(dir, 'next')
     await mkdir(next)
@@ -612,33 +609,33 @@ describe('current working directory', () => {
     try {
       await ctx.plugin(LocalFileSystem, { cwd: dir })
       await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
-      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(AgentLoop, {})
       await ctx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot: dir })
       fiber = await ctx.plugin(ToolFs)
       const handle = await ctx.agents.create({
-        sessionId: SessionId('current-directory-files'), meta: { cwd: dir },
+        sessionId: brandString<SessionId>('current-directory-files'), meta: { cwd: dir },
         agentOptions: { provider: 'mock', model: 'mock' },
       })
       const agent = handle.agent
       const session = agent.session
-      const policy = ctx.sandboxPolicy.resolve({ session })
       await ctx.workingDirectory.set(agent, next)
       const current = ctx.workingDirectory.get(session)
-      const read = await ctx.tools.execute({
-        signal: testToolSignal, callId: ToolCallId('read-current'), name: 'read',
+      expect(ctx.sandboxPolicy.resolve({ session }).workspaceRoot).toBe(current)
+      const read = await executeToolFixture(ctx, {
+        signal: testToolSignal, callId: brandString<ToolCallId>('read-current'), name: 'read',
         arguments: { file_path: 'note.txt' }, agent,
       })
       expect(read.isError).toBe(false)
       expect(text(read)).toContain('current')
       expect(read.meta).toMatchObject({ path: join(current, 'note.txt') })
-      const write = await ctx.tools.execute({
-        signal: testToolSignal, callId: ToolCallId('write-current'), name: 'write',
+      const write = await executeToolFixture(ctx, {
+        signal: testToolSignal, callId: brandString<ToolCallId>('write-current'), name: 'write',
         arguments: { file_path: 'created.txt', content: 'new' }, agent,
       })
       expect(write.isError).toBe(false)
       expect(write.meta).toEqual({ operation: 'create', path: join(current, 'created.txt'), diffs: [] })
-      const edit = await ctx.tools.execute({
-        signal: testToolSignal, callId: ToolCallId('edit-current'), name: 'edit',
+      const edit = await executeToolFixture(ctx, {
+        signal: testToolSignal, callId: brandString<ToolCallId>('edit-current'), name: 'edit',
         arguments: { file_path: 'created.txt', old_string: 'new', new_string: 'edited' }, agent,
       })
       expect(edit.isError).toBe(false)
@@ -652,15 +649,16 @@ describe('current working directory', () => {
         async run(spec: PtcRunSpec): Promise<PtcRunResult> {
           const read = spec.bindings.find(binding => binding.global === 'tools')?.functions.read
           if (read === undefined) throw new Error('missing read binding')
-          const value = await read({ file_path: 'note.txt' })
+          const resolved = await read({ file_path: 'note.txt' })
+          const value = resolved instanceof PtcInspectableValue ? resolved.value : resolved
           expect(JSON.stringify(value)).toContain('current')
-          return { logs: [], value }
+          return { output: [], value }
         }
       }
       await ctx.plugin(ReadBindingRuntime)
-      agent.ctx.tools.presentAs('ptc')
-      const nested = await ctx.tools.execute({
-        signal: testToolSignal, callId: ToolCallId('ptc-read-current'), name: 'run_code',
+      await agent.ctx.plugin(PtcToolRegistry)
+      const nested = await executeModelToolFixture(ctx, {
+        signal: testToolSignal, callId: brandString<ToolCallId>('ptc-read-current'), name: 'run_code',
         arguments: { code: 'return await tools.read({file_path: "note.txt"})', description: 'Read the current note' }, agent,
       })
       expect(nested.isError).toBe(false)
@@ -671,7 +669,8 @@ describe('current working directory', () => {
       expect(write.meta).toMatchObject({ path: join(current, 'created.txt') })
       expect(await readFile(join(next, 'created.txt'), 'utf8')).toBe('edited')
       await expect(readFile(join(dir, 'created.txt'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
-      expect(ctx.sandboxPolicy.resolve({ session }).workspaceRoot).toBe(policy.workspaceRoot)
+      expect(ctx.sandboxPolicy.resolve({ session }).workspaceRoot).toBe(ctx.workingDirectory.get(session))
+      expect(ctx.workingDirectory.get(session)).not.toBe(current)
       expect(session.header.cwd).toBe(dir)
     } finally {
       await ctx.fiber.dispose()

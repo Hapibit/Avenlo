@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Use this package for advisory loop-hygiene, edit-thrash, context-pressure, and pre-completion verification nudges without vetoing tool calls. On `tools/post-execute`, it flags consecutive identical calls, `A->B->A->B` oscillations, same-tool or cross-tool error streaks, and per-turn same-file edit thrashing. It also optionally injects `[Context Meter]` notices (`>=72%`, `>=88%`) on `agent/pre-step` and a Freehand-compliant verification steer on `agent/turn-stopping`. Per-agent state resets on each user message; `dsh` base enables repeat thresholds `[3, 5, 8]` and edit thresholds `[4, 7]`.
+This package helps a model escape loops in which it calls the same tool with identical arguments without making progress. At configured repeat counts, it asks the model to inspect the previous result and change approach or finish. The reminder is advisory: it never blocks or delays a legitimate repeated call. Repeats are tracked separately for each agent and cleared by a new user message. The `dsh` base bundle enables the package with reminders at 3, 5, and 8 repeats.
 
 ## Table of Contents
 
@@ -29,7 +29,7 @@ Mount this plugin when the model should catch itself looping on identical tool c
 
 ### When to choose it
 
-Choose it when the model works autonomously for long stretches and you want advisory nudges to break stuck call loops, `A -> B -> A -> B` oscillations, consecutive error streaks, same-file edit thrashing, high context pressure, or unverified edits before turn stop. Avoid or narrow it with `exclude` when legitimate idempotent polling would trigger unwanted reminders; for non-error, non-edit calls with tweaked arguments, exact-repeat and 2-step oscillation detection still compare canonicalized arguments rather than fuzzy similarity.
+Choose it when the model works autonomously for long stretches and a stuck loop is the failure you want to break with advice rather than force. Avoid it when identical repeats are legitimate and must run undisturbed — the guard only reminds, and a reminder is a small extra message after the repeated call — and when near-identical variants must be caught, because only exact repeats (same tool, same arguments regardless of property order) are detected.
 
 ### Setting the thresholds and scope
 
@@ -38,45 +38,26 @@ When you want to change when reminders fire or which tools they cover, mount the
 ```yaml
 - name: '@deepseek-ai/dsh-repeat-tool-reminder'
   config:
-    thresholds: [3, 5, 8]              # remind at 3, 5, and 8 consecutive repeats or same-tool errors
-    include: []                        # track every tool; list patterns to track only some
-    exclude: [todo_write]              # never track these tools
-    argumentsPreviewChars: 500         # cap on arguments shown in the detailed reminder
-    crossToolErrorThresholds: [3, 5]   # optional cross-tool consecutive error thresholds (default [])
-    fileEditThresholds: [4, 7]         # per-turn same-file edit-thrash thresholds (default [4, 7], [] disables)
-    preCompletionVerify: false         # optional one-shot pre-completion verification steer on agent/turn-stopping
-    contextPressureMeter: false        # optional coarse [Context Meter] notice at >= 72% / >= 88%
+    thresholds: [3, 5, 8]        # remind at 3, 5, and 8 consecutive repeats
+    include: []                  # track every tool; list patterns to track only some
+    exclude: [todo_write]        # never track these tools
+    restartCountAfter: [wait_agent] # these calls restart the count without counting
+    argumentsPreviewChars: 500   # cap on arguments shown in the detailed reminder
 ```
 
 | Field | Default | Meaning |
 |---|---|---|
-| `thresholds` | `[3, 5, 8]` | Consecutive exact-repeat counts (and same-tool consecutive error counts) that trigger a reminder |
+| `thresholds` | `[3, 5, 8]` | Repeat counts that trigger a reminder |
 | `include` | `[]` | Only these tools are tracked; empty means every tool |
 | `exclude` | `[]` | These tools are never tracked; calls to them neither count nor reset |
+| `restartCountAfter` | `[]` | Successful calls to these tools end the count without counting, while failed calls count as usual; the `dsh` base bundle lists `wait_agent`, `job_output`, and `ask_user_question`, so waiting for a subagent, a background job, or a user answer draws no reminder |
 | `argumentsPreviewChars` | `500` | How many characters of the repeated arguments the detailed reminder shows |
-| `crossToolErrorThresholds` | `[]` | Consecutive error thresholds across *different* tools (`isError === true`); empty disables |
-| `fileEditThresholds` | `[4, 7]` | Per-turn edit-count thresholds on the same file path (`edit`, `write`, `edit_file`, `write_file`, `str_replace_editor`, `avenlo_graph_write`, `avenlo_graph_patch`); pass `[]` to disable |
-| `preCompletionVerify` | `false` | When `true`, listens on `agent/turn-stopping` and steers at most once per turn if mutating edits occurred without a subsequent passing verification check |
-| `contextPressureMeter` | `false` | When `true`, injects a cache-safe 1-line `[Context Meter]` notice on `agent/pre-step` at most once per pressure tier (`>= 72%`, `>= 88%`) per compaction generation |
 
 Invalid configuration fails at startup with a clear error — an empty `thresholds` list, a repeat count below 2, or a duplicate — never a silent change of behavior. The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-repeat-tool-reminder) documents every accepted value.
 
 ### What you get
 
-On `tools/post-execute`, at most one reminder is emitted per tool call in strict priority order (never stacked):
-
-1. **Exact consecutive repeats (`thresholds`)**: a gentle nudge at `thresholds[0]` (`3`), followed by detailed reminders at later thresholds (`5`, `8`) naming the tool, count, and truncated canonical arguments.
-2. **2-step oscillation (`A -> B -> A -> B`)**: tracks a 6-call sliding window and nudges on complete alternating cycles (`>= 2`, i.e., the 4th, 6th, ... alternating call).
-3. **Same-tool consecutive errors (`thresholds`)**: fires when the same tool returns `isError === true` consecutively (even if arguments change) at configured `thresholds`.
-4. **Cross-tool consecutive errors (`crossToolErrorThresholds`)**: when enabled, fires when consecutive failing calls span multiple distinct tools (`anyErrorStreak > errorCount`).
-5. **Same-file edit thrashing (`fileEditThresholds`)**: tracks per-turn edits per normalized path across file and graph mutation tools (`[4, 7]` by default) and nudges the model to re-read the section and isolate root cause instead of patch-on-patch edits.
-
-Additionally, two optional lifecycle hooks are available:
-
-- **`[Context Meter]` (`contextPressureMeter: true`)**: on `agent/pre-step`, measures session token usage against `min(compactionBudget, contextWindow)` (or `contextWindow` when no compaction budget is resolved) and appends a single cache-safe 1-line `[Context Meter]` notice at most once per pressure tier (`>= 72%` tier 1, `>= 88%` tier 2) per compaction `surface.replaceGeneration`.
-- **Pre-completion verification gate (`preCompletionVerify: true`)**: Freehand-compliant listener on `agent/turn-stopping` that invokes `agent.steer(...)` at most once per turn if files or graph nodes were mutated without a subsequent passing verification check (shell/test/check/lint/build/read-back tool) or if the latest verification check failed.
-
-A fresh user message clears per-agent loop, oscillation, error, and edit counters (retaining `[Context Meter]` tier state for the current compaction generation), and non-user turn starters (`pet`/`voice`/`goal`/`schedule`) reset per-turn edit-thrash and pre-completion verification state at `step === 1`. Reminders appear attributed to `{ kind: 'repeat-tool-reminder', form: 'notice' }`.
+With the defaults, a model that repeats the same call with identical arguments receives a short reminder on the third repeat — to analyze the previous result before calling again — and detailed reminders on the fifth and eighth, naming the tool and the repeated arguments so it can decide whether to change approach, gather more evidence, or finish. Only model-direct calls count, including `run_code`; calls inside a PTC program neither increment nor reset the count. A new user message clears the count, so a fresh instruction is never treated as a loop. The `dsh` base bundle also lists `wait_agent`, `job_output`, and `ask_user_question` in `restartCountAfter`, so waiting repeatedly for a subagent, a background job, or a user answer draws no reminder, and lists `todo_write`, `team_task_update`, and `update_goal` in `exclude`, so these updates between repeated calls do not hide a loop. Reminders appear in the conversation after the repeated call's result, attributed to the plugin, so the model reads them like any other message.
 
 -----
 
@@ -101,15 +82,16 @@ The guard is built on four commitments:
 
 Each agent's chain is keyed by `(tool name, canonical arguments)` — two calls with the same tool and canonically identical arguments (property order ignored) count as consecutive, and a different tracked call resets the count to 1. The chain lives in a `WeakMap<Agent, Chain>`.
 
+- **`restartCountAfter` calls end the chain.** A successful call matching `restartCountAfter` deletes the agent's chain before `include`/`exclude` apply and never counts, so `list_agents → wait_agent → list_agents` starts a new count after each wait. A failed or denied call goes through the normal chain, so hammering an unknown job id still draws reminders.
 - **Untracked calls are transparent to the chain.** A call excluded by `include`/`exclude` neither increments nor resets the counter, so `grep X → todo_write → grep X` still counts as two consecutive `grep X` when `todo_write` is excluded — bookkeeping tools interleaved into a loop do not launder it.
 - **Denied calls count.** Detection sits on `tools/post-execute`, which also runs for calls a `tools/pre-execute` listener denied; a model hammering a denied call is exactly the loop worth breaking.
-- **Calls without an agent are ignored.** A direct `ctx.tools.execute()` caller has no model to remind and no live agent object to key on.
+- **Nested calls and calls without an agent are ignored.** Calls with `exec.parent` neither increment nor reset the chain; calls without an agent have no model to remind or live agent object to key on.
 - **Per-agent keying, reset on user prompts.** One agent's repetition never trips another's reminder; a user prompt (`agent/pre-step`) deletes the submitting agent's chain, and object lifetime bounds the weak entry without a disposal listener.
 - **In-memory only.** A session resumed from persistence starts with a fresh chain — the guard is a heuristic nudge, not a logged invariant, so reminders after a resume are the accepted cost.
 
 ### Reminder delivery
 
-Reminders ride the post-execute decision's `additionalContexts` (source `{kind: 'repeat-tool-reminder', form: 'notice', summary: '<tool> × <count>'}`), never a `content` replacement: the `tool/result` event stays the tool's own output for audit. The loop buffers the context and appends it as an injected `user/message` after the step's tool results, which the session renders as a plain synthetic user message — model-visible, source-attributed, and reconstructable from the session log with no new session event. The guard always delegates via `next()` and prepends its reminder to the downstream decision's context array, so both decision variants (a blocked call included) still get the nudge while every entry retains its own source and metadata.
+Reminders ride the post-execute decision's `additionalContexts` (source `{kind: 'repeat-tool-reminder', form: 'notice', summary: '<tool> × <count>'}`), never a `content` replacement: the `tool/result` event stays the tool's own output for audit. The loop buffers the context and appends it as an injected `user/message` after the step's tool results, which the session renders as a plain synthetic user message — model-visible, source-attributed, and reconstructable from the session log with no new session event. The guard always delegates via `next()` and prepends its reminder to the downstream decision's context array, so both decision variants (a blocked call included) still get the nudge while every entry retains its own source and metadata and a downstream block keeps its feedback and structured error identity.
 
 ### Source map
 
@@ -186,11 +168,12 @@ Append-only; newly visible content follows the reusable request prefix and does 
 
 These limits define when the guard is a poor fit. They are current package constraints, not a task backlog.
 
-- **Exact canonical matching for non-error repeat/oscillation detection** — exact-repeat and 2-step oscillation keys use deep key-sort canonicalization, so non-error calls with tweaked arguments evade those two detectors (while same-tool error streaks, cross-tool error streaks, and same-file edit thrashing still catch argument-tweaked retry/edit loops).
-- **Compaction does not reset repeat chains** — a repeat chain spanning a compaction checkpoint keeps counting (whereas `[Context Meter]` tiers automatically reset when `surface.replaceGeneration` advances).
+- **Exact-match detection only** — canonicalization is a deep key-sort, so near-identical variants (a tweaked path, extra whitespace inside a value) evade the chain; fuzzy matching is rejected pending evidence of need.
+- **Compaction does not reset chains** — a chain spanning a compaction checkpoint keeps counting.
 - **Advisory only** — escalating to a blocking form at a high threshold is not implemented, though `PostToolDecision` already supports blocking.
 - **No subagent chain-sharing** — chains stay isolated per agent; a parent and its subagent repeating the same call never combine.
-- **Legitimate idempotent polling still draws nudges** past the thresholds — the pressure valves are the `thresholds`/`exclude` config.
+- **Legitimate idempotent polling still draws nudges** past the thresholds unless its tool is listed in `restartCountAfter` — the pressure valves are the `thresholds`/`exclude`/`restartCountAfter` config.
+- **`restartCountAfter` matches tool names only** — listing `job_output` also stops reminders for repeated non-blocking reads (`wait` unset), which the jobs prompt already discourages.
 - **Past the highest threshold a chain goes silent** — reminders fire only at exact configured counts, never beyond them.
 
 <a id="dev-note"></a>
@@ -199,6 +182,8 @@ These limits define when the guard is a poor fit. They are current package const
 <details>
 <summary>Working context for maintainers — click to expand</summary>
 
-This Dev Note is working context for maintainers: open questions and directions that are not decided. It is explicitly non-authoritative — shipped behavior and limits live in the sections above and in `src/index.ts`.
+This Dev Note is working context for maintainers: open questions and directions that are not decided. It is explicitly non-authoritative — shipped behavior, limits, and accepted rationale live in the sections above, the package code, and the linked Agent Notes.
+
+The [repeat-tool-guard feature note](../../../.agents/notes/archived/feature/2026-07-08-repeat-tool-guard.md) records the original design and alternatives under the former package name; the [naming ledger](../../../.agents/notes/archived/architecture/2026-08-11-repository-naming-contract-and-rename-ledger.md) records the rename to `repeat-tool-reminder` and its reason.
 
 </details>
