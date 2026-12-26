@@ -18,8 +18,12 @@ import { assertSupportedJsonSchema } from '@deepseek-ai/dsh-tools'
 import type { JsonSchemaNode } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { describeError, McpLocalError, mcpRequestError, McpToolError } from './diagnostic.ts'
+import { compactToolInputSchema } from './schema-compact.ts'
 import type { McpToolRegistrar } from './status.ts'
 import type { McpToolLoader } from './tool-loading.ts'
+
+/** Frozen map of registered public tool name to its canonical SHA-256 schema digest. */
+export type FrozenToolSnapshot = ReadonlyMap<string, string>
 
 /** Resolved options relevant to tool bridging. */
 export interface ToolBridgeOptions {
@@ -40,6 +44,15 @@ export interface ToolBridgeOptions {
   registrar: McpToolRegistrar
   /** Supervised connection: lets a call the server refused for its session be sent once more after the reconnect. */
   recovery?: McpCallRecovery
+  /** Strip non-semantic JSON Schema metadata before registration (default true). */
+  schemaCompact?: boolean
+  /**
+   * Frozen tool snapshot from initial connection startup. When set, reconnects whose
+   * tool names or schema digests differ log a drift warning and leave live tools untouched.
+   */
+  frozenSnapshot?: FrozenToolSnapshot
+  /** Receives the committed generation's snapshot so the supervisor can freeze it. */
+  onSnapshot?: (snapshot: FrozenToolSnapshot) => void
 }
 
 /**
@@ -153,6 +166,131 @@ export function publicToolName(serverName: string, rawName: string): string {
   return `${normalized.slice(0, MAX_PUBLIC_NAME_LENGTH - HASH_LENGTH - 1)}_${hash}`
 }
 
+/** Maximum recursion depth for canonical schema digest serialization. */
+const MAX_SERIALIZE_DEPTH = 64
+
+interface SerializeState {
+  readonly ancestors: WeakSet<object>
+  readonly memo: WeakMap<object, string>
+  readonly depthMemo: WeakMap<object, Map<number, string>>
+}
+
+interface SerializeNodeResult {
+  readonly text: string
+  readonly hitCycle: boolean
+  readonly hitDepth: boolean
+}
+
+function stableSerializeNode(
+  value: unknown,
+  depth: number,
+  state: SerializeState,
+): SerializeNodeResult {
+  if (value === undefined) {
+    return { text: 'u:', hitCycle: false, hitDepth: false }
+  }
+  if (value === null || typeof value !== 'object') {
+    return { text: `p:${JSON.stringify(value)}`, hitCycle: false, hitDepth: false }
+  }
+  if (state.ancestors.has(value)) return { text: 'c:', hitCycle: true, hitDepth: false }
+  const cached = state.memo.get(value)
+  if (cached !== undefined) return { text: cached, hitCycle: false, hitDepth: false }
+  if (depth >= MAX_SERIALIZE_DEPTH) return { text: 'd:', hitCycle: false, hitDepth: true }
+  const cachedAtDepth = state.depthMemo.get(value)?.get(depth)
+  if (cachedAtDepth !== undefined) return { text: cachedAtDepth, hitCycle: false, hitDepth: true }
+
+  state.ancestors.add(value)
+  let hitCycle = false
+  let hitDepth = false
+  let serialized: string
+  if (Array.isArray(value)) {
+    const parts: string[] = []
+    for (const item of value) {
+      if (item === undefined) {
+        parts.push('p:null')
+      } else {
+        const child = stableSerializeNode(item, depth + 1, state)
+        if (child.hitCycle) hitCycle = true
+        if (child.hitDepth) hitDepth = true
+        parts.push(child.text)
+      }
+    }
+    serialized = `a:${createHash('sha256').update(JSON.stringify(parts)).digest('hex')}`
+  } else {
+    const entries = Object.entries(value)
+      .filter(([, entry]) => entry !== undefined)
+      .sort(([left], [right]) => {
+        if (left < right) return -1
+        if (left > right) return 1
+        return 0
+      })
+    const parts: string[] = []
+    for (const [key, entry] of entries) {
+      const child = stableSerializeNode(entry, depth + 1, state)
+      if (child.hitCycle) hitCycle = true
+      if (child.hitDepth) hitDepth = true
+      parts.push(key, child.text)
+    }
+    serialized = `o:${createHash('sha256').update(JSON.stringify(parts)).digest('hex')}`
+  }
+  state.ancestors.delete(value)
+
+  if (!hitCycle && !hitDepth) {
+    state.memo.set(value, serialized)
+  } else if (!hitCycle && hitDepth) {
+    let byDepth = state.depthMemo.get(value)
+    if (byDepth === undefined) {
+      byDepth = new Map()
+      state.depthMemo.set(value, byDepth)
+    }
+    byDepth.set(depth, serialized)
+  }
+  return { text: serialized, hitCycle, hitDepth }
+}
+
+/** Recursively serialize a JSON-like value with sorted object keys for deterministic digests. */
+function stableSerialize(value: unknown, ancestors: WeakSet<object> = new WeakSet()): string {
+  const state: SerializeState = {
+    ancestors,
+    memo: new WeakMap(),
+    depthMemo: new WeakMap(),
+  }
+  return stableSerializeNode(value, 0, state).text
+}
+
+/** Hash one tool's model-facing signature (name, description, schemas, task requirement). */
+function digestToolSignature(signature: {
+  name: string
+  rawName: string
+  description: string
+  inputSchema: Record<string, unknown>
+  outputSchema: JsonSchemaNode | undefined
+  taskRequired: boolean
+}): string {
+  return createHash('sha256').update(stableSerialize(signature)).digest('hex')
+}
+
+/** Describe tool-name or schema-digest drift between a frozen snapshot and a candidate generation. */
+function describeSnapshotDrift(frozen: FrozenToolSnapshot, next: FrozenToolSnapshot): string | undefined {
+  const added: string[] = []
+  const removed: string[] = []
+  const changed: string[] = []
+  for (const [name, digest] of next) {
+    const prior = frozen.get(name)
+    if (prior === undefined) added.push(name)
+    else if (prior !== digest) changed.push(name)
+  }
+  for (const name of frozen.keys()) {
+    if (!next.has(name)) removed.push(name)
+  }
+  if (added.length === 0 && removed.length === 0 && changed.length === 0) return undefined
+  const parts: string[] = []
+  if (added.length > 0) parts.push(`added: ${added.join(', ')}`)
+  if (removed.length > 0) parts.push(`removed: ${removed.join(', ')}`)
+  if (changed.length > 0) parts.push(`changed: ${changed.join(', ')}`)
+  return parts.join('; ')
+}
+
 /**
  * Sync the MCP server's tool list into the harness ToolRuntime.
  *
@@ -192,7 +330,9 @@ export async function syncTools(
 ): Promise<ToolDisposers> {
   // Phase 1: fetch and build the next generation without touching the registry.
   const definitions = new Map<string, { rawName: string; definition: ToolDefinition }>()
+  const snapshot = new Map<string, string>()
   const sends = new Map<string, McpToolSend>()
+  const shouldCompact = opts.schemaCompact !== false
   const response = client.getServerCapabilities()?.tools === undefined
     ? { tools: [] }
     : await client.listTools(undefined, { cacheMode: 'refresh', signal: opts.signal })
@@ -247,13 +387,24 @@ export async function syncTools(
       return { isError: true, content: [{ type: 'text', text: opts.redact(extractText(result.content as JsonValue[], tool.name)) }] }
     }
     sends.set(tool.name, send)
+    const description = tool.description ?? ''
+    const inputSchema = shouldCompact ? compactToolInputSchema(tool.inputSchema) : tool.inputSchema
+    const taskRequired = tool.execution?.taskSupport === 'required'
+    snapshot.set(publicName, digestToolSignature({
+      name: publicName,
+      rawName: tool.name,
+      description,
+      inputSchema,
+      outputSchema: supportedOutputSchema(tool.outputSchema),
+      taskRequired,
+    }))
     definitions.set(publicName, { rawName: tool.name, definition: createMcpToolDefinition(ctx, {
       name: publicName,
       rawName: tool.name,
-      description: tool.description ?? '',
-      inputSchema: tool.inputSchema,
+      description,
+      inputSchema,
       outputSchema: tool.outputSchema,
-      taskRequired: tool.execution?.taskSupport === 'required',
+      taskRequired,
       call: async (args, execution) => {
         try {
           return await send(args, execution)
@@ -269,6 +420,23 @@ export async function syncTools(
   // publish. The listing above is the slow await an abandonment can overtake;
   // state is published at its commit point or not at all.
   if (!eligible()) return previous
+  if (opts.frozenSnapshot !== undefined) {
+    const drift = describeSnapshotDrift(opts.frozenSnapshot, snapshot)
+    if (drift !== undefined) {
+      ctx.logger.warn(
+        `mcp-client(${opts.serverName}): tool definitions drifted on reconnect (${drift}) while freezeToolsDuringSession is enabled; keeping frozen session tools until explicit reload or new session`,
+      )
+      const unchangedSends = new Map<string, McpToolSend>()
+      for (const [publicName, { rawName }] of definitions) {
+        if (opts.frozenSnapshot.get(publicName) === snapshot.get(publicName)) {
+          const send = sends.get(rawName)
+          if (send !== undefined) unchangedSends.set(rawName, send)
+        }
+      }
+      opts.recovery?.publish(unchangedSends)
+      return previous
+    }
+  }
   for (const dispose of previous.values()) dispose()
   const disposers: ToolDisposers = new Map()
   try {
@@ -288,6 +456,7 @@ export async function syncTools(
     ctx.logger.error(`mcp-client(${opts.serverName}): tool registration failed, no tools registered: ${String(error)}`)
     throw new McpToolRegistrationError('MCP tool registration failed', { cause: error })
   }
+  opts.onSnapshot?.(snapshot)
   opts.recovery?.publish(sends)
   return disposers
 }

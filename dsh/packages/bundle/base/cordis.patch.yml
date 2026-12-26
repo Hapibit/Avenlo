@@ -493,7 +493,7 @@
     - id: tool-goal
       name: '@deepseek-ai/dsh-tool-goal'
 
-    # Consecutive-repeat reminders on the tool chain.
+    # Consecutive-repeat, edit-thrashing, pre-completion verification, recovery self-critique, context meter, and tail task-anchor guard.
     - id: repeat-tool-reminder
       name: '@deepseek-ai/dsh-repeat-tool-reminder'
       config:
@@ -503,6 +503,12 @@
         # Waiting for a subagent, a background job, or a user answer changes
         # state, so a repeat after one is not a loop.
         restartCountAfter: [wait_agent, job_output, ask_user_question]
+        crossToolErrorThresholds: [3, 5, 8]
+        fileEditThresholds: [4, 7]
+        preCompletionVerify: true
+        selfCritiqueOnRecovery: true
+        contextPressureMeter: true
+        tailTaskAnchor: true
         argumentsPreviewChars: 500
 
     # The shared base enables the stable model-facing web_search and web_fetch

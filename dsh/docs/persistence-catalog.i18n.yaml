@@ -9,8 +9,8 @@
   en: 1387c4505dde2faf
   zh: 48570fa1c13d6910
 /session-persistence-event-catalog/persistence-type-fingerprints:
-  en: cc4a740f5e2a104e
-  zh: f2c5c187fb261b9c
+  en: 60445e31567bf309
+  zh: ca855f6791e632fb
 /session-persistence-event-catalog/event-envelope:
   en: dca22aee6198fb9f
   zh: af68e3e4c44ee5c7
@@ -171,8 +171,11 @@
   en: a8df82440ebdf5f8
   zh: a8df82440ebdf5f8
 /session-persistence-event-catalog/events/request/request-context-log-only:
-  en: f80bca3c684fb179
-  zh: e5887417c907d0e1
+  en: 14aa2ce637fd5293
+  zh: 3535ad6b444168cd
+/session-persistence-event-catalog/events/request/request-effort-override-log-only:
+  en: 35fb626ae44e064a
+  zh: bcbc27a8ff744841
 /session-persistence-event-catalog/events/request/request-header-log-only:
   en: 6a8583ba2f70f94f
   zh: 4e6b85f4401e3c77
@@ -750,8 +753,11 @@
   en: 90be60848afccb52
   zh: 90be60848afccb52
 /session-persistence-event-catalog/resolved-persistence-types/request-context:
-  en: fe34ed0bde832d9e
-  zh: fe34ed0bde832d9e
+  en: 10f4298e6a6bc866
+  zh: 10f4298e6a6bc866
+/session-persistence-event-catalog/resolved-persistence-types/request-effort-override:
+  en: 927158702354e77f
+  zh: 927158702354e77f
 /session-persistence-event-catalog/resolved-persistence-types/request-header:
   en: 334f58ec5e0835a3
   zh: 334f58ec5e0835a3
@@ -1602,8 +1608,11 @@
   en: 837fe127ffcb0317
   zh: 814011fea75359f7
 /session-persistence-event-catalog/resolved-persistence-types/displayname-providerid-subjectid-tenantid:
-  en: 00f27d34864c984a
-  zh: 2d4b4572f028c110
+  en: 00115df0b7e771d8
+  zh: 732ba0de10c72253
+/session-persistence-event-catalog/resolved-persistence-types/effort-reason-step-turn:
+  en: 48248bf2acf0cf24
+  zh: cc638e64f94253f0
 /session-persistence-event-catalog/resolved-persistence-types/enabled:
   en: 0885e0f63b0eccf6
   zh: c5f51991024cc5db
@@ -2289,8 +2298,11 @@
   en: bb80dc36680d67d0
   zh: 04ccb3f1c6e6664a
 /session-persistence-event-catalog/resolved-persistence-types/type-request-context:
-  en: f8addb1a01da9ca1
-  zh: 4ef11ebddd302c05
+  en: a0d1e80045affe29
+  zh: 353416cec0000aa6
+/session-persistence-event-catalog/resolved-persistence-types/type-request-effort-override:
+  en: 66a29a9fa7a21934
+  zh: ccaedf8ebd4fe33d
 /session-persistence-event-catalog/resolved-persistence-types/type-request-header:
   en: f34ce1d84ad0fb1e
   zh: c1c49f37c1e33f8c

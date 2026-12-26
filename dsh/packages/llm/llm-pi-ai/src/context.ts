@@ -5,7 +5,13 @@
  */
 
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { extractTextContent, requestImageBudgetFailure, uniqueRequestImageRefs } from '@deepseek-ai/dsh-llm/message'
+import {
+  encodeImageBase64Cached,
+  extractTextContent,
+  requestImageBase64CacheKey,
+  requestImageBudgetFailure,
+  uniqueRequestImageRefs,
+} from '@deepseek-ai/dsh-llm/message'
 import { contentHasImage, LlmError, offloadedImageText, projectOffloadedImages, requestImageHandleText } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, GenerateOptions, ImageAttachmentAccessResolver, Message, RequestMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { AttachmentId } from '@deepseek-ai/dsh-attachment/types'
@@ -88,7 +94,7 @@ function userContent(
         })
         content.push({
           type: 'image',
-          data: Buffer.from(version.data).toString('base64'),
+          data: encodeImageBase64Cached(version.data, requestImageBase64CacheKey(block.attachment, version)),
           mimeType: version.mediaType,
         })
         break

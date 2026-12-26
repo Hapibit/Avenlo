@@ -66,6 +66,8 @@ export const StdioSchema = z.object({
   reconnect: ReconnectSchema,
   toolLoading: z.union(['eager', 'on-demand']).default('eager'),
   catalogDescriptionMaxLength: z.natural().min(4).default(DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH),
+  schemaCompact: z.boolean().default(true),
+  freezeToolsDuringSession: z.boolean().default(true),
 }) as z<StdioConfigInput, StdioConfig>
 
 /** Schema of {@link StreamableHttpConfig}. */
@@ -84,6 +86,8 @@ export const StreamableHttpSchema = z.object({
   reconnect: ReconnectSchema,
   toolLoading: z.union(['eager', 'on-demand']).default('eager'),
   catalogDescriptionMaxLength: z.natural().min(4).default(DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH),
+  schemaCompact: z.boolean().default(true),
+  freezeToolsDuringSession: z.boolean().default(true),
 }) as z<StreamableHttpConfigInput, StreamableHttpConfig>
 /* jscpd:ignore-end */
 

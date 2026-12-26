@@ -307,6 +307,12 @@ export async function fileOperation(
     const crlf = sample.split('\r\n').length - 1
     return crlf > sample.split('\n').length - 1 - crlf
   }
+  const detectRawLineEndings = (raw: string): 'lf' | 'crlf' | 'mixed' => {
+    const hasCrlf = raw.includes('\r\n')
+    const hasBareLf = /(?:^|[^\r])\n/u.test(raw)
+    if (hasCrlf && hasBareLf) return 'mixed'
+    return hasCrlf ? 'crlf' : 'lf'
+  }
   const restore = (content: string, crlf: boolean): string => crlf ? normalize(content).split('\n').join('\r\n') : content
   /** A NUL byte makes content binary rather than text. */
   const assertBytes = (bytes: Uint8Array, verb: string, display: string): void => {
@@ -363,9 +369,9 @@ export async function fileOperation(
     return decode(await readFile(path, display, 'read'), 'read', display)
   }
   // Text for a literal edit or patch: any NUL rejects, and the result is LF-normalized with the stored style.
-  const readForEdit = async (path: string, display: string): Promise<{ content: string; crlf: boolean }> => {
+  const readForEdit = async (path: string, display: string): Promise<{ content: string; crlf: boolean; rawLineEndings: 'lf' | 'crlf' | 'mixed' }> => {
     const raw = decode(await readFile(path, display, 'edit'), 'edit', display)
-    return { content: normalize(raw), crlf: crlfOf(raw) }
+    return { content: normalize(raw), crlf: crlfOf(raw), rawLineEndings: detectRawLineEndings(raw) }
   }
   const statRegular = async (path: string, display: string): Promise<BigIntStats> => {
     checkAborted('read')
@@ -422,12 +428,292 @@ export async function fileOperation(
       throw error
     }
   }
-  const literalEdit = (content: string, edit: FsEditRequest, display: string): string => {
+  const MAX_EDIT_PREVIEW_CHARS = 120
+  const NEAREST_LINE_SIMILARITY_THRESHOLD = 0.4
+  const MAX_DIAGNOSTIC_SCAN_LINES = 20_000
+  const MAX_DIAGNOSTIC_SCAN_CHARS = 1_000_000
+  const MAX_DICE_LINE_LENGTH = 2_000
+  const formatLineRange = (startLine: number, endLine: number): string =>
+    startLine === endLine ? `line ${startLine}` : `lines ${startLine}–${endLine}`
+  const sanitizeEditPreview = (text: string): string => {
+    const singleLine = text.replace(/\s+/gu, ' ').trim()
+    if (singleLine.length <= MAX_EDIT_PREVIEW_CHARS) return singleLine
+    return `${singleLine.slice(0, MAX_EDIT_PREVIEW_CHARS - 3)}...`
+  }
+  const formatLineEndingContext = (
+    rawOldString: string,
+    fileLineEndings?: 'lf' | 'crlf' | 'mixed',
+  ): string => {
+    if (fileLineEndings === 'crlf') return ' (file uses CRLF line endings)'
+    if (fileLineEndings === 'mixed') return ' (file uses mixed CRLF/LF line endings)'
+    if (fileLineEndings === 'lf' && rawOldString.includes('\r\n')) {
+      return ' (file uses LF line endings; old_string contained CRLF)'
+    }
+    return ''
+  }
+  const detectLoneCrDiagnostic = (
+    content: string,
+    oldNorm: string,
+    displayPath: string,
+  ): string | undefined => {
+    if (!content.includes('\r') && !oldNorm.includes('\r')) return undefined
+    const contentCrNorm = content.replace(/\r(?!\n)/gu, '\n')
+    const oldCrNorm = oldNorm.replaceAll('\r', '\n')
+    const matchIndex = contentCrNorm.indexOf(oldCrNorm)
+    if (matchIndex === -1) return undefined
+    const startLine = contentCrNorm.slice(0, matchIndex).split('\n').length
+    const endLine = startLine + oldCrNorm.split('\n').length - 1
+    return `old_string was not found in "${displayPath}": lone \\r line endings prevented a literal match at ${formatLineRange(startLine, endLine)}`
+  }
+  const isHorizontalWsCode = (code: number): boolean => code === 32 || code === 9
+  const leadingHorizontalEnd = (line: string): number => {
+    let start = 0
+    while (start < line.length && isHorizontalWsCode(line.charCodeAt(start))) start += 1
+    return start
+  }
+  const trailingHorizontalStart = (line: string): number => {
+    let end = line.length
+    while (end > 0 && isHorizontalWsCode(line.charCodeAt(end - 1))) end -= 1
+    return end
+  }
+  const stripTrailingHorizontal = (line: string): string => {
+    const end = trailingHorizontalStart(line)
+    return end === line.length ? line : line.slice(0, end)
+  }
+  const trimHorizontal = (line: string): string => {
+    const start = leadingHorizontalEnd(line)
+    if (start === line.length) return ''
+    const end = trailingHorizontalStart(line)
+    return start === 0 && end === line.length ? line : line.slice(start, end)
+  }
+  const leadingHorizontalWs = (line: string): string => {
+    const start = leadingHorizontalEnd(line)
+    return start === 0 ? '' : line.slice(0, start)
+  }
+  const trailingHorizontalWs = (line: string): string => {
+    const end = trailingHorizontalStart(line)
+    return end === line.length ? '' : line.slice(end)
+  }
+  const describeHorizontalWs = (ws: string): string => {
+    if (ws.length === 0) return 'none'
+    let tabs = 0
+    let spaces = 0
+    for (let i = 0; i < ws.length; i += 1) {
+      if (ws[i] === '\t') tabs += 1
+      else spaces += 1
+    }
+    if (tabs > 0 && spaces > 0) return `${ws.length} chars (${spaces} spaces, ${tabs} tabs)`
+    if (tabs > 0) return `${tabs} tab${tabs === 1 ? '' : 's'}`
+    return `${spaces} space${spaces === 1 ? '' : 's'}`
+  }
+  const describeWhitespaceDifference = (actual: string, expected: string): string => {
+    const actualLead = leadingHorizontalWs(actual)
+    const expectedLead = leadingHorizontalWs(expected)
+    const actualTrail = trailingHorizontalWs(actual)
+    const expectedTrail = trailingHorizontalWs(expected)
+    const leadDiffers = actualLead !== expectedLead
+    const trailDiffers = actualTrail !== expectedTrail
+    if (leadDiffers && trailDiffers) {
+      return `has ${describeHorizontalWs(actualLead)} leading / ${describeHorizontalWs(actualTrail)} trailing whitespace (expected ${describeHorizontalWs(expectedLead)} leading / ${describeHorizontalWs(expectedTrail)} trailing)`
+    }
+    if (leadDiffers) {
+      return `has ${describeHorizontalWs(actualLead)} leading whitespace (expected ${describeHorizontalWs(expectedLead)})`
+    }
+    return `has ${describeHorizontalWs(actualTrail)} trailing whitespace (expected ${describeHorizontalWs(expectedTrail)})`
+  }
+  const findNormalizedWindowWithDiff = (
+    contentLines: readonly string[],
+    oldLines: readonly string[],
+    normalizeLine: (line: string) => string,
+  ): { startLine: number; endLine: number; diffLine: number; actual: string; expected: string } | undefined => {
+    const windowLength = oldLines.length
+    if (windowLength === 0 || contentLines.length < windowLength) return undefined
+    const normalizedOld = oldLines.map(normalizeLine)
+    const normalizedContent = contentLines.map(normalizeLine)
+    const lps = new Int32Array(windowLength)
+    for (let idx = 1, prefixLen = 0; idx < windowLength;) {
+      if (normalizedOld[idx] === normalizedOld[prefixLen]) {
+        prefixLen += 1
+        lps[idx] = prefixLen
+        idx += 1
+      } else if (prefixLen > 0) {
+        prefixLen = lps[prefixLen - 1] ?? 0
+      } else {
+        lps[idx] = 0
+        idx += 1
+      }
+    }
+    for (let i = 0, j = 0; i < normalizedContent.length;) {
+      if (normalizedContent[i] === normalizedOld[j]) {
+        i += 1
+        j += 1
+        if (j === windowLength) {
+          const start = i - windowLength
+          for (let offset = 0; offset < windowLength; offset += 1) {
+            const actual = contentLines[start + offset]
+            const expected = oldLines[offset]
+            if (actual !== undefined && expected !== undefined && actual !== expected) {
+              return {
+                startLine: start + 1,
+                endLine: start + windowLength,
+                diffLine: start + offset + 1,
+                actual,
+                expected,
+              }
+            }
+          }
+          j = lps[j - 1] ?? 0
+        }
+      } else if (j > 0) {
+        j = lps[j - 1] ?? 0
+      } else {
+        i += 1
+      }
+    }
+    return undefined
+  }
+  const detectWhitespaceMismatch = (
+    contentLines: readonly string[],
+    oldLines: readonly string[],
+    displayPath: string,
+    lineEndingNote: string,
+  ): string | undefined => {
+    if (!oldLines.some(line => trimHorizontal(line).length > 0)) return undefined
+    const match = findNormalizedWindowWithDiff(contentLines, oldLines, stripTrailingHorizontal)
+      ?? findNormalizedWindowWithDiff(contentLines, oldLines, trimHorizontal)
+    if (match === undefined) return undefined
+    const rangeLabel = formatLineRange(match.startLine, match.endLine)
+    const wsSummary = describeWhitespaceDifference(match.actual, match.expected)
+    const preview = sanitizeEditPreview(match.actual)
+    return `Indentation or whitespace mismatch at ${rangeLabel} in "${displayPath}": line ${match.diffLine} ${wsSummary}; actual "${preview}"${lineEndingNote}`
+  }
+  const diceCoefficient = (sharedCount: number, leftSize: number, rightSize: number): number => {
+    const total = leftSize + rightSize
+    if (total === 0) return 0
+    return (2 * sharedCount) / total
+  }
+  const extractTokens = (lowerText: string): Set<string> => {
+    const tokens = lowerText.match(/[a-z0-9_]+/gu)
+    return new Set(tokens ?? [])
+  }
+  const buildBigrams = (lowerText: string): Map<string, number> => {
+    const counts = new Map<string, number>()
+    for (let i = 0; i < lowerText.length - 1; i += 1) {
+      const gram = lowerText.slice(i, i + 2)
+      counts.set(gram, (counts.get(gram) ?? 0) + 1)
+    }
+    return counts
+  }
+  const findNearestLineHint = (
+    contentLines: readonly string[],
+    oldLines: readonly string[],
+  ): { line: number; preview: string } | undefined => {
+    const nonEmptyAnchors = oldLines.map(line => line.trim()).filter(line => line.length > 0)
+    if (nonEmptyAnchors.length === 0) return undefined
+    const substantialAnchors = nonEmptyAnchors.filter(anchor => anchor.length >= 4)
+    const anchors = substantialAnchors.length > 0 ? substantialAnchors : nonEmptyAnchors
+    const uniqueAnchors = [...new Set(anchors)].sort((left, right) => right.length - left.length).slice(0, 3)
+    const preparedAnchors = uniqueAnchors.map((anchor) => {
+      const lower = anchor.toLowerCase()
+      const diceEligible = anchor.length <= MAX_DICE_LINE_LENGTH
+      return {
+        raw: anchor,
+        lower,
+        tokens: diceEligible ? extractTokens(lower) : undefined,
+        bigrams: diceEligible ? buildBigrams(lower) : undefined,
+        bigramTotal: Math.max(0, lower.length - 1),
+      }
+    })
+
+    let bestScore = 0
+    let bestLine = 0
+    let bestRaw = ''
+    for (let index = 0; index < contentLines.length; index += 1) {
+      const rawLine = contentLines[index]
+      if (rawLine === undefined) continue
+      const trimmed = rawLine.trim()
+      if (trimmed.length === 0) continue
+      const canDiceLine = rawLine.length <= MAX_DICE_LINE_LENGTH && trimmed.length <= MAX_DICE_LINE_LENGTH
+      const lowerActual = canDiceLine ? trimmed.toLowerCase() : ''
+      let lineTokens: Set<string> | undefined
+      let lineBigrams: Map<string, number> | undefined
+      const lineBigramTotal = Math.max(0, lowerActual.length - 1)
+      for (const anchor of preparedAnchors) {
+        let score = 0
+        if (trimmed === anchor.raw) {
+          score = 1
+        } else if (canDiceLine) {
+          if (anchor.lower.length >= 4 && lowerActual.includes(anchor.lower)) {
+            score = Math.max(0.5, (2 * anchor.lower.length) / (lowerActual.length + anchor.lower.length))
+          } else if (anchor.tokens !== undefined && anchor.bigrams !== undefined) {
+            lineTokens ??= extractTokens(lowerActual)
+            lineBigrams ??= buildBigrams(lowerActual)
+            let sharedTokens = 0
+            for (const token of anchor.tokens) {
+              if (lineTokens.has(token)) sharedTokens += 1
+            }
+            const tScore = diceCoefficient(sharedTokens, anchor.tokens.size, lineTokens.size)
+            let sharedBigrams = 0
+            for (const [gram, anchorCount] of anchor.bigrams) {
+              const lineCount = lineBigrams.get(gram)
+              if (lineCount !== undefined) sharedBigrams += Math.min(anchorCount, lineCount)
+            }
+            const bScore = diceCoefficient(sharedBigrams, anchor.bigramTotal, lineBigramTotal)
+            score = Math.max(tScore, bScore)
+          }
+        }
+        if (score > bestScore) {
+          bestScore = score
+          bestLine = index + 1
+          bestRaw = rawLine
+        }
+      }
+      if (bestScore === 1) break
+    }
+    if (bestScore < NEAREST_LINE_SIMILARITY_THRESHOLD) return undefined
+    return { line: bestLine, preview: sanitizeEditPreview(bestRaw) }
+  }
+  const buildEditNotFoundMessage = (
+    content: string,
+    rawOldString: string,
+    oldNorm: string,
+    displayPath: string,
+    fileLineEndings?: 'lf' | 'crlf' | 'mixed',
+  ): string => {
+    const loneCr = detectLoneCrDiagnostic(content, oldNorm, displayPath)
+    if (loneCr !== undefined) return loneCr
+
+    const lineEndingNote = formatLineEndingContext(rawOldString, fileLineEndings)
+    if (content.length > MAX_DIAGNOSTIC_SCAN_CHARS) {
+      return `old_string was not found in "${displayPath}"${lineEndingNote}`
+    }
+    const contentLines = content.split('\n')
+    if (contentLines.length > MAX_DIAGNOSTIC_SCAN_LINES) {
+      return `old_string was not found in "${displayPath}"${lineEndingNote}`
+    }
+    const oldLines = oldNorm.split('\n')
+
+    const wsMismatch = detectWhitespaceMismatch(contentLines, oldLines, displayPath, lineEndingNote)
+    if (wsMismatch !== undefined) return wsMismatch
+
+    const nearest = findNearestLineHint(contentLines, oldLines)
+    if (nearest !== undefined) {
+      return `old_string was not found in "${displayPath}"${lineEndingNote}. Nearest similar content near line ${nearest.line}: "${nearest.preview}"`
+    }
+
+    return `old_string was not found in "${displayPath}"${lineEndingNote}`
+  }
+  const literalEdit = (
+    content: string,
+    edit: FsEditRequest,
+    display: string,
+    fileLineEndings?: 'lf' | 'crlf' | 'mixed',
+  ): string => {
     const oldString = normalize(edit.oldString)
     if (oldString.length === 0) throw fail('FS_EDIT_NOT_FOUND', 'old_string must be a non-empty string')
     let matches = 0
     for (let index = content.indexOf(oldString); index !== -1; index = content.indexOf(oldString, index + oldString.length)) matches++
-    if (matches === 0) throw fail('FS_EDIT_NOT_FOUND', `old_string was not found in "${display}"`)
+    if (matches === 0) throw fail('FS_EDIT_NOT_FOUND', buildEditNotFoundMessage(content, edit.oldString, oldString, display, fileLineEndings))
     if (!edit.replaceAll && matches > 1) {
       throw fail('FS_AMBIGUOUS_EDIT', `old_string matched ${matches} times in "${display}"; provide a more specific old_string or set replace_all to true`)
     }
@@ -746,8 +1032,8 @@ export async function fileOperation(
       // The guard precedes matching, so an edit based on an old read reports a stale version, not a match failure.
       const existing = await requireFile(path, display, 'edit', expected)
       if (!fits(Number(existing.size))) throw tooLarge('edit', display)
-      const { content: before, crlf } = await readForEdit(path, display)
-      const after = literalEdit(before, edit, display)
+      const { content: before, crlf, rawLineEndings } = await readForEdit(path, display)
+      const after = literalEdit(before, edit, display, rawLineEndings)
       if (!fits(before.length + after.length)) throw tooLarge('edit', display)
       await publish(path, display, restore(after, crlf), Number(existing.mode & 0o777n))
       return result('edit', { version: await versionAfter(path), before, after })
@@ -757,7 +1043,8 @@ export async function fileOperation(
       const existing = await requireFile(path, display, verb, expected)
       if (destination !== undefined) await writeTarget(destination.path, destination.display, destination.expected)
       if (!fits(Number(existing.size))) throw tooLarge(verb, display)
-      return result('load', { ...await readForEdit(path, display), version: versionOf(existing) })
+      const { content, crlf } = await readForEdit(path, display)
+      return result('load', { content, crlf, version: versionOf(existing) })
     }
     case 'store': {
       const { path, display, verb, content, crlf, version } = request

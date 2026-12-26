@@ -19,9 +19,11 @@ import { checkpointRowsOf, createLiveSession, MemorySessionDataService, restoreC
 import type { CheckpointRows, DecodedSessionLog } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { contextBreakdownProjectionDefinition } from '../src/breakdown-projection.ts'
 import {
+  ROLE_OVERHEAD,
   estimateContent,
   estimateMessage,
   estimateSystemMessage,
+  estimateTextTokens,
   estimateToolsTokens,
 } from '../src/estimate.ts'
 
@@ -155,7 +157,7 @@ describe('contextBreakdown session projection', () => {
 
     // Replacing node 0 follows the new prompt; an empty prompt records none.
     const longer = replaceSystem(session, systemNode, 'You are terse and answer in one line.')
-    expect(projected(ctx, session).systemTokens).toBe(Math.ceil('You are terse and answer in one line.'.length / 4) + 4)
+    expect(projected(ctx, session).systemTokens).toBe(estimateTextTokens('You are terse and answer in one line.') + ROLE_OVERHEAD)
     replaceSystem(session, longer, '')
     expect(projected(ctx, session)).toEqual({ systemTokens: 0, toolsTokens: 0, messageTokens: 0 })
   })
@@ -167,7 +169,7 @@ describe('contextBreakdown session projection', () => {
     expect(projected(ctx, session)).toMatchObject({ systemTokens: 8, messageTokens: 9 })
     replaceSystem(session, systemNode, 'You are verbose and thorough.')
     expect(projected(ctx, session)).toMatchObject({
-      systemTokens: Math.ceil('You are verbose and thorough.'.length / 4) + 4,
+      systemTokens: estimateTextTokens('You are verbose and thorough.') + ROLE_OVERHEAD,
       messageTokens: 9,
     })
     // The service prices the same system node identically, so the two
@@ -190,11 +192,11 @@ describe('contextBreakdown session projection', () => {
     // An in-history route appends the changed prompt; node 0 stays model-visible history.
     const verbose = 'You are verbose and thorough.'
     const superseded = appendSystem(session, verbose)
-    expect(agree()).toMatchObject({ systemTokens: 8 + Math.ceil(verbose.length / 4) + 4, messageTokens: 9 })
+    expect(agree()).toMatchObject({ systemTokens: 8 + estimateTextTokens(verbose) + ROLE_OVERHEAD, messageTokens: 9 })
     const followUp = appendUser(session, 'efgh')
     appendSystem(session, 'You are terse once more.')
     expect(agree()).toMatchObject({
-      systemTokens: 8 + Math.ceil(verbose.length / 4) + 4 + Math.ceil('You are terse once more.'.length / 4) + 4,
+      systemTokens: 8 + estimateTextTokens(verbose) + ROLE_OVERHEAD + estimateTextTokens('You are terse once more.') + ROLE_OVERHEAD,
       messageTokens: 18,
     })
 
@@ -550,13 +552,14 @@ describe('contextBreakdown session projection', () => {
 })
 
 describe('shared estimator', () => {
-  it('prices every content-block shape under the fixed heuristic', () => {
+  it('prices every content-block shape under the CJK-aware heuristic', () => {
     expect(estimateContent([{ type: 'text', text: 'abcd' }])).toBe(5)
+    expect(estimateContent([{ type: 'text', text: '你好世界' }])).toBe(8)
     expect(estimateContent([{ type: 'reasoning', text: 'abcdefgh' }] as ContentBlock[])).toBe(6)
     expect(estimateContent([{ type: 'tool-call', id: 'c' as never, name: 'bash', arguments: '{"a":1}' }])).toBe(7)
     expect(estimateContent([{ type: 'text', text: 'abcd' }])).toBe(5)
     const unknown = { type: 'mystery', payload: 'abc' } as unknown as ContentBlock
-    expect(estimateContent([unknown])).toBe(4 + Math.ceil(JSON.stringify(unknown).length / 4))
+    expect(estimateContent([unknown])).toBe(4 + estimateTextTokens(JSON.stringify(unknown)))
   })
 
   it('prices the system node without block overhead and an empty prompt to zero', () => {
@@ -577,13 +580,13 @@ describe('shared estimator', () => {
       role: 'system',
       content: [{ type: 'text', text: 'abcd' }, image],
       source: SYSTEM_SOURCE,
-    }))).toBe(Math.ceil((6 + JSON.stringify(image).length) / 4) + 4)
+    }))).toBe(estimateTextTokens(`abcd\n\n${JSON.stringify(image)}`) + ROLE_OVERHEAD)
   })
 
   it('prices the envelope tool schemas and absent tools to zero', () => {
     expect(estimateToolsTokens(undefined)).toBe(0)
     expect(estimateToolsTokens({ config: CONFIG, tools: [] })).toBe(0)
     expect(estimateToolsTokens({ config: CONFIG, tools: TOOLS }))
-      .toBe(Math.ceil(JSON.stringify(TOOLS).length / 4) + 4)
+      .toBe(estimateTextTokens(JSON.stringify(TOOLS)) + 4)
   })
 })

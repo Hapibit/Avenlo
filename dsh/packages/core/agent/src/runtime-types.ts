@@ -157,6 +157,29 @@ export type PreStepDecision =
  */
 export type RequestFinishAction = { kind: 'retry'; beforeResend?: () => Promise<void> } | undefined
 
+/**
+ * Call configuration returned by an `agent/request` waterfall listener.
+ * Extends {@link LlmCallConfig} with optional single-step ephemeral reasoning
+ * effort controls that are stripped before `request/header` persistence.
+ */
+export interface AgentRequestConfig extends LlmCallConfig {
+  /**
+   * Optional single-step reasoning-effort override applied only to this model
+   * call without rewriting `request/header` or durable model selection.
+   */
+  ephemeralReasoningEffort?: ReasoningEffortId
+  /**
+   * Optional diagnostic attribution recorded in `request/effort-override` when
+   * {@link ephemeralReasoningEffort} is applied.
+   */
+  ephemeralReasoningReason?: string
+  /**
+   * Whether an explicit durable reasoning-effort selection must be preserved
+   * untouched when {@link ephemeralReasoningEffort} is supplied. Defaults to `true`.
+   */
+  preserveExplicitEffort?: boolean
+}
+
 /** One finished model-request attempt, as `agent/request-finish` listeners receive it. */
 export interface RequestFinishPayload {
   /** The agent whose request finished. */
@@ -436,7 +459,7 @@ declare module '@deepseek-ai/cordis' {
      * Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.
      * @mode waterfall
     */
-    'agent/request'(this: Scoped<Agent>, payload: { agent: Agent; turn: number; step: number; signal: AbortSignal }, next: () => Promise<LlmCallConfig>): Promise<LlmCallConfig>
+    'agent/request'(this: Scoped<Agent>, payload: { agent: Agent; turn: number; step: number; signal: AbortSignal }, next: () => Promise<AgentRequestConfig>): Promise<AgentRequestConfig>
     /**
      * Decide what follows one finished model-request attempt, whatever its
      * finish reason. A listener returns `{ kind: 'retry' }` without calling

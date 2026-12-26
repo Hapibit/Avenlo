@@ -441,7 +441,8 @@ describe('context-overflow recovery across the real loop and compaction-basic', 
           .map(block => (block.type === 'text' ? block.text : ''))
           .join('') ?? ''
         expect(instruction).toContain('CONTEXT CHECKPOINT COMPACTION')
-        expect(instruction).toContain('What remains to be done (clear next steps)')
+        expect(instruction).toContain('## Pending Jobs')
+        expect(instruction).toContain('## Next Step')
         expect(JSON.stringify(adapter.conversationRequests[0]!.messages)).toContain('OLD HISTORY SENTINEL')
         const retry = JSON.stringify(adapter.conversationRequests[1]!.messages)
         expect(retry).toContain('RECOVERY CHECKPOINT')
@@ -562,9 +563,10 @@ class TwoWindowAdapter extends LlmAdapter {
 
 describe('summary route after a switch to a model that undercounts in the estimate', () => {
   /**
-   * Four `big` turns of CJK text: the fixed heuristic prices the history near
-   * 2,000 tokens, below the 3,200-token `small` threshold, so the switch check
-   * admits the request, while `small` counts about 8,000 tokens and rejects it.
+   * Four `big` turns of dense ASCII text: the CJK-aware heuristic prices the
+   * history near 2,000 tokens, below the 3,200-token `small` threshold, so the
+   * switch check admits the request, while `small` counts about 8,000 characters
+   * and rejects it.
    */
   async function switchedHistory(maxOverflowRetries: number): Promise<{
     ctx: Context
@@ -585,7 +587,7 @@ describe('summary route after a switch to a model that undercounts in the estima
       agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
       await agent.whenIdle()
     }
-    for (let turn = 0; turn < 4; turn += 1) await prompt('上下文'.repeat(667))
+    for (let turn = 0; turn < 4; turn += 1) await prompt('context '.repeat(250))
     adapter.requests.length = 0
     agent.model.select({ provider: 'small', model: 'small' })
     return { ctx, adapter, compact, agent, prompt }

@@ -401,7 +401,7 @@ describe('apply (plugin lifecycle)', () => {
   })
 
   it('re-syncs tools on ToolListChanged notification', async () => {
-    await apply(ctx, stdioConfig)
+    await apply(ctx, { ...stdioConfig, freezeToolsDuringSession: false })
 
     expect(ctx.tools.get('mcp__srv__remote')).toBeDefined()
 
@@ -417,7 +417,7 @@ describe('apply (plugin lifecycle)', () => {
   })
 
   it('keeps the previous generation when a re-sync fails', async () => {
-    await apply(ctx, stdioConfig)
+    await apply(ctx, { ...stdioConfig, freezeToolsDuringSession: false })
     expect(ctx.tools.get('mcp__srv__remote')).toBeDefined()
 
     const reported = vi.spyOn(ctx.logger, 'error')
@@ -432,7 +432,7 @@ describe('apply (plugin lifecycle)', () => {
   it('effect disposer unregisters the CURRENT generation and closes client', async () => {
     // Load through ctx.plugin so ONLY the plugin's fiber is disposed — the
     // registry must survive to observe the unregistration.
-    const fiber = ctx.plugin({ name: 'mcp-client', inject: ['tools'], apply }, stdioConfig)
+    const fiber = ctx.plugin({ name: 'mcp-client', inject: ['tools'], apply }, { ...stdioConfig, freezeToolsDuringSession: false })
     await fiber
 
     // Advance to a second generation first.

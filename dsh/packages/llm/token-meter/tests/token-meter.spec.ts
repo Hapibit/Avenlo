@@ -10,6 +10,7 @@ import type { EpochHeader, SessionEvent, SessionSeq as SessionSeqType } from '@d
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import type { TokenMeasurement, TokenMeterConfig } from '@deepseek-ai/dsh-token-meter'
+import { ROLE_OVERHEAD, estimateTextTokens } from '../src/estimate.ts'
 import { checkpointRowsOf, createLiveSession, createUnpublishedSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -273,13 +274,24 @@ describe('TokenMeter pricing', () => {
     expect(replaced.nodes).toHaveLength(2)
     expect(replaced.nodes[0]).toEqual({
       seq: second,
-      tokens: Math.ceil(longer.length / 4) + 4,
-      heuristicTokens: Math.ceil(longer.length / 4) + 4,
+      tokens: estimateTextTokens(longer) + ROLE_OVERHEAD,
+      heuristicTokens: estimateTextTokens(longer) + ROLE_OVERHEAD,
     })
     expectSurfaceTotal(replaced)
 
+    // CJK system prompts price with CJK-aware density rather than ASCII / 4.
+    const cjkPrompt = '请用简洁中文回答，保持代码标识符原样。'
+    const cjkSeq = replaceSystem(session, second, cjkPrompt)
+    const cjkMeasured = service.measure(session)
+    expect(cjkMeasured.nodes[0]).toEqual({
+      seq: cjkSeq,
+      tokens: estimateTextTokens(cjkPrompt) + ROLE_OVERHEAD,
+      heuristicTokens: estimateTextTokens(cjkPrompt) + ROLE_OVERHEAD,
+    })
+    expect(cjkMeasured.nodes[0]!.tokens).toBeGreaterThan(Math.ceil(cjkPrompt.length / 4) + ROLE_OVERHEAD)
+
     // An empty prompt keeps the head position at zero price.
-    const cleared = replaceSystem(session, second, '')
+    const cleared = replaceSystem(session, cjkSeq, '')
     const emptied = service.measure(session)
     expect(emptied.nodes[0]).toEqual({ seq: cleared, tokens: 0, heuristicTokens: 0 })
     expect(emptied.surfaceTokens).toBe(service.estimateMessage(question))

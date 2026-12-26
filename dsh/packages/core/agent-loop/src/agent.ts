@@ -18,7 +18,16 @@ import type {
   RequestFinishAction,
 } from '@deepseek-ai/dsh-agent'
 import { AgentModel, agentEvents, assembleContextFor } from '@deepseek-ai/dsh-agent'
-import type { GenerateOptions, LlmCallConfig, Message, PreparedLlmCall } from '@deepseek-ai/dsh-llm'
+import type {
+  ConfigureCall,
+  GenerateOptions,
+  LlmCallConfig,
+  LlmCallConfigAdapterDefaults,
+  LlmModelReasoningInfo,
+  Message,
+  PreparedLlmCall,
+  ReasoningEffortId,
+} from '@deepseek-ai/dsh-llm'
 import {
   LlmError,
   createAssistantMessage,
@@ -72,6 +81,67 @@ type PreparedStep =
     /** Entries the step declared; its tool batch and program calls execute only these. */
     toolStep: ToolStep
   }
+
+/** Reasoning effort identifiers that disable model thinking. */
+const OFF_REASONING_EFFORTS: ReadonlySet<string> = new Set(['off', 'none'])
+
+/** Ordered fallback preferences when clamping a canonical target effort against an adapter's supported non-off levels. */
+const EFFORT_FALLBACK_ORDER: Readonly<Record<string, readonly string[]>> = {
+  minimal: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+  low: ['low', 'minimal', 'medium', 'high', 'xhigh', 'max'],
+  medium: ['medium', 'high', 'low', 'max', 'xhigh', 'minimal'],
+  high: ['high', 'max', 'xhigh', 'medium', 'low', 'minimal'],
+  xhigh: ['xhigh', 'max', 'high', 'medium', 'low', 'minimal'],
+  max: ['max', 'xhigh', 'high', 'medium', 'low', 'minimal'],
+}
+
+/** Validated single-step ephemeral reasoning-effort override applied to one prepared call. */
+interface EphemeralEffortOverride {
+  readonly effort: ReasoningEffortId
+  readonly reason: string
+  /** Adapter's declared default effort before applying the ephemeral override, if any. */
+  readonly baselineDefaultEffort?: ReasoningEffortId
+}
+
+/** Resolved call configuration, adapter binding, and optional ephemeral effort override for one step attempt. */
+interface PreparedRequest {
+  readonly config: LlmCallConfig
+  readonly preparedCall?: PreparedLlmCall
+  readonly selection: Readonly<ModelSelection>
+  readonly ephemeralOverride?: EphemeralEffortOverride
+}
+
+/**
+ * Validate and clamp a listener-supplied ephemeral reasoning effort against the
+ * captured adapter's declared reasoning capabilities without altering thinking
+ * enabled/disabled state or bypassing an active explicit effort lock.
+ */
+function resolveEphemeralReasoningEffort(
+  requestedEffort: ReasoningEffortId,
+  selectionEffort: ReasoningEffortId | undefined,
+  preserveExplicitEffort: boolean,
+  reasoning: LlmModelReasoningInfo | undefined,
+): ReasoningEffortId | undefined {
+  if (typeof requestedEffort !== 'string' || requestedEffort.length === 0) return undefined
+  if (preserveExplicitEffort && selectionEffort !== undefined) return undefined
+  if (reasoning === undefined || reasoning.efforts.length === 0) return undefined
+  if (OFF_REASONING_EFFORTS.has(requestedEffort)) return undefined
+  const baselineEffort = selectionEffort ?? reasoning.defaultEffort
+  if (baselineEffort !== undefined && OFF_REASONING_EFFORTS.has(baselineEffort)) return undefined
+  const activeEfforts = reasoning.efforts
+    .map(entry => entry.id)
+    .filter(id => !OFF_REASONING_EFFORTS.has(id))
+  if (activeEfforts.length === 0) return undefined
+  if (activeEfforts.includes(requestedEffort)) return requestedEffort
+  const fallbackOrder = EFFORT_FALLBACK_ORDER[requestedEffort]
+  if (fallbackOrder !== undefined) {
+    for (const candidate of fallbackOrder) {
+      const match = activeEfforts.find(id => id === candidate)
+      if (match !== undefined) return match
+    }
+  }
+  return activeEfforts.at(-1)
+}
 
 /** Remove adapter-derived values before plugins propose the next request config. */
 function requestProposal(header: EpochHeader): LlmCallConfig {
@@ -434,7 +504,8 @@ export class ReactLoopAgent implements Agent {
     const { assembly } = decision
     let firstAttempt = true
     while (true) {
-      const { config, preparedCall } = await this.prepareRequest(turn, step, decision.selection, signal)
+      const prepared = await this.prepareRequest(turn, step, decision.selection, signal)
+      const { config, preparedCall } = prepared
       const currentContext = this.loopCtx.systemPrompt.refreshContext(assembly, {
         ...assembleContextFor(this, signal), modelSelection: decision.selection,
       })
@@ -463,7 +534,7 @@ export class ReactLoopAgent implements Agent {
         this.session.append('user/message', context, { surfaceOp: 'append' })
       }
       firstAttempt = false
-      const request = this.buildRequest(config, preparedCall, assembly.tools, { turn, step }, startsRequestSeries, signal)
+      const request = this.buildRequest(prepared, assembly.tools, { turn, step }, startsRequestSeries, signal)
       const live = new AssistantStreamAttempt(
         this.session.id,
         ++this.assistantAttemptCounter,
@@ -619,7 +690,7 @@ export class ReactLoopAgent implements Agent {
     step: number,
     selection: Readonly<ModelSelection>,
     signal: AbortSignal,
-  ): Promise<{ config: LlmCallConfig; preparedCall?: PreparedLlmCall }> {
+  ): Promise<PreparedRequest> {
     const { session } = this
 
     // A loop instance seeds output controls from its options until it logs its
@@ -642,37 +713,112 @@ export class ReactLoopAgent implements Agent {
     if (proposedConfig.reasoningEffort !== selection.reasoningEffort) {
       throw new Error(`agent "${this.id}": agent/request proposed reasoning effort "${proposedConfig.reasoningEffort ?? 'adapter default'}" after step preparation fixed "${selection.reasoningEffort ?? 'adapter default'}"; use agent.model.select() before step preparation`)
     }
+    const {
+      ephemeralReasoningEffort: requestedEphemeralEffort,
+      ephemeralReasoningReason: requestedEphemeralReason,
+      preserveExplicitEffort: requestedPreserveExplicitEffort,
+      ...baseProposedConfig
+    } = proposedConfig
+    const preserveExplicitEffort = requestedPreserveExplicitEffort ?? true
+    let ephemeralOverride: EphemeralEffortOverride | undefined
     let config: LlmCallConfig
     let preparedCall: PreparedLlmCall | undefined
     try {
-      preparedCall = await this.loopCtx.llm.prepareCall(proposedConfig, signal)
+      const configure: ConfigureCall | undefined = requestedEphemeralEffort === undefined
+        ? undefined
+        : (callControls, modelInfo) => {
+          const clampedEffort = resolveEphemeralReasoningEffort(
+            requestedEphemeralEffort,
+            selection.reasoningEffort,
+            preserveExplicitEffort,
+            modelInfo.reasoning,
+          )
+          if (clampedEffort === undefined) return callControls
+          const baselineDefaultEffort = modelInfo.reasoning?.defaultEffort
+          ephemeralOverride = {
+            effort: clampedEffort,
+            reason: typeof requestedEphemeralReason === 'string' ? requestedEphemeralReason : 'ephemeral-override',
+            ...baselineDefaultEffort === undefined ? {} : { baselineDefaultEffort },
+          }
+          return { ...callControls, reasoningEffort: clampedEffort }
+        }
+      preparedCall = await this.loopCtx.llm.prepareCall(baseProposedConfig, signal, configure)
       config = preparedCall.config
     } catch (error: unknown) {
       // Middleware may serve an unregistered route; terminal dispatch still requires an adapter.
       if (!(error instanceof LlmError) || error.code !== 'NO_ADAPTER') throw error
-      config = proposedConfig
+      ephemeralOverride = undefined
+      config = baseProposedConfig
     }
     signal.throwIfAborted()
-    return { config, ...preparedCall === undefined ? {} : { preparedCall } }
+    return {
+      config,
+      selection,
+      ...preparedCall === undefined ? {} : { preparedCall },
+      ...ephemeralOverride === undefined ? {} : { ephemeralOverride },
+    }
+  }
+
+  /** Build canonical header config and adapter defaults, isolating ephemeral effort from durable header state. */
+  private resolveHeaderEnvelope(
+    prepared: PreparedRequest,
+    baseline: EpochHeader | undefined,
+  ): { headerConfig: LlmCallConfig; headerAdapterDefaults: LlmCallConfigAdapterDefaults | undefined } {
+    const { config, preparedCall, selection, ephemeralOverride } = prepared
+    if (ephemeralOverride === undefined) {
+      return {
+        headerConfig: config,
+        headerAdapterDefaults: preparedCall?.adapterDefaults,
+      }
+    }
+    const { reasoningEffort: _ephemeralEffort, ...configWithoutEffort } = config
+    const baseDefaults = preparedCall?.adapterDefaults
+    if (selection.reasoningEffort !== undefined) {
+      return {
+        headerConfig: { ...configWithoutEffort, reasoningEffort: selection.reasoningEffort },
+        headerAdapterDefaults: baseDefaults?.maxTokens === true ? { maxTokens: true } : undefined,
+      }
+    }
+    if (
+      baseline !== undefined
+      && baseline.config.provider === config.provider
+      && baseline.config.model === config.model
+      && baseline.adapterDefaults?.reasoningEffort === true
+      && ephemeralOverride.baselineDefaultEffort !== undefined
+      && baseline.config.reasoningEffort === ephemeralOverride.baselineDefaultEffort
+    ) {
+      return {
+        headerConfig: { ...configWithoutEffort, reasoningEffort: ephemeralOverride.baselineDefaultEffort },
+        headerAdapterDefaults: {
+          ...baseDefaults?.maxTokens === true ? { maxTokens: true } : {},
+          reasoningEffort: true,
+        },
+      }
+    }
+    return {
+      headerConfig: configWithoutEffort,
+      headerAdapterDefaults: baseDefaults?.maxTokens === true ? { maxTokens: true } : undefined,
+    }
   }
 
   /** Log the resolved envelope and derive a frozen request from the admitted surface. */
   private buildRequest(
-    config: LlmCallConfig,
-    preparedCall: PreparedLlmCall | undefined,
+    prepared: PreparedRequest,
     tools: GenerateOptions['tools'] & object,
     position: { turn: number; step: number },
     startsRequestSeries: boolean,
     signal: AbortSignal,
   ): GenerateOptions {
+    const { config, preparedCall, ephemeralOverride } = prepared
     const { session } = this
     const surfaceGeneration = session.surface.contentGeneration
+    const baseline = this.session.requestHeader()
+    const { headerConfig, headerAdapterDefaults } = this.resolveHeaderEnvelope(prepared, baseline)
     const header = canonicalHeader({
-      config,
-      ...preparedCall === undefined ? {} : { adapterDefaults: preparedCall.adapterDefaults },
+      config: headerConfig,
+      ...headerAdapterDefaults === undefined ? {} : { adapterDefaults: headerAdapterDefaults },
       ...tools.length > 0 ? { tools } : {},
     })
-    const baseline = this.session.requestHeader()
     const startsSeries = startsRequestSeries
       || this.requestSurfaceGeneration !== surfaceGeneration
     let headerSeq: SessionSeq | undefined
@@ -725,6 +871,14 @@ export class ReactLoopAgent implements Agent {
       || previousContext.systemPromptUpdate !== requestContext.systemPromptUpdate) {
       session.append('request/context', requestContext)
     }
+    if (ephemeralOverride !== undefined) {
+      session.append('request/effort-override', {
+        turn: position.turn,
+        step: position.step,
+        effort: ephemeralOverride.effort,
+        reason: ephemeralOverride.reason,
+      })
+    }
     signal.throwIfAborted()
 
     // canonicalHeader is shallow; append logs a detached snapshot, not these local values.
@@ -736,8 +890,9 @@ export class ReactLoopAgent implements Agent {
       this.frozenMessages.add(message)
     }
     Object.freeze(boundaryMessages)
+    const dispatchConfig = preparedCall?.config ?? config
     const request = markAgentLoopRequest(Object.freeze({
-      ...header.config,
+      ...dispatchConfig,
       messages: boundaryMessages,
       toolHistory: session.toolHistory(),
       ...header.tools !== undefined ? { tools: header.tools } : {},

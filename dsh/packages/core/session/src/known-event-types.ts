@@ -52,6 +52,7 @@ export const KNOWN_SESSION_EVENT_TYPES: ReadonlySet<string> = new Set([
   'permission/preset',
   'plan/mode',
   'request/context',
+  'request/effort-override',
   'request/header',
   'sandbox/mode',
   'schedule/change',

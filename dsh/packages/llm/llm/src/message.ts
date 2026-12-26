@@ -348,3 +348,26 @@ export function extractTextContent(content: readonly ContentBlock[], options?: {
 }
 
 export { requestImageBudgetFailure, uniqueRequestImageRefs } from './request-images.ts'
+export {
+  BLOCK_OVERHEAD,
+  ROLE_OVERHEAD,
+  estimateContent,
+  estimateMessage,
+  estimateRequestInputTokens,
+  estimateStructuralBlock,
+  estimateSystemMessage,
+  estimateSystemText,
+  estimateTextTokens,
+  estimateToolSchemasTokens,
+} from './estimate.ts'
+export {
+  MAX_CACHED_BASE64_IMAGE_BYTES,
+  MAX_IMAGE_BASE64_LRU_BYTES,
+  MAX_IMAGE_BASE64_LRU_ENTRIES,
+  buildImageBase64CacheKey,
+  clearImageBase64Cache,
+  createImageBase64Cache,
+  encodeImageBase64Cached,
+  requestImageBase64CacheKey,
+} from './image-base64-cache.ts'
+export type { ImageBase64Cache } from './image-base64-cache.ts'

@@ -2,6 +2,14 @@
  * Surface retention selection and the shared log-recorded compaction
  * transaction for automatic open-turn and manual idle-session compaction.
  *
+ * Preserves 100% of upstream 0.4 compaction mechanics while enforcing:
+ * - Contract 1: `buildSummarizationInput` strictly preserves `runtime-context`
+ *   and `avenlo-memory` nodes in exact original order (KV-Cache conservation).
+ * - Contract 2: AgentFold mutex sets `quoteTokens = 0` when `foldMode` is active.
+ * - Contract 3: `PreCompactionCache` consumes ONLY bare summary text and ALWAYS
+ *   re-runs `frameSummary` and `checkpointLimitTokens` validation on hit.
+ * - Contract 4: Independent hard quotas on summary+anchors and `<recent-messages>`.
+ *
  * @module @deepseek-ai/dsh-compaction-basic/region
  */
 
@@ -24,11 +32,27 @@ import type { TokenMeasurement, TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import { estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
 import { SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { CompactionFoldMode } from './agent-fold.ts'
+import { fromCachedBareSummary, type CachedBareSummary } from './precompact.ts'
 import { recentMessages } from './recent-messages.ts'
 import type { FileText } from './recent-messages.ts'
 import { frameSummary, OMISSION_NOTE, OMISSION_NOTE_TOKENS, SummaryTooLargeError } from './summarizer.ts'
 import type { SummarizationInput, SummaryResult } from './summarizer.ts'
 import type { ToolResultLimits } from './types.ts'
+
+/** Parameters identifying one pre-compaction lookup across all Contract 3 key dimensions. */
+export interface PreCompactionLookup {
+  readonly start: SessionSeq
+  readonly end: SessionSeq
+  readonly shadowedSeqs: readonly SessionSeq[]
+  readonly omittedSeqs: readonly SessionSeq[]
+  readonly toolResultLimits: ToolResultLimits | undefined
+  readonly quoteTokens: number
+  readonly checkpointLimitTokens: number | undefined
+  readonly foldMode: CompactionFoldMode | undefined
+  readonly focusInstruction: string | undefined
+}
+
 interface RegionDependencies {
   readonly meter: TokenMeter
   readonly fileText: FileText
@@ -36,6 +60,13 @@ interface RegionDependencies {
   recover(error: unknown, agent: Agent, sourceEventSeqs: readonly SessionSeq[], signal?: AbortSignal): boolean
   /** Cut the middle of one tool result's text; `null` when it is within `limits` or no pruner is installed. */
   shorten(content: readonly ContentBlock[], limits: ToolResultLimits): ContentBlock[] | null
+  /** Optional Contract 3 cache lookup returning ONLY a bare summary string + audit metadata. */
+  consumePreCompaction?(
+    session: Session,
+    lookup: PreCompactionLookup,
+    agent: Agent,
+    signal?: AbortSignal,
+  ): Promise<CachedBareSummary | null>
 }
 
 /** One validated inclusive span of current surface positions. */
@@ -66,6 +97,8 @@ interface PreparedCompaction extends SurfaceSelection {
   readonly fixedTokens: number
   /** The meter's request total over the heuristic size of tools and surface, at least `1`; fixed by the first request. */
   readonly inputScale: number
+  readonly foldMode?: CompactionFoldMode
+  readonly focusInstruction?: string
   readonly input: SummarizationInput
 }
 
@@ -73,7 +106,8 @@ type SummarizedCompaction = PreparedCompaction & SummaryResult & {
   readonly checkpointMessage: UserMessage
 }
 
-interface CompactionTransactionOptions {
+/** Options governing ownership, stability, quoting, and folding for one compaction transaction. */
+export interface CompactionTransactionOptions {
   /** `current-turn` derives a numbered owner; `null` writes a standalone bracket. */
   readonly owner: 'current-turn' | null
   /** Surface relationship that must survive asynchronous summarization. */
@@ -94,6 +128,10 @@ interface CompactionTransactionOptions {
   readonly maxSummaryOmissions: number
   /** Budgets for long tool arguments and results in the quote, and for the one resend that cuts long tool results in the request. */
   readonly toolResultLimits: ToolResultLimits
+  /** Optional AgentFold granularity mode (`'granular'` or `'deep'`); forces `quoteTokens = 0` mutex. */
+  readonly foldMode?: CompactionFoldMode
+  /** Optional user-supplied focus directive prioritizing retained facts in manual compaction. */
+  readonly focusInstruction?: string
 }
 
 interface CompactionEntryState {
@@ -297,7 +335,10 @@ export async function compactSurfaceRegion(
   let stage: TransactionFailure['stage'] = 'summary'
 
   try {
-    const prepared = prepareCompaction(dependencies, session, selection)
+    const prepared = prepareCompaction(dependencies, session, selection, {
+      ...(options.foldMode === undefined ? {} : { foldMode: options.foldMode }),
+      ...(options.focusInstruction === undefined ? {} : { focusInstruction: options.focusInstruction }),
+    })
     const summarized = await summarizeCompaction(
       dependencies,
       prepared,
@@ -445,7 +486,7 @@ function prepareCompaction(
   dependencies: RegionDependencies,
   session: Session,
   selection: SurfaceSelection,
-  previous: Partial<Pick<PreparedCompaction, 'omittedSeqs' | 'toolResultLimits' | 'inputScale'>> = {},
+  previous: Partial<Pick<PreparedCompaction, 'omittedSeqs' | 'toolResultLimits' | 'inputScale' | 'foldMode' | 'focusInstruction'>> = {},
 ): PreparedCompaction {
   const measurement = dependencies.meter.measure(session)
   const selectedNodes = measurement.nodes.slice(selection.startIdx, selection.endIdx + 1)
@@ -471,7 +512,9 @@ function prepareCompaction(
   const fixedTokens = toolsTokens + (systemHead(session, head.seq) === undefined ? 0 : head.tokens)
   const inputScale = previous.inputScale
     ?? Math.max(1, measurement.totalTokens / (toolsTokens + measurement.surfaceTokens))
-  const replay = buildSummarizationInput(session, inputSeqs, shortened)
+  const trimmedFocus = previous.focusInstruction?.trim()
+  const focusInstruction = trimmedFocus !== undefined && trimmedFocus.length > 0 ? trimmedFocus : undefined
+  const replay = buildSummarizationInput(session, inputSeqs, shortened, previous.foldMode, focusInstruction)
   const regionAt = replay.messages[0]?.role === 'system' ? 1 : 0
   const noted = omittedSeqs.length > 0 && replay.messages[regionAt]?.role !== 'user'
   return {
@@ -490,6 +533,8 @@ function prepareCompaction(
     nodeTokens,
     fixedTokens,
     inputScale,
+    ...(previous.foldMode === undefined ? {} : { foldMode: previous.foldMode }),
+    ...(focusInstruction === undefined ? {} : { focusInstruction }),
     input: {
       ...replay,
       ...noted
@@ -587,9 +632,9 @@ function withOldestOmitted(
 }
 
 /**
- * Run the summarizer and frame its replacement checkpoint. The checkpoint
- * quotes recent dialogue of the span only while that keeps it below both the
- * span it replaces and the pressure limit.
+ * Run the summarizer (or consume a Contract 3 bare cached summary) and ALWAYS frame
+ * its replacement checkpoint with independent hard quotas on summary+anchors and
+ * `<recent-messages>`, plus `checkpointLimitTokens` validation.
  */
 async function summarizeCompaction(
   dependencies: RegionDependencies,
@@ -600,77 +645,130 @@ async function summarizeCompaction(
   assertStable: StabilityCheck,
   signal?: AbortSignal,
 ): Promise<SummarizedCompaction> {
-  let toolResultLimits: ToolResultLimits | undefined = options.toolResultLimits
-  let omissionsLeft = options.maxSummaryOmissions
-  let summaryResult: SummaryResult
-  for (;;) {
+  // Contract 2 mutex: when AgentFold folding is active, quoteTokens MUST be 0 so
+  // quoting recent messages never triggers `framedSummaryTokenCount >= shadowedRouteTokenCount`.
+  const effectiveQuoteTokens = options.foldMode !== undefined ? 0 : options.quoteTokens
+
+  let summaryResult: SummaryResult | undefined
+  if (dependencies.consumePreCompaction !== undefined) {
     signal?.throwIfAborted()
-    try {
-      summaryResult = await dependencies.summarize(prepared.input, agent, signal)
-      break
-    } catch (error: unknown) {
-      if (signal?.aborted === true) throw error
-      assertStable(dependencies, agent.session, prepared)
-      if (dependencies.recover(error, agent, prepared.inputSeqs, signal)) {
-        prepared = prepareCompaction(dependencies, agent.session,
-          validateSurfaceRegion(agent.session, prepared.start, prepared.end), prepared)
-        continue
-      }
-      const limitTokens = inputLimit(error, prepared)
-      if (limitTokens === undefined) throw error
-      let smaller: PreparedCompaction | undefined
-      if (toolResultLimits !== undefined) {
-        const shortened = prepareCompaction(dependencies, agent.session,
-          validateSurfaceRegion(agent.session, prepared.start, prepared.end), { ...prepared, toolResultLimits })
-        toolResultLimits = undefined
-        if (shortened.input.inputTokens < prepared.input.inputTokens) smaller = shortened
-      }
-      if (smaller === undefined && omissionsLeft > 0) {
-        omissionsLeft -= 1
-        smaller = withOldestOmitted(dependencies, agent.session, prepared, limitTokens)
-      }
-      if (smaller === undefined) throw error
-      prepared = smaller
+    const cached = await dependencies.consumePreCompaction(
+      agent.session,
+      {
+        start: prepared.start,
+        end: prepared.end,
+        shadowedSeqs: prepared.shadowedSeqs,
+        omittedSeqs: prepared.omittedSeqs,
+        toolResultLimits: prepared.toolResultLimits,
+        quoteTokens: effectiveQuoteTokens,
+        checkpointLimitTokens: options.checkpointLimitTokens,
+        foldMode: prepared.foldMode,
+        focusInstruction: prepared.focusInstruction,
+      },
+      agent,
+      signal,
+    )
+    if (cached !== null) {
+      summaryResult = fromCachedBareSummary(cached)
     }
   }
+
+  if (summaryResult === undefined) {
+    let toolResultLimits: ToolResultLimits | undefined = options.toolResultLimits
+    let omissionsLeft = options.maxSummaryOmissions
+    for (;;) {
+      signal?.throwIfAborted()
+      try {
+        summaryResult = await dependencies.summarize(prepared.input, agent, signal)
+        break
+      } catch (error: unknown) {
+        if (signal?.aborted === true) throw error
+        assertStable(dependencies, agent.session, prepared)
+        if (dependencies.recover(error, agent, prepared.inputSeqs, signal)) {
+          prepared = prepareCompaction(dependencies, agent.session,
+            validateSurfaceRegion(agent.session, prepared.start, prepared.end), prepared)
+          continue
+        }
+        const limitTokens = inputLimit(error, prepared)
+        if (limitTokens === undefined) throw error
+        let smaller: PreparedCompaction | undefined
+        if (toolResultLimits !== undefined) {
+          const shortened = prepareCompaction(dependencies, agent.session,
+            validateSurfaceRegion(agent.session, prepared.start, prepared.end), { ...prepared, toolResultLimits })
+          toolResultLimits = undefined
+          if (shortened.input.inputTokens < prepared.input.inputTokens) smaller = shortened
+        }
+        if (smaller === undefined && omissionsLeft > 0) {
+          omissionsLeft -= 1
+          smaller = withOldestOmitted(dependencies, agent.session, prepared, limitTokens)
+        }
+        if (smaller === undefined) throw error
+        prepared = smaller
+      }
+    }
+  }
+
+  // Contract 3 & Contract 4: ALWAYS re-run frameSummary and checkpointLimitTokens
+  // validation (even on cache hit), with independent hard quotas on summary+anchors
+  // and `<recent-messages>`.
   const source = compactCheckpointSource(compactionId, options.sourceCommandId)
   const frame = (recent?: string): UserMessage => createUserMessage({
     content: frameSummary(summaryResult.summary, recent, options),
     source,
   })
-  const replaced = buildSummarizationInput(agent.session, prepared.shadowedSeqs).messages
-  const quote = (budgetTokens: number): string | undefined => recentMessages(
-    replaced,
-    budgetTokens,
-    message => dependencies.meter.estimateMessage(message),
-    dependencies.fileText,
-    options.toolResultLimits,
-    options.includeFailedToolCalls,
-  )
-  const recent = quote(options.quoteTokens)
-  let checkpointMessage = frame(recent)
-  // The checkpoint is text-only, so its fixed-heuristic price IS its route
-  // price; comparing it against the span's route price asks the real
-  // question — does the replacement lower the next request's pressure.
-  let framedSummaryTokenCount = dependencies.meter.estimateMessage(checkpointMessage)
+
+  // 1. Validate summary+anchors independently before considering `<recent-messages>`.
+  const summaryOnlyMessage = frame()
+  const summaryOnlyTokenCount = dependencies.meter.estimateMessage(summaryOnlyMessage)
+  if (summaryOnlyTokenCount >= prepared.shadowedRouteTokenCount) {
+    throw /* plain-error: shrink invariant violation matching upstream check below. */ new Error(
+      `summary is not smaller than the shadowed content (${summaryOnlyTokenCount} estimated framed tokens >= ${prepared.shadowedRouteTokenCount})`,
+    )
+  }
+
+  // 2. Independently price `<recent-messages>` under effectiveQuoteTokens and limitTokens.
   const limitTokens = Math.min(
     prepared.shadowedRouteTokenCount,
     options.checkpointLimitTokens ?? Number.POSITIVE_INFINITY,
   )
-  if (recent !== undefined && framedSummaryTokenCount >= limitTokens) {
-    checkpointMessage = frame()
-    framedSummaryTokenCount = dependencies.meter.estimateMessage(checkpointMessage)
-    // A shorter quote may cost half of the room the summary alone leaves below the limit.
-    const shorter = quote(Math.floor((limitTokens - framedSummaryTokenCount) / 2))
-    if (shorter !== undefined) {
-      const shortened = frame(shorter)
-      const shortenedTokenCount = dependencies.meter.estimateMessage(shortened)
-      if (shortenedTokenCount < limitTokens) {
-        checkpointMessage = shortened
-        framedSummaryTokenCount = shortenedTokenCount
+  let checkpointMessage = summaryOnlyMessage
+  let framedSummaryTokenCount = summaryOnlyTokenCount
+
+  if (effectiveQuoteTokens > 0) {
+    const replaced = buildSummarizationInput(agent.session, prepared.shadowedSeqs).messages
+    const quote = (budgetTokens: number): string | undefined => {
+      if (budgetTokens <= 0) return undefined
+      return recentMessages(
+        replaced,
+        budgetTokens,
+        message => dependencies.meter.estimateMessage(message),
+        dependencies.fileText,
+        options.toolResultLimits,
+        options.includeFailedToolCalls,
+      )
+    }
+    const recent = quote(effectiveQuoteTokens)
+    if (recent !== undefined) {
+      const quoted = frame(recent)
+      const quotedTokenCount = dependencies.meter.estimateMessage(quoted)
+      if (quotedTokenCount < limitTokens) {
+        checkpointMessage = quoted
+        framedSummaryTokenCount = quotedTokenCount
+      } else if (limitTokens > summaryOnlyTokenCount) {
+        // A shorter quote may cost half of the room the summary alone leaves below the limit.
+        const shorter = quote(Math.floor((limitTokens - summaryOnlyTokenCount) / 2))
+        if (shorter !== undefined) {
+          const shortened = frame(shorter)
+          const shortenedTokenCount = dependencies.meter.estimateMessage(shortened)
+          if (shortenedTokenCount < limitTokens) {
+            checkpointMessage = shortened
+            framedSummaryTokenCount = shortenedTokenCount
+          }
+        }
       }
     }
   }
+
   if (framedSummaryTokenCount >= prepared.shadowedRouteTokenCount) {
     throw new Error(
       `summary is not smaller than the shadowed content (${framedSummaryTokenCount} estimated framed tokens >= ${prepared.shadowedRouteTokenCount})`,
@@ -743,9 +841,16 @@ function commitCompactionBody(
     usage,
     checkpointMessage,
   } = summarized
-  const callRecord = summarized.llmStreamCall === true
-    ? { rawOutput: summarized.rawOutput, llmStreamCall: true as const }
-    : summarized.rawOutput === undefined ? {} : { rawOutput: summarized.rawOutput }
+  let callRecord:
+    | { rawOutput: ContentBlock[]; llmStreamCall: true }
+    | { rawOutput?: ContentBlock[]; llmStreamCall?: never }
+  if (summarized.llmStreamCall === true) {
+    callRecord = { rawOutput: summarized.rawOutput, llmStreamCall: true }
+  } else if (summarized.rawOutput !== undefined) {
+    callRecord = { rawOutput: summarized.rawOutput }
+  } else {
+    callRecord = {}
+  }
   const summaryEvent = session.append('compaction/summary', {
     compactionId: startEvent.data.compactionId,
     ...startEvent.data.sourceCommandId === undefined
@@ -792,20 +897,29 @@ function completeCompaction(
 /**
  * Reconstruct the last routed request's cacheable prefix for the shadowed
  * region: the system prompt held by the `system/message` at surface node 0,
- * the header's tool schemas, then the region's own derived messages in surface
- * order. The summarizer appends only the compaction instruction after this, so
- * the call is a genuine prefix of the conversation and reuses the provider's
- * KV cache. A surface without a system head, or whose head projects to no
- * message, contributes no leading system message.
+ * the header's tool schemas, then the region's own derived messages in exact
+ * original surface order.
+ *
+ * Contract 1 (KV-Cache Conservation): STRICTLY preserves `runtime-context` and
+ * `avenlo-memory` surface nodes in their exact original order — NEVER strips
+ * prefix nodes! The summarizer appends only the compaction instruction in the
+ * tail user message, making the auxiliary call a byte-identical prefix of the
+ * main conversation up to the compaction boundary.
+ *
  * @param session - session supplying the surface head, request header, and per-node projection.
  * @param shadowedSeqs - the surface-node seqs, in order, being compacted.
+ * @param shortened - optional map of tool-result messages shortened for overflow resend.
+ * @param foldMode - optional AgentFold granularity directive.
+ * @param focusInstruction - optional user compaction focus directive.
  * @returns the replayed conversation prefix to condense.
  */
-function buildSummarizationInput(
+export function buildSummarizationInput(
   session: Session,
   shadowedSeqs: readonly SessionSeq[],
   shortened?: ReadonlyMap<SessionSeq, ToolResultMessage>,
-): Pick<SummarizationInput, 'tools'> & { readonly messages: readonly Message[] } {
+  foldMode?: CompactionFoldMode,
+  focusInstruction?: string,
+): Pick<SummarizationInput, 'tools' | 'foldMode' | 'focusInstruction'> & { readonly messages: readonly Message[] } {
   const header = session.requestHeader()
   // shadowedSeqs are current surface seqs, so the surface has a node 0.
   // oxlint-disable-next-line typescript/no-non-null-assertion
@@ -817,9 +931,12 @@ function buildSummarizationInput(
     // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
     .map(seq => shortened?.get(seq) ?? session.deriveEventMessage(session.eventAt(seq)!))
     .filter((message): message is Message => message !== null)
+  const trimmedFocus = focusInstruction?.trim()
   return {
     ...header?.tools === undefined ? {} : { tools: header.tools },
     messages: system === null ? regionMessages : [system, ...regionMessages],
+    ...(foldMode === undefined ? {} : { foldMode }),
+    ...(trimmedFocus !== undefined && trimmedFocus.length > 0 ? { focusInstruction: trimmedFocus } : {}),
   }
 }
 

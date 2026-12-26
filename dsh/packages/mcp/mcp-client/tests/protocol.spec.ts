@@ -27,7 +27,7 @@ const config = Config({
   toolCallTimeoutMs: 60_000, startupTimeoutMs: 30_000, failOnStartupError: true,
 })
 
-async function connect(server: McpServer, options?: { resources: true }): Promise<Context> {
+async function connect(server: McpServer, options?: { resources?: true; freezeToolsDuringSession?: boolean }): Promise<Context> {
   const ctx = new Context()
   await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
@@ -37,7 +37,10 @@ async function connect(server: McpServer, options?: { resources: true }): Promis
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
   const serving = serveStdio(() => server, { transport: serverTransport })
   mockTransport.mockReturnValue(clientTransport)
-  const connection = startConnection(ctx, config, resolveReconnectPolicy({ enabled: false }, 'fixture'), new McpStatusCell(() => {}))
+  const effectiveConfig = options?.freezeToolsDuringSession === undefined
+    ? config
+    : { ...config, freezeToolsDuringSession: options.freezeToolsDuringSession }
+  const connection = startConnection(ctx, effectiveConfig, resolveReconnectPolicy({ enabled: false }, 'fixture'), new McpStatusCell(() => {}))
   onTestFinished(async () => {
     await connection.dispose()
     await serving.close()
@@ -156,7 +159,7 @@ describe('modern MCP connections', () => {
   it('updates tools through the SDK modern list-change subscription', async () => {
     const server = new McpServer({ name: 'tools', version: '1' })
     server.registerTool('first', { inputSchema: z.object({}) }, async () => ({ content: [] }))
-    const ctx = await connect(server)
+    const ctx = await connect(server, { freezeToolsDuringSession: false })
     expect(ctx.tools.get('mcp__fixture__first')).toBeDefined()
     server.registerTool('second', { inputSchema: z.object({}) }, async () => ({ content: [] }))
     await vi.waitFor(() => { expect(ctx.tools.get('mcp__fixture__second')).toBeDefined() })

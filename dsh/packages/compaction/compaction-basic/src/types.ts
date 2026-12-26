@@ -11,6 +11,7 @@ declare module '@deepseek-ai/dsh-llm/types' {
 }
 
 import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
+import type { ProactiveFoldConfig, ResolvedProactiveFoldConfig } from './agent-fold.ts'
 
 /** Policy fields shared by the default policy and exact model overrides. */
 export interface CompactionPolicyConfig {
@@ -69,6 +70,25 @@ export interface CompactionPolicyConfig {
   maxPressureFailures?: number
   /** Maximum retries after canonical context overflow; `0` disables recovery. Defaults to `1`. */
   maxOverflowRetries?: number
+  /**
+   * Pre-threshold context window fraction where 0-LLM progressive observation masking runs on aged tool outputs
+   * when `toolResultPruner` is composed. Must be strictly less than `thresholdRatio`; set `0` or `false` to disable.
+   * Defaults to `0.55` whenever `thresholdRatio > 0.55`.
+   */
+  progressiveMaskRatio?: number | false
+  /**
+   * Fraction of `thresholdTokens` in `(0, 1)` where non-blocking background pre-compaction starts so the summary
+   * is ready before the hard pressure threshold is crossed; set `false` (or omit) to disable. Defaults to `false`.
+   */
+  preCompactRatio?: number | false
+  /** Optional hard token ceiling on the Layer-2 compaction trigger threshold. */
+  maxThresholdTokens?: number
+  /** Optional ceiling on per-request completion-token reservation deducted from input pressure budget. */
+  maxReservedCompletionTokens?: number
+  /** Optional hard token ceiling on the Layer-1 progressive masking trigger. */
+  maxProgressiveMaskTokens?: number
+  /** Optional hard token ceiling on the retained unsummarized recent tail. */
+  maxRetainTokens?: number
 }
 
 /** Character budgets for one tool argument string or result, counted in Unicode code points. */
@@ -95,6 +115,8 @@ export interface BasicCompactionConfig extends CompactionPolicyConfig {
   modelPolicies?: ModelCompactPolicyConfig[]
   /** Enable automatic step-boundary pressure and overflow-recovery listeners. Defaults to `true`. */
   auto?: boolean
+  /** Optional subtask-granularity proactive folding policy (`AgentFold`). */
+  proactiveFold?: ProactiveFoldConfig
 }
 
 /** Exactly one validated retention form. */
@@ -119,12 +141,25 @@ interface ResolvedPolicyFields {
   readonly summaryToolResultLimits: ToolResultLimits
   readonly maxPressureFailures: number
   readonly maxOverflowRetries: number
+  /** Normalized progressive masking ratio (`0` when explicitly disabled; omitted to inherit default `0.55`). */
+  readonly progressiveMaskRatio?: number
+  /** Configured background pre-compaction fraction of `thresholdTokens` (`false` when explicitly disabled; omitted when off). */
+  readonly preCompactRatio?: number | false
+  /** Optional hard token ceiling on the Layer-2 compaction trigger threshold. */
+  readonly maxThresholdTokens?: number
+  /** Optional ceiling on per-request completion-token reservation deducted from input pressure budget. */
+  readonly maxReservedCompletionTokens?: number
+  /** Optional hard token ceiling on the Layer-1 progressive masking trigger. */
+  readonly maxProgressiveMaskTokens?: number
+  /** Optional hard token ceiling on the retained unsummarized recent tail. */
+  readonly maxRetainTokens?: number
 }
 
 /** Validated immutable config whose target-specific defaults remain unresolved. */
 export type ResolvedConfig = ResolvedPolicyFields & ResolvedRetention & {
   readonly modelPolicies: readonly Readonly<ModelCompactPolicyConfig>[]
   readonly auto: boolean
+  readonly proactiveFold?: ResolvedProactiveFoldConfig
 }
 
 /** Fully merged policy for one routed conversation target, before capacity scaling. */
@@ -141,6 +176,10 @@ export type ResolvedCompactSpec = Omit<
   readonly contextWindow: number
   /** Pressure threshold; excludes reserved output tokens and headroom. */
   readonly thresholdTokens: number
+  /** Token threshold where 0-LLM progressive masking activates (`0` when disabled). */
+  readonly progressiveMaskTokens: number
+  /** Token threshold where non-blocking background pre-compaction activates (`0` when disabled). */
+  readonly preCompactTokens: number
   /** Newest messages kept after the checkpoint; `0` without `retainTail`. */
   readonly retainTokens: number
   /** Recent dialogue a checkpoint may quote for this window; `0` with `retainTail`. */

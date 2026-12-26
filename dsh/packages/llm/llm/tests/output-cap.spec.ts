@@ -6,6 +6,7 @@ import type { AttachmentId } from '@deepseek-ai/dsh-attachment/types'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import LlmRuntime, { createMessage, createSystemMessage, createUserMessage, LlmAdapter } from '../src/index.ts'
 import type { FinishReason, GenerateOptions, LlmResolvedModelInfo, StreamChunk } from '../src/index.ts'
+import { BLOCK_OVERHEAD, estimateTextTokens, ROLE_OVERHEAD } from '../src/estimate.ts'
 import { estimateRequestInputTokens, fitOutputCap, fittedRequestCap } from '../src/output-cap.ts'
 
 describe('fittedRequestCap', () => {
@@ -47,11 +48,28 @@ describe('estimateRequestInputTokens', () => {
       content: [{ type: 'text', text: ' abcd ' }, { type: 'text', text: ' ' }, { type: 'text', text: 'efgh' }],
       source: { kind: 'system-prompt' },
     })
-    expect(estimateRequestInputTokens({ messages: [system] })).toBe(Math.ceil('abcd\n\nefgh'.length / 4) + 4)
+    expect(estimateRequestInputTokens({ messages: [system] })).toBe(estimateTextTokens('abcd\n\nefgh') + ROLE_OVERHEAD)
   })
 
-  it('prices a system message without text to zero', () => {
+  it('prices a system message without text to zero and trims options.system identically', () => {
     expect(estimateRequestInputTokens({ messages: [createSystemMessage('')] })).toBe(0)
+    expect(estimateRequestInputTokens({ system: '   \n\t  ', messages: [] })).toBe(0)
+    expect(estimateRequestInputTokens({ system: '  你好世界  ', messages: [] }))
+      .toBe(estimateRequestInputTokens({ messages: [createSystemMessage('  你好世界  ')] }))
+  })
+
+  it('prices CJK, Kana, Hangul, fullwidth punctuation, and mixed prompts consistently', () => {
+    const cjk = createUserMessage({
+      content: [{ type: 'text', text: '你好世界，こんにちは、안녕하세요！' }],
+      source: { kind: 'user' },
+    })
+    expect(estimateRequestInputTokens({ messages: [cjk] }))
+      .toBe(estimateTextTokens('你好世界，こんにちは、안녕하세요！') + BLOCK_OVERHEAD + ROLE_OVERHEAD)
+    // Pure CJK text prices at ~1 token per character rather than / 4.
+    expect(estimateTextTokens('你好世界')).toBe(4)
+    expect(estimateTextTokens('こんにちは')).toBe(5)
+    expect(estimateTextTokens('안녕하세요')).toBe(5)
+    expect(estimateTextTokens('Hello 世界')).toBe(Math.ceil((6 + 2 * 4) / 4))
   })
 
   it('prices an image by the JSON length of its reference, without the offload mark', () => {
@@ -64,16 +82,16 @@ describe('estimateRequestInputTokens', () => {
     } as const
     const user = createUserMessage({ content: [{ type: 'image', attachment, offloaded: true }], source: { kind: 'user' } })
     expect(estimateRequestInputTokens({ messages: [user] }))
-      .toBe(Math.ceil(JSON.stringify({ type: 'image', attachment }).length / 4) + 4 + 4)
+      .toBe(estimateTextTokens(JSON.stringify({ type: 'image', attachment })) + BLOCK_OVERHEAD + ROLE_OVERHEAD)
   })
 
   it('prices a block outside text, reasoning, tool calls, and images by its JSON length', () => {
     const block = { type: 'tool-removal', toolName: 'read' } as const
-    const json = Math.ceil(JSON.stringify(block).length / 4)
+    const json = estimateTextTokens(JSON.stringify(block))
     const system = createMessage({ role: 'system', content: [block], source: { kind: 'system-prompt' } })
-    expect(estimateRequestInputTokens({ messages: [system] })).toBe(json + 4)
+    expect(estimateRequestInputTokens({ messages: [system] })).toBe(json + ROLE_OVERHEAD)
     const user = createUserMessage({ content: [block], source: { kind: 'user' } })
-    expect(estimateRequestInputTokens({ messages: [user] })).toBe(json + 4 + 4)
+    expect(estimateRequestInputTokens({ messages: [user] })).toBe(json + BLOCK_OVERHEAD + ROLE_OVERHEAD)
   })
 })
 

@@ -124,6 +124,7 @@ function assertSessionEventEnvelope(value: unknown, index: number): asserts valu
   validateSessionEventData(event as SessionEvent, `seed ${type} at index ${index}`)
   switch (type) {
     case 'request/header':
+    case 'request/effort-override':
     case 'developer/message':
     case 'system/message':
     case 'user/message':
@@ -161,6 +162,10 @@ function assertCurrentLlmShape(event: Record<string, unknown>, index: number): v
     }
   }
   const type = event['type']
+  if (type === 'request/effort-override') {
+    assertRequestEffortOverrideShape(data, index)
+    return
+  }
   if (type === 'assistant/attempt') {
     assertAssistantSettlementShape(record, type, index)
     return
@@ -169,6 +174,31 @@ function assertCurrentLlmShape(event: Record<string, unknown>, index: number): v
   assertMessageEventShape(event, `seed ${type} at index ${index}`)
   if (type === 'assistant/message') {
     assertAssistantSettlementShape(record, type, index)
+  }
+}
+
+/** Validate per-step ephemeral effort-override fields at the seed/load boundary. */
+function assertRequestEffortOverrideShape(
+  data: unknown,
+  index: number,
+): void {
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+    throw /* plain-error: SessionEvent structural invariant check. */ new Error(
+      `seed request/effort-override at index ${index} has invalid payload`,
+    )
+  }
+  const record = data as Record<string, unknown>
+  const turn = record['turn']
+  const step = record['step']
+  const effort = record['effort']
+  const reason = record['reason']
+  if (typeof turn !== 'number' || !Number.isSafeInteger(turn) || turn < 0 || Object.is(turn, -0)
+    || typeof step !== 'number' || !Number.isSafeInteger(step) || step < 0 || Object.is(step, -0)
+    || typeof effort !== 'string' || effort.length === 0
+    || typeof reason !== 'string') {
+    throw /* plain-error: SessionEvent structural invariant check. */ new Error(
+      `seed request/effort-override at index ${index} has invalid payload`,
+    )
   }
 }
 

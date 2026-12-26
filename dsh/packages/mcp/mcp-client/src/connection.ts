@@ -22,7 +22,7 @@ import { McpTemplateBinding } from './credentials.ts'
 import { MissingTemplateValue } from './templates.ts'
 import { McpSessionRefused, McpToolRegistrationError, syncTools } from './tools.ts'
 import { McpToolLoader } from './tool-loading.ts'
-import type { McpToolSend, ToolDisposers } from './tools.ts'
+import type { FrozenToolSnapshot, McpToolSend, ToolDisposers } from './tools.ts'
 import type { Config } from './index.ts'
 
 /** Automatic reconnect policy for one MCP server connection. */
@@ -139,6 +139,8 @@ export function startConnection(
   const loader = config.toolLoading === 'on-demand'
     ? new McpToolLoader(ctx, config.serverName, config.catalogDescriptionMaxLength, status)
     : undefined
+  const schemaCompact = config.schemaCompact ?? true
+  const freezeToolsDuringSession = config.freezeToolsDuringSession ?? true
   type Generation = {
     wire: McpGeneration
     connectedAt?: number
@@ -152,7 +154,9 @@ export function startConnection(
   let bindingValue: { config?: Config; grantId?: string } | undefined
   let disposed = false
   let serverInstructions = ''
+  let hasFrozenInstructions = false
   let disposers: ToolDisposers = new Map()
+  let frozenSnapshot: FrozenToolSnapshot | undefined
   let sends: ReadonlyMap<string, McpToolSend> = new Map()
   let syncChain: Promise<void> = Promise.resolve()
   let settling: Promise<void> = Promise.resolve()
@@ -200,8 +204,10 @@ export function startConnection(
       }
     }
     disposers = new Map()
+    frozenSnapshot = undefined
     sends = new Map()
     serverInstructions = ''
+    hasFrozenInstructions = false
   }
 
   async function close(record: Generation, reason?: Error): Promise<boolean> {
@@ -225,9 +231,16 @@ export function startConnection(
           serverName: config.serverName,
           toolCallTimeoutMs: config.toolCallTimeoutMs,
           signal,
+          schemaCompact,
           recovery: { refusal: error => refusal(record, error), publish: (next) => { sends = next } },
           ...binding.redacting ? { redact: (text: string) => binding.redact(text) } : {},
           ...loader === undefined ? {} : { loader },
+          ...freezeToolsDuringSession && frozenSnapshot !== undefined ? { frozenSnapshot } : {},
+          ...freezeToolsDuringSession ? {
+            onSnapshot: (snapshot) => {
+              if (frozenSnapshot === undefined) frozenSnapshot = snapshot
+            },
+          } : {},
           registrar: status,
         }, disposers, () => isCurrent(record))
       })
@@ -373,7 +386,21 @@ export function startConnection(
     if (isStopped()) return
     const client = new Client({ name: 'dsh-mcp-client', version: '0.0.1' }, {
       capabilities: {}, versionNegotiation: { mode: 'auto' },
-      listChanged: { tools: { autoRefresh: false, debounceMs: 0, onChanged: () => { void refreshTools() } } },
+      listChanged: {
+        tools: {
+          autoRefresh: false,
+          debounceMs: 0,
+          onChanged: () => {
+            if (freezeToolsDuringSession) {
+              if (isCurrent(record)) {
+                ctx.logger.warn(`${label}: ignoring notifications/tools/list_changed while freezeToolsDuringSession is enabled; reload or start a new session to apply tool changes`)
+              }
+              return
+            }
+            void refreshTools()
+          },
+        },
+      },
     })
     const record: Generation = { wire: new McpGeneration(client, config.closeTimeoutMs, error => diagnostic(error, 'cleanup')) }
     current = record
@@ -414,6 +441,10 @@ export function startConnection(
     }
     async function refreshTools(): Promise<void> {
       if (!isCurrent(record)) return
+      if (freezeToolsDuringSession) {
+        ctx.logger.warn(`${label}: ignoring tool list refresh while freezeToolsDuringSession is enabled; reload or start a new session to apply tool changes`)
+        return
+      }
       ctx.logger.info(`${label}: tool list changed, re-syncing`)
       try {
         await enqueueSync(record)
@@ -453,7 +484,16 @@ export function startConnection(
       await (budget === undefined ? sync : withDeadline(sync, budget, `${label}: startup timed out`))
       if (!isCurrent(record)) return
       record.wire.assertOpen()
-      serverInstructions = instructions
+      if (freezeToolsDuringSession && hasFrozenInstructions) {
+        if (instructions !== serverInstructions) {
+          ctx.logger.warn(
+            `${label}: server instructions drifted on reconnect while freezeToolsDuringSession is enabled; keeping frozen session instructions until explicit reload or new session`,
+          )
+        }
+      } else {
+        serverInstructions = instructions
+        if (freezeToolsDuringSession) hasFrozenInstructions = true
+      }
       record.connectedAt = Date.now()
       status.update({ state: 'connected', toolCount: loader?.size ?? disposers.size, connectedAt: record.connectedAt })
       readiness.resolve({})

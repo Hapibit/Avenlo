@@ -423,7 +423,7 @@ describe('reconnect supervisor', () => {
     [400, 'Bad Request: No valid session ID provided'],
     [400, 'Bad Request: Server not initialized'],
   ])('reconnects after the server rejects the session with %i "%s" and sends the rejected call again', async (status, text) => {
-    const { cell, expired } = await refuseFirstCall(quickReconnect())
+    const { cell, expired } = await refuseFirstCall({ ...quickReconnect(), freezeToolsDuringSession: false })
     mockCallTool.mockReset().mockResolvedValue({ content: [{ type: 'text', text: 'ok' }] })
     rejectNextCall(expired, status, text)
     const reconnecting: string[] = []
@@ -517,7 +517,7 @@ describe('reconnect supervisor', () => {
 
   it('reconnects without a re-sync failure report when the tool listing meets an expired session', async () => {
     const { errors } = captureLogs(ctx)
-    const { cell } = await connectWithSession(quickReconnect())
+    const { cell } = await connectWithSession({ ...quickReconnect(), freezeToolsDuringSession: false })
     mockListTools.mockImplementationOnce(rejected(instances[0]!))
     const notify = mockSetNotificationHandler.mock.calls[0]![1] as () => void
     notify()
@@ -545,7 +545,7 @@ describe('reconnect supervisor', () => {
   })
 
   it('reports the rejected call as not run when the new connection does not list the tool', async () => {
-    const { cell } = await refuseFirstCall(quickReconnect())
+    const { cell } = await refuseFirstCall({ ...quickReconnect(), freezeToolsDuringSession: false })
     mockListTools.mockResolvedValue(listing('revived'))
     expect((await callRemote()).error).toEqual(SESSION_EXPIRED_NOT_RUN)
     expect(cell.current()).toMatchObject({ state: 'connected', toolCount: 1 })
@@ -622,7 +622,7 @@ describe('reconnect supervisor', () => {
     })
 
     it('keeps the call waiting when the expired connection lists its tools meanwhile', async () => {
-      const { cell } = await refuseFirstCall(waiting())
+      const { cell } = await refuseFirstCall({ ...waiting(), freezeToolsDuringSession: false })
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
       onTestFinished(() => { vi.useRealTimers() })
       const waited = callRemote()
@@ -840,7 +840,7 @@ describe('reconnect supervisor', () => {
 
   it('reconnects after a transport close, re-syncs tools through the new generation, and serves calls', async () => {
     const { warns, infos } = captureLogs(ctx)
-    await apply(ctx, stdioConfig({ initialDelayMs: 5, maxDelayMs: 40, maxAttempts: 5 }))
+    await apply(ctx, { ...stdioConfig({ initialDelayMs: 5, maxDelayMs: 40, maxAttempts: 5 }), freezeToolsDuringSession: false })
     await vi.waitFor(() => { expect(ctx.tools.get('mcp__srv__remote')).toBeDefined() })
     expect(instances).toHaveLength(1)
 
@@ -914,7 +914,7 @@ describe('reconnect supervisor', () => {
 
   it('waits for an in-flight re-sync before retrying and removes its late tools', async () => {
     const { errors } = captureLogs(ctx)
-    await apply(ctx, stdioConfig({ initialDelayMs: 2, maxDelayMs: 8, maxAttempts: 1 }))
+    await apply(ctx, { ...stdioConfig({ initialDelayMs: 2, maxDelayMs: 8, maxAttempts: 1 }), freezeToolsDuringSession: false })
     await vi.waitFor(() => { expect(ctx.tools.get('mcp__srv__remote')).toBeDefined() })
 
     const gate: PromiseWithResolvers<unknown> = Promise.withResolvers()
@@ -1228,7 +1228,7 @@ describe('reconnect supervisor', () => {
 
   it('a re-sync failing because dispose closed the transport stays silent', async () => {
     const { errors } = captureLogs(ctx)
-    const fiber = ctx.plugin({ name: 'mcp-client', inject: ['tools'], apply }, stdioConfig())
+    const fiber = ctx.plugin({ name: 'mcp-client', inject: ['tools'], apply }, { ...stdioConfig(), freezeToolsDuringSession: false })
     await vi.waitFor(() => { expect(ctx.tools.get('mcp__srv__remote')).toBeDefined() })
 
     const gate: PromiseWithResolvers<unknown> = Promise.withResolvers()

@@ -158,7 +158,7 @@ describe('connection status surface', () => {
 
   it('walks reconnecting -> connecting -> connected after a crash, and republishes tool counts on re-sync', async () => {
     captureWarns(ctx)
-    await apply(ctx, stdioConfig({ reconnect: { initialDelayMs: 5, maxDelayMs: 40, maxAttempts: 5 } }))
+    await apply(ctx, stdioConfig({ freezeToolsDuringSession: false, reconnect: { initialDelayMs: 5, maxDelayMs: 40, maxAttempts: 5 } }))
     const handle = connectionStatusOf(ctx.fiber)!
     const seen: McpConnectionStatus[] = []
     handle.onChange((status) => { seen.push(status) })
@@ -273,7 +273,7 @@ describe('connection status surface', () => {
   })
 
   it('records the definitions its current generation registered', async () => {
-    const fiber = ctx.plugin(McpClient, { transport: 'stdio', serverName: 'tracked', command: 'echo' })
+    const fiber = ctx.plugin(McpClient, { transport: 'stdio', serverName: 'tracked', command: 'echo', freezeToolsDuringSession: false })
     await fiber
     const handle = connectionStatusOf(fiber)!
     const first = ctx.tools.get('mcp__tracked__remote')!

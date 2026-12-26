@@ -82,4 +82,129 @@ describe('fileOperation source is self-contained', () => {
     await expect(remote(request, removing(busy))).rejects.toMatchObject({ code: 'FS_IO_ERROR', message: `cannot delete "${file}": resource busy` })
     expect(await readFile(file, 'utf8')).toBe('a')
   })
+
+  it('reports CRLF, indentation drift, lone CR, and Dice nearest-line diagnostics inside isolated VM and new Function scopes', async (context) => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'dsh-fs-operation-vm-'))
+    context.onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const vmRemote = compile()
+    // Also verify direct `new Function` evaluation with zero module closure scope.
+    // oxlint-disable-next-line typescript/no-implied-eval -- explicit test proving zero external closure scope
+    const fnFactory = new Function('__name', `return (${fileOperation.toString()})`) as (nameHelper: <T>(value: T) => T) => RemoteFunction
+    const fnRemote = fnFactory(<T>(value: T): T => value)
+    const env: FileOperationEnv = { fs, path, platform: process.platform, cwd: dir }
+
+    for (const remote of [vmRemote, fnRemote]) {
+      // 1. Indentation drift + CRLF context (multi-line so leading spaces cannot match as a substring)
+      const indentFile = path.join(dir, 'indent.ts')
+      await writeFile(indentFile, 'function demo() {\r\n    return computeScore(value)\r\n}\r\n')
+      await expect(remote(
+        { op: 'edit', path: indentFile, display: 'indent.ts', edit: { oldString: 'function demo() {\n  return computeScore(value)\n}', newString: 'function demo() {\n  return 0\n}', replaceAll: false }, expected: undefined },
+        env,
+      )).rejects.toMatchObject({
+        code: 'FS_EDIT_NOT_FOUND',
+        message: 'Indentation or whitespace mismatch at lines 1–3 in "indent.ts": line 2 has 4 spaces leading whitespace (expected 2 spaces); actual "return computeScore(value)" (file uses CRLF line endings)',
+      })
+
+      // 2. LF file with CRLF old_string + Dice closest-line hint
+      const diceFile = path.join(dir, 'dice.ts')
+      await writeFile(diceFile, 'const alpha = 1\nconst computeDiagnosticScore = calculateTotal(items)\nconst omega = 2\n')
+      await expect(remote(
+        { op: 'edit', path: diceFile, display: 'dice.ts', edit: { oldString: 'const computeDiagnosticScore = calculateSum(items)\r\nconst extra = 3', newString: 'x', replaceAll: false }, expected: undefined },
+        env,
+      )).rejects.toMatchObject({
+        code: 'FS_EDIT_NOT_FOUND',
+        message: 'old_string was not found in "dice.ts" (file uses LF line endings; old_string contained CRLF). Nearest similar content near line 2: "const computeDiagnosticScore = calculateTotal(items)"',
+      })
+
+      // 3. Mixed CRLF/LF line endings note
+      const mixedFile = path.join(dir, 'mixed.ts')
+      await writeFile(mixedFile, 'first\r\nsecond\nthird\n')
+      await expect(remote(
+        { op: 'edit', path: mixedFile, display: 'mixed.ts', edit: { oldString: 'zzz_unmatched_xyz', newString: 'y', replaceAll: false }, expected: undefined },
+        env,
+      )).rejects.toMatchObject({
+        code: 'FS_EDIT_NOT_FOUND',
+        message: 'old_string was not found in "mixed.ts" (file uses mixed CRLF/LF line endings)',
+      })
+
+      // 4. Lone CR prevented literal match
+      const loneCrFile = path.join(dir, 'lone-cr.txt')
+      await writeFile(loneCrFile, 'alpha\rbeta\n')
+      await expect(remote(
+        { op: 'edit', path: loneCrFile, display: 'lone-cr.txt', edit: { oldString: 'alpha\nbeta', newString: 'ok', replaceAll: false }, expected: undefined },
+        env,
+      )).rejects.toMatchObject({
+        code: 'FS_EDIT_NOT_FOUND',
+        message: 'old_string was not found in "lone-cr.txt": lone \\r line endings prevented a literal match at lines 1–2',
+      })
+    }
+  })
+
+  it('eliminates quadratic whitespace ReDoS and giant-file edit-diagnostic stalls', async (context) => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'dsh-fs-operation-perf-'))
+    context.onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const remote = compile()
+    const env: FileOperationEnv = { fs, path, platform: process.platform, cwd: dir }
+
+    // 1. 100k leading spaces followed by 'a\n' (previously 16,196 ms ReDoS)
+    const redosFile = path.join(dir, 'redos.txt')
+    await writeFile(redosFile, `${' '.repeat(100_000)}a\n`)
+    const redosIndentFile = path.join(dir, 'redos-indent.txt')
+    await writeFile(redosIndentFile, `header\n${' '.repeat(100_000)}a\n`)
+    const redosStart = performance.now()
+    await expect(remote(
+      { op: 'edit', path: redosFile, display: 'redos.txt', edit: { oldString: '  a\nb', newString: 'x', replaceAll: false }, expected: undefined },
+      env,
+    )).rejects.toMatchObject({ code: 'FS_EDIT_NOT_FOUND' })
+    await expect(remote(
+      { op: 'edit', path: redosIndentFile, display: 'redos-indent.txt', edit: { oldString: 'header\n  a\n', newString: 'header\n  x\n', replaceAll: false }, expected: undefined },
+      env,
+    )).rejects.toMatchObject({
+      code: 'FS_EDIT_NOT_FOUND',
+      message: 'Indentation or whitespace mismatch at lines 1–3 in "redos-indent.txt": line 2 has 100000 spaces leading whitespace (expected 2 spaces); actual "a"',
+    })
+    expect(performance.now() - redosStart).toBeLessThan(500)
+
+    // 2. 100k-line file x 50-line oldString (previously 2,138 ms Θ(N×M) stall)
+    const giantFile = path.join(dir, 'giant.txt')
+    const giantContent = Array.from({ length: 100_000 }, (_, i) => `line_${i}`).join('\n')
+    const oldBlock = Array.from({ length: 50 }, (_, i) => `missing_${i}`).join('\n')
+    await writeFile(giantFile, giantContent)
+    const giantStart = performance.now()
+    await expect(remote(
+      { op: 'edit', path: giantFile, display: 'giant.txt', edit: { oldString: oldBlock, newString: 'y', replaceAll: false }, expected: undefined },
+      env,
+    )).rejects.toMatchObject({
+      code: 'FS_EDIT_NOT_FOUND',
+      message: 'old_string was not found in "giant.txt"',
+    })
+    expect(performance.now() - giantStart).toBeLessThan(500)
+
+    // 3. Minified long lines (> 2,000 chars) skip Dice computation without stalling
+    const minifiedFile = path.join(dir, 'bundle.min.js')
+    const longLine = `const minifiedChunk=${'alphaBetaGammaDelta'.repeat(200)};`
+    await writeFile(minifiedFile, `${longLine}\nconst targetMetric = computeValue(input)\n`)
+    const minStart = performance.now()
+    await expect(remote(
+      { op: 'edit', path: minifiedFile, display: 'bundle.min.js', edit: { oldString: 'const targetMetric = computeTotal(input)', newString: 'z', replaceAll: false }, expected: undefined },
+      env,
+    )).rejects.toMatchObject({
+      code: 'FS_EDIT_NOT_FOUND',
+      message: 'old_string was not found in "bundle.min.js". Nearest similar content near line 2: "const targetMetric = computeValue(input)"',
+    })
+    expect(performance.now() - minStart).toBeLessThan(500)
+
+    // 4. Adversarial repeated-line KMP window inside scan cap (previously 11,226 ms O(N*M) stall)
+    const kmpFile = path.join(dir, 'kmp-adversarial.txt')
+    await writeFile(kmpFile, `${' '.repeat(45)}a\n`.repeat(19_999))
+    const kmpStart = performance.now()
+    await expect(remote(
+      { op: 'edit', path: kmpFile, display: 'kmp-adversarial.txt', edit: { oldString: `${'a\n'.repeat(10_000)}b`, newString: 'z', replaceAll: false }, expected: undefined },
+      env,
+    )).rejects.toMatchObject({
+      code: 'FS_EDIT_NOT_FOUND',
+      message: 'old_string was not found in "kmp-adversarial.txt". Nearest similar content near line 1: "a"',
+    })
+    expect(performance.now() - kmpStart).toBeLessThan(500)
+  })
 })

@@ -84,6 +84,10 @@ export interface StdioConfig {
   toolLoading: 'eager' | 'on-demand'
   /** Maximum characters of each tool's summary in an on-demand server's prompt catalog (default 160). */
   catalogDescriptionMaxLength: number
+  /** Strip non-semantic JSON Schema metadata ($schema, $id, $comment, examples, redundant title) before registration (default true). */
+  schemaCompact?: boolean
+  /** Freeze registered tool definitions for the session lifetime to protect KV-cache prefix immutability (default true). */
+  freezeToolsDuringSession?: boolean
 }
 
 /** Config for connecting to an MCP server over Streamable HTTP (SSE). */
@@ -120,6 +124,10 @@ export interface StreamableHttpConfig {
   toolLoading: 'eager' | 'on-demand'
   /** Maximum characters of each tool's summary in an on-demand server's prompt catalog (default 160). */
   catalogDescriptionMaxLength: number
+  /** Strip non-semantic JSON Schema metadata ($schema, $id, $comment, examples, redundant title) before registration (default true). */
+  schemaCompact?: boolean
+  /** Freeze registered tool definitions for the session lifetime to protect KV-cache prefix immutability (default true). */
+  freezeToolsDuringSession?: boolean
 }
 
 /** Configuration for one stdio or Streamable HTTP MCP server. */

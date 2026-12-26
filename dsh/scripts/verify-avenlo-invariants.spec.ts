@@ -1564,15 +1564,15 @@ describe('verify-avenlo-invariants', () => {
     }
   })
 
-  it('passes cleanly on the live Wave 0 repository baseline and real base-modifications ledger', () => {
+  it('passes cleanly on the live Wave 1 repository baseline and real base-modifications ledger', () => {
     const ledger = loadBaseModLedger(join(import.meta.dirname, '..'))
     expect(ledger.parseViolations).toEqual([])
-    expect(ledger.entries.length).toBeGreaterThanOrEqual(13)
-    expect(ledger.entries.some(e => e.filePath.startsWith('packages/core/'))).toBe(false)
+    expect(ledger.entries.length).toBeGreaterThanOrEqual(76)
+    expect(ledger.entries.some(e => e.filePath.startsWith('packages/core/'))).toBe(true)
     expect(ledger.entries.some(e => e.filePath.startsWith('packages/client/ui-primitives/'))).toBe(false)
 
     const unregistered = scanRepository(undefined, {
-      wave: 0,
+      wave: 1,
       modifiedPaths: ['apps/desktop-host/unregistered.ts'],
     })
     expect(unregistered.violations).toContainEqual(expect.objectContaining({
@@ -1580,8 +1580,8 @@ describe('verify-avenlo-invariants', () => {
       rule: 'base-mod-ledger-unregistered',
     }))
 
-    const result = scanRepository(undefined, { wave: 0 })
-    expect(result.wave).toBe(0)
+    const result = scanRepository(undefined, { wave: 1 })
+    expect(result.wave).toBe(1)
     expect(result.checkedFiles).toBeGreaterThan(5)
     expect(result.violations).toEqual([])
   }, 60_000)

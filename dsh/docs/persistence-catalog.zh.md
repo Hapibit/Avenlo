@@ -56,6 +56,7 @@
 | `event:permission/preset` | event | `5c45bf4c544a7211dcd8ba6ba7e5f1bc39b49e7a9df9d5cbdc8e87c22771b37b` | [`{ type: "permission/preset" }`](#persistence-type-sha256-5c45bf4c544a7211dcd8ba6ba7e5f1bc39b49e7a9df9d5cbdc8e87c22771b37b) |
 | `event:plan/mode` | event | `a7cf43ce7c2a4c038feed1885cd7a00d5c6ee2d90a7e0d56b46f78a3e1ca327f` | [`{ type: "plan/mode" }`](#persistence-type-sha256-a7cf43ce7c2a4c038feed1885cd7a00d5c6ee2d90a7e0d56b46f78a3e1ca327f) |
 | `event:request/context` | event | `37cbc9cf06d494cfe5c67f078af1605eacb8e4c2c853e9e26455b73de0ee7ccf` | [`{ type: "request/context" }`](#persistence-type-sha256-37cbc9cf06d494cfe5c67f078af1605eacb8e4c2c853e9e26455b73de0ee7ccf) |
+| `event:request/effort-override` | event | `8d0790adfd4e8f4275f8df3a862558afa69bbcf09eeddd4d2e63c08fba4e517b` | [`{ type: "request/effort-override" }`](#persistence-type-sha256-8d0790adfd4e8f4275f8df3a862558afa69bbcf09eeddd4d2e63c08fba4e517b) |
 | `event:request/header` | event | `4208123b50df5006b181481ab45fcf1cde807b88d3fd4d340090bc2e202fac41` | [`{ type: "request/header" }`](#persistence-type-sha256-4208123b50df5006b181481ab45fcf1cde807b88d3fd4d340090bc2e202fac41) |
 | `event:sandbox/mode` | event | `516da4cdd6d2f1e5ce488e648578ca51f40e458f707b803e5b24de870e799415` | [`{ type: "sandbox/mode" }`](#persistence-type-sha256-516da4cdd6d2f1e5ce488e648578ca51f40e458f707b803e5b24de870e799415) |
 | `event:schedule/change` | event | `a0a2e5c42e1c929445ecd1cd70f49be6b66441894ec72c08e8ae332821d4a3cb` | [`{ type: "schedule/change" }`](#persistence-type-sha256-a0a2e5c42e1c929445ecd1cd70f49be6b66441894ec72c08e8ae332821d4a3cb) |
@@ -799,6 +800,26 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
  * prepared call's capabilities determine adapter representation.
  */
 'request/context': RequestContext
+```
+
+来源：[`packages/core/session/src/types.ts`](../packages/core/session/src/types.ts)
+
+<a id="requesteffort-override--log-only"></a>
+
+#### `request/effort-override` — log-only
+
+```ts persistence-catalog
+/**
+ * Per-step ephemeral reasoning-effort override applied to one model call
+ * without rewriting `request/header` or mutating durable model selection.
+ * Log-only: it never enters derived model history.
+ */
+'request/effort-override': {
+  turn: number
+  step: number
+  effort: ReasoningEffortId
+  reason: string
+}
 ```
 
 来源：[`packages/core/session/src/types.ts`](../packages/core/session/src/types.ts)
@@ -2575,6 +2596,14 @@ SHA-256: `f6cb462f808309e315fea634f1ed86268b8346bbcee6774d9097ca6eed7ac1f8`
 SHA-256: `70b082fe78991edf13cf66e1b4d06cd2dcff9cacfd76f8cfb996bfb61939e7b2`
 
 `"request/context"`
+
+<a id="persistence-type-sha256-a104b7676e4abdccdca632652e74bb587fd9c51b9cb3a437f90bb6c0c92beb1a"></a>
+
+### `"request/effort-override"`
+
+SHA-256: `a104b7676e4abdccdca632652e74bb587fd9c51b9cb3a437f90bb6c0c92beb1a`
+
+`"request/effort-override"`
 
 <a id="persistence-type-sha256-3e0eff5946255ff05d88a10839c60305135801f97794ea48d409f8503303317e"></a>
 
@@ -6669,6 +6698,21 @@ SHA-256: `0a92c5bdfa06c2e2615b777728f3aa95f408d43b9012e7b754568311251db623`
 | `subjectId` | 必需 | `string` |
 | `tenantId` | 必需 | `string` |
 
+<a id="persistence-type-sha256-1562b80f6fb5f2332e59f3be9c269e555958c0780d6cb37356ccbef9cfcc36b6"></a>
+
+### `{ effort, reason, step, turn }`
+
+SHA-256: `1562b80f6fb5f2332e59f3be9c269e555958c0780d6cb37356ccbef9cfcc36b6`
+
+来源：[`packages/core/session/src/types.ts`](../packages/core/session/src/types.ts)
+
+| 属性 | 存在性 | 类型 |
+|---|---|---|
+| `effort` | 必需 | `string` |
+| `reason` | 必需 | `string` |
+| `step` | 必需 | `number` |
+| `turn` | 必需 | `number` |
+
 <a id="persistence-type-sha256-c2a13242efc3bea4b36a843ddf1524ff4d33c765a71b582fa1fdbfa4fa148434"></a>
 
 ### `{ enabled }`
@@ -9549,6 +9593,22 @@ SHA-256: `37cbc9cf06d494cfe5c67f078af1605eacb8e4c2c853e9e26455b73de0ee7ccf`
 | `seq` | 必需 | `number` |
 | `time` | 必需 | `number` |
 | `type` | 必需 | `"request/context"` |
+
+<a id="persistence-type-sha256-8d0790adfd4e8f4275f8df3a862558afa69bbcf09eeddd4d2e63c08fba4e517b"></a>
+
+<a id="persistence-type-eventrequesteffort-override"></a>
+
+### `{ type: "request/effort-override" }`
+
+SHA-256: `8d0790adfd4e8f4275f8df3a862558afa69bbcf09eeddd4d2e63c08fba4e517b`
+
+| 属性 | 存在性 | 类型 |
+|---|---|---|
+| `data` | 必需 | [`{ effort, reason, step, turn }`](#persistence-type-sha256-1562b80f6fb5f2332e59f3be9c269e555958c0780d6cb37356ccbef9cfcc36b6) |
+| `ignorable` | 可选 | `true` |
+| `seq` | 必需 | `number` |
+| `time` | 必需 | `number` |
+| `type` | 必需 | `"request/effort-override"` |
 
 <a id="persistence-type-sha256-4208123b50df5006b181481ab45fcf1cde807b88d3fd4d340090bc2e202fac41"></a>
 

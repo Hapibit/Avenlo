@@ -57,6 +57,7 @@ export * from './retry-policy.ts'
 export { BlockAssembler } from './assembler.ts'
 export { callConfigEquals, isAgentLoopRequest, markAgentLoopRequest } from './call-config.ts'
 export type { ConfigureCall, LlmCallConfig, LlmCallConfigAdapterDefaults, LlmCallControls } from './call-config.ts'
+export type { ImageBase64Cache } from './image-base64-cache.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {

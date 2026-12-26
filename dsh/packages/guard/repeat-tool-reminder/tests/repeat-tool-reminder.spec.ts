@@ -3,12 +3,12 @@ import { describe, expect, it, onTestFinished } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { ToolCallId } from '@deepseek-ai/dsh-llm/types'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, HarnessError } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
 import type { SessionId, SessionEvent } from '@deepseek-ai/dsh-session'
 import { defineContentToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools'
+import type { ToolExecutionResult, ToolRegistry } from '@deepseek-ai/dsh-tools'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import * as RepeatToolGuard from '@deepseek-ai/dsh-repeat-tool-reminder'
@@ -264,6 +264,32 @@ describe('chain semantics', () => {
     expect(reminders(agent).map(message => message.source)).toEqual([guardSource('failing', 3)])
   })
 
+  it('restartCountAfter resets repeat streaks without clearing per-turn preCompletionVerify mutation tracking', async () => {
+    const ctx = await harness({ restartCountAfter: ['wait_agent'], preCompletionVerify: true })
+    onTestFinished(async () => { await ctx.fiber.dispose() })
+    ctx.tools.register(defineContentToolFixture({ name: 'edit_file', description: 'e', parameters: {}, async execute() { return [{ type: 'text', text: 'ok' }] } }))
+    ctx.tools.register(defineContentToolFixture({ name: 'wait_agent', description: 'w', parameters: {}, async execute() { return [{ type: 'text', text: 'ok' }] } }))
+    const adapter = new MockAdapter([
+      toolCallResponse('e1', 'edit_file', { path: 'src/kept.ts' }),
+      toolCallResponse('p1', 'probe', {}),
+      toolCallResponse('p2', 'probe', {}),
+      toolCallResponse('w1', 'wait_agent', {}),
+      toolCallResponse('p3', 'probe', {}),
+      toolCallResponse('p4', 'probe', {}),
+      textResponse('done without verify'),
+      textResponse('explicitly noted unverified'),
+    ])
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('restart-keeps-verify'), { provider: 'mock', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    const found = reminders(agent)
+    expect(found).toHaveLength(1)
+    expect(found[0]!.text).toContain('Pre-completion verification')
+    expect(found[0]!.text).toContain('src/kept.ts')
+  })
+
   it('include patterns track only matching tools (wildcard star)', async () => {
     const ctx = await harness({ include: ['pro*'] })
     const adapter = new MockAdapter([
@@ -510,5 +536,427 @@ describe('config validation fails loud', () => {
     await expect(ctx.plugin(RepeatToolGuard, { argumentsPreviewChars: 0 })).rejects.toThrow(/argumentsPreviewChars/)
     const ctx2 = await spine()
     await expect(ctx2.plugin(RepeatToolGuard, { argumentsPreviewChars: 12.5 })).rejects.toThrow(/argumentsPreviewChars/)
+  })
+
+  it('rejects invalid crossToolErrorThresholds, fileEditThresholds, and tailAnchorStepInterval', async () => {
+    const ctx1 = await spine()
+    await expect(ctx1.plugin(RepeatToolGuard, { crossToolErrorThresholds: [1] })).rejects.toThrow(/crossToolErrorThresholds/)
+    const ctx2 = await spine()
+    await expect(ctx2.plugin(RepeatToolGuard, { fileEditThresholds: [4, 4] })).rejects.toThrow(/duplicates/)
+    const ctx3 = await spine()
+    await expect(ctx3.plugin(RepeatToolGuard, { tailAnchorStepInterval: 1 })).rejects.toThrow(/tailAnchorStepInterval/)
+  })
+})
+
+describe('2-step oscillation detection (A -> B -> A -> B)', () => {
+  it('reminds at the 4th and 6th alternating calls (complete cycles 2 and 3), not the 5th', async () => {
+    const ctx = await harness()
+    const adapter = new MockAdapter([
+      toolCallResponse('c1', 'probe', { q: 'a' }),
+      toolCallResponse('c2', 'other', { q: 'b' }),
+      toolCallResponse('c3', 'probe', { q: 'a' }),
+      toolCallResponse('c4', 'other', { q: 'b' }), // 4th call = 2 complete cycles -> remind
+      toolCallResponse('c5', 'probe', { q: 'a' }), // 5th call = odd -> no reminder
+      toolCallResponse('c6', 'other', { q: 'b' }), // 6th call = 3 complete cycles -> remind
+      textResponse('done'),
+    ])
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('osc-1'), { provider: 'mock', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    const found = reminders(agent)
+    expect(found).toHaveLength(2)
+    expect(found[0]!.text).toContain('oscillating back and forth')
+    expect(found[0]!.text).toContain('probe and other')
+    expect(found[0]!.source).toEqual({
+      kind: 'repeat-tool-reminder',
+      form: 'notice',
+      summary: 'probe ↔ other × 2',
+    })
+    expect(found[1]!.text).toContain('oscillating back and forth')
+    expect(found[1]!.source).toEqual({
+      kind: 'repeat-tool-reminder',
+      form: 'notice',
+      summary: 'probe ↔ other × 3',
+    })
+  })
+
+  it('detects 2-step oscillation across distinct arguments of the same tool', async () => {
+    const ctx = await harness()
+    const adapter = new MockAdapter([
+      toolCallResponse('c1', 'probe', { step: 1 }),
+      toolCallResponse('c2', 'probe', { step: 2 }),
+      toolCallResponse('c3', 'probe', { step: 1 }),
+      toolCallResponse('c4', 'probe', { step: 2 }),
+      textResponse('done'),
+    ])
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('osc-2'), { provider: 'mock', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    const found = reminders(agent)
+    expect(found).toHaveLength(1)
+    expect(found[0]!.text).toContain('oscillating back and forth')
+    expect(found[0]!.source).toEqual({
+      kind: 'repeat-tool-reminder',
+      form: 'notice',
+      summary: 'probe ↔ probe × 2',
+    })
+  })
+
+  it('resets the oscillation window on a new user prompt', async () => {
+    const ctx = await harness()
+    const adapter = new MockAdapter([
+      toolCallResponse('c1', 'probe', { q: 'a' }),
+      toolCallResponse('c2', 'other', { q: 'b' }),
+      toolCallResponse('c3', 'probe', { q: 'a' }),
+      textResponse('turn one done'),
+      toolCallResponse('c4', 'other', { q: 'b' }),
+      textResponse('turn two done'),
+    ])
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('osc-3'), { provider: 'mock', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'continue' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    expect(reminders(agent)).toHaveLength(0)
+  })
+})
+
+describe('same-tool consecutive error detection (result.isError === true)', () => {
+  async function harnessWithFlakyTool(config: Config = {}): Promise<Context> {
+    const ctx = await harness(config)
+    ctx.tools.register(defineContentToolFixture({
+      name: 'flaky',
+      description: 'fails unless ok=true',
+      parameters: {},
+      async execute(args: unknown) {
+        const record = args as { ok?: boolean }
+        if (record?.ok === true) return [{ type: 'text', text: 'recovered' }]
+        throw new Error('simulated failure')
+      },
+    }))
+    ctx.tools.register(defineContentToolFixture({
+      name: 'flaky_b',
+      description: 'always fails',
+      parameters: {},
+      async execute() {
+        throw new Error('simulated failure b')
+      },
+    }))
+    return ctx
+  }
+
+  it('reminds at configured thresholds when the same tool errors consecutively with tweaked arguments', async () => {
+    const ctx = await harnessWithFlakyTool()
+    const adapter = new MockAdapter([
+      toolCallResponse('c1', 'flaky', { attempt: 1 }),
+      toolCallResponse('c2', 'flaky', { attempt: 2 }),
+      toolCallResponse('c3', 'flaky', { attempt: 3 }),
+      toolCallResponse('c4', 'flaky', { attempt: 4 }),
+      toolCallResponse('c5', 'flaky', { attempt: 5 }),
+      textResponse('done'),
+    ])
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('err-1'), { provider: 'mock', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    const found = reminders(agent)
+    expect(found).toHaveLength(2)
+    expect(found[0]!.text).toContain('Consecutive tool errors detected')
+    expect(found[0]!.text).toContain('"flaky" has failed 3 times in a row')
+    expect(found[0]!.source).toEqual({
+      kind: 'repeat-tool-reminder',
+      form: 'notice',
+      summary: 'flaky errors × 3',
+    })
+    expect(found[1]!.text).toContain('"flaky" has failed 5 times in a row')
+    expect(found[1]!.source).toEqual({
+      kind: 'repeat-tool-reminder',
+      form: 'notice',
+      summary: 'flaky errors × 5',
+    })
+  })
+
+  it('resets the consecutive error counter after a successful call or switching tools', async () => {
+    const ctx = await harnessWithFlakyTool()
+    const adapter = new MockAdapter([
+      toolCallResponse('c1', 'flaky', { attempt: 1 }),
+      toolCallResponse('c2', 'flaky', { attempt: 2 }),
+      toolCallResponse('c3', 'flaky', { ok: true }),
+      toolCallResponse('c4', 'flaky', { attempt: 3 }),
+      toolCallResponse('c5', 'flaky', { attempt: 4 }),
+      toolCallResponse('c6', 'flaky_b', { attempt: 1 }),
+      toolCallResponse('c7', 'flaky', { attempt: 5 }),
+      toolCallResponse('c8', 'flaky', { attempt: 6 }),
+      textResponse('done'),
+    ])
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('err-2'), { provider: 'mock', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    expect(reminders(agent)).toHaveLength(0)
+  })
+
+  it('resets the consecutive error counter on a new user prompt', async () => {
+    const ctx = await harnessWithFlakyTool()
+    const adapter = new MockAdapter([
+      toolCallResponse('c1', 'flaky', { attempt: 1 }),
+      toolCallResponse('c2', 'flaky', { attempt: 2 }),
+      textResponse('turn one done'),
+      toolCallResponse('c3', 'flaky', { attempt: 3 }),
+      textResponse('turn two done'),
+    ])
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('err-3'), { provider: 'mock', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'retry' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    expect(reminders(agent)).toHaveLength(0)
+  })
+
+  it('does not stack with the exact consecutive-repeat reminder when identical failing calls hit a threshold', async () => {
+    const ctx = await harnessWithFlakyTool()
+    const adapter = new MockAdapter([
+      toolCallResponse('c1', 'flaky', { same: true }),
+      toolCallResponse('c2', 'flaky', { same: true }),
+      toolCallResponse('c3', 'flaky', { same: true }),
+      textResponse('done'),
+    ])
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('err-4'), { provider: 'mock', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    const found = reminders(agent)
+    expect(found).toHaveLength(1)
+    expect(found[0]!.text).toContain('repeating the exact same tool call')
+    expect(found[0]!.source).toEqual(guardSource('flaky', 3))
+  })
+})
+
+describe('invalid-call streak recovery (=== 2)', () => {
+  it('emits standard avenlo_tools_search guidance after 2 consecutive UNKNOWN_TOOL calls when avenlo_tools_search is visible', async () => {
+    const ctx = await harness()
+    ctx.tools.register(defineContentToolFixture({
+      name: 'avenlo_tools_search',
+      description: 'search deferred tools',
+      parameters: {},
+      async execute() { return [{ type: 'text', text: 'ok' }] },
+    }))
+    const adapter = new MockAdapter([
+      toolCallResponse('u1', 'ghost_tool', { q: 1 }),
+      toolCallResponse('u2', 'phantom_tool', { q: 2 }),
+      textResponse('checking visible tools'),
+    ])
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('invalid-unknown-std'), { provider: 'mock', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    const found = reminders(agent)
+    expect(found).toHaveLength(1)
+    expect(found[0]!.text).toContain('UNKNOWN_TOOL')
+    expect(found[0]!.text).toContain('avenlo_tools_search')
+    expect(found[0]!.text).not.toContain('run_code')
+    expect(found[0]!.source).toEqual({
+      kind: 'repeat-tool-reminder',
+      form: 'notice',
+      summary: 'phantom_tool invalid × 2',
+    })
+  })
+
+  it('omits avenlo_tools_search when unmounted or denied (minimal / restricted)', async () => {
+    const ctxUnmounted = await harness()
+    ctxUnmounted.llm.registerAdapter(['mock'], new MockAdapter([
+      toolCallResponse('m1', 'ghost_tool', { q: 1 }),
+      toolCallResponse('m2', 'phantom_tool', { q: 2 }),
+      textResponse('checking visible tools'),
+    ]))
+    const agentUnmounted = await ctxUnmounted.agentLoop.create(brandString<SessionId>('invalid-unknown-minimal'), { provider: 'mock', model: 'mock' })
+    agentUnmounted.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctxUnmounted, agentUnmounted)
+
+    const foundUnmounted = reminders(agentUnmounted)
+    expect(foundUnmounted).toHaveLength(1)
+    expect(foundUnmounted[0]!.text).toContain('UNKNOWN_TOOL')
+    expect(foundUnmounted[0]!.text).not.toContain('avenlo_tools_search')
+
+    const ctxDenied = await harness()
+    ctxDenied.tools.register(defineContentToolFixture({
+      name: 'avenlo_tools_search',
+      description: 'search deferred tools',
+      parameters: {},
+      async execute() { return [{ type: 'text', text: 'ok' }] },
+    }))
+    ctxDenied.llm.registerAdapter(['mock'], new MockAdapter([
+      toolCallResponse('d1', 'ghost_tool', { q: 1 }),
+      toolCallResponse('d2', 'phantom_tool', { q: 2 }),
+      textResponse('checking visible tools'),
+    ]))
+    const agentDenied = await ctxDenied.agentLoop.create(brandString<SessionId>('invalid-unknown-denied'), { provider: 'mock', model: 'mock' })
+    agentDenied.ctx.tools.restrict({ deny: ['avenlo_tools_search'] })
+    agentDenied.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctxDenied, agentDenied)
+
+    const foundDenied = reminders(agentDenied)
+    expect(foundDenied).toHaveLength(1)
+    expect(foundDenied[0]!.text).toContain('UNKNOWN_TOOL')
+    expect(foundDenied[0]!.text).not.toContain('avenlo_tools_search')
+  })
+
+  it('emits run_code SDK guidance when run_code is visible (PTC mode)', async () => {
+    const ctx = await harness()
+    onTestFinished(async () => { await ctx.fiber.dispose() })
+    ctx.tools.register(defineContentToolFixture({
+      name: 'avenlo_tools_search',
+      description: 'search deferred tools',
+      parameters: {},
+      async execute() { return [{ type: 'text', text: 'ok' }] },
+    }))
+    const runCodeEntry = defineContentToolFixture({
+      name: 'run_code',
+      description: 'run ptc code',
+      parameters: {},
+      async execute() { return [{ type: 'text', text: 'ok' }] },
+    })
+
+    // 1. PTC root with both `run_code` and `avenlo_tools_search` visible
+    ctx.llm.registerAdapter(['mock'], new MockAdapter([
+      toolCallResponse('p1', 'ghost_tool', { q: 1 }),
+      toolCallResponse('p2', 'phantom_tool', { q: 2 }),
+      textResponse('calling inside run_code'),
+    ]))
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('invalid-unknown-ptc'), { provider: 'mock', model: 'mock' })
+    let includedSource: Pick<ToolRegistry, 'get' | 'getAll'> | undefined
+    agent.ctx.tools.setRoot({
+      register() { return () => {} },
+      include(source) {
+        includedSource = source
+        return () => { includedSource = undefined }
+      },
+      get(name, scope) {
+        if (name === 'run_code') return runCodeEntry
+        return includedSource?.get(name, scope)
+      },
+      getAll(scope) {
+        return [runCodeEntry, ...(includedSource?.getAll(scope) ?? [])]
+      },
+    })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    const found = reminders(agent)
+    expect(found).toHaveLength(1)
+    expect(found[0]!.text).toContain('UNKNOWN_TOOL')
+    expect(found[0]!.text).toContain('await tools.avenlo_tools_search(...)')
+    expect(found[0]!.text).toContain('run_code')
+
+    // 2. Strict 0.4 PtcToolRegistry-style root (only `run_code` is directly callable)
+    ctx.llm.registerAdapter(['mock-no-search'], new MockAdapter([
+      toolCallResponse('p3', 'ghost_tool', { q: 1 }),
+      toolCallResponse('p4', 'phantom_tool', { q: 2 }),
+      textResponse('calling inside run_code'),
+    ]))
+    const agentPtcNoSearch = await ctx.agentLoop.create(brandString<SessionId>('invalid-unknown-ptc-no-search'), { provider: 'mock-no-search', model: 'mock' })
+    agentPtcNoSearch.ctx.tools.setRoot({
+      register() { return () => {} },
+      include() { return () => {} },
+      get(name) { return name === 'run_code' ? runCodeEntry : undefined },
+      getAll() { return [runCodeEntry] },
+    })
+    agentPtcNoSearch.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agentPtcNoSearch)
+
+    const foundPtcNoSearch = reminders(agentPtcNoSearch)
+    expect(foundPtcNoSearch).toHaveLength(1)
+    expect(foundPtcNoSearch[0]!.text).toContain('run_code')
+    expect(foundPtcNoSearch[0]!.text).not.toContain('avenlo_tools_search')
+  })
+
+  it('emits schema guidance after 2 consecutive INVALID_ARGS errors and resets on success', async () => {
+    const ctx = await harness()
+    ctx.tools.register(defineContentToolFixture({
+      name: 'typed_tool',
+      description: 'requires a string path',
+      parameters: {
+        path: { type: 'string', required: true, description: 'file path' },
+      },
+      async execute({ path }) {
+        return [{ type: 'text', text: `ok:${path}` }]
+      },
+    }))
+    const adapter = new MockAdapter([
+      toolCallResponse('a1', 'typed_tool', { wrong: 1 }),
+      toolCallResponse('a2', 'typed_tool', { path: 'src/a.ts' }),
+      toolCallResponse('a3', 'typed_tool', { wrong: 2 }),
+      toolCallResponse('a4', 'typed_tool', { path: 123 }),
+      textResponse('fixed'),
+    ])
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('invalid-args'), { provider: 'mock', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    const found = reminders(agent)
+    expect(found).toHaveLength(1)
+    expect(found[0]!.text).toContain('INVALID_ARGS')
+    expect(found[0]!.text).toContain('required schema field names')
+    expect(found[0]!.source).toEqual({
+      kind: 'repeat-tool-reminder',
+      form: 'notice',
+      summary: 'typed_tool invalid × 2',
+    })
+  })
+
+  it('covers TOOL_ARGS_INVALID and JSON_SCHEMA_INVALID and breaks streak on non-schema runtime errors', async () => {
+    const ctx = await harness()
+    ctx.tools.register(defineContentToolFixture({
+      name: 'custom_err',
+      description: 'throws configurable errors',
+      parameters: {},
+      async execute(args: unknown) {
+        const mode = (args as { mode?: string })?.mode
+        if (mode === 'tool_args') throw new HarnessError('bad args', 'TOOL_ARGS_INVALID')
+        if (mode === 'json_schema') throw new HarnessError('bad schema', 'JSON_SCHEMA_INVALID')
+        throw new Error('plain runtime failure')
+      },
+    }))
+    ctx.tools.register(defineContentToolFixture({
+      name: 'runtime_err',
+      description: 'throws plain runtime error',
+      parameters: {},
+      async execute() {
+        throw new Error('plain runtime failure')
+      },
+    }))
+    const adapter = new MockAdapter([
+      toolCallResponse('e1', 'custom_err', { mode: 'tool_args' }),
+      toolCallResponse('e2', 'runtime_err', {}),
+      toolCallResponse('e3', 'custom_err', { mode: 'tool_args' }),
+      toolCallResponse('e4', 'custom_err', { mode: 'json_schema' }),
+      textResponse('done'),
+    ])
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('invalid-custom-codes'), { provider: 'mock', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    const found = reminders(agent)
+    expect(found).toHaveLength(1)
+    expect(found[0]!.text).toContain('JSON_SCHEMA_INVALID')
+    expect(found[0]!.source).toEqual({
+      kind: 'repeat-tool-reminder',
+      form: 'notice',
+      summary: 'custom_err invalid × 2',
+    })
   })
 })

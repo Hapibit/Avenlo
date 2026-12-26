@@ -2828,19 +2828,43 @@ describe('default one-shot summarizer', () => {
     const last = messages.at(-1)?.content[0]
     const lastText = last?.type === 'text' ? last.text : ''
     expect(lastText).toMatchInlineSnapshot(`
-      "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
+      "You are performing a CONTEXT CHECKPOINT COMPACTION for this AI coding assistant. Condense the conversation ABOVE into a structured checkpoint that lets another model resume the work with no loss of essential context.
 
-      Include:
-      - Current progress and key decisions made
-      - Important context, constraints, or user preferences
-      - What remains to be done (clear next steps)
-      - Any critical data, examples, or references needed to continue
+      Output EXACTLY the Markdown structure below: keep every section, in order. Use terse bullets, not prose paragraphs. Write "(none)" for an empty section — never drop a section.
 
-      Be concise, structured, and focused on helping the next LLM seamlessly continue the work.
+      ## Primary Request and Intent
+      - [the user's original and evolving goals; quote verbatim where the exact wording matters]
 
-      - Output only the checkpoint text: do not call any tool.
-      - If the conversation contains an earlier <compacted-summary> block, preserve facts that are still true and merge newer information into this summary instead of copying it forward.
-      "
+      ## Key Technical Concepts
+      - [technologies, frameworks, patterns, key symbols/identifiers (functions, classes, types), and conventions in play]
+
+      ## Files and Code
+      - [exact path: modified/inspected status, key symbol names, why it matters, key changes or line/error coordinates]
+
+      ## Errors and Fixes
+      - [error, executed command/test outcome, or open blocker: open vs resolved status, how it was resolved, plus any related user feedback]
+
+      ## Pending Jobs
+      - [explicitly requested work not yet completed]
+
+      ## Current Work
+      - [precisely what was in progress at this checkpoint]
+
+      ## Next Step
+      - [the single next action or open blocker to unblock next, directly in line with the most recent request, or "(none)"]
+
+      ## Critical Context
+      - [active user constraints, architectural decisions and rationale, user preferences, emotional/relational context, shared promises/commitments, open questions, data needed to continue]
+
+      Rules:
+      - Write concise English engineering prose. Preserve exact file paths, commands, error strings, identifiers, numeric values, function signatures, and syntax fragments.
+      - Ignore stale transient runtime-context snapshots (such as earlier working-directory, clock, or environment notices) and transient avenlo-memory recall/notice blocks in the prefix; do NOT copy stale snapshots or forgotten memory notices into the checkpoint.
+      - Preserve exact file paths or locators of any spilled or persisted tool outputs so later turns can inspect the raw output on demand.
+      - Capture user feedback and explicit instructions faithfully, especially corrections.
+      - Preserve user preferences, tone/relational cues, and shared promises or commitments alongside technical decisions so continuity never goes cold.
+      - Do NOT mention this summarization request or that the context was compacted.
+      - Output only the checkpoint text: do not call any tool or take any other action.
+      - If a [PRIOR CHECKPOINT] (<compacted-summary> block) leads the conversation, treat subsequent messages as delta turns: preserve still-valid goals, modified files, key symbols, open errors/blockers, constraints, decisions, user preferences/promises, spill locators, and rejected approaches; drop resolved errors and superseded details; and merge delta progress into a single consolidated summary under the same structure."
     `)
   })
 
