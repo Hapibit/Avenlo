@@ -3,60 +3,30 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import { isQqBridgedMemoryRecord, selectBalancedPetDigestItems, type PetDigestScoredCandidate } from './owner-global-recall.ts'
 import { MIN_BM25_SCORE, prepareBM25Tokens } from './bm25.ts'
 import {
-  evaluateCompartmentForPassiveRecall,
-  isProjectMemoryText,
-  isStudyMemoryText,
-  type TurnCompartment,
+  evaluateCompartmentForPassiveRecall, isProjectMemoryText, isStudyMemoryText, type TurnCompartment,
 } from './confirmation-policy.ts'
 import type { MemoryDocument } from './durable.ts'
 import {
-  defaultScope,
-  literal as normalized,
-  needsSensitiveConfirmation,
-  recordVisible,
-  refuseSecrets,
-  visible as inScope,
+  defaultScope, literal as normalized, needsSensitiveConfirmation, recordVisible, refuseSecrets, visible as inScope,
 } from './evolution.ts'
 import { computeStudyReviewUrgency, createInitialFsrsState, isFsrsTrackedStudyRecord, extractEntityKeys } from './fsrs.ts'
 import { pickDefined } from './internal-helpers.ts'
 import { MIN_INDEX_BUDGET_BYTES, renderMemoryIndexBlock } from './memory-index-dir.ts'
 import { AUTO_RECALL_CIRCUIT_BREAK_SCORE, CORE_MEMORY_CIRCUIT_BREAK_SCORE } from './retrieval-harness.ts'
 import { evaluateSlotFirewall, type ActiveSlotProfile } from './slot-firewall.ts'
-import {
-  computeEbbinghausScore, effectiveRecordDomain, isSessionSource, requireFound,
-} from './store-evolution.ts'
+import { computeEbbinghausScore, effectiveRecordDomain, isSessionSource, requireFound } from './store-evolution.ts'
 import { computeFadeMemTieBreakBonus } from './surprise-fade.ts'
 import type {
-  MemoryCategory,
-  MemoryCue,
-  MemoryDomain,
-  MemoryId,
-  MemoryPetDigestItem,
-  MemoryPetDigestOptions,
-  MemoryPreference,
-  MemoryRecord,
-  MemoryScope,
-  MemorySource,
-  MemoryView,
-  RecentNote,
-  RecentNoteInput,
-  SessionMemoryLens,
+  MemoryCategory, MemoryCue, MemoryDomain, MemoryId, MemoryPetDigestItem, MemoryPetDigestOptions,
+  MemoryPreference, MemoryRecord, MemoryScope, MemorySource, MemoryView, RecentNote, RecentNoteInput, SessionMemoryLens,
 } from './types.ts'
-import { historySources, isRecordValidAtTime, memoryValidity } from './validity.ts'
+import { evaluateBiTemporalValidity, historySources, isRecordValidBiTemporal, memoryValidity } from './validity.ts'
 
 /** 截断上下文正文时保留的最小 UTF-8 字节数下限。 */
 const MIN_TRUNCATED_BODY_BYTES = 48
 
 const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
 const safeXmlJson = (value: unknown): string => JSON.stringify(value).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e')
-
-/** 注入给模型的精简近期要点投影结构。 */
-interface ProjectedRecentNote {
-  /** 精确到分钟的 ISO 时间前缀。 */
-  readonly at: string
-  /** 近期要点正文。 */
-  readonly text: string
-}
 
 /** 注入 `<core_memory>` 或 `<recalled_memory>` 的单条上下文项。 */
 export interface ContextEntryItem {
@@ -80,11 +50,18 @@ export interface CoreContextResult {
   readonly ids: ReadonlySet<MemoryId>
 }
 
-/** `<recalled_memory>` 渲染结果及其实际纳入的记忆 ID 列表。 */
+/** `<recalled_memory>` 渲染结果及其实际纳入的记忆 ID 列表与原始词法置信指标。 */
 export interface RecalledContextResult {
+  /** 渲染完成的 `<recalled_memory>` 文本块；无命中时为空字符串。 */
   readonly text: string
+  /** 实际纳入渲染结果的记忆 ID 列表。 */
   readonly ids: readonly MemoryId[]
+  /** 归一化后的最高候选综合分数。 */
   readonly topScore?: number
+  /** 归一化前合格词法命中的最高原始 BM25 分数（供 `LOW_EVIDENCE_ABSTAIN` 校准）。 */
+  readonly topRawLexicalScore?: number
+  /** 归一化前前两名合格词法命中的原始分差 `top1 - top2`。 */
+  readonly top2Margin?: number
 }
 
 /** 稳定态上下文快照的拆分布局结果。 */
@@ -163,21 +140,13 @@ export function sameSource(first: MemorySource, second: MemorySource): boolean {
 }
 
 /**
- * 将完整近期要点投影为注入模型上下文的精简对象。
- * @param note - 持久化近期要点。
- * @returns 仅含截断时间戳与正文的投影对象。
- */
-function projectRecentNote(note: RecentNote): ProjectedRecentNote {
-  return { at: note.at.slice(0, 16), text: note.text }
-}
-
-/**
  * 将近期要点列表格式化为 `<recent_memory>` XML 包装块。
  * @param notes - 待格式化的近期要点序列。
  * @returns 非空时返回 XML 包装文本，否则返回空字符串。
  */
 export function formatRecentContextText(notes: readonly RecentNote[]): string {
-  return notes.length === 0 ? '' : `<recent_memory>\n${safeXmlJson(notes.map(projectRecentNote))}\n</recent_memory>`
+  if (notes.length === 0) return ''
+  return `<recent_memory>\n${safeXmlJson(notes.map(note => ({ at: note.at.slice(0, 16), text: note.text })))}\n</recent_memory>`
 }
 
 function compactProceduralHintsOf(
@@ -203,7 +172,7 @@ function compactProceduralHintsOf(
  * @param row - 待追加的记忆记录。
  * @param budget - 允许的最大 UTF-8 字节上限。
  * @param wrap - 将条目数组包装为最终上下文字符串的回调。
- * @param options - 可选格式化选项；仅 `<recalled_memory>` 启用紧凑程序性步骤/避坑提示，绝不影响 `<core_memory>`。
+ * @param options - 可选格式化选项；仅 `<recalled_memory>` 启用程序性提示与 `[historical]` 标注，绝不影响 `<core_memory>`。
  * @returns 成功追加（完整或截断）时返回 true，预算不足时返回 false。
  */
 export function appendBoundedContextEntry(
@@ -211,54 +180,38 @@ export function appendBoundedContextEntry(
   row: MemoryRecord,
   budget: number,
   wrap: (items: readonly ContextEntryItem[]) => string,
-  options?: { readonly includeProceduralHints?: boolean },
+  options?: { readonly includeProceduralHints?: boolean; readonly isHistorical?: boolean },
 ): boolean {
-  const baseItem: ContextEntryItem = { category: row.category, scope: row.scope.kind, text: row.text }
+  const entryText = options?.isHistorical === true && !row.text.startsWith('[historical]') ? `[historical] ${row.text}` : row.text
+  const baseItem: ContextEntryItem = { category: row.category, scope: row.scope.kind, text: entryText }
   if (options?.includeProceduralHints === true && row.proceduralSkill !== undefined) {
     const hints = compactProceduralHintsOf(row)
     const fullItem: ContextEntryItem = { ...baseItem, ...hints }
-    if (Buffer.byteLength(wrap([...entries, fullItem]), 'utf8') <= budget) {
-      entries.push(fullItem)
-      return true
-    }
+    if (Buffer.byteLength(wrap([...entries, fullItem]), 'utf8') <= budget) { entries.push(fullItem); return true }
     if (hints.steps !== undefined && hints.pitfalls !== undefined) {
       const stepsOnly: ContextEntryItem = { ...baseItem, steps: hints.steps }
-      if (Buffer.byteLength(wrap([...entries, stepsOnly]), 'utf8') <= budget) {
-        entries.push(stepsOnly)
-        return true
-      }
+      if (Buffer.byteLength(wrap([...entries, stepsOnly]), 'utf8') <= budget) { entries.push(stepsOnly); return true }
     }
   }
-  const item: ContextEntryItem = baseItem
-  if (Buffer.byteLength(wrap([...entries, item]), 'utf8') <= budget) {
-    entries.push(item)
-    return true
-  }
-  if (Buffer.byteLength(row.text, 'utf8') <= MIN_TRUNCATED_BODY_BYTES) return false
-  const cps = Array.from(GRAPHEME_SEGMENTER.segment(row.text), s => s.segment)
+  if (Buffer.byteLength(wrap([...entries, baseItem]), 'utf8') <= budget) { entries.push(baseItem); return true }
+  if (Buffer.byteLength(entryText, 'utf8') <= MIN_TRUNCATED_BODY_BYTES) return false
+  const cps = Array.from(GRAPHEME_SEGMENTER.segment(entryText), s => s.segment)
   let minK = 1
-  while (minK < cps.length && Buffer.byteLength(cps.slice(0, minK).join(''), 'utf8') < MIN_TRUNCATED_BODY_BYTES) {
-    minK += 1
-  }
+  while (minK < cps.length && Buffer.byteLength(cps.slice(0, minK).join(''), 'utf8') < MIN_TRUNCATED_BODY_BYTES) minK += 1
   if (minK >= cps.length) return false
   const minText = `${cps.slice(0, minK).join('')}…`
-  if (Buffer.byteLength(wrap([...entries, { ...item, text: minText }]), 'utf8') > budget) {
-    return false
-  }
-  let lo = minK
-  let hi = cps.length - 1
-  let best = minK
+  if (Buffer.byteLength(wrap([...entries, { ...baseItem, text: minText }]), 'utf8') > budget) return false
+  let lo = minK, hi = cps.length - 1, best = minK
   while (lo <= hi) {
     const mid = (lo + hi) >> 1
     const candidate = `${cps.slice(0, mid).join('')}…`
-    if (Buffer.byteLength(wrap([...entries, { ...item, text: candidate }]), 'utf8') <= budget) {
-      best = mid
-      lo = mid + 1
+    if (Buffer.byteLength(wrap([...entries, { ...baseItem, text: candidate }]), 'utf8') <= budget) {
+      best = mid; lo = mid + 1
     } else {
       hi = mid - 1
     }
   }
-  entries.push({ ...item, text: `${cps.slice(0, best).join('')}…` })
+  entries.push({ ...baseItem, text: `${cps.slice(0, best).join('')}…` })
   return true
 }
 
@@ -357,11 +310,8 @@ export function renderVoiceSummaryFromRecords(
   const prefs = new Map(preferences.map(item => [item.factId, item]))
   const records = approvedRecords.filter(
     row => (row.expiresAt === undefined || Date.parse(row.expiresAt) > now)
-      && row.source.nature !== 'fictional'
-      && row.mastery !== 'mastered'
-      && row.mastery !== 'resolved'
-      && row.domain !== 'project'
-      && row.domain !== 'study',
+      && row.source.nature !== 'fictional' && row.mastery !== 'mastered' && row.mastery !== 'resolved'
+      && row.domain !== 'project' && row.domain !== 'study',
   )
   if (records.length === 0) return ''
   records.sort((first, second) => {
@@ -434,7 +384,11 @@ export function renderRecentContext(params: {
   return formatRecentContextText(trimmed)
 }
 
-/** 折叠不在当前可见窗口内的核心长期记忆为稳定态 `<core_memory>`（排序严禁依赖易变 useCount/lastUsedAt）。 */
+/**
+ * 折叠不在当前可见窗口内的核心长期记忆为稳定态 `<core_memory>`（排序严禁依赖易变 useCount/lastUsedAt，默认双时态过滤已闭合历史事实）。
+ * @param params - 核准记录、偏好、会话可见窗口、预算与可选上下文/槽位过滤器。
+ * @returns `<core_memory>`（及可选 `<memory_index>`）渲染文本与纳入的记忆 ID 集合。
+ */
 export function renderCoreContextFromRecords(params: {
   readonly approvedRecords: readonly MemoryRecord[]
   readonly preferences: readonly MemoryPreference[]
@@ -460,8 +414,9 @@ export function renderCoreContextFromRecords(params: {
   const prefByFact = new Map<string, MemoryPreference>()
   for (const pref of preferences) prefByFact.set(pref.factId, pref)
 
+  const nowIso = Number.isFinite(now) ? new Date(now).toISOString() : undefined
   const outOfWindow = approvedRecords.filter((record) => {
-    if (record.expiresAt !== undefined && Date.parse(record.expiresAt) <= now) return false
+    if (!isRecordValidBiTemporal(record, {}, nowIso)) return false
     if (record.mastery === 'mastered' || record.mastery === 'resolved') return false
     if (isCodeDrifted?.(record) === true) return false
     if (activeSlotProfile !== undefined && evaluateSlotFirewall(record, activeSlotProfile).action === 'suppress') {
@@ -851,13 +806,9 @@ function wrapRecalledContext(items: readonly ContextEntryItem[]): string {
 }
 
 function recallScopeMultiplier(record: MemoryRecord): number {
-  return record.scope.kind === 'workspace'
-    ? 1.08
-    : record.scope.kind === 'session'
-      ? 1.05
-      : record.kind === 'feedback'
-        ? 1.25
-        : 1.0
+  if (record.scope.kind === 'workspace') return 1.08
+  if (record.scope.kind === 'session') return 1.05
+  return record.kind === 'feedback' ? 1.25 : 1.0
 }
 
 function createPassiveRecallEvaluator(params: {
@@ -873,30 +824,37 @@ function createPassiveRecallEvaluator(params: {
   readonly turnCompartment: TurnCompartment | undefined
   readonly query: string
   readonly queryEntities: ReadonlySet<string> | undefined
-}): (record: MemoryRecord) => { readonly pinned: boolean; readonly compartmentMultiplier: number } | undefined {
+}): (record: MemoryRecord) => {
+  readonly pinned: boolean
+  readonly compartmentMultiplier: number
+  readonly isHistorical: boolean
+} | undefined {
   const {
     sessionId, visible, preferences, excludeIds, excludeTexts, utilityScoreOf,
     now, isCodeDrifted, activeSlotProfile, turnCompartment, query, queryEntities,
   } = params
+  const nowIso = Number.isFinite(now) ? new Date(now).toISOString() : undefined
+  const biTemporalQuery = query.trim().length > 0 ? { queryText: query } : {}
   const resolvedQueryEntities = queryEntities ?? (
     turnCompartment !== undefined && query.trim().length > 0 ? new Set(extractEntityKeys({ text: query })) : new Set<string>()
   )
   return (record: MemoryRecord) => {
     if (excludeIds.has(record.id) || record.mastery === 'mastered' || record.mastery === 'resolved') return undefined
-    if (excludeTexts !== undefined && excludeTexts.has(record.text.trim())) return undefined
-    if (record.expiresAt !== undefined && Date.parse(record.expiresAt) <= now) return undefined
-    if (!isRecordValidAtTime(record, now) || isCodeDrifted?.(record) === true) return undefined
+    const trimmedText = record.text.trim()
+    if (excludeTexts !== undefined && (excludeTexts.has(trimmedText) || excludeTexts.has(`[historical] ${trimmedText}`))) return undefined
+    const biTemporal = evaluateBiTemporalValidity(record, biTemporalQuery, nowIso)
+    if (!biTemporal.valid || isCodeDrifted?.(record) === true) return undefined
     if (activeSlotProfile !== undefined && evaluateSlotFirewall(record, activeSlotProfile).action === 'suppress') return undefined
     const pinned = preferences.get(record.factId)?.pinned === true
     if (utilityScoreOf !== undefined && !pinned && utilityScoreOf(record.id) < AUTO_RECALL_CIRCUIT_BREAK_SCORE) return undefined
     if (isSessionSource(record.source) && record.source.sessionId === sessionId && record.source.seqs.some(seq => visible.has(seq))) {
       return undefined
     }
-    if (turnCompartment === undefined) return { pinned, compartmentMultiplier: 1 }
+    if (turnCompartment === undefined) return { pinned, compartmentMultiplier: 1, isHistorical: biTemporal.isHistorical }
     const comp = evaluateCompartmentForPassiveRecall({
       compartment: turnCompartment, record, query, queryEntities: resolvedQueryEntities,
     })
-    return comp.eligible ? { pinned, compartmentMultiplier: comp.multiplier } : undefined
+    return comp.eligible ? { pinned, compartmentMultiplier: comp.multiplier, isHistorical: biTemporal.isHistorical } : undefined
   }
 }
 
@@ -909,22 +867,38 @@ function packDiverseRecalledEntries(
   candidates: readonly ScoredMemoryRecord[],
   maxHits: number,
   budget: number,
-  tokenSetOf?: (record: MemoryRecord) => ReadonlySet<string>,
+  options?: {
+    readonly tokenSetOf?: ((record: MemoryRecord) => ReadonlySet<string>) | undefined
+    readonly historicalIds?: ReadonlySet<MemoryId> | undefined
+    readonly topRawLexicalScore?: number | undefined
+    readonly top2Margin?: number | undefined
+  },
 ): RecalledContextResult {
-  const picked = pickDiverseRecords(candidates, maxHits, tokenSetOf)
+  const picked = pickDiverseRecords(candidates, maxHits, options?.tokenSetOf)
   if (picked.length === 0) return { text: '', ids: [] }
   const entries: ContextEntryItem[] = []
   const includedIds: MemoryId[] = []
   for (const row of picked) {
-    if (appendBoundedContextEntry(entries, row, budget, wrapRecalledContext, { includeProceduralHints: true })) includedIds.push(row.id)
+    const isHistorical = options?.historicalIds?.has(row.id) === true
+    if (appendBoundedContextEntry(entries, row, budget, wrapRecalledContext, { includeProceduralHints: true, isHistorical })) {
+      includedIds.push(row.id)
+    }
   }
-  const topScore = candidates[0]?.score
-  return entries.length === 0 ? { text: '', ids: [] } : {
-    text: wrapRecalledContext(entries), ids: includedIds, ...(topScore !== undefined ? { topScore } : {}),
+  if (entries.length === 0) return { text: '', ids: [] }
+  return {
+    text: wrapRecalledContext(entries),
+    ids: includedIds,
+    ...pickDefined({
+      topScore: candidates[0]?.score, topRawLexicalScore: options?.topRawLexicalScore, top2Margin: options?.top2Margin,
+    }),
   }
 }
 
-/** 对词法 BM25 命中做分差剪枝、可选 2-hop 二分图 PPR 扩展、多样性筛选并按字节预算打包为 `<recalled_memory>`。 */
+/**
+ * 对词法 BM25 命中做分差剪枝、可选 2-hop 二分图 PPR 扩展、多样性筛选并按字节预算打包为 `<recalled_memory>`。
+ * @param params - 词法命中、PPR 扩展器、保持率/效用评分、双时态查询文本与字节预算参数。
+ * @returns `<recalled_memory>` 渲染结果、纳入 ID、归一化顶分与未归一化原始 BM25 指标。
+ */
 export function renderRelevantContextDetailedFromHits(params: {
   readonly sessionId: SessionId
   readonly visible: ReadonlySet<number>
@@ -967,15 +941,20 @@ export function renderRelevantContextDetailedFromHits(params: {
     recallScopeMultiplier(record) * effectiveEbbinghausScore(record, meta.pinned, now)
     * utilityMultiplierOf(record.id) * meta.compartmentMultiplier
   const scoredCandidates: ScoredMemoryRecord[] = []
-  let topEligibleLexicalScore = 0, strongLexicalHits = 0
+  const historicalIds = new Set<MemoryId>()
+  let topEligibleLexicalScore = 0, topRawLexicalScore = 0, secondRawLexicalScore = 0, strongLexicalHits = 0
   for (const hit of scoredHits) {
     const record = effectiveById.get(hit.id)
     if (record === undefined) continue
     const meta = evaluateCandidate(record)
     if (meta === undefined) continue
+    if (hit.lexicalScore > topRawLexicalScore) {
+      secondRawLexicalScore = topRawLexicalScore; topRawLexicalScore = hit.lexicalScore
+    } else if (hit.lexicalScore > secondRawLexicalScore) secondRawLexicalScore = hit.lexicalScore
     if (topEligibleLexicalScore === 0) topEligibleLexicalScore = hit.lexicalScore
     else if (hit.lexicalScore < Math.max(MIN_BM25_SCORE, topEligibleLexicalScore * lexicalNoiseRatio)) continue
     if (hit.lexicalScore >= topEligibleLexicalScore * 0.65) strongLexicalHits += 1
+    if (meta.isHistorical) historicalIds.add(record.id)
     scoredCandidates.push({ record, score: (0.5 * (hit.lexicalScore / topEligibleLexicalScore)) * scoreFor(record, meta) })
     if (scoredCandidates.length >= candidateLimit) break
   }
@@ -997,6 +976,7 @@ export function renderRelevantContextDetailedFromHits(params: {
       const meta = record === undefined ? undefined : evaluateCandidate(record)
       if (record === undefined || meta === undefined) continue
       existingIds.add(id)
+      if (meta.isHistorical) historicalIds.add(record.id)
       scoredCandidates.push({ record, score: Math.min(0.45, pprScore) * scoreFor(record, meta) })
       if (scoredCandidates.length >= candidateLimit) break
     }
@@ -1004,12 +984,16 @@ export function renderRelevantContextDetailedFromHits(params: {
   sortScoredCandidates(scoredCandidates)
   const finalCandidates = params.rerankCandidates !== undefined && scoredCandidates.length > 1
     ? params.rerankCandidates(scoredCandidates) : scoredCandidates
-  return packDiverseRecalledEntries(finalCandidates, maxHits, budget, tokenSetOf)
+  const rawMetrics = topRawLexicalScore > 0
+    ? { topRawLexicalScore, top2Margin: Math.max(0, topRawLexicalScore - secondRawLexicalScore) }
+    : {}
+  return packDiverseRecalledEntries(finalCandidates, maxHits, budget, { tokenSetOf, historicalIds, ...rawMetrics })
 }
 
-/** 对异步混合召回结果执行窗口去重、保持率与效用重排、多样性筛选及字节预算打包。 */
+/** 对异步混合召回结果执行窗口去重、双时态过滤与 `[historical]` 标注、保持率与效用重排及字节预算打包。 */
 export function rankAndFormatAsyncRecalledContextDetailed(params: {
   readonly records: readonly MemoryRecord[]
+  readonly recordScores?: ReadonlyMap<MemoryId, number> | undefined
   readonly preferences: readonly MemoryPreference[]
   readonly sessionId: SessionId
   readonly visible: ReadonlySet<number>
@@ -1027,10 +1011,12 @@ export function rankAndFormatAsyncRecalledContextDetailed(params: {
   readonly turnCompartment?: TurnCompartment | undefined
   readonly query?: string | undefined
   readonly queryEntities?: ReadonlySet<string> | undefined
+  readonly rerankCandidates?: ((candidates: readonly ScoredMemoryRecord[]) => readonly ScoredMemoryRecord[]) | undefined
 }): RecalledContextResult {
   const {
-    records, preferences, sessionId, visible, coreIds, excludeTexts, effectiveEbbinghausScore, utilityMultiplierOf, utilityScoreOf,
-    relativeNoiseRatio = 0.2, maxHits, budget, now = Date.now(), isCodeDrifted, activeSlotProfile, turnCompartment, query = '', queryEntities,
+    records, recordScores, preferences, sessionId, visible, coreIds, excludeTexts, effectiveEbbinghausScore,
+    utilityMultiplierOf, utilityScoreOf, relativeNoiseRatio = 0.2, maxHits, budget, now = Date.now(),
+    isCodeDrifted, activeSlotProfile, turnCompartment, query = '', queryEntities,
   } = params
   const retentionScoreOf = effectiveEbbinghausScore ?? ((record: MemoryRecord, pinned: boolean, nowMs: number) =>
     computeEbbinghausScore(record, pinned, nowMs) * (1 + computeFadeMemTieBreakBonus({ ...record, pinned }, nowMs)))
@@ -1038,25 +1024,36 @@ export function rankAndFormatAsyncRecalledContextDetailed(params: {
     sessionId, visible, preferences: new Map(preferences.map(item => [item.factId, item])),
     excludeIds: coreIds, excludeTexts, utilityScoreOf, now, isCodeDrifted, activeSlotProfile, turnCompartment, query, queryEntities,
   })
-  const scoredCandidates: ScoredMemoryRecord[] = []
-  let rank = 0
+  const eligible: { readonly record: MemoryRecord; readonly meta: NonNullable<ReturnType<typeof evaluateCandidate>> }[] = []
+  const historicalIds = new Set<MemoryId>()
+  let topRawScore = 0
   for (const record of records) {
     const meta = evaluateCandidate(record)
     if (meta === undefined) continue
-    scoredCandidates.push({
-      record,
-      score: (1 / (rank + 2)) * recallScopeMultiplier(record) * retentionScoreOf(record, meta.pinned, now)
-        * utilityMultiplierOf(record.id) * meta.compartmentMultiplier,
-    })
-    rank += 1
+    if (meta.isHistorical) historicalIds.add(record.id)
+    const rawScore = recordScores?.get(record.id)
+    if (rawScore !== undefined && Number.isFinite(rawScore) && rawScore > topRawScore) topRawScore = rawScore
+    eligible.push({ record, meta })
   }
-  if (scoredCandidates.length === 0) return { text: '', ids: [] }
+  if (eligible.length === 0) return { text: '', ids: [] }
+  const scoredCandidates: ScoredMemoryRecord[] = eligible.map(({ record, meta }, rank) => {
+    const rawScore = recordScores?.get(record.id)
+    const hasRaw = topRawScore > 0 && rawScore !== undefined && Number.isFinite(rawScore) && rawScore > 0
+    const baseFactor = hasRaw ? 0.5 * (rawScore / topRawScore) : 1 / (rank + 2)
+    return {
+      record,
+      score: baseFactor * recallScopeMultiplier(record) * retentionScoreOf(record, meta.pinned, now)
+        * utilityMultiplierOf(record.id) * meta.compartmentMultiplier,
+    }
+  })
   sortScoredCandidates(scoredCandidates)
-  const topScore = scoredCandidates[0]?.score ?? 0
+  const rankedCandidates = params.rerankCandidates !== undefined && scoredCandidates.length > 1
+    ? params.rerankCandidates(scoredCandidates) : scoredCandidates
+  const topScore = rankedCandidates[0]?.score ?? 0
   const boundedNoiseRatio = Number.isFinite(relativeNoiseRatio) ? Math.max(0.12, Math.min(0.45, relativeNoiseRatio)) : 0.2
   const noiseCutoff = Math.max(0.02, topScore * boundedNoiseRatio)
-  const qualityCandidates = topScore > 0 ? scoredCandidates.filter((item, idx) => idx === 0 || item.score >= noiseCutoff) : scoredCandidates
-  return packDiverseRecalledEntries(qualityCandidates, maxHits, budget)
+  const qualityCandidates = topScore > 0 ? rankedCandidates.filter((item, idx) => idx === 0 || item.score >= noiseCutoff) : rankedCandidates
+  return packDiverseRecalledEntries(qualityCandidates, maxHits, budget, { historicalIds })
 }
 
 /** 按总字节预算组合单轮 `<recent_memory>`、`<core_memory>` 与 `<recalled_memory>` 三段上下文。 */

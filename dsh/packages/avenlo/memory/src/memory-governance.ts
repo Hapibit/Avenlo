@@ -10,7 +10,8 @@ import { createHash } from 'node:crypto'
 import { canonicalFact } from './evolution.ts'
 import { extractDeterministicSlotKey, extractEntityKeys } from './fsrs.ts'
 import { pickDefined, trustRankOf } from './internal-helpers.ts'
-import { computeFadeMemStrength, scoreMemorySurprise, type SurpriseScoreResult } from './surprise-fade.ts'
+import { classifyReusableKind, evaluateMemoryAdmission, isSycophanticFiller } from './memory-admission.ts'
+import { computeFadeMemStrength } from './surprise-fade.ts'
 import type {
   ConflictArbitrationAction,
   ConflictResolutionDecision,
@@ -27,18 +28,10 @@ import type {
   MemoryTrustTier,
   MemoryValueAssessment,
   MemoryValueDecision,
-  MemoryValueFactors,
 } from './types.ts'
 
-const CHATTER_NOISE_RE = new RegExp([
-  String.raw`^(?:(?:嗯+|哦+|好(?:的|吧|呀)?|谢谢(?:你|啦|了)?|多谢|收到|知道(?:了|啦)?|明白(?:了|啦)?|`,
-  String.raw`没问题|不客气|哈哈+|呵呵+|hello|hi|ok(?:ay)?|thanks?|thx|cool|got\s+it|sure)[，,!！。.~？?\s]*)+$`,
-].join(''), 'iu')
-const CONSTRAINT_RE = /(?:过敏|忌口|严禁|禁止|禁用|千万别|绝不|切忌|红线|bottom\s*line|allergic|forbid|must\s+not|never\s+(?:use|eat|drink|commit))/iu
-const PROCEDURE_RE = /(?:步骤|流程|排查|脚本|命令|sop|checklist|workflow|how\s+to|先.+再|遇到.+时|npm|pnpm|vitest|git\s+)/iu
-const IDENTITY_RE = /(?:我叫|名字是|姓名|我是|常驻|住在|定居|毕业|职业|身份|时区|家乡|母语|生日|mother\s+tongue|i\s+live\s+in|i\s+am\s+a)/iu
-const PREFERENCE_RE = /(?:喜欢|偏好|习惯|习惯用|偏爱|讨厌|倾向|风格|口吻|prefer|favorite|like\s+to|dislike)/iu
-const EPHEMERAL_RE = /(?:临时|暂时|这次先|本周|这周|今天|今晚|刚才|等会儿?|待会儿?|顺便一提|本次调试|for\s+now|temporarily|just\s+this\s+once)/iu
+export { classifyReusableKind }
+
 const TEMPORAL_EVOLVE_RE = new RegExp([
   String.raw`(?:现在改(?:用|为|成)|已经?搬(?:去|到)|已迁(?:移)?(?:到|往)|不再.+改|从.+换(?:成|到|用)|`,
   String.raw`previously|used\s+to|switched\s+from|moved\s+from|migrated\s+from|now\s+using)`,
@@ -76,214 +69,42 @@ export interface ConflictArbitrationResult {
   readonly triggerRipple: boolean
 }
 
-function clampScore(value: number): number {
-  if (!Number.isFinite(value)) return 0
-  return Math.max(0, Math.min(100, Math.round(value)))
-}
-
-function normalizedBigrams(text: string): Set<string> {
-  const clean = text.normalize('NFKC').toLowerCase().replace(/[\s，。！？、；：,.!?;:"'`~()[\]{}]+/gu, '')
-  const set = new Set<string>()
-  for (const word of text.normalize('NFKC').toLowerCase().match(/[a-z0-9._-]{2,}/gu) ?? []) {
-    set.add(word)
-  }
-  for (const han of clean.match(/[\p{Script=Han}]{2,}/gu) ?? []) {
-    if (han.length === 2) set.add(han)
-    for (let i = 0; i <= han.length - 2; i += 1) set.add(han.slice(i, i + 2))
-  }
-  return set
-}
-
-interface CachedTextBigrams {
-  readonly canonical: string
-  readonly bigrams: Set<string>
-}
-
-const MAX_BIGRAM_CACHE = 2048
-const textBigramCache = new Map<string, CachedTextBigrams>()
-
-function getCachedTextBigrams(text: string): CachedTextBigrams {
-  const cached = textBigramCache.get(text)
-  if (cached !== undefined) return cached
-  const built: CachedTextBigrams = { canonical: canonicalFact(text), bigrams: normalizedBigrams(text) }
-  if (textBigramCache.size >= MAX_BIGRAM_CACHE) {
-    const oldest = textBigramCache.keys().next().value
-    if (oldest !== undefined) textBigramCache.delete(oldest)
-  }
-  textBigramCache.set(text, built)
-  return built
-}
-
-function bigramOverlapSets(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
-  if (a.size === 0 || b.size === 0) return 0
-  let hits = 0
-  for (const item of a) if (b.has(item)) hits += 1
-  return (2 * hits) / (a.size + b.size)
-}
-
-/** 判断文本是否为无持久价值的纯寒暄/应答闲聊噪声。 */
+/** 判断文本是否为无持久价值的纯寒暄/应答闲聊噪声（委托唯一真相源 `isSycophanticFiller`）。 */
 export function isLowSignalMemoryChatter(text: string): boolean {
-  const trimmed = text.trim()
-  if (trimmed.length === 0) return true
-  if (CHATTER_NOISE_RE.test(trimmed)) return true
-  const nonWs = trimmed.replace(/\s+/gu, '')
-  return nonWs.length < 3 && !/[\p{Script=Han}]{2,}/u.test(nonWs)
+  return isSycophanticFiller(text)
 }
 
-/** 确定性分类记忆可复用资产类型（preference / constraint / procedure / identity / ephemeral）。 */
-export function classifyReusableKind(candidate: Pick<
-  MemoryValueCandidateInput,
-  'text' | 'kind' | 'reusableKind' | 'proceduralSkill' | 'scope'
->): MemoryReusableKind {
-  if (candidate.reusableKind !== undefined) return candidate.reusableKind
-  const text = candidate.text
-  if (CONSTRAINT_RE.test(text) || candidate.kind === 'pitfall' || candidate.kind === 'convention') return 'constraint'
-  if (candidate.proceduralSkill !== undefined || candidate.kind === 'experience' || candidate.kind === 'template') {
-    return 'procedure'
-  }
-  if (IDENTITY_RE.test(text)) return 'identity'
-  if (EPHEMERAL_RE.test(text) || candidate.scope?.kind === 'session' || isLowSignalMemoryChatter(text)) return 'ephemeral'
-  if (PROCEDURE_RE.test(text)) return 'procedure'
-  if (PREFERENCE_RE.test(text) || candidate.kind === 'feedback' || candidate.kind === 'profile' || candidate.kind === 'decision') {
-    return 'preference'
-  }
-  return text.trim().length >= 10 ? 'preference' : 'ephemeral'
-}
-
-/** 根据候选与已有活跃记忆执行 4 维价值评分，返回精确写入门控决策。 */
+/** 根据候选与已有活跃记忆执行 4 维价值评分，委托统一 A-MAC 准入门控返回精确写入决策。 */
 export function evaluateMemoryValue(
   candidate: MemoryValueCandidateInput,
   existingRecords: readonly MemoryRecord[],
   options: { readonly scope?: MemoryScope; readonly explicitOwnerConfirmed?: boolean } = {},
 ): MemoryValueAssessment {
-  const scope = candidate.scope ?? options.scope
-  const surpriseRes: SurpriseScoreResult = scoreMemorySurprise(
-    candidate.text,
-    existingRecords,
-    candidate.topic ? { topic: candidate.topic } : undefined,
-  )
-  const reusableKind = classifyReusableKind({
-    text: candidate.text,
-    ...(candidate.kind ? { kind: candidate.kind } : {}),
-    ...(candidate.reusableKind ? { reusableKind: candidate.reusableKind } : {}),
-    ...(candidate.proceduralSkill ? { proceduralSkill: candidate.proceduralSkill } : {}),
-    ...(scope ? { scope } : {}),
-  })
-
-  // 1) Surprise dimension (0-100; surpriseRes.score is [0, 1])
-  const surprise = clampScore(surpriseRes.score * 100)
-
-  // 2) Reusability dimension (0-100)
-  const baseReusability = reusableKind === 'constraint'
-    ? 94
-    : reusableKind === 'identity'
-      ? 90
-      : reusableKind === 'procedure'
-        ? 86
-        : reusableKind === 'preference'
-          ? 76
-          : isLowSignalMemoryChatter(candidate.text) ? 6 : 26
-  const reusability = clampScore(baseReusability)
-
-  // 3) Decision Impact / Risk Weight (0-100)
-  let impact = 42
-  if (CONSTRAINT_RE.test(candidate.text) || /敏感|过敏|糖尿病|心脏|血压|密码|密钥|禁忌/iu.test(candidate.text)) {
-    impact = 96
-  } else if (reusableKind === 'identity') {
-    impact = 84
-  } else if (candidate.kind === 'decision' || candidate.kind === 'convention' || reusableKind === 'procedure') {
-    impact = 80
-  } else if (reusableKind === 'preference') {
-    impact = 64
-  } else if (isLowSignalMemoryChatter(candidate.text)) {
-    impact = 8
-  } else if (reusableKind === 'ephemeral') {
-    impact = 28
+  const admission = evaluateMemoryAdmission(candidate, existingRecords, options)
+  const decision: MemoryValueDecision = admission.decision === 'admit_long_term'
+    ? 'commit_long_term'
+    : admission.decision
+  const matched = admission.matchedRecordId !== undefined
+    ? existingRecords.find(rec => rec.id === admission.matchedRecordId)
+    : undefined
+  const tier: MemoryTier = decision === 'reinforce_existing' && matched !== undefined
+    ? computeEffectiveTier(matched)
+    : admission.tier
+  let reason: string
+  switch (decision) {
+    case 'discard_noise': reason = '低价值纯寒暄/应答噪声，拦截不入库'; break
+    case 'reinforce_existing': reason = '命中高相似已有记忆，强化复用计数并避免重复冗余写入'; break
+    case 'commit_long_term': reason = `高价值${admission.reusableKind}资产（分值 ${admission.score}），直接写入长期语义层`; break
+    case 'stage_short_term': reason = `中价值短期/会话态记忆（分值 ${admission.score}），进入短期工作池待复用验证`; break
   }
-
-  // 4) Source Trust dimension (0-100)
-  const trustTier = candidate.trustTier ?? (options.explicitOwnerConfirmed ? 'T0_OWNER' : 'T2_CONSOLIDATED')
-  const corroborationBonus = Math.min(18, Math.max(0, (candidate.corroborationCount ?? 1) - 1) * 9)
-  const trustBase = trustTier === 'T0_OWNER'
-    ? 96
-    : trustTier === 'T1_CONFIRMED'
-      ? 84
-      : trustTier === 'T2_CONSOLIDATED'
-        ? 64
-        : 36
-  const trust = clampScore(trustBase + corroborationBonus)
-
-  const factors: MemoryValueFactors = { surprise, reusability, impact, trust }
-  const score = clampScore(0.25 * surprise + 0.30 * reusability + 0.25 * impact + 0.20 * trust)
-
-  // Early noise rejection (pure low-value chatter with no contradiction or high impact)
-  if (isLowSignalMemoryChatter(candidate.text) && impact < 30 && surpriseRes.reason !== 'correction_or_reversal') {
-    return {
-      score,
-      tier: 'short_term',
-      reusableKind: 'ephemeral',
-      decision: 'discard_noise',
-      factors,
-      reason: '低价值纯寒暄/应答噪声，拦截不入库',
-    }
-  }
-
-  // Exact / near-duplicate active match -> reinforce existing rather than duplicate
-  const activeScoped = existingRecords.filter((rec) => {
-    if (rec.status !== 'active') return false
-    if (scope === undefined || rec.scope.kind === 'global') return true
-    if (scope.kind === 'workspace') return rec.scope.kind === 'workspace' && rec.scope.workspaceId === scope.workspaceId
-    return rec.scope.kind === 'session' && scope.kind === 'session' && rec.scope.sessionId === scope.sessionId
-  })
-  const candidateFeatures = getCachedTextBigrams(candidate.text)
-  let bestDup: { readonly record: MemoryRecord; readonly sim: number } | undefined
-  for (const rec of activeScoped) {
-    const recFeatures = getCachedTextBigrams(rec.text)
-    if (recFeatures.canonical === candidateFeatures.canonical) {
-      bestDup = { record: rec, sim: 1 }
-      break
-    }
-    const sim = bigramOverlapSets(recFeatures.bigrams, candidateFeatures.bigrams)
-    if (sim >= 0.88 && (bestDup === undefined || sim > bestDup.sim)) {
-      bestDup = { record: rec, sim }
-    }
-  }
-  if (
-    bestDup !== undefined
-    && surpriseRes.reason !== 'correction_or_reversal'
-    && surpriseRes.reason !== 'contradiction'
-    && candidate.replaces === undefined
-    && (candidate.merge === undefined || candidate.merge.length === 0)
-  ) {
-    return {
-      score,
-      tier: computeEffectiveTier(bestDup.record),
-      reusableKind,
-      decision: 'reinforce_existing',
-      matchedRecordId: bestDup.record.id,
-      factors,
-      reason: `命中高相似已有记忆（相似度 ${bestDup.sim.toFixed(2)}），强化复用计数并避免重复冗余写入`,
-    }
-  }
-
-  // Long-term vs Short-term promotion gate
-  const explicitLongTerm = candidate.tier === 'long_term'
-  const explicitShortTerm = candidate.tier === 'short_term'
-  const qualifiesLongTerm = !explicitShortTerm && (
-    explicitLongTerm
-    || (reusableKind !== 'ephemeral' && (score >= 56 || impact >= 82 || trust >= 90 || surpriseRes.reason === 'correction_or_reversal'))
-  )
-  const decision: MemoryValueDecision = qualifiesLongTerm ? 'commit_long_term' : 'stage_short_term'
-  const tier: MemoryTier = qualifiesLongTerm ? 'long_term' : 'short_term'
   return {
-    score,
+    score: admission.score,
     tier,
-    reusableKind,
+    reusableKind: admission.reusableKind,
     decision,
-    factors,
-    reason: decision === 'commit_long_term'
-      ? `高价值${reusableKind}资产（分值 ${score}），直接写入长期语义层`
-      : `中价值短期/会话态记忆（分值 ${score}），进入短期工作池待复用验证`,
+    ...pickDefined({ matchedRecordId: admission.matchedRecordId }),
+    factors: admission.factors,
+    reason,
   }
 }
 
@@ -588,16 +409,14 @@ export function buildConflictGroupId(firstId: MemoryId, secondId: MemoryId): str
 const NON_BEHAVIORAL_MEMORY_KINDS = new Set<MemoryKind>([
   'experience', 'pitfall', 'mistake', 'weak_concept', 'template', 'study_goal', 'reference', 'promise',
 ])
-const SILENT_COMPLIANCE_META_RE = /\b(?:feedback|style|constraint|convention|preference)\b|(?:风格|规范|约定|约束|偏好|忌口)/iu
-const SILENT_BEHAVIORAL_STYLE_RE = new RegExp([
-  String.raw`(?:回答|输出|回复|语气|口吻|格式|排版|命名|注释|缩进|分号|引号|简洁|中文|英文|不要|别用|禁止|严禁|必须|一律|统一|默认|优先|`,
-  String.raw`\b(?:concise|style|tone|format|indent|semicolon|quotes?|lint|prefer|always|never|must|avoid|do\s+not|don't)\b)`,
-].join(''), 'iu')
+const SILENT_COMPLIANCE_META_RE = /\b(?:feedback|style|constraint|convention)\b|(?:风格|规范|约定|约束|忌口)/iu
+const SILENT_RESPONSE_STYLE_RE = /(?:(?:回答|回复|输出)(?:风格|语气|口吻|格式|排版)|(?:response|reply|output)\s+(?:style|tone|format))/iu
 
 /**
- * 判断记忆记录是否属于静默遵从类行为/风格/约束规则（模型遵循该规则往往与规则原文零词面重合，豁免被动 `hit_unadopted` 效用衰减）。
+ * 判断记忆记录是否属于静默遵从类行为/风格/约束规则（收窄豁免面至 `feedback`、`convention`、`constraint` 与显式风格元数据，
+ * 不再因 `中文`/`默认`/`prefer` 等宽泛词面误免疫普通事实）。
  * @param record - 待判定的记忆记录字段切片。
- * @returns 属于 `constraint`、`preference`、`style`、`feedback` 或 `convention` 行为约束规则时返回 `true`。
+ * @returns 属于显式行为/风格/约束规则时返回 `true`。
  */
 export function isSilentComplianceBehavioralRecord(record: Pick<
   MemoryRecord,
@@ -610,6 +429,6 @@ export function isSilentComplianceBehavioralRecord(record: Pick<
   if (record.topic !== undefined && SILENT_COMPLIANCE_META_RE.test(record.topic)) return true
   if (record.tags?.some(tag => SILENT_COMPLIANCE_META_RE.test(tag)) === true) return true
   if (record.facets?.some(facet => SILENT_COMPLIANCE_META_RE.test(facet)) === true) return true
-  if (record.reusableKind !== undefined && record.reusableKind !== 'preference') return false
-  return CONSTRAINT_RE.test(record.text) || PREFERENCE_RE.test(record.text) || SILENT_BEHAVIORAL_STYLE_RE.test(record.text)
+  if (record.reusableKind === 'preference') return SILENT_RESPONSE_STYLE_RE.test(record.text)
+  return false
 }

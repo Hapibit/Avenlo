@@ -18,6 +18,7 @@ import type { MemoryDocument, RecentDocument } from './durable.ts'
 import { contentRevision } from './evolution.ts'
 import { newerIsoTimestamp, pickDefined } from './internal-helpers.ts'
 import { computeCardRelativePath, syncMaterializedCards, type WorkspaceAnchorIdentity } from './memory-cards.ts'
+import { computeDecayedUtilityScore } from './memrl-rerank.ts'
 import {
   reportMemoryUnexpectedFallback,
   scopeKeyOf,
@@ -25,33 +26,23 @@ import {
 } from './ops-log.ts'
 import type { MemoryPreferencesDocument } from './preferences.ts'
 import {
-  applyRetrievalFeedback,
-  AUTO_RECALL_CIRCUIT_BREAK_SCORE,
-  computeBayesianReliabilityMultiplier,
-  CORE_MEMORY_CIRCUIT_BREAK_SCORE,
-  defaultMemoHarnessState,
-  parseMemoHarnessState,
-  resolveHarnessKnobsForDomain,
-  UNADOPTED_UTILITY_FLOOR,
-  UTILITY_MAX_SCORE,
-  UTILITY_MIN_SCORE,
-  type MemoHarnessKnobs,
-  type MemoHarnessState,
-  type RetrievalFeedbackEvent,
-  type RetrievalFeedbackKind,
+  applyRetrievalFeedback, AUTO_RECALL_CIRCUIT_BREAK_SCORE, BLAME_WEIGHT_ADOPTED, BLAME_WEIGHT_INJECTED,
+  CAUSAL_GENERIC_PASS_CREDIT, CAUSAL_VERIFIED_PASS_CREDIT, computeBayesianReliabilityMultiplier,
+  CORE_MEMORY_CIRCUIT_BREAK_SCORE, defaultMemoHarnessState, parseMemoHarnessState, resolveHarnessKnobsForDomain,
+  SILENT_COMPLIANCE_SOFT_FLOOR, UNADOPTED_UTILITY_FLOOR, UTILITY_MAX_SCORE, UTILITY_MIN_SCORE,
+  type MemoHarnessKnobs, type MemoHarnessState, type RetrievalFeedbackEvent, type RetrievalFeedbackKind,
 } from './retrieval-harness.ts'
 
 /** Positive utility delta applied when a turn closes with verified tool execution and adoption. */
-export const CAUSAL_VERIFIED_PASS_DELTA = 0.8
+export const CAUSAL_VERIFIED_PASS_DELTA = CAUSAL_VERIFIED_PASS_CREDIT
+/** Modest positive utility delta applied for non-verification successful turns (e.g. `read_file`-only). */
+export const CAUSAL_GENERIC_PASS_DELTA = CAUSAL_GENERIC_PASS_CREDIT
 /** Negative utility delta applied when a turn suffers causal regression (errors or failed verification streak). */
 export const CAUSAL_REGRESSION_DELTA = -0.7
 
 export {
-  AUTO_RECALL_CIRCUIT_BREAK_SCORE,
-  CORE_MEMORY_CIRCUIT_BREAK_SCORE,
-  UNADOPTED_UTILITY_FLOOR,
-  UTILITY_MAX_SCORE,
-  UTILITY_MIN_SCORE,
+  AUTO_RECALL_CIRCUIT_BREAK_SCORE, CORE_MEMORY_CIRCUIT_BREAK_SCORE, SILENT_COMPLIANCE_SOFT_FLOOR,
+  UNADOPTED_UTILITY_FLOOR, UTILITY_MAX_SCORE, UTILITY_MIN_SCORE,
 }
 import type { MemoryRuntimeDb } from './runtime-db.ts'
 import type { SemanticIndex } from './semantic.ts'
@@ -72,6 +63,7 @@ interface RetrievalStatSnapshot {
   count: number
   lastRetrievedAt: string
   utilityScore: number
+  lastUtilityUpdateAt?: string
 }
 
 /** Snapshot of flushed usage stats used to safely clear dirty IDs without losing concurrent recalls. */
@@ -103,12 +95,16 @@ export class MemoryUsageTracker {
   private memoHarnessState: MemoHarnessState = defaultMemoHarnessState()
   private usageOverlayRev = 0
   get overlayRevision(): number { return this.usageOverlayRev }
-  private mergeStatCache(id: MemoryId, count: number, lastRetrievedAt: string, utilityScore?: number): void {
+  private mergeStatCache(
+    id: MemoryId, count: number, lastRetrievedAt: string, utilityScore?: number, lastUtilityUpdateAt?: string,
+  ): void {
     const prev = this.retrievalStatsCache.get(id)
+    const nextUtilityAt = lastUtilityUpdateAt ?? prev?.lastUtilityUpdateAt
     this.retrievalStatsCache.set(id, {
       count: Math.max(prev?.count ?? 0, count),
       lastRetrievedAt: prev === undefined ? lastRetrievedAt : newerIsoTimestamp(prev.lastRetrievedAt, lastRetrievedAt),
       utilityScore: utilityScore ?? prev?.utilityScore ?? 0,
+      ...pickDefined({ lastUtilityUpdateAt: nextUtilityAt }),
     })
     this.usageOverlayRev += 1
   }
@@ -164,29 +160,36 @@ export class MemoryUsageTracker {
 
   /**
    * Return the current bounded cumulative utility score (`0` when absent or non-finite).
+   * Returns the exact stored accounting score when `nowMs` is omitted, or applies 30-day
+   * exponential half-life decay when `nowMs` is explicitly supplied for ranking/evaluation.
    * @param id - Memory record ID.
-   * @returns Current utility score.
+   * @param nowMs - Optional current Unix timestamp in milliseconds for decayed ranking evaluation.
+   * @returns Current accounting or decayed utility score.
    */
-  utilityScoreOf(id: MemoryId): number {
-    const score = this.retrievalStatsCache.get(id)?.utilityScore ?? 0
-    return Number.isFinite(score) ? score : 0
+  utilityScoreOf(id: MemoryId, nowMs?: number): number {
+    const stat = this.retrievalStatsCache.get(id)
+    if (stat === undefined || !Number.isFinite(stat.utilityScore)) return 0
+    if (nowMs === undefined) return stat.utilityScore
+    const decayTs = stat.lastUtilityUpdateAt ?? (stat.lastRetrievedAt.length > 0 ? stat.lastRetrievedAt : undefined)
+    if (decayTs === undefined) return stat.utilityScore
+    return computeDecayedUtilityScore(stat.utilityScore, decayTs, nowMs)
   }
 
   /**
-   * Compute the Laplace-smoothed Bayesian reliability multiplier with smooth chronic demotion down to `0.55` at `-5.0`.
+   * Compute the Laplace-smoothed Bayesian reliability multiplier with 30-day exponential utility
+   * decay and smooth chronic demotion down to `0.55` at `-5.0`.
    * @param id - Memory record ID.
+   * @param nowMs - Current Unix timestamp in milliseconds for utility decay (defaults to `Date.now()`).
    * @returns Bounded utility ranking multiplier.
    */
-  utilityMultiplierOf(id: MemoryId): number {
-    const score = this.utilityScoreOf(id)
+  utilityMultiplierOf(id: MemoryId, nowMs: number = Date.now()): number {
+    const score = this.utilityScoreOf(id, nowMs)
     if (score === 0) return 1
     if (score > 0) {
-      const clamped = Math.min(UTILITY_MAX_SCORE, score)
-      return computeBayesianReliabilityMultiplier({ helpful: clamped * 2, noise: 0, corrections: 0 })
+      const cap = Math.min(UTILITY_MAX_SCORE, score)
+      return computeBayesianReliabilityMultiplier({ helpful: cap * 2, noise: 0, corrections: 0 })
     }
-    if (score > -1.5) {
-      return computeBayesianReliabilityMultiplier({ helpful: 0, noise: Math.abs(score) * 2, corrections: 0 })
-    }
+    if (score > -1.5) return computeBayesianReliabilityMultiplier({ helpful: 0, noise: Math.abs(score) * 2, corrections: 0 })
     const clamped = Math.max(UTILITY_MIN_SCORE, score)
     const baseAtThreshold = computeBayesianReliabilityMultiplier({ helpful: 0, noise: 3, corrections: 0 })
     const t = Math.max(0, Math.min(1, (-clamped - 1.5) / 3.5))
@@ -250,19 +253,13 @@ export class MemoryUsageTracker {
    */
   effectiveEbbinghausScore(record: MemoryRecord, pinned: boolean, nowMs: number): number {
     const stat = this.retrievalStatsCache.get(record.id)
-    if (stat === undefined) {
-      return computeEbbinghausScore(record, pinned, nowMs)
-    }
+    if (stat === undefined) return computeEbbinghausScore(record, pinned, nowMs)
     const effectiveCount = Math.max(record.useCount, stat.count)
     const effectiveLastUsedAt = newerIsoTimestamp(record.lastUsedAt, stat.lastRetrievedAt)
     if (effectiveCount === record.useCount && effectiveLastUsedAt === record.lastUsedAt) {
       return computeEbbinghausScore(record, pinned, nowMs)
     }
-    return computeEbbinghausScore({
-      ...record,
-      useCount: effectiveCount,
-      lastUsedAt: effectiveLastUsedAt,
-    }, pinned, nowMs)
+    return computeEbbinghausScore({ ...record, useCount: effectiveCount, lastUsedAt: effectiveLastUsedAt }, pinned, nowMs)
   }
 
   /**
@@ -305,11 +302,11 @@ export class MemoryUsageTracker {
 
   /**
    * Record retrieval usage directly into SQLite `retrieval_stats` and in-memory cache
-   * without acquiring the `memories.json` write lock.
+   * without acquiring the `memories.json` write lock (never mutates non-active historical records).
    * @param runtimeDb - Derived SQLite runtime database.
-   * @param matched - Matched records whose usage counters should increment.
+   * @param matched - Matched records whose active usage counters should increment.
    * @param nowIso - ISO timestamp of the retrieval event.
-   * @returns Cloned records with updated usage counters.
+   * @returns Cloned records with updated usage counters for active rows and untouched clones for historical rows.
    */
   recordDerivedUsage(
     runtimeDb: MemoryRuntimeDb,
@@ -317,15 +314,20 @@ export class MemoryUsageTracker {
     nowIso: string,
   ): MemoryRecord[] {
     if (matched.length === 0) return []
-    const updatedStats = runtimeDb.recordRetrievalStats(
-      matched.map(row => ({
-        id: row.id,
-        baseUseCount: this.effectiveUseCountOf(row),
-      })),
-      nowIso,
-    )
+    const activeMatched = matched.filter(row => row.status === 'active')
+    const updatedStats: ReturnType<MemoryRuntimeDb['recordRetrievalStats']> = activeMatched.length > 0
+      ? runtimeDb.recordRetrievalStats(
+        activeMatched.map(row => ({ id: row.id, baseUseCount: this.effectiveUseCountOf(row) })),
+        nowIso,
+      )
+      : new Map<MemoryId, { readonly count: number; readonly lastRetrievedAt: string }>()
     const out: MemoryRecord[] = []
     for (const row of matched) {
+      const cloned = structuredClone(row)
+      if (row.status !== 'active') {
+        out.push(cloned)
+        continue
+      }
       const persisted = updatedStats.get(row.id)
       const nextCount = persisted !== undefined ? Math.max(row.useCount, persisted.count) : this.effectiveUseCountOf(row) + 1
       const nextLastUsedAt = persisted !== undefined
@@ -333,7 +335,6 @@ export class MemoryUsageTracker {
         : newerIsoTimestamp(this.effectiveLastUsedAtOf(row), nowIso)
       this.mergeStatCache(row.id, nextCount, nextLastUsedAt)
       this.dirtyUsageIds.add(row.id)
-      const cloned = structuredClone(row)
       cloned.useCount = nextCount
       cloned.lastUsedAt = nextLastUsedAt
       out.push(cloned)
@@ -357,16 +358,15 @@ export class MemoryUsageTracker {
 
   /** Sync SQLite and in-memory stats after a locked format-1/expiry matched-usage write. */
   syncAfterMatchedUsageWrite(runtimeDb: MemoryRuntimeDb, matched: readonly MemoryRecord[], explicitNowIso?: string): void {
-    if (matched.length === 0) return
+    const activeMatched = matched.filter(r => r.status === 'active')
+    if (activeMatched.length === 0) return
     const stats = runtimeDb.recordRetrievalStats(
-      matched.map(r => ({ id: r.id, baseUseCount: Math.max(0, r.useCount - 1) })),
-      explicitNowIso ?? matched[0]?.lastUsedAt,
+      activeMatched.map(r => ({ id: r.id, baseUseCount: Math.max(0, r.useCount - 1) })),
+      explicitNowIso ?? activeMatched[0]?.lastUsedAt,
     )
-    for (const row of matched) {
+    for (const row of activeMatched) {
       const persisted = stats.get(row.id)
-      this.mergeStatCache(
-        row.id, Math.max(row.useCount, persisted?.count ?? row.useCount), persisted?.lastRetrievedAt ?? row.lastUsedAt,
-      )
+      this.mergeStatCache(row.id, Math.max(row.useCount, persisted?.count ?? row.useCount), persisted?.lastRetrievedAt ?? row.lastUsedAt)
       this.dirtyUsageIds.delete(row.id)
     }
   }
@@ -458,65 +458,76 @@ export class MemoryUsageTracker {
       } | undefined
     },
   ): MemoHarnessState {
-    if (options?.readOnly === true) {
-      return structuredClone(this.memoHarnessState)
-    }
+    if (options?.readOnly === true) return structuredClone(this.memoHarnessState)
     const isUnadopted = event.kind === 'hit_unadopted'
     const allUnadoptedExempt = isUnadopted && (event.recordIds?.length ?? 0) > 0
       && (event.recordIds ?? []).every(id => options?.recordLookup?.(id)?.exemptFromUnadoptedDecay === true)
     if (!allUnadoptedExempt) this.memoHarnessState = applyRetrievalFeedback(this.memoHarnessState, event)
     this.dirtyMemoHarnessState = !runtimeDb.setMetaValue('memo_harness_state', JSON.stringify(this.memoHarnessState))
-    if (event.recordIds !== undefined && event.recordIds.length > 0) {
-      const delta = feedbackUtilityDelta(event.kind)
-      if (delta !== 0) {
-        const floor = isUnadopted ? UNADOPTED_UTILITY_FLOOR : UTILITY_MIN_SCORE
-        const uniqueIds = [...new Set(event.recordIds)]
-        const targetIds = isUnadopted
-          ? uniqueIds.filter(id => options?.recordLookup?.(id)?.exemptFromUnadoptedDecay !== true && this.utilityScoreOf(id) > floor)
-          : event.kind === 'causal_regression'
-            ? uniqueIds.filter((id) => { const m = options?.recordLookup?.(id); return m?.pinned !== true && m?.isOwnerUi !== true })
-            : uniqueIds
-        if (targetIds.length > 0) {
-          const utilityPersisted = runtimeDb.updateRetrievalUtility(targetIds, delta, floor) === 'ok'
-          const updatedBeliefEntries: { readonly cardId: MemoryId; readonly belief: MemoryBeliefState }[] = []
-          const beliefDirection = event.kind === 'causal_verified_pass'
-            ? 'support'
-            : event.kind === 'causal_regression'
-              ? 'refute'
-              : undefined
-          for (const id of targetIds) {
-            const prev = this.retrievalStatsCache.get(id)
-            const prevScore = prev !== undefined && Number.isFinite(prev.utilityScore) ? prev.utilityScore : 0
-            const nextScore = delta < 0 && prevScore <= floor
-              ? prevScore
-              : Math.max(floor, Math.min(UTILITY_MAX_SCORE, Math.round((prevScore + delta) * 10_000) / 10_000))
-            if (prev !== undefined) {
-              prev.utilityScore = nextScore
-            } else {
-              this.retrievalStatsCache.set(id, { count: 0, lastRetrievedAt: '', utilityScore: nextScore })
-            }
-            this.usageOverlayRev += 1
-            if (!utilityPersisted) {
-              const prevPending = this.dirtyUtilityDeltas.get(id)
-              this.dirtyUtilityDeltas.set(id, {
-                delta: Math.round(((prevPending?.delta ?? 0) + delta) * 10_000) / 10_000,
-                floor: prevPending === undefined ? floor : Math.min(prevPending.floor, floor),
-              })
-            }
-            if (beliefDirection !== undefined) {
-              const meta = options?.recordLookup?.(id)
-              const nextBelief = this.recordBeliefUpdate(id, beliefDirection, {
-                weight: 1.5,
-                ...pickDefined({ baseBelief: meta?.beliefState }),
-              })
-              updatedBeliefEntries.push({ cardId: id, belief: nextBelief })
-            }
+    const baseDelta = feedbackUtilityDelta(event.kind)
+    const adoptedSet = event.adoptedRecordIds !== undefined ? new Set(event.adoptedRecordIds) : undefined
+    const skipNonSubstantiveHelpfulUtility = event.kind === 'hit_helpful' && adoptedSet !== undefined && adoptedSet.size === 0
+    if (event.recordIds !== undefined && event.recordIds.length > 0 && baseDelta !== 0 && !skipNonSubstantiveHelpfulUtility) {
+      const updates: { readonly id: MemoryId; readonly delta: number; readonly floor: number; readonly weight: number }[] = []
+      for (const id of new Set(event.recordIds)) {
+        const meta = options?.recordLookup?.(id)
+        if (event.kind === 'causal_regression' && (meta?.pinned === true || meta?.isOwnerUi === true)) continue
+        let floor = UTILITY_MIN_SCORE
+        if (isUnadopted) floor = meta?.exemptFromUnadoptedDecay === true ? SILENT_COMPLIANCE_SOFT_FLOOR : UNADOPTED_UTILITY_FLOOR
+        if (isUnadopted && this.utilityScoreOf(id) <= floor) continue
+        let weight = 1
+        const explicitWeight = event.recordWeights?.[id]
+        if (explicitWeight !== undefined && Number.isFinite(explicitWeight)) {
+          weight = Math.max(0, Math.min(1, explicitWeight))
+        } else if (event.kind === 'causal_regression' && adoptedSet !== undefined) {
+          weight = adoptedSet.has(id) ? BLAME_WEIGHT_ADOPTED : BLAME_WEIGHT_INJECTED
+        }
+        const delta = Math.round(baseDelta * weight * 10_000) / 10_000
+        if (delta !== 0) updates.push({ id, delta, floor, weight })
+      }
+      if (updates.length > 0) {
+        const grouped = new Map<string, { readonly delta: number; readonly floor: number; readonly ids: MemoryId[] }>()
+        for (const item of updates) {
+          const gKey = `${item.delta}:${item.floor}`
+          let group = grouped.get(gKey)
+          if (group === undefined) { group = { delta: item.delta, floor: item.floor, ids: [] }; grouped.set(gKey, group) }
+          group.ids.push(item.id)
+        }
+        const persistedGroups = new Set<string>()
+        for (const [gKey, group] of grouped.entries()) {
+          if (runtimeDb.updateRetrievalUtility(group.ids, group.delta, group.floor) === 'ok') persistedGroups.add(gKey)
+        }
+        const updatedBeliefEntries: { readonly cardId: MemoryId; readonly belief: MemoryBeliefState }[] = []
+        let beliefDirection: 'support' | 'refute' | undefined
+        if (event.kind === 'causal_verified_pass') beliefDirection = 'support'
+        else if (event.kind === 'causal_regression') beliefDirection = 'refute'
+        const updateTs = event.at ?? new Date().toISOString()
+        for (const item of updates) {
+          const prev = this.retrievalStatsCache.get(item.id)
+          const prevScore = prev !== undefined && Number.isFinite(prev.utilityScore) ? prev.utilityScore : 0
+          const nextScore = item.delta < 0 && prevScore <= item.floor
+            ? prevScore
+            : Math.max(item.floor, Math.min(UTILITY_MAX_SCORE, Math.round((prevScore + item.delta) * 10_000) / 10_000))
+          if (prev !== undefined) { prev.utilityScore = nextScore; prev.lastUtilityUpdateAt = updateTs }
+          else this.retrievalStatsCache.set(item.id, { count: 0, lastRetrievedAt: '', utilityScore: nextScore, lastUtilityUpdateAt: updateTs })
+          this.usageOverlayRev += 1
+          if (!persistedGroups.has(`${item.delta}:${item.floor}`)) {
+            const prevPending = this.dirtyUtilityDeltas.get(item.id)
+            this.dirtyUtilityDeltas.set(item.id, {
+              delta: Math.round(((prevPending?.delta ?? 0) + item.delta) * 10_000) / 10_000,
+              floor: prevPending === undefined ? item.floor : Math.min(prevPending.floor, item.floor),
+            })
           }
-          if (updatedBeliefEntries.length > 0 && runtimeDb.upsertBeliefStatesBatch(updatedBeliefEntries)) {
-            for (const entry of updatedBeliefEntries) {
-              this.dirtyBeliefIds.delete(entry.cardId)
-            }
+          if (beliefDirection !== undefined) {
+            const meta = options?.recordLookup?.(item.id)
+            const nextBelief = this.recordBeliefUpdate(item.id, beliefDirection, {
+              weight: Math.round(1.5 * item.weight * 10_000) / 10_000, ...pickDefined({ baseBelief: meta?.beliefState }),
+            })
+            updatedBeliefEntries.push({ cardId: item.id, belief: nextBelief })
           }
+        }
+        if (updatedBeliefEntries.length > 0 && runtimeDb.upsertBeliefStatesBatch(updatedBeliefEntries)) {
+          for (const entry of updatedBeliefEntries) this.dirtyBeliefIds.delete(entry.cardId)
         }
       }
     }
@@ -614,20 +625,14 @@ export class MemoryUsageTracker {
 
 function feedbackUtilityDelta(kind: RetrievalFeedbackKind): number {
   switch (kind) {
-    case 'hit_helpful':
-      return 0.5
-    case 'causal_verified_pass':
-      return CAUSAL_VERIFIED_PASS_DELTA
-    case 'noise_dismissed':
-      return -0.5
-    case 'correction_after_recall':
-      return -0.3
-    case 'hit_unadopted':
-      return -0.1
-    case 'causal_regression':
-      return CAUSAL_REGRESSION_DELTA
-    case 'miss_followup_search':
-      return 0
+    case 'hit_helpful': return 0.5
+    case 'causal_verified_pass': return CAUSAL_VERIFIED_PASS_DELTA
+    case 'causal_generic_pass': return CAUSAL_GENERIC_PASS_DELTA
+    case 'noise_dismissed': return -0.5
+    case 'correction_after_recall': return -0.3
+    case 'hit_unadopted': return -0.1
+    case 'causal_regression': return CAUSAL_REGRESSION_DELTA
+    case 'miss_followup_search': return 0
   }
 }
 
@@ -696,21 +701,14 @@ function sameJsonItemArray<T>(prev: readonly T[], next: readonly T[]): boolean {
 export function hasNonUsageMemoryDocumentChanges(prev: MemoryDocument, next: MemoryDocument): boolean {
   if (prev === next) return false
   if (
-    prev.format !== next.format
-    || prev.cautious !== next.cautious
-    || prev.records.length !== next.records.length
-    || !sameJsonItemArray(prev.drafts, next.drafts)
-    || !sameJsonItemArray(prev.approvals, next.approvals)
+    prev.format !== next.format || prev.cautious !== next.cautious || prev.records.length !== next.records.length
+    || !sameJsonItemArray(prev.drafts, next.drafts) || !sameJsonItemArray(prev.approvals, next.approvals)
     || !sameJsonItemArray(prev.evolutions, next.evolutions)
-  ) {
-    return true
-  }
+  ) return true
   for (let i = 0; i < prev.records.length; i += 1) {
     const prevRow = prev.records[i]
     const nextRow = next.records[i]
-    if (prevRow === undefined || nextRow === undefined || !sameContentRevision(prevRow, nextRow)) {
-      return true
-    }
+    if (prevRow === undefined || nextRow === undefined || !sameContentRevision(prevRow, nextRow)) return true
   }
   return false
 }
@@ -800,16 +798,7 @@ export function prepareMutationCommitDelta(params: {
   for (const row of next.records) {
     flushedSnapshots.set(row.id, { count: row.useCount, lastUsedAt: row.lastUsedAt })
   }
-  return {
-    beforeById,
-    changedRecords,
-    newActiveRecords,
-    replacedOldIds,
-    derivedIds,
-    nextCommitSeq,
-    txId,
-    flushedSnapshots,
-  }
+  return { beforeById, changedRecords, newActiveRecords, replacedOldIds, derivedIds, nextCommitSeq, txId, flushedSnapshots }
 }
 
 /**

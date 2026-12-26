@@ -178,6 +178,7 @@ export function isAvenloGovernedScript(relPosix: string): boolean {
     || norm === 'scripts/eval-avenlo-harness.ts'
     || norm === 'scripts/eval-memory-sota.ts'
     || norm === 'scripts/eval-memory-sota-helpers.ts'
+    || norm === 'scripts/eval-memory-sota-opt.ts'
     || norm === 'scripts/eval-compaction-probes.ts'
     || norm === 'scripts/eval-compaction-probes-opt.ts'
     || norm === 'scripts/eval-compaction-probes-harness.ts'
@@ -212,7 +213,7 @@ export function collectRepositoryCorpus(dshRoot: string): RepositoryCorpus {
   const avenloScriptFiles = [
     ...clean('scripts/avenlo-gates/**/*.ts'),
     ...clean('scripts/{verify-avenlo-invariants,control-avenlo,eval-avenlo-harness,sync-preset-prompts}.ts'),
-    ...clean('scripts/{eval-memory-sota,eval-memory-sota-helpers}.ts'),
+    ...clean('scripts/{eval-memory-sota,eval-memory-sota-helpers,eval-memory-sota-opt}.ts'),
     ...clean('scripts/{eval-compaction-probes,eval-compaction-probes-opt,eval-compaction-probes-harness}.ts'),
   ].filter(isAvenloGovernedScript).sort()
 

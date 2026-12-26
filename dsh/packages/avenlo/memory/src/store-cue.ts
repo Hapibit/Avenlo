@@ -13,6 +13,7 @@ import {
   renderCoreContextFromRecords,
   renderRecentContext,
   renderTurnContextWithBudget,
+  type RecalledContextResult,
 } from './store-context.ts'
 import type { WorkspaceLivenessCoordinator } from './store-policy.ts'
 import type { MemoryRecallEngine } from './store-recall.ts'
@@ -352,7 +353,7 @@ export class StoreContextCoordinator {
     readonly excludeTexts?: ReadonlySet<string>
     readonly overrideExcludeIds?: ReadonlySet<MemoryId>
     readonly skipSyncProbe?: boolean
-  }): Promise<{ readonly text: string; readonly ids: readonly MemoryId[]; readonly topScore?: number }> {
+  }): Promise<RecalledContextResult> {
     const {
       sessionId, visible, query, view, maxBytes, limit, stableMaxBytes,
       signal, excludeTexts, overrideExcludeIds, skipSyncProbe,

@@ -24,8 +24,8 @@ export function resolveDailyBackgroundBudgetWindow(now: Date | number = Date.now
   return `${DEFAULT_BACKGROUND_BUDGET_WINDOW}:${date.toISOString().slice(0, 10)}`
 }
 
-/** 后台额外模型调用默认日度预算上限，确保正常场景不误触发限制。 */
-export const DEFAULT_BACKGROUND_TOKEN_BUDGET = 2_000_000
+/** 后台额外模型调用默认日度预算上限（150k Token，防止失控消耗）。 */
+export const DEFAULT_BACKGROUND_TOKEN_BUDGET = 150_000
 
 export {
   budgetDynamicPreStepBlocks,

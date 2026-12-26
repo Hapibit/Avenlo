@@ -74,12 +74,14 @@ export interface DetectVisualDensePdfPageOptions {
 export interface ExtractedPdfPages {
   /** Total page count declared by the PDF document. */
   readonly numPages: number
-  /** Extracted plain text per requested page (`[targetPage]` when `targetPage` is valid, or all `1..numPages`). */
+  /** Extracted plain text per requested page (`[targetPage]` when `targetPage` is valid, or indexed prefix `1..limit`). */
   readonly pages: readonly string[]
   /** 1-based page numbers among the inspected pages that yielded zero non-whitespace characters. */
   readonly blankPages: readonly number[]
   /** 1-based page numbers whose extraction failed and were skipped without failing healthy pages. */
   readonly failedPages?: readonly number[]
+  /** Present when a document exceeded {@link MAX_PDF_INDEX_PAGES} and only the prefix up to this page was indexed. */
+  readonly truncatedAtPage?: number
   /** Native PDF bookmark outline mapped to 1-based page numbers when full document extraction runs. */
   readonly outline?: readonly KnowledgeOutlineEntry[]
 }
@@ -104,9 +106,54 @@ function isPdfRefProxy(value: unknown): value is { num: number; gen: number } {
     && Number.isSafeInteger(value.gen)
 }
 
+const PDF_RANGE_CHUNK_BYTES = 64 * 1024
+/** Maximum single byte range serviced by {@link BytesPdfRangeTransport} (4 MiB). */
+export const MAX_PDF_RANGE_REQUEST_BYTES = 4 * 1024 * 1024
+
+/**
+ * In-memory `PDFDataRangeTransport` serving bounded slices from a shared `Uint8Array`
+ * without detaching the caller's underlying `ArrayBuffer`.
+ */
+export class BytesPdfRangeTransport extends pdfjs.PDFDataRangeTransport {
+  private readonly source: Uint8Array
+
+  /**
+   * @param bytes - Complete PDF byte buffer kept intact across range requests.
+   */
+  constructor(bytes: Uint8Array) {
+    super(bytes.byteLength, null)
+    this.source = bytes
+  }
+
+  /**
+   * Service a PDF.js byte-range request with strict finite, non-negative, and 4 MiB bounds.
+   * @param begin - Requested inclusive start byte offset.
+   * @param end - Requested exclusive end byte offset.
+   */
+  override requestDataRange(begin: number, end: number): void {
+    const total = this.source.byteLength
+    if (!Number.isFinite(begin)) {
+      const clampedStart = begin === Number.POSITIVE_INFINITY ? total : 0
+      this.onDataRange(clampedStart, this.source.slice(clampedStart, clampedStart))
+      return
+    }
+    const start = Math.max(0, Math.min(Math.trunc(begin), total))
+    const rawStop = Number.isFinite(end)
+      ? Math.trunc(end)
+      : (end === Number.POSITIVE_INFINITY ? total : start)
+    const boundedStop = Math.max(start, Math.min(rawStop, total))
+    const stop = Math.min(boundedStop, start + MAX_PDF_RANGE_REQUEST_BYTES)
+    this.onDataRange(start, this.source.slice(start, stop))
+  }
+}
+
 function createPdfInitParams(bytes: Uint8Array) {
   return {
-    data: new Uint8Array(bytes),
+    range: new BytesPdfRangeTransport(bytes),
+    length: bytes.byteLength,
+    rangeChunkSize: PDF_RANGE_CHUNK_BYTES,
+    disableAutoFetch: true,
+    disableStream: true,
     useSystemFonts: true,
     isEvalSupported: false,
     disableFontFace: true,
@@ -389,7 +436,8 @@ export function resolvePdfOutcomeStatusAndDiagnostic(
   hasUnresolvedBlankPages: boolean,
   ocrDiagnostic?: string,
 ): { readonly status: 'indexed' | 'ocr_required' | 'error'; readonly diagnostic?: string } {
-  const allPagesFailed = numPages > 0 && !hasChunks && !hasUnresolvedBlankPages && failedPages.length >= numPages
+  const inspectedPages = Math.min(numPages, MAX_PDF_INDEX_PAGES)
+  const allPagesFailed = inspectedPages > 0 && !hasChunks && !hasUnresolvedBlankPages && failedPages.length >= inspectedPages
   const pagePreview = failedPages.length <= 6
     ? failedPages.join('、')
     : `${failedPages.slice(0, 6).join('、')} 等共 ${String(failedPages.length)} 页`
@@ -399,12 +447,17 @@ export function resolvePdfOutcomeStatusAndDiagnostic(
       diagnostic: `解析 PDF 失败：第 ${pagePreview} 页均解析异常，无可用正文。`,
     }
   }
-  const needsOcr = numPages > 0 && !hasChunks
+  const needsOcr = inspectedPages > 0 && !hasChunks
+  const truncationWarning = numPages > MAX_PDF_INDEX_PAGES
+    ? `PDF 共 ${String(numPages)} 页，超过全文索引页数上限（${String(MAX_PDF_INDEX_PAGES)} 页），已仅索引前 ${String(MAX_PDF_INDEX_PAGES)} 页，其余页仍可按页码读取。`
+    : undefined
   const failWarning = failedPages.length > 0
     ? `部分 PDF 页面解析失败已隔离跳过（第 ${pagePreview} 页），已保留其余可用页面内容。`
     : undefined
   const baseDiagnostic = ocrDiagnostic ?? (needsOcr ? PDF_OCR_REQUIRED_DIAGNOSTIC : undefined)
-  const combined = [baseDiagnostic, failWarning].filter((part): part is string => part !== undefined).join('；')
+  const combined = [baseDiagnostic, truncationWarning, failWarning]
+    .filter((part): part is string => part !== undefined)
+    .join('；')
   return {
     status: needsOcr ? 'ocr_required' : 'indexed',
     ...(combined.length > 0 ? { diagnostic: combined } : {}),
@@ -441,15 +494,19 @@ export async function extractPdfPages(
     }
 
     const requestedLimit = options.maxPages
-    const maxPages = requestedLimit !== undefined && Number.isSafeInteger(requestedLimit) && requestedLimit > 0
+    const explicitMaxPages = requestedLimit !== undefined && Number.isSafeInteger(requestedLimit) && requestedLimit > 0
       ? Math.min(MAX_PDF_INDEX_PAGES, requestedLimit)
-      : MAX_PDF_INDEX_PAGES
-    if (doc.numPages > maxPages) throw new Error(`PDF 超过全文索引页数上限（${maxPages} 页），仍可读取指定页。`)
+      : undefined
+    if (explicitMaxPages !== undefined && doc.numPages > explicitMaxPages) {
+      throw new Error(`PDF 超过全文索引页数上限（${explicitMaxPages} 页），仍可读取指定页。`)
+    }
+    const pageLimit = explicitMaxPages ?? Math.min(doc.numPages, MAX_PDF_INDEX_PAGES)
+    const truncatedAtPage = doc.numPages > pageLimit ? pageLimit : undefined
     const pages: string[] = []
     const blankPages: number[] = []
     const failedPages: number[] = []
     let textBytes = 0
-    for (let pageNumber = 1; pageNumber <= doc.numPages; pageNumber += 1) {
+    for (let pageNumber = 1; pageNumber <= pageLimit; pageNumber += 1) {
       signal?.throwIfAborted()
       let normalized: string
       try {
@@ -476,6 +533,7 @@ export async function extractPdfPages(
       pages,
       blankPages,
       ...(failedPages.length === 0 ? {} : { failedPages }),
+      ...(truncatedAtPage === undefined ? {} : { truncatedAtPage }),
       outline,
     }
   } catch (error: unknown) {
@@ -649,15 +707,15 @@ export async function readPdfSlice(
     }
     const pageContent = await wait(readSinglePdfPageText(doc, targetPage))
     if (pageContent.trim().length === 0) {
-      if (doc.numPages > MAX_PDF_INDEX_PAGES) {
-        throw new Error(`knowledge: 此页没有可提取的正文，请对第 ${targetPage} 页进行 OCR：${relativePath}`)
-      }
       if (ocrPages !== undefined && ocrPages.length <= doc.numPages) {
         const matches = ocrPages.filter(({ page }) => page === targetPage)
         const cached = matches.length === 1 ? normalizeOcrPage(matches[0]) : undefined
         if (cached !== undefined && Buffer.byteLength(cached.text, 'utf8') <= MAX_PDF_TEXT_BYTES) {
           return { format: 'pdf', page: targetPage, content: cached.text, ocr: true }
         }
+      }
+      if (doc.numPages > MAX_PDF_INDEX_PAGES) {
+        throw new Error(`knowledge: 此页没有可提取的正文，请对第 ${targetPage} 页进行 OCR：${relativePath}`)
       }
       if (doc.numPages === 1 || !(await hasOtherNonEmptyPdfPage(doc, targetPage, wait, signal, knownBlankPages))) {
         throw new Error(`knowledge: ${PDF_OCR_REQUIRED_DIAGNOSTIC}（${relativePath}）`)

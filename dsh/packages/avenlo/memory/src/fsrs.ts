@@ -216,7 +216,8 @@ const SLOT_TROUBLESHOOTING_RE = /(?:踩坑|有个坑|的坑|大坑|深坑|排障
 const SLOT_CLAUSE_NEGATION_RE = new RegExp([
   String.raw`(?:禁止|严禁|切勿|切忌|勿用|禁用|停用|弃用|不能暴露|禁公网|`,
   String.raw`(?:避免|不要|别|不能|不再|暂不|不建议|不推荐)(?:再|继续|直接|随便|轻易)?`,
-  String.raw`(?:使用|用|采用|改用|改为|选|监听|开放|暴露))`,
+  String.raw`(?:使用|用|采用|改用|改为|选|监听|开放|暴露)|`,
+  String.raw`\b(?:do\s+not|don't|never|avoid|stop|forbid|ban|no\s+longer)\s+(?:use|using|adopt|switch\s+to)\b)`,
 ].join(''), 'iu')
 
 function stripNegatedSlotClauses(norm: string): string {
@@ -228,13 +229,78 @@ function stripNegatedSlotClauses(norm: string): string {
       kept.push(clause)
       continue
     }
-    // 仅在显式转折“而/而是/转而 + 改为/改用/换用/迁移到”时保留后半句正面选型，且后半句不得再含否定。
-    const pivot = /(?:转?而(?:是)?\s*((?:统一|正式)?(?:改用|改为|换用|换成|迁移到)[\s\S]+))$/iu.exec(clause)
-    if (pivot?.[1] !== undefined && !SLOT_CLAUSE_NEGATION_RE.test(pivot[1])) {
-      kept.push(pivot[1].trim())
+    // 仅在显式转折“而/而是/转而 + 改为/改用/换用/迁移到”或英文 “instead use/switch to” 时保留后半句正面选型。
+    const zhPivot = /(?:转?而(?:是)?\s*((?:统一|正式)?(?:改用|改为|换用|换成|迁移到)[\s\S]+))$/iu.exec(clause)
+    if (zhPivot?.[1] !== undefined && !SLOT_CLAUSE_NEGATION_RE.test(zhPivot[1])) {
+      kept.push(zhPivot[1].trim())
+      continue
+    }
+    const enPivot = /\b(?:instead\s+(?:use|using|switch(?:ed)?\s+to)|use\s+[\s\S]+?\s+instead)\b[\s\S]*/iu.exec(clause)
+    if (enPivot?.[0] !== undefined && !SLOT_CLAUSE_NEGATION_RE.test(enPivot[0])) {
+      kept.push(enPivot[0].trim())
     }
   }
   return kept.join('，')
+}
+
+const EN_PKG_MANAGER_RE = new RegExp([
+  String.raw`(?:包管理器|package\s*manager|`,
+  String.raw`(?:统一|改|固定|换)?(?:使用|用|采用|迁移到|切换到|换成)\s*(?:pnpm|npm|yarn|bun)(?![a-z0-9_-])|`,
+  String.raw`\b(?:use|uses|using|prefer|prefers|switch(?:ed)?\s+to|migrat(?:ed|e)\s+to|default(?:s)?\s+to)\s+`,
+  String.raw`(?:pnpm|npm|yarn|bun)(?![a-z0-9_-]))`,
+].join(''), 'iu')
+const EXPLICIT_RUNTIME_NOUN_RE = /(?:运行时|\bruntime\b)/iu
+const EXPLICIT_PKG_NOUN_RE = /(?:包管理器|package\s*manager|依赖|install)/iu
+const EN_DATABASE_RE = new RegExp([
+  String.raw`(?:数据库(?:选型|用|改为|改用|换用|是|为)|`,
+  String.raw`(?:使用|采用|改用|迁移到)\s*(?:postgres(?:ql)?|mysql|sqlite|mongodb|duckdb)(?![a-z0-9_-])|`,
+  String.raw`\bdatabase\s*(?:is|uses?|switched\s+to|migrated\s+to)|`,
+  String.raw`\b(?:use|uses|using|adopt(?:ed)?|switch(?:ed)?\s+to|migrat(?:ed|e)\s+to|prefer(?:s)?)\s+`,
+  String.raw`(?:postgres(?:ql)?|mysql|mariadb|sqlite|mongodb|duckdb)(?![a-z0-9_-]))`,
+].join(''), 'iu')
+const BILINGUAL_EDITOR_RE = new RegExp([
+  String.raw`(?:(?:代码)?编辑器|\b(?:code\s*)?editor\b|\bide\b|`,
+  String.raw`(?:平时|主要|默认|现在|改|换|统一)?(?:使用|用|改用|换用|偏爱|首选)\s*`,
+  String.raw`(?:neovim|nvim|vim|vs\s*code|vscode|cursor|zed|emacs|intellij|webstorm|helix|sublime)(?![a-z0-9_-])|`,
+  String.raw`\b(?:use|uses|using|prefer|prefers|switch(?:ed)?\s+to|edit(?:s|ing)?\s+with)\s+`,
+  String.raw`(?:neovim|nvim|vim|vs\s*code|vscode|cursor|zed|emacs|intellij|webstorm|helix|sublime)(?![a-z0-9_-]))`,
+].join(''), 'iu')
+const BILINGUAL_PROG_LANG_RE = new RegExp([
+  String.raw`(?:(?:主要|首选|默认|项目)?编程语言|(?:primary|preferred|default|main)\s+(?:programming\s+)?language|`,
+  String.raw`(?:主要|默认|统一|首选|改用|改写|偏好)(?:用|使用|写)\s*`,
+  String.raw`(?:typescript|javascript|python|rust|golang|go|java|kotlin|swift|c\+\+)(?![a-z0-9_-])|`,
+  String.raw`\b(?:code|codes|write|writes|program|programs)\s+(?:primarily\s+|mainly\s+)?in\s+`,
+  String.raw`(?:typescript|javascript|python|rust|golang|go|java|kotlin|swift|c\+\+)(?![a-z0-9_-]))`,
+].join(''), 'iu')
+const BILINGUAL_SPOKEN_LANG_RE = new RegExp([
+  String.raw`(?:(?:母语|回复|回答|交流|沟通)语言|(?:native|spoken|reply|response)\s+language|`,
+  String.raw`(?:用|使用)(?:中文|英文|英语|日语)(?:回复|回答|交流)|`,
+  String.raw`\b(?:reply|respond|answer)\s+in\s+(?:chinese|english|japanese)\b)`,
+].join(''), 'iu')
+const BILINGUAL_ALLERGY_RE = new RegExp([
+  String.raw`(?:过敏|忌口|过敏原|不能吃|`,
+  String.raw`\b(?:allerg(?:y|ic|ies)|intoleran(?:t|ce)|cannot\s+eat|can't\s+eat|dietary\s+restriction)\b)`,
+].join(''), 'iu')
+const BILINGUAL_TIMEZONE_RE = new RegExp([
+  String.raw`(?:时区|北京时间|太平洋时间|美东时间|东京时间|`,
+  String.raw`\b(?:time\s*zone|tz)\b|\b(?:utc|gmt)[+-]\d{1,2}\b|`,
+  String.raw`\b(?:asia|america|europe|pacific|australia)\/[a-z_]+\b|\b(?:pst|pdt|est|edt|cst|cet|jst)\b)`,
+].join(''), 'iu')
+const BILINGUAL_LOCATION_RE = new RegExp([
+  String.raw`(?:居住在?|常驻|住在|定居|搬(?:去|到)|迁(?:往|到)|所在地|老家在|生活在|`,
+  String.raw`\b(?:live|lives|living|based|located|reside|resides|moved|relocated)\s+(?:in|to)\b|`,
+  String.raw`\bmy\s+(?:city|location|hometown)\s+is\b)`,
+].join(''), 'iu')
+const BILINGUAL_JS_RUNTIME_RE = new RegExp([
+  String.raw`(?<![a-z0-9_-])(node(?:\.js)?|bun|deno)(?![a-z0-9_-])\s*(?:运行时|runtime|环境|version|版本|\d+\.\d+|\d+\s*(?:运行时|runtime))|`,
+  String.raw`(?:运行时|runtime)\s*(?:是|为|用|改为|改用|切换(?:到|为)|is|uses?|switched\s+to)\s*(?:node(?:\.js)?|bun|deno)(?![a-z0-9_-])`,
+].join(''), 'iu')
+
+function normalizeRuntimeLang(raw: string): string {
+  if (raw.startsWith('node')) return 'node'
+  if (raw === 'jdk') return 'java'
+  if (raw === 'golang') return 'go'
+  return raw
 }
 
 /**
@@ -257,7 +323,7 @@ export function extractDeterministicSlotKey(text: string, domain?: string, kind?
   // 分句级剥离所有否定禁令子句，确保“不要再用 npm / 项目改用原生 SQL，不要再用 drizzle”绝不抢占正面选型槽位。
   const positiveNorm = stripNegatedSlotClauses(norm)
   if (positiveNorm.length === 0) return undefined
-  if (/(?:包管理器|package\s*manager|(?:统一|改|固定)?(?:使用|用)\s*(?:pnpm|npm|yarn|bun)(?![a-z0-9_-]))/iu.test(positiveNorm)) {
+  if (EN_PKG_MANAGER_RE.test(positiveNorm) && !(EXPLICIT_RUNTIME_NOUN_RE.test(positiveNorm) && !EXPLICIT_PKG_NOUN_RE.test(positiveNorm))) {
     return 'project:pkg-manager'
   }
   const portRe = new RegExp([
@@ -288,11 +354,7 @@ export function extractDeterministicSlotKey(text: string, domain?: string, kind?
   if (buildToolRe.test(positiveNorm)) {
     return 'project:build-tool'
   }
-  const databaseRe = new RegExp([
-    String.raw`(?:数据库(?:选型|用|改为|改用|换用|是|为)|`,
-    String.raw`(?:使用|采用|改用|迁移到)\s*(?:postgres(?:ql)?|mysql|sqlite|mongodb|duckdb)(?![a-z0-9_-]))`,
-  ].join(''), 'iu')
-  if (databaseRe.test(positiveNorm)) {
+  if (EN_DATABASE_RE.test(positiveNorm)) {
     return 'project:database'
   }
   const ormRe = new RegExp([
@@ -329,22 +391,83 @@ export function extractDeterministicSlotKey(text: string, domain?: string, kind?
   if (domain === 'project') {
     // 严格要求左右连字符隔离与显式版本信号，避免“ts-node 10.9 / vite-node 2.0 / cluster node 1 / go 2 steps”误撞。
     const rtRe = new RegExp([
-      String.raw`(?<![a-z0-9_-])(node(?:\.js)?|python|java|jdk|golang|go|rust)(?![a-z0-9_-])`,
+      String.raw`(?<![a-z0-9_-])(node(?:\.js)?|python|java|jdk|golang|go|rust|bun|deno)(?![a-z0-9_-])`,
       String.raw`(?:\s*(?:版本|version)\s*(?:>=?|==|v)?\d+(?:\.\d+)?|\s*(?:>=?|==|v)\d+(?:\.\d+)?`,
       String.raw`|\s+\d+\.\d+|\s+\d+\s*(?:版本|运行时|环境|runtime))`,
     ].join(''), 'iu')
     const rtMatch = rtRe.exec(positiveNorm)
     if (rtMatch?.[1] !== undefined) {
-      const lang = rtMatch[1].startsWith('node')
-        ? 'node'
-        : rtMatch[1] === 'jdk'
-          ? 'java'
-          : rtMatch[1] === 'golang'
-            ? 'go'
-            : rtMatch[1]
-      return `project:runtime:${lang}`
+      return `project:runtime:${normalizeRuntimeLang(rtMatch[1])}`
     }
   }
+  return undefined
+}
+
+const SLOT_KEY_ALIAS_MAP: Readonly<Record<string, string>> = {
+  'project:pkg-manager': 'project::package_manager',
+  'project:database': 'project::database',
+  'project:runtime:node': 'project::runtime:js',
+  'project:runtime:bun': 'project::runtime:js',
+  'project:runtime:deno': 'project::runtime:js',
+  'project:runtime:python': 'project::runtime:python',
+  'project:runtime:java': 'project::runtime:java',
+  'project:runtime:go': 'project::runtime:go',
+  'project:runtime:rust': 'project::runtime:rust',
+}
+
+/**
+ * 将既有工程槽位键（如 `project:pkg-manager`）规范化为统一的 `subject::attribute` 形式，供双语冲突检测与 OCC 比对。
+ * @param slotKey - 原始槽位键字符串。
+ * @returns 规范化后的 `subject::attribute` 槽位键。
+ */
+export function normalizeSlotKeyAlias(slotKey: string): string {
+  const clean = slotKey.normalize('NFKC').trim().toLowerCase()
+  return SLOT_KEY_ALIAS_MAP[clean] ?? clean
+}
+
+/**
+ * 0-Token 中英双语 `subject::attribute` 事实槽位归一化器：
+ * 覆盖常见双语主体-属性矛盾槽位（`editor`、`package_manager`、`language`、`database`、`runtime`、`allergy`、`timezone`、`location`），
+ * 确保英文与中文无显式 `slotKey` 的同槽矛盾在写门控 OCC 与冲突仲裁中稳定命中同一槽位键。
+ * @param text - 记忆或候选事实正文。
+ * @param options - 可选业务域、种类与已标注 `slotKey`。
+ * @returns 规范 `subject::attribute` 槽位键；无确定性主体-属性槽位时返回 `undefined`。
+ */
+export function normalizeFactSlotKey(
+  text: string,
+  options: { readonly domain?: string; readonly kind?: string; readonly slotKey?: string } = {},
+): string | undefined {
+  if (options.slotKey !== undefined && options.slotKey.trim().length > 0) {
+    return normalizeSlotKeyAlias(options.slotKey)
+  }
+  if (options.domain === 'study') return undefined
+  if (options.kind === 'mistake' || options.kind === 'weak_concept' || options.kind === 'reference' || options.kind === 'pitfall') {
+    return undefined
+  }
+  const norm = text.normalize('NFKC').toLowerCase()
+  if (SLOT_TROUBLESHOOTING_RE.test(norm)) return undefined
+  // 过敏/忌口语句本身常含“不能吃/avoid”，先于否定剥离直接归槽。
+  if (BILINGUAL_ALLERGY_RE.test(norm)) return 'user::allergy'
+
+  const positiveNorm = stripNegatedSlotClauses(norm)
+  if (positiveNorm.length === 0) return undefined
+
+  if (BILINGUAL_JS_RUNTIME_RE.test(positiveNorm)) return 'project::runtime:js'
+  const existingProjectSlot = extractDeterministicSlotKey(text, options.domain, options.kind)
+  if (existingProjectSlot !== undefined) return normalizeSlotKeyAlias(existingProjectSlot)
+
+  if (BILINGUAL_EDITOR_RE.test(positiveNorm)) return 'user::editor'
+  if (EN_PKG_MANAGER_RE.test(positiveNorm) && !(EXPLICIT_RUNTIME_NOUN_RE.test(positiveNorm) && !EXPLICIT_PKG_NOUN_RE.test(positiveNorm))) {
+    return 'project::package_manager'
+  }
+  if (/(?:运行时|runtime)\s*(?:是|为|用|改为|改用|切换(?:到|为)|is|uses?|switched\s+to)/iu.test(positiveNorm)) {
+    return 'project::runtime'
+  }
+  if (EN_DATABASE_RE.test(positiveNorm)) return 'project::database'
+  if (BILINGUAL_SPOKEN_LANG_RE.test(positiveNorm)) return 'user::language'
+  if (BILINGUAL_PROG_LANG_RE.test(positiveNorm)) return 'project::language'
+  if (BILINGUAL_TIMEZONE_RE.test(positiveNorm)) return 'user::timezone'
+  if (BILINGUAL_LOCATION_RE.test(positiveNorm)) return 'user::location'
   return undefined
 }
 

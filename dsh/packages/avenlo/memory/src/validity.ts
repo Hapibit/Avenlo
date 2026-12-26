@@ -3,13 +3,13 @@ import type { MemoryDocument } from './durable.ts'
 import type { MemoryId, MemoryRecord } from './types.ts'
 
 /**
- * 判断单条记忆记录在指定时刻 `nowMs` 是否处于双时态有效区间 `[validFrom, validTo)` 内。
+ * 判断单条记忆记录在指定时刻 `nowMs` 是否处于事务有效区间 `[validFrom, validTo)` 内。
  * - `validTo !== undefined && Date.parse(validTo) <= nowMs` 视为已失效；
  * - `validFrom !== undefined && Date.parse(validFrom) > nowMs` 视为尚未生效；
- * - 缺省边界向后兼容 format1/2 旧记录。
- * @param record - 含可选 `validFrom` / `validTo` 字段的记忆记录摘要。
+ * - 缺省边界向后兼容 format1/2 旧记录；保留纯事务轴判定以兼容 `coexist_evolved` 双活契约。
+ * @param record - 含可选 `validFrom` / `validTo` / `supersededAt` 字段的记忆记录摘要。
  * @param nowMs - 判定时刻（Unix 毫秒），默认当前系统时间。
- * @returns 记录在 `nowMs` 有效时返回 `true`。
+ * @returns 记录在 `nowMs` 事务轴有效时返回 `true`。
  */
 export function isRecordValidAtTime(
   record: Pick<MemoryRecord, 'validFrom' | 'validTo' | 'supersededAt'>,
@@ -25,6 +25,173 @@ export function isRecordValidAtTime(
     if (Number.isFinite(validFromMs) && validFromMs > nowMs) return false
   }
   return true
+}
+
+/** 双时态时间旅行查询条件。 */
+export interface BiTemporalQuery {
+  /** 现实世界事件发生时刻（验证事件本身在该时间点是否成立）。 */
+  readonly eventAt?: string
+  /** 系统认知截点（验证系统在该历史时刻是否已写入且尚未被取代）。 */
+  readonly asOf?: string
+  /** 可选自然语言查询文本；未显式传 `eventAt` 时用于识别历史时间线索（如“去年/之前/last year/back in 2024”）。 */
+  readonly queryText?: string
+}
+
+/** 双时态有效性评估结果（`isHistorical` 仅用于 `<recalled_memory>` 标注 `[historical]`，严禁改写 `<core_memory>`）。 */
+export interface BiTemporalValidityResult {
+  /** 记录在当前双时态查询条件下是否有效。 */
+  readonly valid: boolean
+  /** 记录是否属于已闭合/已取代的历史事实（仅历史查询路径为 `true`）。 */
+  readonly isHistorical: boolean
+}
+
+/** 双时态校验所需的记忆记录最小字段切片。 */
+export type BiTemporalRecordSlice = Pick<
+  MemoryRecord,
+  'status' | 'createdAt' | 'lastUsedAt' | 'expiresAt' | 'validFrom' | 'validTo' | 'occurredFrom' | 'occurredTo' | 'supersededAt'
+>
+
+const HISTORICAL_CUE_ZH_RE = new RegExp([
+  '(?:去年|前年|上个?月|上(?:周|星期)|以前|之前|从前|曾经|过去|早些?年|当年|原先|原本|最初|',
+  '历史(?:上)?|那时候|那时|前几年|几(?:年|个月|周)前)',
+].join(''), 'u')
+const HISTORICAL_CUE_EN_RE = new RegExp([
+  String.raw`\b(?:last\s+(?:year|month|week|decade|quarter|spring|summer|autumn|fall|winter)|`,
+  String.raw`back\s+in\s+(?:19|20)\d{2}|previously|historically|formerly|used\s+to|`,
+  String.raw`back\s+then|at\s+that\s+time|in\s+the\s+past|`,
+  String.raw`(?:\d+\s+)?(?:years?|months?|weeks?)\s+ago)\b`,
+].join(''), 'iu')
+const EXPLICIT_YEAR_MENTION_RE = /(?:((?:19|20)\d{2})\s*年|\bin\s+((?:19|20)\d{2})\b)/giu
+
+function parseBiTemporalIsoMs(value?: string): number | undefined {
+  if (value === undefined || value.trim().length === 0) return undefined
+  const ms = Date.parse(value)
+  return Number.isFinite(ms) ? ms : undefined
+}
+
+/**
+ * 检测自然语言查询是否包含中英文历史时间线索（如 `去年`/`之前`/`以前`/`last year`/`back in 2024`/`previously`/`historically`/`formerly`），
+ * 对现在时查询保持零误触发。
+ * @param query - 待检测的自然语言查询文本。
+ * @param nowIso - 可选当前参照时间（ISO UTC），用于判断显式年份是否为过去年份。
+ * @returns 含历史时间意图时返回 `true`。
+ */
+export function hasHistoricalTimeCue(query?: string, nowIso?: string): boolean {
+  if (query === undefined) return false
+  const trimmed = query.normalize('NFKC').trim()
+  if (trimmed.length === 0) return false
+  if (HISTORICAL_CUE_ZH_RE.test(trimmed) || HISTORICAL_CUE_EN_RE.test(trimmed)) return true
+  const nowMs = parseBiTemporalIsoMs(nowIso) ?? Date.now()
+  const currentYear = new Date(nowMs).getUTCFullYear()
+  EXPLICIT_YEAR_MENTION_RE.lastIndex = 0
+  for (const match of trimmed.matchAll(EXPLICIT_YEAR_MENTION_RE)) {
+    const yearStr = match[1] ?? match[2]
+    if (yearStr === undefined) continue
+    const year = Number(yearStr)
+    if (Number.isFinite(year) && year < currentYear) return true
+  }
+  return false
+}
+
+/**
+ * 统一评估单条记忆在双时态（事务轴 `[validFrom, validTo)` × 事件轴 `[occurredFrom, occurredTo)`）下的有效性及历史标记。
+ * - 默认无 `eventAt` 且无历史时间线索时，同时强制事务轴与事件轴校验，屏蔽已闭合历史幽灵事实（`occurredTo <= nowIso`）。
+ * - 显式传入 `eventAt` 或检测到历史时间线索时，允许命中历史事实并返回 `isHistorical: true` 供 `<recalled_memory>` 标注 `[historical]`。
+ * @param record - 记忆记录双时态时间字段切片。
+ * @param query - 双时态查询对象或原始查询文本。
+ * @param nowIso - 可选当前参照时间（ISO UTC），默认当前系统时间。
+ * @returns `{ valid, isHistorical }` 双时态判定结果。
+ */
+export function evaluateBiTemporalValidity(
+  record: BiTemporalRecordSlice,
+  query: BiTemporalQuery | string = {},
+  nowIso?: string,
+): BiTemporalValidityResult {
+  const normalizedQuery: BiTemporalQuery = typeof query === 'string' ? { queryText: query } : query
+  const hasEventAt = normalizedQuery.eventAt !== undefined
+  const hasAsOf = normalizedQuery.asOf !== undefined
+  const eventMs = hasEventAt ? parseBiTemporalIsoMs(normalizedQuery.eventAt) : undefined
+  const asOfMs = hasAsOf ? parseBiTemporalIsoMs(normalizedQuery.asOf) : undefined
+  if (hasEventAt && eventMs === undefined) return { valid: false, isHistorical: false }
+  if (hasAsOf && asOfMs === undefined) return { valid: false, isHistorical: false }
+
+  const nowMs = parseBiTemporalIsoMs(nowIso) ?? Date.now()
+  const historicalCue = !hasEventAt && hasHistoricalTimeCue(normalizedQuery.queryText, nowIso)
+  const ingestMs = parseBiTemporalIsoMs(record.createdAt) ?? 0
+  let txEndMs = parseBiTemporalIsoMs(record.supersededAt)
+  if (txEndMs === undefined && record.status !== 'active') {
+    const fallbackEnd = record.status === 'deleted' || record.status === 'invalidated' ? record.lastUsedAt : undefined
+    txEndMs = parseBiTemporalIsoMs(record.validTo) ?? parseBiTemporalIsoMs(fallbackEnd)
+  }
+
+  if (asOfMs !== undefined) {
+    if (asOfMs < ingestMs) return { valid: false, isHistorical: false }
+    if (txEndMs !== undefined && asOfMs >= txEndMs) return { valid: false, isHistorical: false }
+  } else {
+    if (record.status === 'deleted' || record.status === 'invalidated') return { valid: false, isHistorical: false }
+    if (!hasEventAt && !historicalCue && record.status !== 'active') return { valid: false, isHistorical: false }
+  }
+
+  const evStartMs = parseBiTemporalIsoMs(record.occurredFrom) ?? parseBiTemporalIsoMs(record.validFrom) ?? ingestMs
+  const evEndMs = parseBiTemporalIsoMs(record.occurredTo)
+    ?? parseBiTemporalIsoMs(record.validTo)
+    ?? parseBiTemporalIsoMs(record.expiresAt)
+    ?? (record.status === 'superseded' ? parseBiTemporalIsoMs(record.supersededAt) : undefined)
+
+  if (hasEventAt && eventMs !== undefined) {
+    if (eventMs < evStartMs) return { valid: false, isHistorical: false }
+    if (evEndMs !== undefined && eventMs >= evEndMs) return { valid: false, isHistorical: false }
+    const isHistorical = record.status === 'superseded' || (evEndMs !== undefined && evEndMs <= nowMs)
+    return { valid: true, isHistorical }
+  }
+
+  if (historicalCue) {
+    const checkNowMs = asOfMs ?? nowMs
+    const occurredStartMs = parseBiTemporalIsoMs(record.occurredFrom)
+    const validStartMs = parseBiTemporalIsoMs(record.validFrom)
+    if (occurredStartMs !== undefined && checkNowMs < occurredStartMs) return { valid: false, isHistorical: false }
+    if (validStartMs !== undefined && checkNowMs < validStartMs) return { valid: false, isHistorical: false }
+    const closedEventEndMs = parseBiTemporalIsoMs(record.occurredTo) ?? parseBiTemporalIsoMs(record.validTo)
+    const isClosedHistorical = record.status === 'superseded'
+      || (closedEventEndMs !== undefined && closedEventEndMs <= checkNowMs)
+    if (isClosedHistorical) return { valid: true, isHistorical: true }
+    const expiresMs = parseBiTemporalIsoMs(record.expiresAt)
+    if (expiresMs !== undefined && checkNowMs >= expiresMs) return { valid: false, isHistorical: false }
+    return { valid: true, isHistorical: false }
+  }
+
+  const checkMs = asOfMs ?? nowMs
+  const validStartMs = parseBiTemporalIsoMs(record.validFrom)
+  const validEndMs = parseBiTemporalIsoMs(record.validTo)
+  const occurredStartMs = parseBiTemporalIsoMs(record.occurredFrom)
+  const occurredEndMs = parseBiTemporalIsoMs(record.occurredTo)
+  const expiresMs = parseBiTemporalIsoMs(record.expiresAt)
+
+  if (validStartMs !== undefined && checkMs < validStartMs) return { valid: false, isHistorical: false }
+  if (validEndMs !== undefined && checkMs >= validEndMs) return { valid: false, isHistorical: false }
+  if (occurredStartMs !== undefined && checkMs < occurredStartMs) return { valid: false, isHistorical: false }
+  if (occurredEndMs !== undefined && checkMs >= occurredEndMs) return { valid: false, isHistorical: false }
+  if (expiresMs !== undefined && checkMs >= expiresMs) return { valid: false, isHistorical: false }
+  if (!hasAsOf) {
+    const supMs = parseBiTemporalIsoMs(record.supersededAt)
+    if (supMs !== undefined && checkMs >= supMs) return { valid: false, isHistorical: false }
+  }
+  return { valid: true, isHistorical: false }
+}
+
+/**
+ * 判断一条记忆在双时态（事务轴 × 事件轴）坐标系下是否成立；默认同时校验 `[validFrom, validTo)` 与 `[occurredFrom, occurredTo)`。
+ * @param record - 记忆记录双时态时间字段切片。
+ * @param query - 双时态查询对象或原始查询文本。
+ * @param nowIso - 可选当前参照时间（ISO UTC），默认当前系统时间。
+ * @returns 记录在当前双时态查询条件下有效时返回 `true`。
+ */
+export function isRecordValidBiTemporal(
+  record: BiTemporalRecordSlice,
+  query: BiTemporalQuery | string = {},
+  nowIso?: string,
+): boolean {
+  return evaluateBiTemporalValidity(record, query, nowIso).valid
 }
 
 const EMPTY_ID_SET: ReadonlySet<MemoryId> = new Set<MemoryId>()

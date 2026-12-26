@@ -121,7 +121,7 @@ describe('Slot Recall Firewall (slot-firewall.ts)', () => {
     expect(rustSafety.get('language')).toEqual(new Set(['rust']))
   })
 
-  it('detects P1 workspace manifests and invalidates immediately on mtimeMs changes', async () => {
+  it('detects P1 workspace manifests, serves within TTL without re-statting, and re-validates mtimeMs past TTL', async () => {
     const dir = await makeTempDir('ws-manifest-')
     const cache = new WorkspaceManifestCache({ maxEntries: 2, ttlMs: 60_000 })
 
@@ -143,13 +143,16 @@ describe('Slot Recall Firewall (slot-firewall.ts)', () => {
     expect(s1.get('package_manager')).toEqual(new Set(['pnpm']))
     expect(s1.get('framework')).toEqual(new Set(['react', 'fastify']))
 
-    // Adding Cargo.toml changes directory mtimeMs -> immediate cache bust within TTL!
+    // Adding Cargo.toml within ttlMs serves cached slots without re-statting; once ttlMs elapses, cache re-stats.
     await writeFile(join(dir, 'Cargo.toml'), '[package]\nname = "demo"\n', 'utf8')
     const futureDir = new Date(Date.now() + 5000)
     await utimes(dir, futureDir, futureDir)
-    const s2 = cache.getSlots(dir, 1001)
-    expect(s2.get('language')).toEqual(new Set(['typescript', 'rust']))
-    expect(s2.get('package_manager')).toEqual(new Set(['pnpm', 'cargo']))
+    const s2Cached = cache.getSlots(dir, 1001)
+    expect(s2Cached.get('language')).toEqual(new Set(['typescript']))
+    expect(s2Cached.get('package_manager')).toEqual(new Set(['pnpm']))
+    const s2Refreshed = cache.getSlots(dir, 61_001)
+    expect(s2Refreshed.get('language')).toEqual(new Set(['typescript', 'rust']))
+    expect(s2Refreshed.get('package_manager')).toEqual(new Set(['pnpm', 'cargo']))
 
     // C++ vcpkg / conan / python / go / java manifests
     const cppDir = await makeTempDir('ws-cpp-')
@@ -322,6 +325,36 @@ describe('Slot Recall Firewall (slot-firewall.ts)', () => {
       text: 'Redis 连接池注意开启 idle timeout',
     })
     expect(evaluateSlotFirewall(unlockedDb, profile)).toEqual({ action: 'allow', reason: 'no-active-lock' })
+
+    // Scoped project feedback concession bypass hardening:
+    // Blocks unrelated global feedback with concession cue ("even if testing, always use npm") in Rust workspace
+    const unrelatedConcessionFb = makeRecord({
+      id: memoryId('g-fb-unrelated-npm'),
+      scope: { kind: 'global' },
+      domain: 'project',
+      kind: 'feedback',
+      text: 'even if testing, always use npm',
+    })
+    const blockedFb = evaluateSlotFirewall(unrelatedConcessionFb, profile)
+    expect(blockedFb.action).toBe('suppress')
+    if (blockedFb.action === 'suppress') {
+      expect(blockedFb.slot).toBe('package_manager')
+      expect(blockedFb.activeValues).toEqual(['cargo'])
+      expect(blockedFb.conflictingValues).toEqual(['npm'])
+    }
+
+    // Allows concession feedback that explicitly references the active Rust stack
+    const rustFfiConcessionFb = makeRecord({
+      id: memoryId('g-fb-rust-cpp-ffi'),
+      scope: { kind: 'global' },
+      domain: 'project',
+      kind: 'feedback',
+      text: '哪怕在 Rust 项目中也要保留 C++ FFI 边界内存校验',
+    })
+    expect(evaluateSlotFirewall(rustFfiConcessionFb, profile)).toEqual({
+      action: 'allow',
+      reason: 'feedback-exempt',
+    })
   })
 })
 

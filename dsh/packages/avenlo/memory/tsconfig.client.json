@@ -9,6 +9,7 @@
     "src/types.ts",
     "src/confirmation-policy.ts",
     "src/causal-belief-ripple.ts",
+    "src/causal-belief-ripple-helpers.ts",
     "src/emergent-scenes.ts",
     "src/prospective-memory-types.ts"
   ],

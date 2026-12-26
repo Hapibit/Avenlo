@@ -22,9 +22,10 @@ import { readVerifiedUserEventText } from './tools.ts'
 import type { MemoryStore } from './store.ts'
 import { planConsolidationCandidateGate, requiresConsolidationConflictDraft } from './memory-governance-ops.ts'
 import type {
-  MemoryConsolidateResult, MemoryConsolidateTrigger, MemoryDraft, MemoryDreamHygieneResult, MemoryId,
-  MemoryProposal, MemoryRecallStrategy, MemoryScope, MemoryView,
+  MemoryConsolidateResult, MemoryConsolidateTrigger, MemoryDomain, MemoryDraft, MemoryDreamHygieneResult, MemoryId,
+  MemoryKind, MemoryProposal, MemoryRecallStrategy, MemoryScope, MemoryView,
 } from './types.ts'
+import { normalizeFactSlotKey } from './fsrs.ts'
 import { enrichMemoryCardsWithModel } from './llm-index.ts'
 import { memoryView } from './workspace.ts'
 import { listLiveRootAgents } from './subagent-bridge.ts'
@@ -37,6 +38,22 @@ import {
   denialTargetsCandidate, hasSameLanguageZeroOverlap, matchesMultiTurnWrite, passesSemanticSafetyGate, refuseDeniedWrite,
 } from './authority.ts'
 import { memoryId } from './durable.ts'
+
+function extractConsolidationSlotKeys(
+  texts: readonly string[],
+  options?: { readonly domain?: MemoryDomain; readonly kind?: MemoryKind; readonly slotKey?: string },
+): string[] {
+  const slots = new Set<string>()
+  if (options?.slotKey !== undefined && options.slotKey.trim().length > 0) {
+    const normalizedExplicit = normalizeFactSlotKey(texts[0] ?? '', options)
+    if (normalizedExplicit !== undefined) slots.add(normalizedExplicit)
+  }
+  for (const text of texts) {
+    const normalized = normalizeFactSlotKey(text, pickDefined({ domain: options?.domain, kind: options?.kind }))
+    if (normalized !== undefined) slots.add(normalized)
+  }
+  return [...slots]
+}
 
 function isCompanionSilentService(value: unknown): value is { silent(): boolean } {
   return isPlainRecord(value) && typeof value['silent'] === 'function'
@@ -421,6 +438,7 @@ export async function consolidateCues(options: {
     const preCommitGate = verifyStoreWriteGateBeforeAsyncCommit(store, batchGate)
     if (!preCommitGate.ok) return { committed: [], drafts: [], skippedReason: 'stale-write-gate' }
     ;({ activeSnapshot, batchGate } = refreshBatchSnapshotAfterAsyncStep({ store, view, batchGate, preStepSnapshot: activeSnapshot }))
+    let slotBaselineSnapshot = activeSnapshot
     const allowedTargetIds = new Set(keptExistingRecords.slice(0, keptExistingLines.length).map(row => String(row.id)))
     const batchCues = unconsolidated.filter(cue => promptSeqSet.has(cue.seq))
     const batchSources: BatchSourceEvidence[] = [
@@ -524,11 +542,22 @@ export async function consolidateCues(options: {
           trustTier: toolOnlyRequiresDraft ? 'T3_UNTRUSTED' : 'T2_CONSOLIDATED',
           domain: inferredMeta.domain, kind: inferredMeta.kind,
           hasExplicitTargets: explicitReplaces !== undefined || explicitMerge !== undefined || hasInvalidRef,
-          sensitive, activeRecords: activeSnapshot, ...pickDefined({ topic: safeTopic ?? inferredMeta.topic }),
+          sensitive, activeRecords: activeSnapshot,
+          ...pickDefined({ topic: safeTopic ?? inferredMeta.topic, explicitReplacesId: explicitReplaces }),
         })
         if (gate.action === 'discard_noise') continue
+        const explicitSlotKey = candidate.slotKey ?? (
+          candidate.subject !== undefined && candidate.attribute !== undefined
+            ? `${candidate.subject}::${candidate.attribute}` : undefined
+        )
+        const candidateSlotKeys = extractConsolidationSlotKeys([candidate.text, ...selectedTexts], {
+          domain: inferredMeta.domain, kind: inferredMeta.kind, ...pickDefined({ slotKey: explicitSlotKey }),
+        })
         if (gate.action === 'reinforce_existing' && gate.matchedRecordId !== undefined) {
-          const targetGate = buildTargetScopedWriteGate(batchGate, activeSnapshot, [gate.matchedRecordId])
+          const matchedRecord = activeSnapshot.find(r => r.id === gate.matchedRecordId)
+          const reinforceSlotKeys = matchedRecord?.slotKey !== undefined
+            ? [...new Set([...candidateSlotKeys, matchedRecord.slotKey])] : candidateSlotKeys
+          const targetGate = buildTargetScopedWriteGate(batchGate, slotBaselineSnapshot, [gate.matchedRecordId], reinforceSlotKeys)
           const reinforceGate = verifyStoreWriteGateBeforeAsyncCommit(store, targetGate)
           if (!reinforceGate.ok) throw new WriteGateStaleError(reinforceGate.stale)
           const reinforced = await store.reinforceExisting(gate.matchedRecordId, signal, targetGate)
@@ -537,6 +566,7 @@ export async function consolidateCues(options: {
             for (const seq of validSeqs) handledSeqs.add(seq)
             batchGate = advanceWriteGateSnapshotRev(batchGate, store.getCommitSeq())
             activeSnapshot = store.listApproved(view)
+            slotBaselineSnapshot = activeSnapshot
           } else {
             for (const seq of validSeqs) failedCandidateSeqs.add(seq)
           }
@@ -568,7 +598,9 @@ export async function consolidateCues(options: {
           ...(gate.conflictPeerIds ?? []), ...(gate.scopedCoexistPeerIds ?? []),
           ...(prepared.replaces ? [prepared.replaces] : []), ...(prepared.merge ?? []),
         ])]
-        const targetGate: WriteGateSnapshot = buildTargetScopedWriteGate(batchGate, activeSnapshot, targetIds)
+        const finalSlotKeys = prepared.slotKey !== undefined
+          ? [...new Set([...candidateSlotKeys, prepared.slotKey])] : candidateSlotKeys
+        const targetGate: WriteGateSnapshot = buildTargetScopedWriteGate(batchGate, slotBaselineSnapshot, targetIds, finalSlotKeys)
         const assertGateAndLease = () => {
           assertLeaseValid()
           const check = verifyStoreWriteGateBeforeAsyncCommit(store, targetGate)
@@ -580,7 +612,9 @@ export async function consolidateCues(options: {
             beforeCommit: assertGateAndLease, writeGate: targetGate,
           }
           const draft = await store.propose(prepared, signal, view, combinedSource, false, undefined, draftOpts)
-          batchGate = advanceWriteGateSnapshotRev(batchGate, store.getCommitSeq()); activeSnapshot = store.listApproved(view)
+          batchGate = advanceWriteGateSnapshotRev(batchGate, store.getCommitSeq())
+          activeSnapshot = store.listApproved(view)
+          slotBaselineSnapshot = activeSnapshot
           for (const seq of validSeqs) handledSeqs.add(seq)
           drafts.push({ id: draft.id, text: draft.text, reason: outputReason })
         }
@@ -595,6 +629,7 @@ export async function consolidateCues(options: {
             })
             batchGate = advanceWriteGateSnapshotRev(batchGate, store.getCommitSeq())
             activeSnapshot = store.listApproved(view)
+            slotBaselineSnapshot = activeSnapshot
             for (const seq of validSeqs) handledSeqs.add(seq)
             if (written.state === 'active' && written.record !== undefined) committed.push({ id: written.record.id, text: written.record.text, sourceRefs: validSeqs.map(seq => `${targetSessionId}#${String(seq)}`) })
             else if (written.state === 'draft' && written.draft !== undefined) drafts.push({ id: written.draft.id, text: written.draft.text, reason: written.draft.draftReason ?? 'cautious' })

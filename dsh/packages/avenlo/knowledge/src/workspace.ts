@@ -100,8 +100,16 @@ export async function resolveOptionalAgentWorkspaceRoot(
   }
 }
 
+const WINDOWS_NT_DEVICE_PREFIX_RE = /^[\\/]{1,2}\?{1,2}(?:[\\/]|$)/u
+const WINDOWS_DEVICE_OR_UNC_PREFIX_RE = /^[\\/]{2}/u
+
+function hasBlockedDeviceOrUncPrefix(rawPath: string): boolean {
+  return WINDOWS_NT_DEVICE_PREFIX_RE.test(rawPath) || WINDOWS_DEVICE_OR_UNC_PREFIX_RE.test(rawPath)
+}
+
 /**
- * Confine a caller-supplied path inside `workspaceRoot`, rejecting `..` or cross-drive escapes.
+ * Confine a caller-supplied path inside `workspaceRoot`, rejecting `..`, cross-drive,
+ * Windows NT/Win32 device prefixes, and UNC network paths fail-closed.
  * @param workspaceRoot - Canonical workspace root directory.
  * @param candidatePath - Relative or workspace-internal path supplied to a tool.
  * @returns Resolved `absolutePath` and forward-slash `relativePath` (`""` when pointing at root itself).
@@ -114,6 +122,11 @@ export function resolveInsideWorkspace(
   const trimmed = candidatePath.trim()
   if (trimmed.length === 0) {
     throw new Error('knowledge: 路径参数不能为空。')
+  }
+  if (hasBlockedDeviceOrUncPrefix(trimmed)) {
+    throw /* plain-error: path confinement rejects Windows NT/Win32 device and UNC prefixes */ new Error(
+      `knowledge: 拒绝 Windows 设备路径或 UNC 网络路径：${candidatePath}`,
+    )
   }
   const absolutePath = resolve(root, trimmed)
   const rel = relative(root, absolutePath)

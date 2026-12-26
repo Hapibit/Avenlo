@@ -66,6 +66,7 @@ import {
   type ProfileContext,
 } from '../packages/boot/app-boot/src/index.ts'
 import { installRuntimeInterception } from '../packages/boot/app-boot/src/profile-resolution/resolver.ts'
+import { benchRound4 } from './bench-avenlo-opt-r4.ts'
 
 const DSH_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -1120,6 +1121,9 @@ async function main(): Promise<void> {
       break
     case 3:
       metrics = await benchRound3()
+      break
+    case 4:
+      metrics = await benchRound4(summarize)
       break
     default:
       throw new Error(`bench-avenlo-opt: round ${String(round)} is not wired yet`)

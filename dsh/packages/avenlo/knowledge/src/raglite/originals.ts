@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { BigIntStats } from 'node:fs'
-import { lstat, mkdir, open, realpath, rm } from 'node:fs/promises'
+import { lstat, mkdir, open, realpath, rm, type FileHandle } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 import { assertKnowledgeUploadName, KNOWLEDGE_ORIGINAL_DIRECTORY, publishKnowledgeOriginal } from '../upload.ts'
 import type { WorkspaceKnowledgeUpload } from '../upload.ts'
@@ -175,6 +175,89 @@ async function originalFile(
   }
 }
 
+const STREAM_HASH_CHUNK_BYTES = 64 * 1024
+
+/** Opened original file handle paired with its pre-read stat snapshot and post-read TOCTOU verifier. */
+export interface VerifiedOriginalHandle {
+  readonly handle: FileHandle
+  readonly stat: BigIntStats
+  readonly identityMatched: boolean
+  readonly verifyAfterRead: () => Promise<void>
+}
+
+/**
+ * Open an immutable original file handle with size, realpath, and pre/post-read inode TOCTOU verification.
+ * Caller owns `handle` and must close it in a `finally` block.
+ * @param directory - Private workspace state directory.
+ * @param path - Logical `.avenlo/knowledge/` path.
+ * @param original - Expected stored original metadata.
+ * @param maxFileBytes - Maximum permitted byte length.
+ * @param signal - Optional cancellation signal.
+ * @returns Verified file handle, stat snapshot, inode identity match flag, and post-read verifier.
+ */
+export async function openVerifiedOriginalHandle(
+  directory: string,
+  path: string,
+  original: StoredOriginal,
+  maxFileBytes: number,
+  signal?: AbortSignal,
+): Promise<VerifiedOriginalHandle> {
+  signal?.throwIfAborted()
+  if (original.size > maxFileBytes) throw new UnavailableOriginalError()
+  const { filename, stat } = await originalFile(directory, path, original)
+  const handle = await open(filename, 'r').catch((error: unknown) => {
+    if (isMissing(error)) throw new UnavailableOriginalError()
+    throw error
+  })
+  try {
+    signal?.throwIfAborted()
+    if (!sameFile(stat, await handle.stat({ bigint: true }))) throw new UnavailableOriginalError()
+    const identityMatched = identity(stat) === original.fileIdentity
+    const verifyAfterRead = async (): Promise<void> => {
+      signal?.throwIfAborted()
+      if (!sameFile(stat, (await originalFile(directory, path, original)).stat)) {
+        throw new UnavailableOriginalError()
+      }
+    }
+    return { handle, stat, identityMatched, verifyAfterRead }
+  } catch (error) {
+    await handle.close()
+    throw error
+  }
+}
+
+/**
+ * Verify the SHA-256 digest of an already-opened original handle using bounded 64 KiB streaming reads.
+ * @param handle - Open read-only file handle verified against `original`.
+ * @param original - Expected stored original size and SHA-256 digest.
+ * @param signal - Optional cancellation signal checked between chunks.
+ * @returns Resolves when the full file digest matches `original.sha256`; otherwise throws {@link UnavailableOriginalError}.
+ */
+export async function verifyStoredOriginalSha256Streaming(
+  handle: FileHandle,
+  original: Pick<StoredOriginal, 'size' | 'sha256'>,
+  signal?: AbortSignal,
+): Promise<void> {
+  signal?.throwIfAborted()
+  const hash = createHash('sha256')
+  if (original.size > 0) {
+    const buffer = new Uint8Array(Math.min(STREAM_HASH_CHUNK_BYTES, original.size))
+    let offset = 0
+    while (offset < original.size) {
+      signal?.throwIfAborted()
+      const toRead = Math.min(buffer.byteLength, original.size - offset)
+      const { bytesRead } = await handle.read(buffer, 0, toRead, offset)
+      if (bytesRead === 0) throw new UnavailableOriginalError()
+      hash.update(buffer.subarray(0, bytesRead))
+      offset += bytesRead
+    }
+  }
+  signal?.throwIfAborted()
+  if (hash.digest('hex') !== original.sha256) {
+    throw new UnavailableOriginalError()
+  }
+}
+
 /**
  * Verify that a stored original slot still matches its recorded inode identity or SHA-256 digest.
  * @param directory - Private workspace state directory.
@@ -183,9 +266,16 @@ async function originalFile(
  * @param signal - Optional cancellation signal.
  */
 export async function checkStoredOriginal(directory: string, path: string, original: StoredOriginal, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted()
   const { stat } = await originalFile(directory, path, original)
   if (identity(stat) !== original.fileIdentity) {
-    await readStoredOriginal(directory, path, original, original.size, signal)
+    const opened = await openVerifiedOriginalHandle(directory, path, original, original.size, signal)
+    try {
+      await verifyStoredOriginalSha256Streaming(opened.handle, original, signal)
+      await opened.verifyAfterRead()
+    } finally {
+      await opened.handle.close()
+    }
   }
 }
 
@@ -201,15 +291,8 @@ export async function checkStoredOriginal(directory: string, path: string, origi
 export async function readStoredOriginal(
   directory: string, path: string, original: StoredOriginal, maxFileBytes: number, signal?: AbortSignal,
 ): Promise<Uint8Array> {
-  signal?.throwIfAborted()
-  if (original.size > maxFileBytes) throw new UnavailableOriginalError()
-  const { filename, stat } = await originalFile(directory, path, original)
-  const handle = await open(filename, 'r').catch((error: unknown) => {
-    if (isMissing(error)) throw new UnavailableOriginalError()
-    throw error
-  })
+  const { handle, verifyAfterRead } = await openVerifiedOriginalHandle(directory, path, original, maxFileBytes, signal)
   try {
-    if (!sameFile(stat, await handle.stat({ bigint: true }))) throw new UnavailableOriginalError()
     const bytes = new Uint8Array(original.size)
     for (let offset = 0; offset < bytes.length;) {
       signal?.throwIfAborted()
@@ -217,10 +300,10 @@ export async function readStoredOriginal(
       if (bytesRead === 0) throw new UnavailableOriginalError()
       offset += bytesRead
     }
-    if (createHash('sha256').update(bytes).digest('hex') !== original.sha256
-      || !sameFile(stat, (await originalFile(directory, path, original)).stat)) {
+    if (createHash('sha256').update(bytes).digest('hex') !== original.sha256) {
       throw new UnavailableOriginalError()
     }
+    await verifyAfterRead()
     signal?.throwIfAborted()
     return bytes
   } finally {

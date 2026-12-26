@@ -6,14 +6,26 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-tool-registry-ptc/types'
 import type { SessionEvent, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import { createBM25Index } from './bm25.ts'
+import { isUserCorrectionOrDissatisfaction } from './confirmation-policy.ts'
 import { needsSensitiveConfirmation } from './evolution.ts'
 import { isAbortError, pickDefined, touchLruMap } from './internal-helpers.ts'
-import type { RetrievalFeedbackKind } from './retrieval-harness.ts'
+import { formatProspectiveReminderBlock, type ProspectiveMatchContext } from './prospective-memory.ts'
+import {
+  computeAdoptedMemoryIds, computeAdoptionBlameWeights, type CausalOutcomeTracker, type RetrievalFeedbackKind,
+} from './retrieval-harness.ts'
 import type { MemoryStore } from './store.ts'
 import { isAgentInReadOnlyPlanMode, isLiveNonSubagentRoot } from './subagent-bridge.ts'
 export { isAgentInReadOnlyPlanMode }
-import type { MemoryDomain, MemoryId, MemoryPetDigestOptions, MemoryRecord, MemoryView, SessionMemoryLens } from './types.ts'
+import type {
+  MemoryContradictionPair, MemoryDomain, MemoryId, MemoryPetDigestOptions, MemoryRecord, MemoryView, SessionMemoryLens,
+} from './types.ts'
+import type { PreStepV3Enrichment } from './v3-companion.ts'
 import { memoryView } from './workspace.ts'
+
+/** 未归一化原始词法分低于此阈值时触发 `LOW_EVIDENCE_ABSTAIN`。 */
+export const LOW_EVIDENCE_RAW_LEXICAL_THRESHOLD = 1.2
+/** 缺少原始词法分时的安全回退得分门槛。 */
+export const LOW_EVIDENCE_FALLBACK_SCORE_THRESHOLD = 0.05
 
 /** 缺少 `sessionQuery` 时单会话内存观察事件镜像硬顶；超限即释放缓冲并按来源不完整 Fail-Closed。 */
 export const MAX_FALLBACK_OBSERVED_EVENTS = 2_000
@@ -125,29 +137,191 @@ export function matchDeliveredCoreRecords(
   return bm25(query).slice(0, limit).map(entry => entry.record)
 }
 
-/** 在 `turn/end` 记录检索反馈，并在正向反馈（`hit_helpful` / `causal_verified_pass`）达到复用阈值时触发短期→长期晋升。 */
+/**
+ * 在 `turn/end` 记录检索反馈，并在正向反馈（`hit_helpful` / `causal_verified_pass` / `causal_generic_pass`）达到复用阈值时触发短期→长期晋升。
+ * @param params - 反馈种类、记录 ID、可选采纳集与归因权重、只读标记及在途任务追踪器。
+ * @returns 无返回值。
+ */
 export function settleTurnEndFeedbackAndPromotion(params: {
   readonly ctx: Context
   readonly store: MemoryStore
   readonly kind: RetrievalFeedbackKind
   readonly ids: readonly MemoryId[]
   readonly domain?: MemoryDomain | undefined
+  readonly adoptedRecordIds?: readonly MemoryId[] | undefined
+  readonly recordWeights?: Readonly<Record<string, number>> | undefined
   readonly readOnly: boolean
   readonly allowShortTermPromotion?: boolean | undefined
   readonly signal: AbortSignal
   readonly trackInFlight: <T>(task: Promise<T>) => Promise<T>
 }): void {
-  const { ctx, store, kind, ids, domain, readOnly, allowShortTermPromotion = true, signal, trackInFlight } = params
+  const {
+    ctx, store, kind, ids, domain, adoptedRecordIds, recordWeights,
+    readOnly, allowShortTermPromotion = true, signal, trackInFlight,
+  } = params
   if (ids.length === 0) return
-  const cappedIds = ids.slice(0, 5)
-  store.recordRetrievalFeedback({ kind, ...pickDefined({ domain }), recordIds: cappedIds }, { readOnly })
-  if (!readOnly && allowShortTermPromotion && !signal.aborted && (kind === 'hit_helpful' || kind === 'causal_verified_pass')) {
+  const cap = kind === 'causal_regression' ? 8 : 5
+  const cappedIds = ids.slice(0, cap)
+  store.recordRetrievalFeedback(
+    { kind, ...pickDefined({ domain, adoptedRecordIds, recordWeights }), recordIds: cappedIds },
+    { readOnly },
+  )
+  const isPositive = kind === 'hit_helpful' || kind === 'causal_verified_pass' || kind === 'causal_generic_pass'
+  if (!readOnly && allowShortTermPromotion && !signal.aborted && isPositive) {
     void trackInFlight(
       store.promoteShortTermOnFeedback(cappedIds, signal).catch((error: unknown) => {
         if (signal.aborted || isAbortError(error)) return
         ctx.logger.debug('avenlo-memory: turn/end short-term promotion skipped: %s', error)
       }),
     )
+  }
+}
+
+/**
+ * 解析 `pre-step` 元认知门控所需的最高命中分与低证据弃权阈值：优先使用未归一化 `topRawLexicalScore`（阈值 `1.2`），缺失时安全回退至 `topScore`（`0.05`）。
+ * @param recalledOutcome - 本轮预召回结果（含命中 ID、可选 `topScore` 与 `topRawLexicalScore`）。
+ * @returns 传入 `buildPreStepEnrichment` 的 `topHitScore` 与 `minHitScore`；无命中时返回空对象。
+ */
+export function resolvePreStepAbstainScore(recalledOutcome: {
+  readonly ids: readonly MemoryId[]
+  readonly topScore?: number | undefined
+  readonly topRawLexicalScore?: number | undefined
+}): { readonly topHitScore?: number; readonly minHitScore?: number } {
+  if (recalledOutcome.ids.length === 0) return {}
+  if (typeof recalledOutcome.topRawLexicalScore === 'number' && Number.isFinite(recalledOutcome.topRawLexicalScore)) {
+    return { topHitScore: recalledOutcome.topRawLexicalScore, minHitScore: LOW_EVIDENCE_RAW_LEXICAL_THRESHOLD }
+  }
+  if (typeof recalledOutcome.topScore === 'number' && Number.isFinite(recalledOutcome.topScore)) {
+    return { topHitScore: recalledOutcome.topScore, minHitScore: LOW_EVIDENCE_FALLBACK_SCORE_THRESHOLD }
+  }
+  return {}
+}
+
+/**
+ * 在 `agent/pre-step` 热路径执行前瞻触发器延迟持久化匹配（`{ deferPersist: true }` + `scheduleL0`）与 V3 元认知门控富化，确保 `pre-step` 零同步 `BEGIN IMMEDIATE` 写入。
+ * @param params - 存储实例、当前轮文本、命中记录、冲突对、视图、只读标志与预召回得分摘要。
+ * @returns 合并前瞻提醒块后的完整 {@link PreStepV3Enrichment} 结果。
+ */
+export async function runPreStepV3EnrichmentWithDeferredProspective(params: {
+  readonly store: MemoryStore
+  readonly userText: string
+  readonly hits: readonly MemoryRecord[]
+  readonly contradictions: readonly MemoryContradictionPair[]
+  readonly readOnly: boolean
+  readonly sessionId: SessionId
+  readonly view: MemoryView
+  readonly turnId?: string | undefined
+  readonly workspaceName?: string | undefined
+  readonly recalledOutcome: {
+    readonly ids: readonly MemoryId[]
+    readonly topScore?: number | undefined
+    readonly topRawLexicalScore?: number | undefined
+  }
+}): Promise<PreStepV3Enrichment> {
+  const { store, userText, hits, contradictions, readOnly, sessionId, view, turnId, workspaceName, recalledOutcome } = params
+  const abstain = resolvePreStepAbstainScore(recalledOutcome)
+  const scope = view.workspaceId !== undefined
+    ? { kind: 'workspace' as const, workspaceId: view.workspaceId }
+    : { kind: 'session' as const, sessionId }
+  const workspaceId = view.workspaceId === undefined ? undefined : String(view.workspaceId)
+  const enrichmentBase = {
+    userText, hits, contradictions, readOnly: true, sessionId: String(sessionId), view, scope,
+    ...pickDefined({ workspaceId, workspaceName, turnId, topHitScore: abstain.topHitScore, minHitScore: abstain.minHitScore }),
+  }
+  if (readOnly || userText.trim().length === 0) return store.v3.buildPreStepEnrichment(enrichmentBase)
+
+  const matchContext: ProspectiveMatchContext = {
+    userText, sessionId: String(sessionId), ...pickDefined({ workspaceId, workspaceName, turnId }),
+  }
+  const deferredMatches = await store.v3.prospective.matchAndMarkFired(matchContext, { deferPersist: true })
+  if (deferredMatches.length > 0 || store.v3.prospective.hasPendingFired()) {
+    store.scheduleL0('prospective-fired-flush', async () => { await store.v3.prospective.flushPendingFired() })
+  }
+  const enrichment = await store.v3.buildPreStepEnrichment(enrichmentBase)
+  const prospectiveBlock = formatProspectiveReminderBlock(deferredMatches)
+  const block = prospectiveBlock.length > 0 && !enrichment.block.includes('<prospective_reminder>')
+    ? [prospectiveBlock, enrichment.block].filter(Boolean).join('\n')
+    : enrichment.block
+  return {
+    ...enrichment,
+    block,
+    prospectiveMatches: deferredMatches.length > 0 ? deferredMatches : enrichment.prospectiveMatches,
+  }
+}
+
+/**
+ * 在 `turn/end` 按实质性回合门控计算采纳集合（禁止 `"ok"`/`"好的"`/`"谢谢"` 等短应答或纠错回合批量标记采纳），
+ * 并向 MemoHarness 提交带采纳加权归因（`1.0` 采纳 vs `0.25` 仅注入）的检索反馈与短期晋升。
+ * @param params - 会话上下文、存储、因果追踪器、回合文本与候选召回记录集合。
+ * @returns 无返回值。
+ */
+export function evaluateAndSettleTurnAdoptionFeedback(params: {
+  readonly ctx: Context
+  readonly store: MemoryStore
+  readonly causalTracker: CausalOutcomeTracker
+  readonly sessionId: SessionId
+  readonly turn: number
+  readonly reasonKind: string
+  readonly userText: string
+  readonly assistantParts: readonly string[]
+  readonly toolArgParts: readonly string[]
+  readonly candidateRecords: readonly MemoryRecord[]
+  readonly readOnly: boolean
+  readonly signal: AbortSignal
+  readonly trackInFlight: <T>(task: Promise<T>) => Promise<T>
+}): void {
+  const {
+    ctx, store, causalTracker, sessionId, turn, reasonKind, userText,
+    assistantParts, toolArgParts, candidateRecords, readOnly, signal, trackInFlight,
+  } = params
+  const assistantJoined = assistantParts.join('\n').trim()
+  const userTrimmed = userText.trim()
+  const assistantSubstantive = assistantJoined.length >= 24 && !isTrivialPreRecallQuery(assistantJoined)
+  const userBlocked = userTrimmed.length > 0 && (isTrivialPreRecallQuery(userTrimmed) || isUserCorrectionOrDissatisfaction(userTrimmed))
+  const isSubstantiveTurn = (assistantSubstantive || toolArgParts.length > 0) && !userBlocked
+  const singleDomain = candidateRecords.length > 0
+    && candidateRecords.every(r => r.domain !== undefined && r.domain === candidateRecords[0]?.domain)
+    ? candidateRecords[0]?.domain
+    : undefined
+  const { adoptedIds, unadoptedIds } = candidateRecords.length === 0 || !isSubstantiveTurn
+    ? { adoptedIds: [] as MemoryId[], unadoptedIds: [] as MemoryId[] }
+    : computeAdoptedMemoryIds(assistantJoined, toolArgParts, candidateRecords)
+  const injectedIds = candidateRecords.map(r => r.id)
+  const pinnedIds = new Set<MemoryId>(injectedIds.filter(id => store.isPinned(id)))
+  const hasTurnToolError = causalTracker.getToolCalls(sessionId, turn).some(call => call.isError)
+  const causalDecision = causalTracker.evaluateTurn({
+    sessionId, turn, reasonKind, injectedIds, pinnedIds, adoptedIds, unadoptedIds,
+  })
+  if (candidateRecords.length === 0) return
+  const emit = (
+    kind: RetrievalFeedbackKind,
+    ids: readonly MemoryId[],
+    allowShortTermPromotion = true,
+    extra?: { readonly adoptedRecordIds?: readonly MemoryId[]; readonly recordWeights?: Readonly<Record<string, number>> },
+  ): void => {
+    settleTurnEndFeedbackAndPromotion({
+      ctx, store, kind, ids, domain: singleDomain, readOnly, allowShortTermPromotion, signal, trackInFlight,
+      ...pickDefined({ adoptedRecordIds: extra?.adoptedRecordIds, recordWeights: extra?.recordWeights }),
+    })
+  }
+  if (causalDecision.kind === 'causal_verified_pass') {
+    emit('causal_verified_pass', causalDecision.positiveIds, true, { adoptedRecordIds: adoptedIds })
+    emit('hit_unadopted', causalDecision.unadoptedIds, false)
+  } else if (causalDecision.kind === 'causal_generic_pass') {
+    emit('causal_generic_pass', causalDecision.positiveIds, true, { adoptedRecordIds: adoptedIds })
+    emit('hit_unadopted', causalDecision.unadoptedIds, false)
+  } else if (causalDecision.kind === 'causal_regression') {
+    const blameWeights = computeAdoptionBlameWeights(injectedIds, adoptedIds, pinnedIds)
+    const targetIds = blameWeights.size > 0 ? [...blameWeights.keys()] : causalDecision.penalizedIds
+    const recordWeights = blameWeights.size > 0 ? Object.fromEntries(blameWeights) : undefined
+    emit('causal_regression', targetIds, false, pickDefined({ adoptedRecordIds: adoptedIds, recordWeights }))
+  } else if (causalDecision.kind === 'fallback_surface') {
+    if (isSubstantiveTurn) {
+      emit('hit_helpful', causalDecision.helpfulIds, true, { adoptedRecordIds: adoptedIds })
+      emit('hit_unadopted', causalDecision.unadoptedIds, false)
+    } else if (!userBlocked && !hasTurnToolError && reasonKind === 'completed') {
+      emit('hit_helpful', injectedIds, false, { adoptedRecordIds: [] })
+    }
   }
 }
 

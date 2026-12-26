@@ -10,59 +10,122 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
-import { analyzeCausalBeliefRipple, type CausalRippleAlert } from './causal-belief-ripple.ts'
+import {
+  analyzeCausalBeliefRipple, applyCausalRipplesToBeliefs, detectCausalBeliefRipples,
+  RIPPLE_BELIEF_REFUTE_MIN_CONFIDENCE, RIPPLE_BELIEF_REFUTE_WEIGHT,
+  type CausalRippleAlert, type CausalRippleBeliefRecorder, type CausalRippleReport, type RippleRepairProposal,
+} from './causal-belief-ripple.ts'
 import { openCoreDb, resolveCoreDbPath, type AvenloCoreDbService } from './core-db.ts'
+import { memoryId } from './durable.ts'
 import { buildEmergentScenes, deriveMemoryScene, type MemorySceneSummary } from './emergent-scenes.ts'
 import { visible as inScope } from './evolution.ts'
 import { pickDefined } from './internal-helpers.ts'
 import { evaluateMemoryValue, type MemoryValueCandidateInput } from './memory-governance.ts'
+import { scopeKeyOf } from './ops-log.ts'
+import { MemoryRuntimeDb, type PersistedRippleAlertInput } from './runtime-db.ts'
 import {
-  EpisodicTimelineStore,
-  type EpisodicEventKind,
-  type EpisodicEventRecord,
-  type EpisodicQueryOptions,
+  computeEpisodicEntityKeyHashes, EpisodicTimelineStore,
+  type EpisodicEventInput, type EpisodicEventKind, type EpisodicEventRecord, type EpisodicQueryOptions,
 } from './episodic-timeline.ts'
 import {
-  detectProspectiveIntent,
-  formatProspectiveReminderBlock,
-  matchProspectiveTriggers,
-  normalizeProspectiveSourceKey,
-  ProspectiveMemoryStore,
-  type CreateProspectiveTriggerInput,
-  type ProspectiveMatchContext,
-  type ProspectiveTrigger,
-  type ProspectiveTriggerMatch,
+  detectProspectiveIntent, formatProspectiveReminderBlock, matchProspectiveTriggers, normalizeProspectiveSourceKey,
+  ProspectiveMemoryStore, type CreateProspectiveTriggerInput, type ProspectiveMatchContext,
+  type ProspectiveTrigger, type ProspectiveTriggerMatch,
 } from './prospective-memory.ts'
+import { isSessionSource } from './store-evolution.ts'
 import { shouldPrioritizeMemoryWrite, scoreMemorySurprise, type SurpriseScoreResult } from './surprise-fade.ts'
 import {
-  evaluateEpistemicRecallState,
-  formatEpistemicGateContext,
-  MemoryTombstoneStore,
-  type EpistemicRecallEvaluation,
-  type EpistemicRecallStatus,
+  evaluateEpistemicRecallState, formatEpistemicGateContext, MemoryTombstoneStore,
+  type EpistemicRecallEvaluation, type EpistemicRecallStatus,
 } from './tombstone-abstention.ts'
 import type { MemoryContradictionPair, MemoryId, MemoryRecord, MemoryScope, MemoryValueAssessment, MemoryView, SessionMemoryLens } from './types.ts'
+import { hasHistoricalTimeCue } from './validity.ts'
 import { isCorrectionEvolution } from './write-gate.ts'
+export { hasHistoricalTimeCue } from './validity.ts'
+
+/** 传给 `MemoryV3Companion.recordForgetInTx` / `recordForget` 的最小被遗忘记录切片（可选携带来源与标签以精准清理情景事件）。 */
+export type CompanionForgetRecordInput = Pick<MemoryRecord, 'id' | 'text' | 'scope' | 'category'>
+  & Partial<Pick<MemoryRecord, 'source' | 'tags' | 'topic' | 'globs'>>
 
 const MAX_RIPPLE_ALERTS = 16
 const MAX_SCENE_CACHE = 16
 const MAX_RIPPLE_CACHE = 32
 const MAX_EPISTEMIC_SESSIONS = 128
 
-/** 识别用户提问中携带的历史回溯时间线索（仅此时才检索 SQLite 情景时间线，日常对话零开销）。 */
-export const HISTORICAL_TIME_CUE_RE = new RegExp([
+const isPlainRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+
+function parsePersistedScope(raw: unknown): MemoryScope | undefined {
+  if (!isPlainRecord(raw)) return undefined
+  if (raw.kind === 'global') return { kind: 'global' }
+  if (raw.kind === 'workspace' && typeof raw.workspaceId === 'string' && raw.workspaceId.length > 0) {
+    return { kind: 'workspace', workspaceId: WorkspaceId(raw.workspaceId) }
+  }
+  if (raw.kind === 'session' && typeof raw.sessionId === 'string' && raw.sessionId.length > 0) {
+    return { kind: 'session', sessionId: SessionId(raw.sessionId) }
+  }
+  return undefined
+}
+
+function parsePersistedProposal(raw: unknown): RippleRepairProposal | undefined {
+  if (!isPlainRecord(raw)) return undefined
+  const { targetRecordId, targetText, causedByRecordId, newFactText } = raw
+  const { classification, suggestedAction, reason, hopDistance, sharedEntities } = raw
+  if (typeof targetRecordId !== 'string' || typeof targetText !== 'string' || typeof causedByRecordId !== 'string') return undefined
+  if (typeof newFactText !== 'string' || typeof reason !== 'string' || !Array.isArray(sharedEntities)) return undefined
+  if (classification !== 'contradicted_consequence' && classification !== 'needs_recheck') return undefined
+  if (suggestedAction !== 'invalidate' && suggestedAction !== 'review' && suggestedAction !== 'keep_historical') return undefined
+  if (hopDistance !== 1 && hopDistance !== 2 && hopDistance !== 3) return undefined
+  return {
+    targetRecordId: memoryId(targetRecordId), targetText, causedByRecordId: memoryId(causedByRecordId), newFactText,
+    classification, suggestedAction, reason, hopDistance,
+    sharedEntities: sharedEntities.filter((e): e is string => typeof e === 'string'),
+  }
+}
+
+function parsePersistedRippleAlert(payloadJson: string): CausalRippleAlert | undefined {
+  try {
+    const raw: unknown = JSON.parse(payloadJson)
+    if (!isPlainRecord(raw) || !Array.isArray(raw.proposals)) return undefined
+    if (typeof raw.id !== 'string' || typeof raw.createdAt !== 'string') return undefined
+    if (typeof raw.triggerRecordId !== 'string' || typeof raw.triggerText !== 'string') return undefined
+    const proposals = raw.proposals.map(parsePersistedProposal).filter((p): p is RippleRepairProposal => p !== undefined)
+    if (proposals.length === 0) return undefined
+    const scope = parsePersistedScope(raw.scope)
+    return {
+      id: raw.id, createdAt: raw.createdAt, triggerRecordId: memoryId(raw.triggerRecordId), triggerText: raw.triggerText,
+      ...(scope !== undefined ? { scope } : {}),
+      ...(typeof raw.supersededRecordId === 'string' ? { supersededRecordId: memoryId(raw.supersededRecordId) } : {}),
+      ...(typeof raw.supersededText === 'string' ? { supersededText: raw.supersededText } : {}),
+      proposals,
+    }
+  } catch (error: unknown) {
+    console.warn('[avenlo-memory] ripple alert parse failed:', error instanceof Error ? error.message : error)
+    return undefined
+  }
+}
+
+function toPersistedRippleInput(alert: CausalRippleAlert, report?: CausalRippleReport): PersistedRippleAlertInput {
+  let maxConfidence = 0
+  for (const node of report?.affected ?? []) if (node.confidence > maxConfidence) maxConfidence = node.confidence
+  const hasContradiction = alert.proposals.some(p => p.classification === 'contradicted_consequence')
+  let confidence = maxConfidence
+  if (confidence <= 0) confidence = hasContradiction ? 0.92 : 0.72
+  return {
+    id: alert.id, sourceMemoryId: String(alert.triggerRecordId),
+    targetMemoryId: String(alert.proposals[0]?.targetRecordId ?? alert.triggerRecordId),
+    severity: hasContradiction ? 'contradicted_consequence' : 'needs_recheck',
+    confidence, payloadJson: JSON.stringify(alert), createdAt: alert.createdAt,
+  }
+}
+
+const HISTORICAL_SEARCH_STRIP_RE = new RegExp([
   String.raw`(?:以前|去年|前年|当时|曾经|那时|从前|早先|之前(?:住|在|用|做|说过|提到|聊过|吃)|`,
   String.raw`\b(?:previously|used\s+to|back\s+then|last\s+year|formerly|in\s+20\d{2}|a\s+year\s+ago)\b)`,
-].join(''), 'iu')
-
-/** 判断查询文本是否包含历史回溯线索。 */
-export function hasHistoricalTimeCue(query: string): boolean {
-  return HISTORICAL_TIME_CUE_RE.test(query)
-}
+].join(''), 'giu')
 
 function extractHistoricalSearchTerms(query: string): string {
   const cleaned = query
-    .replace(HISTORICAL_TIME_CUE_RE, ' ')
+    .replace(HISTORICAL_SEARCH_STRIP_RE, ' ')
     .replace(/(?:请问|告诉我|你还记得|我|你|吗|呢|什么|哪里|在哪|是什么|是多少|怎么|为什么)/gu, ' ')
     .replace(/\s+/gu, ' ')
     .trim()
@@ -102,6 +165,8 @@ export class MemoryV3Companion {
   readonly tombstones: MemoryTombstoneStore
   readonly prospective: ProspectiveMemoryStore
   private readonly coreDb: AvenloCoreDbService
+  private readonly runtimeDb: MemoryRuntimeDb
+  private beliefRecorder: CausalRippleBeliefRecorder | undefined
   private rippleAlerts: CausalRippleAlert[] = []
   private readonly dismissedAlertIds = new Set<string>()
   private readonly dismissedTargetKeys = new Set<string>()
@@ -115,10 +180,20 @@ export class MemoryV3Companion {
 
   private readonly ownsCoreDb: boolean
 
-  constructor(dirOrDbPath: string, options: { readonly onRevision?: () => void; readonly coreDb?: AvenloCoreDbService } = {}) {
+  constructor(
+    dirOrDbPath: string,
+    options: {
+      readonly onRevision?: () => void
+      readonly coreDb?: AvenloCoreDbService
+      readonly runtimeDb?: MemoryRuntimeDb
+      readonly beliefRecorder?: CausalRippleBeliefRecorder
+    } = {},
+  ) {
     const dbPath = resolveCoreDbPath(dirOrDbPath)
     this.ownsCoreDb = options.coreDb === undefined
     this.coreDb = options.coreDb ?? openCoreDb(dbPath)
+    this.runtimeDb = options.runtimeDb ?? new MemoryRuntimeDb(dbPath, { coreDb: this.coreDb })
+    this.beliefRecorder = options.beliefRecorder
     this.episodic = new EpisodicTimelineStore(dbPath, { coreDb: this.coreDb })
     this.tombstones = new MemoryTombstoneStore(dbPath, this.coreDb)
     this.prospective = new ProspectiveMemoryStore(dbPath, {
@@ -127,21 +202,36 @@ export class MemoryV3Companion {
     })
   }
 
-  /** 在外部 `BEGIN IMMEDIATE` 事务内原子写入遗忘墓碑、清理情景时间线并记入脱敏审计摘要（纯 SQLite 写，不改动内存缓存）。 */
+  /**
+   * 绑定或更新 1-hop 因果波纹信念反驳记录器（仅用于 `<recalled_memory>` 排序降权，绝不改写 `<core_memory>`）。
+   * @param recorder - 可选信念更新记录器（通常为 `MemoryUsageTracker`）。
+   */
+  setBeliefRecorder(recorder: CausalRippleBeliefRecorder | undefined): void { this.beliefRecorder = recorder }
+
+  /** 在外部 `BEGIN IMMEDIATE` 事务内原子写入遗忘墓碑、清理情景时间线（含无链 `cue`/`turn`）与因果波纹告警并记入脱敏审计摘要。 */
   recordForgetInTx(
-    db: DatabaseSync,
-    prepare: (sql: string) => StatementSync,
-    records: readonly Pick<MemoryRecord, 'id' | 'text' | 'scope' | 'category'>[],
-    reason?: string,
-    view?: Pick<MemoryView, 'sessionId' | 'workspaceId'>,
+    db: DatabaseSync, prepare: (sql: string) => StatementSync,
+    records: readonly CompanionForgetRecordInput[], reason?: string, view?: Pick<MemoryView, 'sessionId' | 'workspaceId'>,
   ): void {
     if (records.length === 0) return
     const forgottenIds = records.map(r => r.id)
-    this.episodic.purgeByMemoryIdsInTx(db, prepare, forgottenIds)
+    const sessionSeqs: { readonly sessionId: string; readonly seqs: readonly number[] }[] = []
+    const entityHashes = new Set<string>()
+    for (const rec of records) {
+      if (rec.source !== undefined && isSessionSource(rec.source) && rec.source.seqs.length > 0) {
+        sessionSeqs.push({ sessionId: String(rec.source.sessionId), seqs: rec.source.seqs })
+      }
+      for (const h of computeEpisodicEntityKeyHashes(rec.text, pickDefined({ tags: rec.tags, topic: rec.topic }))) entityHashes.add(h)
+    }
+    this.episodic.purgeBySessionSeqsOrEntityHashesInTx(db, prepare, {
+      memoryIds: forgottenIds, texts: records.map(r => r.text),
+      ...(sessionSeqs.length > 0 ? { sessionSeqs } : {}),
+      ...(entityHashes.size > 0 ? { entityKeyHashes: [...entityHashes] } : {}),
+    })
+    this.prunePersistedRipplesForIdsInTx(db, prepare, forgottenIds)
     this.tombstones.recordForgetInTx(db, prepare, records, reason)
     this.episodic.appendEpisodeInTx(db, prepare, {
-      kind: 'forget',
-      summary: `已按用户请求级联遗忘 ${records.length} 条记忆（仅保留零明文墓碑指纹）`,
+      kind: 'forget', summary: `已按用户请求级联遗忘 ${records.length} 条记忆（仅保留零明文墓碑指纹）`,
       ...(view?.sessionId ? { sessionId: String(view.sessionId) } : {}),
       ...(view?.workspaceId ? { workspaceId: String(view.workspaceId) } : {}),
     })
@@ -154,21 +244,14 @@ export class MemoryV3Companion {
     for (const id of forgottenIds) this.forgottenMemoryIds.add(id)
   }
 
-  /**
-   * 记录被遗忘/删除记录的零明文哈希墓碑，清理受波及告警与情景时间线原文，并记入脱敏审计摘要（单事务原子提交）。
-   * @param records - 被遗忘的记忆记录摘要列表。
-   * @param reason - 可选遗忘原因标签。
-   * @param view - 可选触发遗忘时的会话/工作区视图。
-   */
+  /** 记录被遗忘/删除记录的零明文哈希墓碑，同事务原子清理波纹告警与情景时间线原文并记入脱敏审计摘要。 */
   recordForget(
-    records: readonly Pick<MemoryRecord, 'id' | 'text' | 'scope' | 'category'>[],
+    records: readonly CompanionForgetRecordInput[],
     reason?: string,
     view?: Pick<MemoryView, 'sessionId' | 'workspaceId'>,
   ): Promise<void> {
     if (records.length === 0) return Promise.resolve()
-    this.coreDb.withImmediateTx((db, prepare) => {
-      this.recordForgetInTx(db, prepare, records, reason, view)
-    })
+    this.coreDb.withImmediateTx((db, prepare) => { this.recordForgetInTx(db, prepare, records, reason, view) })
     this.applyForgetPostCommit(records.map(r => r.id))
     return Promise.resolve()
   }
@@ -301,35 +384,36 @@ export class MemoryV3Companion {
       if (isCorrectionEvolution(rec) && rec.replaces !== undefined) correctionIds.add(rec.replaces)
     }
     if (correctionIds.size > 0) this.episodic.purgeByMemoryIds([...correctionIds])
+    const rippleReports: CausalRippleReport[] = []
     for (const rec of newRecords) {
-      const targetSuperseded = rec.replaces !== undefined
-        ? supersededById.get(rec.replaces) ?? allActiveRecords.find(r => r.id === rec.replaces)
-        : supersededRecords[0]
+      const supersededForRec: MemoryRecord[] = []
+      const seenSupersededIds = new Set<MemoryId>()
+      const addSuperseded = (row: MemoryRecord | undefined): void => {
+        if (row === undefined || seenSupersededIds.has(row.id)) return
+        seenSupersededIds.add(row.id); supersededForRec.push(row)
+      }
+      if (rec.replaces !== undefined) addSuperseded(supersededById.get(rec.replaces) ?? allActiveRecords.find(r => r.id === rec.replaces))
+      for (const histId of rec.historyFrom ?? []) addSuperseded(supersededById.get(histId) ?? allActiveRecords.find(r => r.id === histId))
+      for (const row of supersededRecords) addSuperseded(row)
       const isCorrectionWrite = isCorrectionEvolution(rec)
-        || targetSuperseded?.status === 'invalidated'
+        || supersededForRec[0]?.status === 'invalidated'
         || (supersededRecords.length > 0 && supersededRecords.every(r => r.status === 'invalidated'))
-      const scene = rec.scene ?? deriveMemoryScene(rec).label
-      const hasEvolved = !isCorrectionWrite && (supersededRecords.length > 0 || rec.replaces !== undefined)
-      const kind: EpisodicEventKind = hasEvolved ? 'supersession' : 'memory_write'
+      const kind: EpisodicEventKind = !isCorrectionWrite && (supersededRecords.length > 0 || rec.replaces !== undefined)
+        ? 'supersession' : 'memory_write'
+      let scopeFields: { readonly workspaceId?: string; readonly sessionId?: string } = {}
+      if (rec.scope.kind === 'workspace') scopeFields = { workspaceId: String(rec.scope.workspaceId) }
+      else if (rec.scope.kind === 'session') scopeFields = { sessionId: String(rec.scope.sessionId) }
       this.episodic.appendEpisode({
-        occurredAt: rec.occurredFrom ?? rec.createdAt,
-        kind,
-        summary: rec.text,
-        memoryIds: [rec.id],
-        scene,
-        ...pickDefined({ tags: rec.tags }),
-        ...(rec.scope.kind === 'workspace'
-          ? { workspaceId: String(rec.scope.workspaceId) }
-          : rec.scope.kind === 'session'
-            ? { sessionId: String(rec.scope.sessionId) }
-            : {}),
+        occurredAt: rec.occurredFrom ?? rec.createdAt, kind, summary: rec.text, memoryIds: [rec.id],
+        scene: rec.scene ?? deriveMemoryScene(rec).label, ...pickDefined({ tags: rec.tags }), ...scopeFields,
       })
-
-      const ripple = analyzeCausalBeliefRipple(rec, targetSuperseded, allActiveRecords)
-      if (ripple.alert !== undefined) {
-        this.pushRippleAlert(ripple.alert)
+      const [ripple] = detectCausalBeliefRipples(rec, supersededForRec.length > 0 ? supersededForRec : undefined, allActiveRecords)
+      if (ripple !== undefined) {
+        rippleReports.push(ripple)
+        if (ripple.alert !== undefined) this.pushRippleAlert(ripple.alert, ripple)
       }
     }
+    this.applyRippleBeliefRefutations(rippleReports, allActiveRecords)
   }
 
   /** 清理因忘记、撤回、undo 或因果回滚而失效的波纹告警及其已停用目标提案。 */
@@ -339,23 +423,17 @@ export class MemoryV3Companion {
     let changed = false
     const nextAlerts: CausalRippleAlert[] = []
     for (const alert of this.rippleAlerts) {
-      if (retiredSet.has(alert.triggerRecordId)) {
+      if (retiredSet.has(alert.triggerRecordId) || (alert.supersededRecordId !== undefined && retiredSet.has(alert.supersededRecordId))) {
         changed = true
         continue
       }
-      const nextProposals = alert.proposals.filter(p => !retiredSet.has(p.targetRecordId))
-      if (nextProposals.length === 0) {
-        changed = true
-        continue
-      }
-      if (nextProposals.length !== alert.proposals.length) {
-        changed = true
-        nextAlerts.push({ ...alert, proposals: nextProposals })
-      } else {
-        nextAlerts.push(alert)
-      }
+      const nextProposals = alert.proposals.filter(p => !retiredSet.has(p.targetRecordId) && !retiredSet.has(p.causedByRecordId))
+      if (nextProposals.length === 0) { changed = true; continue }
+      if (nextProposals.length !== alert.proposals.length) { changed = true; nextAlerts.push({ ...alert, proposals: nextProposals }) }
+      else nextAlerts.push(alert)
     }
     if (changed) this.rippleAlerts = nextAlerts
+    this.prunePersistedRipplesForIds(retiredSet)
     this.bumpRippleVersion()
   }
 
@@ -393,9 +471,7 @@ export class MemoryV3Companion {
     readonly allActiveRecords: readonly MemoryRecord[]
     readonly view?: Pick<MemoryView, 'sessionId' | 'workspaceId'>
   }): void {
-    if (params.retiredIds && params.retiredIds.length > 0) {
-      this.invalidateRippleForIds(params.retiredIds)
-    }
+    if (params.retiredIds && params.retiredIds.length > 0) this.invalidateRippleForIds(params.retiredIds)
     if (params.restoredOrAdded && params.restoredOrAdded.length > 0) {
       this.onRecordsCommitted(params.restoredOrAdded, params.oldRecords ?? [], params.allActiveRecords, params.view)
     }
@@ -420,22 +496,9 @@ export class MemoryV3Companion {
   }
 
   /** 批量追加后台线索整合产生的情景事件（如跨轮次事实凝练）。 */
-  appendEpisodicNote(input: {
-    readonly kind: EpisodicEventKind
-    readonly summary: string
-    readonly occurredAt?: string
-    readonly sessionId?: string
-    readonly workspaceId?: string
-    readonly tags?: readonly string[]
-    readonly memoryIds?: readonly MemoryId[]
-    readonly scene?: string
-  }): EpisodicEventRecord | undefined {
-    return this.episodic.appendEpisode(input)
-  }
+  appendEpisodicNote(input: EpisodicEventInput): EpisodicEventRecord | undefined { return this.episodic.appendEpisode(input) }
 
-  queryEpisodes(options?: EpisodicQueryOptions): EpisodicEventRecord[] {
-    return this.episodic.queryEpisodes(options)
-  }
+  queryEpisodes(options?: EpisodicQueryOptions): EpisodicEventRecord[] { return this.episodic.queryEpisodes(options) }
 
   /**
    * 查询与历史时间线索关联的情景脉络（严格执行会话/工作区隔离、滤镜模式、静音清单与遗忘墓碑过滤）。
@@ -444,12 +507,8 @@ export class MemoryV3Companion {
    * @param limit - 返回的最大情景条数，默认 5。
    * @returns 过滤作用域、滤镜、静音与遗忘墓碑后的可见历史情景事件列表。
    */
-  queryHistoricalContext(
-    query: string,
-    view?: HistoricalContextView,
-    limit = 5,
-  ): EpisodicEventRecord[] {
-    if (!hasHistoricalTimeCue(query) || view?.lens === 'incognito') return []
+  queryHistoricalContext(query: string, view?: HistoricalContextView, limit = 5, nowIso?: string): EpisodicEventRecord[] {
+    if (!hasHistoricalTimeCue(query, nowIso) || view?.lens === 'incognito') return []
     const searchQuery = extractHistoricalSearchTerms(query)
     const wsId = view?.workspaceId !== undefined && String(view.workspaceId).length > 0 ? String(view.workspaceId) : undefined
     const sessId = view?.sessionId !== undefined && String(view.sessionId).length > 0 ? String(view.sessionId) : undefined
@@ -513,18 +572,16 @@ export class MemoryV3Companion {
     if (cached !== undefined) return cached
 
     const activeById = new Map<MemoryId, MemoryRecord>()
+    const deletedIds = new Set<string>(this.forgottenMemoryIds)
     const allActive: MemoryRecord[] = []
-    if (records !== undefined) {
-      for (const r of records) {
-        if (r.status === 'active') {
-          activeById.set(r.id, r)
-          allActive.push(r)
-        }
-      }
+    for (const r of records ?? []) {
+      if (r.status === 'active') { activeById.set(r.id, r); allActive.push(r) }
+      else if (r.status === 'deleted') deletedIds.add(r.id)
     }
 
     const filterAlert = (alert: CausalRippleAlert): CausalRippleAlert | undefined => {
       if (this.dismissedAlertIds.has(alert.id)) return undefined
+      if (alert.supersededRecordId !== undefined && deletedIds.has(alert.supersededRecordId)) return undefined
       if (records !== undefined && !activeById.has(alert.triggerRecordId)) return undefined
       const triggerRec = activeById.get(alert.triggerRecordId)
       const triggerScope = triggerRec?.scope ?? alert.scope
@@ -534,39 +591,35 @@ export class MemoryV3Companion {
         if (this.dismissedTargetKeys.has(`${alert.id}:${p.targetRecordId}`)) return false
         if (records === undefined) return true
         const target = activeById.get(p.targetRecordId)
-        if (target === undefined) return false
-        return view === undefined || inScope(target.scope, view)
+        return target !== undefined && (view === undefined || inScope(target.scope, view))
       })
       if (filteredProposals.length === 0) return undefined
-      return {
-        ...alert,
-        ...(triggerScope ? { scope: triggerScope } : {}),
-        proposals: filteredProposals,
-      }
+      return { ...alert, ...(triggerScope ? { scope: triggerScope } : {}), proposals: filteredProposals }
     }
 
+    const mergedById = new Map<string, CausalRippleAlert>()
+    for (const alert of this.rippleAlerts) mergedById.set(alert.id, alert)
+    for (const alert of this.loadPersistedRippleAlerts(records, view)) if (!mergedById.has(alert.id)) mergedById.set(alert.id, alert)
+    const hydratedPool = [...mergedById.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, MAX_RIPPLE_ALERTS)
+
     let result: CausalRippleAlert[] = []
-    if (this.rippleAlerts.length > 0) {
-      result = this.rippleAlerts
-        .map(filterAlert)
-        .filter((item): item is CausalRippleAlert => item !== undefined)
+    if (hydratedPool.length > 0) {
+      result = hydratedPool.map(filterAlert).filter((item): item is CausalRippleAlert => item !== undefined)
     } else if (records !== undefined && allActive.length > 0) {
       const byId = new Map(records.map(r => [r.id, r] as const))
       const recentSuperseding = allActive
-        .filter(r => r.replaces !== undefined || (r.historyFrom !== undefined && r.historyFrom.length > 0))
-        .filter(r => view === undefined || inScope(r.scope, view))
-        .slice(-3)
-        .reverse()
+        .filter(r => (r.replaces !== undefined || (r.historyFrom?.length ?? 0) > 0) && (view === undefined || inScope(r.scope, view)))
+        .slice(-MAX_RIPPLE_ALERTS).reverse()
+      const scopedActivePool = view === undefined ? allActive : allActive.filter(r => inScope(r.scope, view))
       for (const rec of recentSuperseding) {
-        const oldId = rec.replaces ?? rec.historyFrom?.[0]
-        const oldRec = oldId !== undefined ? byId.get(oldId) : undefined
-        if (oldRec === undefined) continue
-        const scopedActivePool = view === undefined ? allActive : allActive.filter(r => inScope(r.scope, view))
-        const report = analyzeCausalBeliefRipple(rec, oldRec, scopedActivePool)
-        if (report.alert !== undefined) {
-          const valid = filterAlert(report.alert)
-          if (valid !== undefined) result.push(valid)
-        }
+        const oldIds = [...new Set([...(rec.replaces !== undefined ? [rec.replaces] : []), ...(rec.historyFrom ?? [])])]
+        const oldRecs = oldIds
+          .map(id => byId.get(id))
+          .filter((r): r is MemoryRecord => r !== undefined && r.status !== 'deleted' && !deletedIds.has(r.id))
+        if (oldRecs.length === 0) continue
+        const report = analyzeCausalBeliefRipple(rec, oldRecs, scopedActivePool)
+        const valid = report.alert === undefined ? undefined : filterAlert(report.alert)
+        if (valid !== undefined) result.push(valid)
       }
     }
 
@@ -643,8 +696,8 @@ export class MemoryV3Companion {
       ?? (params.workspaceId !== undefined || params.sessionId !== undefined
         ? pickDefined({ workspaceId: params.workspaceId, sessionId: params.sessionId })
         : undefined)
-    const historicalEpisodes = params.userText.trim().length > 0 && hasHistoricalTimeCue(params.userText)
-      ? this.queryHistoricalContext(params.userText, historicalView)
+    const historicalEpisodes = params.userText.trim().length > 0 && hasHistoricalTimeCue(params.userText, params.nowIso)
+      ? this.queryHistoricalContext(params.userText, historicalView, 5, params.nowIso)
       : []
 
     const epistemic = evaluateEpistemicRecallState(
@@ -676,41 +729,23 @@ export class MemoryV3Companion {
     return { block, epistemic, prospectiveMatches, historicalEpisodes }
   }
 
-  addProspectiveTrigger(input: CreateProspectiveTriggerInput): Promise<ProspectiveTrigger> {
-    return this.prospective.add(input)
-  }
-
+  addProspectiveTrigger(input: CreateProspectiveTriggerInput): Promise<ProspectiveTrigger> { return this.prospective.add(input) }
   listProspectiveTriggers(workspaceId?: string): ProspectiveTrigger[] {
     return this.prospective.list(workspaceId ? { workspaceId } : undefined)
   }
-
-  resolveProspectiveTrigger(id: string): Promise<ProspectiveTrigger | undefined> {
-    return this.prospective.resolve(id)
-  }
-
+  resolveProspectiveTrigger(id: string): Promise<ProspectiveTrigger | undefined> { return this.prospective.resolve(id) }
   snoozeProspectiveTrigger(id: string, snoozeUntil: string): Promise<ProspectiveTrigger | undefined> {
     return this.prospective.snooze(id, snoozeUntil)
   }
-
-  removeProspectiveTrigger(id: string): Promise<boolean> {
-    return this.prospective.remove(id)
-  }
+  removeProspectiveTrigger(id: string): Promise<boolean> { return this.prospective.remove(id) }
 
   close(): void {
-    this.rippleCache.clear()
-    this.sceneCache.clear()
-    this.epistemicBySession.clear()
-    this.forgottenMemoryIds.clear()
-    this.episodic.close()
-    this.tombstones.close()
-    this.prospective.close()
+    this.rippleCache.clear(); this.sceneCache.clear(); this.epistemicBySession.clear(); this.forgottenMemoryIds.clear()
+    this.episodic.close(); this.tombstones.close(); this.prospective.close()
     if (this.ownsCoreDb) this.coreDb.close()
   }
 
-  private bumpRippleVersion(): void {
-    this.rippleVersion += 1
-    this.rippleCache.clear()
-  }
+  private bumpRippleVersion(): void { this.rippleVersion += 1; this.rippleCache.clear() }
 
   private ensureDismissalsLoaded(): void {
     const rev = this.coreDb.withRead((_db, prepare) => {
@@ -743,6 +778,9 @@ export class MemoryV3Companion {
         prepare(
           'INSERT OR REPLACE INTO memory_ripple_dismissals (dismiss_key, kind, created_at) VALUES (?, ?, ?)',
         ).run(dismissKey, kind, createdAt)
+        if (kind === 'alert' && prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ripple_alerts'").get() !== undefined) {
+          prepare('DELETE FROM ripple_alerts WHERE id = ?').run(dismissKey)
+        }
         const cur = prepare("SELECT value FROM memory_meta WHERE key = 'ripple_dismissals_rev'").get() as { value?: string } | undefined
         const nextRev = (typeof cur?.value === 'string' && Number.isSafeInteger(Number(cur.value)) ? Number(cur.value) : 0) + 1
         prepare("INSERT OR REPLACE INTO memory_meta (key, value) VALUES ('ripple_dismissals_rev', ?)").run(String(nextRev))
@@ -753,13 +791,96 @@ export class MemoryV3Companion {
     }
   }
 
-  private pushRippleAlert(alert: CausalRippleAlert): void {
+  private pushRippleAlert(alert: CausalRippleAlert, report?: CausalRippleReport): void {
     this.ensureDismissalsLoaded()
     if (this.dismissedAlertIds.has(alert.id)) return
-    this.rippleAlerts = [
-      alert,
-      ...this.rippleAlerts.filter(existing => existing.triggerRecordId !== alert.triggerRecordId),
-    ].slice(0, MAX_RIPPLE_ALERTS)
+    this.rippleAlerts = [alert, ...this.rippleAlerts.filter(e => e.triggerRecordId !== alert.triggerRecordId)].slice(0, MAX_RIPPLE_ALERTS)
+    this.runtimeDb.saveRippleAlerts(alert.scope === undefined ? 'global' : scopeKeyOf(alert.scope), [toPersistedRippleInput(alert, report)])
     this.bumpRippleVersion()
+  }
+
+  private loadPersistedRippleAlerts(records?: readonly MemoryRecord[], view?: MemoryView): CausalRippleAlert[] {
+    const scopeKeys = new Set<string>(['global'])
+    if (view !== undefined) {
+      if (view.workspaceId !== undefined && String(view.workspaceId).length > 0) scopeKeys.add(`workspace:${String(view.workspaceId)}`)
+      if (String(view.sessionId).length > 0) scopeKeys.add(`session:${String(view.sessionId)}`)
+    } else {
+      for (const rec of records ?? []) scopeKeys.add(scopeKeyOf(rec.scope))
+      const dbScopes = this.coreDb.withRead((_db, prepare) => {
+        if (prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ripple_alerts'").get() === undefined) return [] as string[]
+        return (prepare('SELECT DISTINCT scope_key FROM ripple_alerts').all() as { scope_key: string }[]).map(r => r.scope_key)
+      }, [] as string[])
+      for (const sk of dbScopes) scopeKeys.add(sk)
+    }
+    const alerts: CausalRippleAlert[] = []
+    for (const sk of scopeKeys) {
+      for (const row of this.runtimeDb.loadRippleAlerts(sk, MAX_RIPPLE_ALERTS)) {
+        const parsed = parsePersistedRippleAlert(row.payloadJson)
+        if (parsed !== undefined) alerts.push(parsed)
+      }
+    }
+    return alerts
+  }
+
+  /** 在外部 SQLite 事务内同步清除涉及已失效/遗忘记录（含 `supersededRecordId`）的持久化波纹告警，防明文残留。 */
+  prunePersistedRipplesForIdsInTx(
+    _db: DatabaseSync,
+    prepare: (sql: string) => StatementSync,
+    ids: readonly MemoryId[] | ReadonlySet<MemoryId>,
+  ): void {
+    const retiredSet = ids instanceof Set ? ids : new Set<MemoryId>(ids)
+    if (retiredSet.size === 0) return
+    if (prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ripple_alerts'").get() === undefined) return
+    const rows = prepare('SELECT id, source_memory_id, payload_json FROM ripple_alerts').all() as { id: string; source_memory_id: string; payload_json: string }[]
+    const deleteStmt = prepare('DELETE FROM ripple_alerts WHERE id = ?')
+    const updateStmt = prepare('UPDATE ripple_alerts SET target_memory_id = ?, payload_json = ? WHERE id = ?')
+    for (const row of rows) {
+      if (retiredSet.has(memoryId(row.source_memory_id))) { deleteStmt.run(row.id); continue }
+      const parsed = parsePersistedRippleAlert(row.payload_json)
+      if (parsed === undefined) continue
+      const supersededRetired = parsed.supersededRecordId !== undefined && retiredSet.has(parsed.supersededRecordId)
+      if (retiredSet.has(parsed.triggerRecordId) || supersededRetired) {
+        deleteStmt.run(row.id)
+        continue
+      }
+      const nextProposals = parsed.proposals.filter(p => !retiredSet.has(p.targetRecordId) && !retiredSet.has(p.causedByRecordId))
+      if (nextProposals.length === 0) deleteStmt.run(row.id)
+      else if (nextProposals.length !== parsed.proposals.length) {
+        const updated: CausalRippleAlert = { ...parsed, proposals: nextProposals }
+        updateStmt.run(String(nextProposals[0]?.targetRecordId ?? updated.triggerRecordId), JSON.stringify(updated), row.id)
+      }
+    }
+  }
+
+  private prunePersistedRipplesForIds(retiredSet: ReadonlySet<MemoryId>): void {
+    if (retiredSet.size === 0) return
+    this.coreDb.withDb('write-existing', (db, prepare) => { this.prunePersistedRipplesForIdsInTx(db, prepare, retiredSet) })
+  }
+
+  private applyRippleBeliefRefutations(reports: readonly CausalRippleReport[], allActiveRecords: readonly MemoryRecord[]): void {
+    const candidateIds = new Set<MemoryId>()
+    for (const report of reports) {
+      for (const node of report.affected) {
+        if (node.hopDistance === 1 && node.classification === 'contradicted_consequence' && node.confidence >= RIPPLE_BELIEF_REFUTE_MIN_CONFIDENCE) {
+          candidateIds.add(node.recordId)
+        }
+      }
+    }
+    if (candidateIds.size === 0) return
+    const nowIso = new Date().toISOString()
+    let beliefInputs: readonly Pick<MemoryRecord, 'id' | 'beliefState'>[] = allActiveRecords
+    if (this.beliefRecorder === undefined) {
+      const persisted = this.runtimeDb.loadBeliefStates([...candidateIds])
+      beliefInputs = allActiveRecords.map(rec => ({
+        id: rec.id, ...pickDefined({ beliefState: persisted.get(rec.id) ?? rec.beliefState }),
+      }))
+    }
+    const deltas = applyCausalRipplesToBeliefs(reports, beliefInputs, nowIso, {
+      minConfidence: RIPPLE_BELIEF_REFUTE_MIN_CONFIDENCE, weight: RIPPLE_BELIEF_REFUTE_WEIGHT,
+      ...pickDefined({ recorder: this.beliefRecorder }),
+    })
+    if (deltas.length > 0) {
+      this.runtimeDb.upsertBeliefStatesBatch(deltas.map(d => ({ cardId: d.recordId, belief: d.nextBelief, updatedAt: nowIso })))
+    }
   }
 }

@@ -14,8 +14,17 @@ import {
   type AvenloCoreDbService,
 } from './core-db.ts'
 import { refuseSecrets } from './evolution.ts'
+import { extractEntityKeys, normalizeFactSlotKey } from './fsrs.ts'
 import { reportMemoryUnexpectedFallback } from './ops-log.ts'
-import type { MemoryId, MemoryRecord } from './types.ts'
+import type { MemoryId } from './types.ts'
+export {
+  evaluateBiTemporalValidity,
+  hasHistoricalTimeCue,
+  isRecordValidBiTemporal,
+  type BiTemporalQuery,
+  type BiTemporalRecordSlice,
+  type BiTemporalValidityResult,
+} from './validity.ts'
 
 /** 释放指定目录或数据库路径对应的核心 SQLite 连接句柄。 */
 export function closeEpisodicTimelineDb(dirOrDbPath?: string): void { closeCoreDb(dirOrDbPath) }
@@ -77,14 +86,13 @@ export function escapeSqlLikePattern(term: string): string {
 
 const DEFAULT_MAX_EPISODES = 2500
 const AUTO_PRUNE_WRITE_INTERVAL = 100
-
-/** 双时态时间旅行查询条件。 */
-export interface BiTemporalQuery {
-  /** 现实世界事件发生时刻（验证事件本身在该时间点是否成立）。 */
-  readonly eventAt?: string
-  /** 系统认知截点（验证系统在该历史时刻是否已写入且尚未被取代）。 */
-  readonly asOf?: string
-}
+const EPISODIC_SOURCE_PREFIX = '__src:'
+const EPISODIC_ENTITY_HASH_PREFIX = '__ent:'
+const EPISODIC_ENTITY_STOPWORDS = new Set([
+  '用户', '我们', '自己', '已经', '目前', '现在', '以前', '曾经', '喜欢', '习惯', '经常', '平时',
+  '默认', '使用', '统一', '需要', '注意', '记住', '一下', '这个', '那个', '什么', '怎么', '可以',
+  'the', 'and', 'for', 'with', 'from', 'into', 'that', 'this', 'user', 'remember', 'please', 'have', 'using',
+])
 
 /** 情景时间线事件类别。 */
 export type EpisodicEventKind = 'turn' | 'cue' | 'memory_write' | 'supersession' | 'forget' | 'prospective'
@@ -93,6 +101,12 @@ export type EpisodicEventKind = 'turn' | 'cue' | 'memory_write' | 'supersession'
 export interface EpisodicEventInput {
   readonly occurredAt?: string
   readonly sessionId?: string
+  /** 可选会话事件序号；与 `sessionId` 组合自动生成 `sourceKey`（`sessionId#seq`）。 */
+  readonly seq?: number
+  /** 可选显式来源键（如 `sessionId#seq`），用于遗忘事务精准清理无直接记忆 ID 链接的 `cue`/`turn` 事件。 */
+  readonly sourceKey?: string
+  /** 可选零明文实体键哈希列表（`cue`/`turn` 缺省时自动计算），用于遗忘事务阻断时间线复活。 */
+  readonly entityKeyHashes?: readonly string[]
   readonly workspaceId?: string
   readonly kind: EpisodicEventKind
   readonly summary: string
@@ -112,8 +126,28 @@ export interface EpisodicEventRecord {
   readonly summary: string
   readonly tags: readonly string[]
   readonly memoryIds: readonly MemoryId[]
+  /** 可选来源键（`sessionId#seq`）。 */
+  readonly sourceKey?: string
+  /** 可选零明文实体键哈希列表。 */
+  readonly entityKeyHashes?: readonly string[]
   readonly scene: string
   readonly createdAt: string
+}
+
+/** 按会话序号或实体键哈希清理情景事件的遗忘条件（全零明文匹配）。 */
+export interface EpisodicTombstonePurgeCriteria {
+  /** 可选关联记忆 ID 列表。 */
+  readonly memoryIds?: readonly string[]
+  /** 可选显式来源键列表（如 `sessionId#seq`）。 */
+  readonly sourceKeys?: readonly string[]
+  /** 可选会话与消息序号集合（自动展开为 `sessionId#seq`）。 */
+  readonly sessionSeqs?: readonly { readonly sessionId: string; readonly seqs: readonly number[] }[]
+  /** 可选零明文实体键哈希列表（直接匹配携带该哈希的 `cue`/`turn` 事件）。 */
+  readonly entityKeyHashes?: readonly string[]
+  /** 可选被遗忘记录原文（仅在内存计算实体键哈希，绝不落盘），用于清理无 ID 链接的 `cue`/`turn` 情景事件。 */
+  readonly texts?: readonly string[]
+  /** 可选限定按实体键哈希清理的事件类别，默认 `['cue', 'turn']`。 */
+  readonly kinds?: readonly EpisodicEventKind[]
 }
 
 /** 情景时间线检索参数。 */
@@ -142,66 +176,109 @@ function containsHighRiskSecret(text: string): boolean {
   }
 }
 
-/**
- * 判断一条记忆在双时态（eventAt × asOf）坐标系下是否成立。
- * - eventAt 检查现实世界区间 `[occurredFrom ?? validFrom ?? createdAt, occurredTo ?? validTo ?? supersededAt)`；
- * - asOf 检查系统事务区间 `[createdAt, supersededAt ?? validTo)`，同时在未传 `eventAt` 时仍严格校验 `validFrom/validTo/occurredFrom/occurredTo/expiresAt`。
- */
-export function isRecordValidBiTemporal(
-  record: Pick<
-    MemoryRecord,
-    'status' | 'createdAt' | 'lastUsedAt' | 'expiresAt' | 'validFrom' | 'validTo' | 'occurredFrom' | 'occurredTo' | 'supersededAt'
-  >,
-  query: BiTemporalQuery = {},
-  nowIso?: string,
+const ZERO_WIDTH_FORMAT_RE = /\p{Default_Ignorable_Code_Point}/gu
+
+function hashEpisodicKey(rawKey: string): string {
+  return createHash('sha256').update(rawKey, 'utf8').digest('hex').slice(0, 16)
+}
+
+function normalizeEpisodicContentForHash(text: string): string {
+  return text
+    .replace(ZERO_WIDTH_FORMAT_RE, '')
+    .normalize('NFKC')
+    .replace(ZERO_WIDTH_FORMAT_RE, '')
+    .toLowerCase()
+    .replace(/[\s，。！？、；："'`~()[\]{}<>《》【】,.!?;:]+/gu, ' ')
+    .trim()
+}
+
+function hasMatchingSessionSeqTag(
+  rowSessionId: string,
+  rowTags: readonly string[],
+  targetSourceKeys: ReadonlySet<string>,
 ): boolean {
-  const hasEventAt = query.eventAt !== undefined
-  const hasAsOf = query.asOf !== undefined
-  const eventMs = hasEventAt ? parseIsoMs(query.eventAt) : undefined
-  const asOfMs = hasAsOf ? parseIsoMs(query.asOf) : undefined
-  if (hasEventAt && eventMs === undefined) return false
-  if (hasAsOf && asOfMs === undefined) return false
-
-  const ingestMs = parseIsoMs(record.createdAt) ?? 0
-  let txEndMs = parseIsoMs(record.supersededAt)
-  if (txEndMs === undefined && record.status !== 'active') {
-    const fallbackEnd = record.status === 'deleted' || record.status === 'invalidated' ? record.lastUsedAt : undefined
-    txEndMs = parseIsoMs(record.validTo) ?? parseIsoMs(fallbackEnd)
+  for (const rawTag of rowTags) {
+    const tag = rawTag.trim()
+    if (tag.length === 0) continue
+    if (targetSourceKeys.has(tag)) return true
+    if (rowSessionId.length === 0) continue
+    const match = /^(?:seq[:#]|#)(\d+)$/iu.exec(tag)
+    if (match?.[1] !== undefined && targetSourceKeys.has(`${rowSessionId}#${match[1]}`)) return true
   }
+  return false
+}
 
-  if (asOfMs !== undefined) {
-    if (asOfMs < ingestMs) return false
-    if (txEndMs !== undefined && asOfMs >= txEndMs) return false
-  } else {
-    if (record.status === 'deleted' || record.status === 'invalidated') return false
-    if (!hasEventAt && record.status !== 'active') return false
+/**
+ * 为情景事件或被遗忘文本计算确定性零明文实体键哈希集合（覆盖规范实体键、双语事实槽位与显著词元），
+ * 供 `cue`/`turn` 写入建链及 `executeForget` 事务内清除，彻底封堵墓碑经情景时间线复活。
+ * @param text - 情景摘要或待遗忘文本（仅在内存摘要，绝不落盘明文）。
+ * @param options - 可选标签与主题元数据。
+ * @returns 去重且至多 16 个 16 位十六进制实体键哈希数组。
+ */
+export function computeEpisodicEntityKeyHashes(
+  text: string,
+  options: { readonly tags?: readonly string[]; readonly topic?: string } = {},
+): string[] {
+  const cleanText = text.replace(ZERO_WIDTH_FORMAT_RE, '')
+  const keys = new Set<string>()
+  for (const entityKey of extractEntityKeys({
+    text: cleanText,
+    ...(options.tags ? { tags: options.tags } : {}),
+    ...(options.topic ? { topic: options.topic } : {}),
+  })) {
+    keys.add(entityKey)
   }
+  const slotKey = normalizeFactSlotKey(cleanText)
+  if (slotKey !== undefined) keys.add(`slot:${slotKey}`)
 
-  const checkEventMs = eventMs ?? asOfMs ?? parseIsoMs(nowIso) ?? Date.now()
-  if (hasEventAt) {
-    const evStartMs = parseIsoMs(record.occurredFrom) ?? parseIsoMs(record.validFrom) ?? ingestMs
-    const evEndMs = parseIsoMs(record.occurredTo)
-      ?? parseIsoMs(record.validTo)
-      ?? parseIsoMs(record.expiresAt)
-      ?? (record.status === 'superseded' ? parseIsoMs(record.supersededAt) : undefined)
-    if (checkEventMs < evStartMs) return false
-    if (evEndMs !== undefined && checkEventMs >= evEndMs) return false
-    return true
+  const norm = cleanText.normalize('NFKC').replace(ZERO_WIDTH_FORMAT_RE, '').toLowerCase()
+  for (const word of norm.match(/[a-z][a-z0-9._-]{2,24}/gu) ?? []) {
+    if (!EPISODIC_ENTITY_STOPWORDS.has(word)) keys.add(`en:${word}`)
   }
+  for (const span of norm.match(/[\p{Script=Han}]{2,}/gu) ?? []) {
+    if (span.length <= 4) {
+      if (!EPISODIC_ENTITY_STOPWORDS.has(span)) keys.add(`zh:${span}`)
+      continue
+    }
+    for (let i = 0; i <= span.length - 2; i += 2) {
+      const chunk = span.slice(i, i + 2)
+      if (!EPISODIC_ENTITY_STOPWORDS.has(chunk)) keys.add(`zh:${chunk}`)
+    }
+  }
+  const hashes: string[] = []
+  for (const key of keys) {
+    hashes.push(hashEpisodicKey(key))
+    if (hashes.length >= 16) break
+  }
+  return hashes
+}
 
-  const validStartMs = parseIsoMs(record.validFrom) ?? parseIsoMs(record.occurredFrom)
-  const validEndMs = parseIsoMs(record.validTo)
-    ?? parseIsoMs(record.occurredTo)
-    ?? (hasAsOf ? undefined : parseIsoMs(record.supersededAt))
-  const expiresMs = parseIsoMs(record.expiresAt)
-  if (validStartMs !== undefined && checkEventMs < validStartMs) return false
-  if (validEndMs !== undefined && checkEventMs >= validEndMs) return false
-  if (expiresMs !== undefined && checkEventMs >= expiresMs) return false
-  if (!hasAsOf) {
-    const supMs = parseIsoMs(record.supersededAt)
-    if (supMs !== undefined && checkEventMs >= supMs) return false
+function splitStoredMemoryLinks(rawTokens: readonly string[]): {
+  readonly memoryIds: MemoryId[]
+  readonly sourceKey?: string
+  readonly entityKeyHashes: string[]
+} {
+  const memoryIds: MemoryId[] = []
+  let sourceKey: string | undefined
+  const entityKeyHashes: string[] = []
+  for (const token of rawTokens) {
+    if (token.startsWith(EPISODIC_SOURCE_PREFIX)) {
+      const value = token.slice(EPISODIC_SOURCE_PREFIX.length).trim()
+      if (value.length > 0 && sourceKey === undefined) sourceKey = value
+      continue
+    }
+    if (token.startsWith(EPISODIC_ENTITY_HASH_PREFIX)) {
+      const value = token.slice(EPISODIC_ENTITY_HASH_PREFIX.length).trim()
+      if (value.length > 0) entityKeyHashes.push(value)
+      continue
+    }
+    if (token.length > 0) memoryIds.push(token as MemoryId)
   }
-  return true
+  return {
+    memoryIds,
+    ...(sourceKey !== undefined ? { sourceKey } : {}),
+    entityKeyHashes,
+  }
 }
 
 function parseJsonStringArray(raw: unknown): string[] {
@@ -250,9 +327,26 @@ export class EpisodicTimelineStore {
     const sessionId = input.sessionId?.trim() ?? ''
     const workspaceId = input.workspaceId?.trim() ?? ''
     const scene = input.scene?.trim() ?? ''
+    const rawSourceKey = input.sourceKey?.trim()
+    let resolvedSourceKey: string | undefined
+    if (rawSourceKey !== undefined && rawSourceKey.length > 0) {
+      resolvedSourceKey = rawSourceKey
+    } else if (sessionId.length > 0 && input.seq !== undefined) {
+      resolvedSourceKey = `${sessionId}#${String(input.seq)}`
+    }
+    const explicitHashes = (input.entityKeyHashes ?? []).map(h => h.trim().toLowerCase()).filter(Boolean)
+    const autoHashes = input.kind === 'cue' || input.kind === 'turn'
+      ? computeEpisodicEntityKeyHashes(summary, { tags })
+      : []
+    const entityKeyHashes = [...new Set([...explicitHashes, ...autoHashes])].slice(0, 16)
+    const storedLinks: string[] = [
+      ...memoryIds,
+      ...(resolvedSourceKey !== undefined ? [`${EPISODIC_SOURCE_PREFIX}${resolvedSourceKey}`] : []),
+      ...entityKeyHashes.map(hash => `${EPISODIC_ENTITY_HASH_PREFIX}${hash}`),
+    ]
     const summaryHash = createHash('sha256').update(`${input.kind}|${workspaceId}|${summary.toLowerCase()}`, 'utf8').digest('hex').slice(0, 24)
     const tagsJson = JSON.stringify(tags)
-    const memoryIdsJson = JSON.stringify(memoryIds)
+    const memoryIdsJson = JSON.stringify(storedLinks)
     const ftsContent = buildEpisodicFtsDocument(summary, tags, scene)
 
     const dupRow = prepare(
@@ -272,7 +366,21 @@ export class EpisodicTimelineStore {
       this.writesSincePrune = 0
       this.pruneExcessRowsWithStmt(prepare, this.maxEpisodes)
     }
-    return { id, occurredAt, occurredMs, sessionId, workspaceId, kind: input.kind, summary, tags, memoryIds, scene, createdAt: nowIso }
+    return {
+      id,
+      occurredAt,
+      occurredMs,
+      sessionId,
+      workspaceId,
+      kind: input.kind,
+      summary,
+      tags,
+      memoryIds,
+      ...(resolvedSourceKey !== undefined ? { sourceKey: resolvedSourceKey } : {}),
+      ...(entityKeyHashes.length > 0 ? { entityKeyHashes } : {}),
+      scene,
+      createdAt: nowIso,
+    }
   }
 
   /** 追加一条情景事件；若含高危凭据或正文为空则返回 undefined，绝不落盘泄密。 */
@@ -355,12 +463,23 @@ export class EpisodicTimelineStore {
     }, [])
   }
 
-  /** 在外部 `BEGIN IMMEDIATE` 事务内同步清理引用指定记忆 ID 的历史情景事件及其 FTS5 索引。 */
+  /**
+   * 在外部 `BEGIN IMMEDIATE` 事务内同步清理引用指定记忆 ID（及可选来源键/实体键哈希）的历史情景事件及其 FTS5 索引。
+   * @param db - 当前事务 SQLite 连接句柄。
+   * @param prepare - 事务预编译语句缓存访问器。
+   * @param ids - 待清除的记忆 ID 列表。
+   * @param extra - 可选同步清理的 `sourceKeys` / `sessionSeqs` / `entityKeyHashes` / `texts` 扩展条件。
+   * @returns 实际删除的情景事件条数。
+   */
   purgeByMemoryIdsInTx(
-    _db: DatabaseSync,
+    db: DatabaseSync,
     prepare: (sql: string) => StatementSync,
     ids: readonly string[],
+    extra?: Omit<EpisodicTombstonePurgeCriteria, 'memoryIds'>,
   ): number {
+    if (extra !== undefined) {
+      return this.purgeBySessionSeqsOrEntityHashesInTx(db, prepare, { ...extra, memoryIds: ids })
+    }
     const targetIds = new Set(ids.map(id => id.trim()).filter(id => id.length > 0))
     if (targetIds.size === 0) return 0
     const toDelete = new Set<string>()
@@ -373,7 +492,7 @@ export class EpisodicTimelineStore {
         for (const row of rows) {
           const eventId = typeof row.id === 'string' ? row.id : ''
           if (eventId.length === 0 || toDelete.has(eventId)) continue
-          const linked = parseJsonStringArray(row.memory_ids_json)
+          const linked = splitStoredMemoryLinks(parseJsonStringArray(row.memory_ids_json)).memoryIds
           if (linked.some(linkedId => targetIds.has(linkedId))) toDelete.add(eventId)
         }
       }
@@ -384,10 +503,129 @@ export class EpisodicTimelineStore {
       for (const row of rows) {
         const eventId = typeof row.id === 'string' ? row.id : ''
         if (eventId.length === 0) continue
-        const linked = parseJsonStringArray(row.memory_ids_json)
+        const linked = splitStoredMemoryLinks(parseJsonStringArray(row.memory_ids_json)).memoryIds
         if (linked.some(memId => targetIds.has(memId))) toDelete.add(eventId)
       }
     }
+    return this.deleteEventIdsWithStmt(prepare, toDelete)
+  }
+
+  /**
+   * 在外部 `BEGIN IMMEDIATE` 事务内按记忆 ID、会话来源键（`sessionId#seq`）或零明文实体键哈希原子清理 `cue`/`turn` 等历史情景事件及 FTS5 索引，
+   * 与 `executeForget` 事务共提交以彻底关闭 `<episodic_timeline_history>` 墓碑复活通道。
+   * @param _db - 当前事务 SQLite 连接句柄。
+   * @param prepare - 事务预编译语句缓存访问器。
+   * @param criteria - 记忆 ID、来源键、会话序号或实体键哈希清理条件。
+   * @returns 实际删除的情景事件条数。
+   */
+  purgeBySessionSeqsOrEntityHashesInTx(
+    _db: DatabaseSync,
+    prepare: (sql: string) => StatementSync,
+    criteria: EpisodicTombstonePurgeCriteria,
+  ): number {
+    const targetMemoryIds = new Set((criteria.memoryIds ?? []).map(id => id.trim()).filter(Boolean))
+    const targetSourceKeys = new Set((criteria.sourceKeys ?? []).map(key => key.trim()).filter(Boolean))
+    for (const entry of criteria.sessionSeqs ?? []) {
+      const sid = entry.sessionId.trim()
+      if (sid.length === 0) continue
+      for (const seq of entry.seqs) {
+        if (Number.isFinite(seq)) targetSourceKeys.add(`${sid}#${String(seq)}`)
+      }
+    }
+    const explicitEntityHashes = new Set((criteria.entityKeyHashes ?? []).map(h => h.trim().toLowerCase()).filter(Boolean))
+    const targetContentHashes = new Set<string>()
+    const textEntitySets: ReadonlySet<string>[] = []
+    for (const rawText of criteria.texts ?? []) {
+      const norm = normalizeEpisodicContentForHash(rawText)
+      if (norm.length > 0) targetContentHashes.add(hashEpisodicKey(norm))
+      const hashes = computeEpisodicEntityKeyHashes(rawText)
+      if (hashes.length > 0) textEntitySets.push(new Set(hashes))
+    }
+    if (
+      targetMemoryIds.size === 0
+      && targetSourceKeys.size === 0
+      && explicitEntityHashes.size === 0
+      && targetContentHashes.size === 0
+      && textEntitySets.length === 0
+    ) {
+      return 0
+    }
+
+    const allowedEntityKinds = new Set<EpisodicEventKind>(criteria.kinds ?? ['cue', 'turn'])
+    const toDelete = new Set<string>()
+    const rows = prepare(
+      'SELECT id, kind, session_id, summary, tags_json, memory_ids_json FROM episodic_events',
+    ).all() as Array<Record<string, unknown>>
+
+    for (const row of rows) {
+      const eventId = typeof row.id === 'string' ? row.id : ''
+      if (eventId.length === 0 || toDelete.has(eventId)) continue
+      const kind = parseEpisodeKind(row.kind)
+      const parsed = splitStoredMemoryLinks(parseJsonStringArray(row.memory_ids_json))
+
+      if (targetMemoryIds.size > 0 && parsed.memoryIds.some(memId => targetMemoryIds.has(memId))) {
+        toDelete.add(eventId)
+        continue
+      }
+      if (parsed.sourceKey !== undefined && targetSourceKeys.has(parsed.sourceKey)) {
+        toDelete.add(eventId)
+        continue
+      }
+      if (!allowedEntityKinds.has(kind)) continue
+      const rowSessionId = typeof row.session_id === 'string' ? row.session_id.trim() : ''
+      const rowTags = parseJsonStringArray(row.tags_json)
+      if (targetSourceKeys.size > 0 && hasMatchingSessionSeqTag(rowSessionId, rowTags, targetSourceKeys)) {
+        toDelete.add(eventId)
+        continue
+      }
+      const rowSummary = typeof row.summary === 'string' ? row.summary : ''
+      if (targetContentHashes.size > 0) {
+        const normSummary = normalizeEpisodicContentForHash(rowSummary)
+        if (normSummary.length > 0 && targetContentHashes.has(hashEpisodicKey(normSummary))) {
+          toDelete.add(eventId)
+          continue
+        }
+      }
+      const rowEntityHashes = parsed.entityKeyHashes.length > 0
+        ? parsed.entityKeyHashes
+        : computeEpisodicEntityKeyHashes(rowSummary, { tags: rowTags })
+      if (rowEntityHashes.length === 0) continue
+      if (explicitEntityHashes.size > 0 && rowEntityHashes.some(h => explicitEntityHashes.has(h))) {
+        toDelete.add(eventId)
+        continue
+      }
+      if (textEntitySets.length > 0) {
+        const rowHashSet = new Set(rowEntityHashes)
+        let matchedByText = false
+        for (const textHashes of textEntitySets) {
+          const requiredHits = textHashes.size >= 2 ? 2 : 1
+          let hits = 0
+          for (const h of textHashes) {
+            if (rowHashSet.has(h)) {
+              hits += 1
+              if (hits >= requiredHits) { matchedByText = true; break }
+            }
+          }
+          if (matchedByText) break
+        }
+        if (matchedByText) toDelete.add(eventId)
+      }
+    }
+    return this.deleteEventIdsWithStmt(prepare, toDelete)
+  }
+
+  /**
+   * 独立事务入口：按记忆 ID、会话序号或实体键哈希清理历史情景事件及 FTS5 索引；库不存在时零落盘返回 0。
+   * @param criteria - 记忆 ID、来源键、会话序号或实体键哈希清理条件。
+   * @returns 实际删除的情景事件条数。
+   */
+  purgeBySessionSeqsOrEntityHashes(criteria: EpisodicTombstonePurgeCriteria): number {
+    return this.coreDb.withDb('write-existing', () => (
+      this.coreDb.withImmediateTx((txDb, txPrepare) => this.purgeBySessionSeqsOrEntityHashesInTx(txDb, txPrepare, criteria))
+    )) ?? 0
+  }
+
+  private deleteEventIdsWithStmt(prepare: (sql: string) => StatementSync, toDelete: ReadonlySet<string>): number {
     if (toDelete.size === 0) return 0
     let removed = 0
     const deleteFts = prepare('DELETE FROM episodic_events_fts WHERE event_id = ?')
@@ -491,6 +729,7 @@ export class EpisodicTimelineStore {
   }
 
   private mapRow(row: Record<string, unknown>): EpisodicEventRecord {
+    const parsedLinks = splitStoredMemoryLinks(parseJsonStringArray(row.memory_ids_json))
     return {
       id: typeof row.id === 'string' ? row.id : '',
       occurredAt: typeof row.occurred_at === 'string' ? row.occurred_at : '',
@@ -500,7 +739,9 @@ export class EpisodicTimelineStore {
       kind: parseEpisodeKind(row.kind),
       summary: typeof row.summary === 'string' ? row.summary : '',
       tags: parseJsonStringArray(row.tags_json),
-      memoryIds: parseJsonStringArray(row.memory_ids_json) as MemoryId[],
+      memoryIds: parsedLinks.memoryIds,
+      ...(parsedLinks.sourceKey !== undefined ? { sourceKey: parsedLinks.sourceKey } : {}),
+      ...(parsedLinks.entityKeyHashes.length > 0 ? { entityKeyHashes: parsedLinks.entityKeyHashes } : {}),
       scene: typeof row.scene === 'string' ? row.scene : '',
       createdAt: typeof row.created_at === 'string' ? row.created_at : '',
     }

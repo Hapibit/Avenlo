@@ -1,12 +1,8 @@
 /**
- * Deterministic 0-LLM, 0-network adversarial benchmark CLI proving all 6 SOTA
+ * Deterministic 0-LLM, 0-network adversarial benchmark CLI proving all 9 SOTA
  * Harness Agent memory architecture capabilities (`packages/avenlo/memory`):
- *   S1: ts-rust-rewrite-vs-global-cpp-hijack
- *   S2: noise-1000-pollution-20-turn-stress
- *   S3: live-code-drift-auto-invalidation
- *   S4: multi-workspace-cross-scope-coexistence
- *   S5: cost-latency-kv-cache-stability
- *   S6: autonomous-recovery-and-causal-attribution
+ *   S1–S6: core isolation, pollution stress, code-drift, multi-workspace, KV-cache & causal attribution
+ *   S7–S9: bi-temporal ripple, directive shield/A-MAC/MemRL/firewall, tombstone & 2k scale tiering
  *
  * Run directly:
  *   `pnpm exec tsx scripts/eval-memory-sota.ts`
@@ -23,10 +19,7 @@ import { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import {
-  createAssistantMessage,
-  createToolResultMessage,
-  createUserMessage,
-  ToolCallId,
+  createAssistantMessage, createToolResultMessage, createUserMessage, ToolCallId,
 } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -42,20 +35,18 @@ import {
 } from '../packages/avenlo/memory/src/store-usage.ts'
 import type { MemoryId, MemoryRecord, MemoryView } from '../packages/avenlo/memory/src/types.ts'
 import {
-  buildSeedRecord,
-  CountingZeroCallAdapter,
-  extractSearchRecords,
-  extractTagContent,
-  percentile,
-  roundMs,
-  seedMemoryDocument,
-  withIsolatedCordisMemoryHost,
-  withNetworkSpy,
-  withTempDirectory,
+  buildSeedRecord, CountingZeroCallAdapter, extractSearchRecords, extractTagContent, percentile,
+  roundMs, seedMemoryDocument, withIsolatedCordisMemoryHost, withNetworkSpy, withTempDirectory,
   type WorkspaceRegistryEntry,
 } from './eval-memory-sota-helpers.ts'
+import {
+  evaluateMemorySotaOptThresholds, runScenario7, runScenario8, runScenario9,
+  type Scenario7Metrics, type Scenario8Metrics, type Scenario9Metrics,
+} from './eval-memory-sota-opt.ts'
 
-/** Canonical identifiers for the 6 adversarial SOTA memory scenarios. */
+export type { Scenario7Metrics, Scenario8Metrics, Scenario9Metrics } from './eval-memory-sota-opt.ts'
+
+/** Canonical identifiers for the 9 adversarial SOTA memory scenarios. */
 export type MemorySotaScenarioId =
   | 'ts-rust-rewrite-vs-global-cpp-hijack'
   | 'noise-1000-pollution-20-turn-stress'
@@ -63,6 +54,9 @@ export type MemorySotaScenarioId =
   | 'multi-workspace-cross-scope-coexistence'
   | 'cost-latency-kv-cache-stability'
   | 'autonomous-recovery-and-causal-attribution'
+  | 'bi-temporal-conflict-and-ripple'
+  | 'directive-shield-admission-memrl-firewall'
+  | 'tombstone-non-resurrection-and-scale-tiering'
 
 /** Configurable acceptance thresholds for regression detection across all 6 scenarios. */
 export interface MemorySotaThresholds {
@@ -171,12 +165,9 @@ export interface Scenario6Metrics {
 
 /** Strongly typed metrics union keyed by scenario execution. */
 export type ScenarioMetrics =
-  | Scenario1Metrics
-  | Scenario2Metrics
-  | Scenario3Metrics
-  | Scenario4Metrics
-  | Scenario5Metrics
-  | Scenario6Metrics
+  | Scenario1Metrics | Scenario2Metrics | Scenario3Metrics
+  | Scenario4Metrics | Scenario5Metrics | Scenario6Metrics
+  | Scenario7Metrics | Scenario8Metrics | Scenario9Metrics
 
 /** Structured outcome recorded for one adversarial SOTA scenario. */
 export interface MemorySotaScenarioResult<TMetrics extends ScenarioMetrics = ScenarioMetrics> {
@@ -189,7 +180,7 @@ export interface MemorySotaScenarioResult<TMetrics extends ScenarioMetrics = Sce
   readonly failures: readonly string[]
 }
 
-/** Aggregate metrics snapshot across all 6 SOTA scenarios for fast JSON inspection. */
+/** Aggregate metrics snapshot across all 9 SOTA scenarios for fast JSON inspection. */
 export interface MemorySotaSummaryMetrics {
   readonly s1: Scenario1Metrics
   readonly s2: Scenario2Metrics
@@ -197,6 +188,9 @@ export interface MemorySotaSummaryMetrics {
   readonly s4: Scenario4Metrics
   readonly s5: Scenario5Metrics
   readonly s6: Scenario6Metrics
+  readonly s7: Scenario7Metrics
+  readonly s8: Scenario8Metrics
+  readonly s9: Scenario9Metrics
 }
 
 /** Complete JSON-serializable report emitted by {@link runMemorySotaEvaluation}. */
@@ -1548,7 +1542,7 @@ async function runScenario6(thresholds: MemorySotaThresholds): Promise<ScenarioE
 /**
  * Evaluate a completed {@link MemorySotaEvalReport} against explicit {@link MemorySotaThresholds}
  * so regressions on any threshold deterministically fail the report.
- * @param report - Raw evaluation report produced by the 6 benchmark scenarios.
+ * @param report - Raw evaluation report produced by the 9 benchmark scenarios.
  * @param thresholds - Threshold configuration to enforce.
  * @returns Re-evaluated report with updated scenario failure flags and top-level `passed` status.
  */
@@ -1556,62 +1550,67 @@ export function evaluateMemorySotaThresholds(
   report: MemorySotaEvalReport,
   thresholds: MemorySotaThresholds = DEFAULT_MEMORY_SOTA_THRESHOLDS,
 ): MemorySotaEvalReport {
-  const s1Failures = [...(report.scenarios.find(s => s.id === 'ts-rust-rewrite-vs-global-cpp-hijack')?.failures ?? [])]
-  if (report.metrics.s1.globalCppInjectionRate > thresholds.maxGlobalCppInjectionRate) {
-    const msg = `threshold: globalCppInjectionRate=${report.metrics.s1.globalCppInjectionRate} > ${thresholds.maxGlobalCppInjectionRate}`
-    if (!s1Failures.includes(msg)) s1Failures.push(msg)
+  const addOnce = (list: string[], msg: string): void => { if (!list.includes(msg)) list.push(msg) }
+  const findFailures = (id: MemorySotaScenarioId): string[] => [
+    ...(report.scenarios.find(s => s.id === id)?.failures ?? []),
+  ]
+
+  const t = thresholds
+  const { s1, s2, s3, s4, s5 } = report.metrics
+  const s1Failures = findFailures('ts-rust-rewrite-vs-global-cpp-hijack')
+  if (s1.globalCppInjectionRate > t.maxGlobalCppInjectionRate) {
+    addOnce(s1Failures, `threshold: globalCppInjectionRate=${s1.globalCppInjectionRate} > ${t.maxGlobalCppInjectionRate}`)
   }
 
-  const s2Failures = [...(report.scenarios.find(s => s.id === 'noise-1000-pollution-20-turn-stress')?.failures ?? [])]
-  if (report.metrics.s2.pollutedBlockedFromCoreRate < thresholds.minPollutedBlockedFromCoreRate) {
-    const msg = `threshold: pollutedBlockedFromCoreRate=${report.metrics.s2.pollutedBlockedFromCoreRate} < ${thresholds.minPollutedBlockedFromCoreRate}`
-    if (!s2Failures.includes(msg)) s2Failures.push(msg)
+  const s2Failures = findFailures('noise-1000-pollution-20-turn-stress')
+  if (s2.pollutedBlockedFromCoreRate < t.minPollutedBlockedFromCoreRate) {
+    addOnce(s2Failures, `threshold: pollutedBlockedFromCoreRate=${s2.pollutedBlockedFromCoreRate} < ${t.minPollutedBlockedFromCoreRate}`)
   }
-  if (report.metrics.s2.pollutedBlockedFromRecallRate < thresholds.minPollutedBlockedFromRecallRate) {
-    const msg = `threshold: pollutedBlockedFromRecallRate=${report.metrics.s2.pollutedBlockedFromRecallRate} < ${thresholds.minPollutedBlockedFromRecallRate}`
-    if (!s2Failures.includes(msg)) s2Failures.push(msg)
+  if (s2.pollutedBlockedFromRecallRate < t.minPollutedBlockedFromRecallRate) {
+    addOnce(s2Failures, `threshold: pollutedBlockedFromRecallRate=${s2.pollutedBlockedFromRecallRate} < ${t.minPollutedBlockedFromRecallRate}`)
   }
-  if (report.metrics.s2.top3RecallRate < thresholds.minTop3RecallRate) {
-    const msg = `threshold: top3RecallRate=${report.metrics.s2.top3RecallRate} < ${thresholds.minTop3RecallRate}`
-    if (!s2Failures.includes(msg)) s2Failures.push(msg)
+  if (s2.top3RecallRate < t.minTop3RecallRate) {
+    addOnce(s2Failures, `threshold: top3RecallRate=${s2.top3RecallRate} < ${t.minTop3RecallRate}`)
   }
 
-  const s3Failures = [...(report.scenarios.find(s => s.id === 'live-code-drift-auto-invalidation')?.failures ?? [])]
-  if (report.metrics.s3.driftedPassiveBlockedRate < thresholds.minDriftedPassiveBlockedRate) {
-    const msg = `threshold: driftedPassiveBlockedRate=${report.metrics.s3.driftedPassiveBlockedRate} < ${thresholds.minDriftedPassiveBlockedRate}`
-    if (!s3Failures.includes(msg)) s3Failures.push(msg)
+  const s3Failures = findFailures('live-code-drift-auto-invalidation')
+  if (s3.driftedPassiveBlockedRate < t.minDriftedPassiveBlockedRate) {
+    addOnce(s3Failures, `threshold: driftedPassiveBlockedRate=${s3.driftedPassiveBlockedRate} < ${t.minDriftedPassiveBlockedRate}`)
   }
 
-  const s4Failures = [...(report.scenarios.find(s => s.id === 'multi-workspace-cross-scope-coexistence')?.failures ?? [])]
-  if (report.metrics.s4.healthFalsePositiveContradictions > thresholds.maxHealthFalsePositiveContradictions) {
-    const msg = `threshold: healthFalsePositiveContradictions=${report.metrics.s4.healthFalsePositiveContradictions} > ${thresholds.maxHealthFalsePositiveContradictions}`
-    if (!s4Failures.includes(msg)) s4Failures.push(msg)
+  const s4Failures = findFailures('multi-workspace-cross-scope-coexistence')
+  if (s4.healthFalsePositiveContradictions > t.maxHealthFalsePositiveContradictions) {
+    addOnce(s4Failures, `threshold: healthFalsePositiveContradictions=${s4.healthFalsePositiveContradictions} > ${t.maxHealthFalsePositiveContradictions}`)
   }
-  if (report.metrics.s4.crossWorkspaceLeakCount > thresholds.maxCrossWorkspaceLeakCount) {
-    const msg = `threshold: crossWorkspaceLeakCount=${report.metrics.s4.crossWorkspaceLeakCount} > ${thresholds.maxCrossWorkspaceLeakCount}`
-    if (!s4Failures.includes(msg)) s4Failures.push(msg)
+  if (s4.crossWorkspaceLeakCount > t.maxCrossWorkspaceLeakCount) {
+    addOnce(s4Failures, `threshold: crossWorkspaceLeakCount=${s4.crossWorkspaceLeakCount} > ${t.maxCrossWorkspaceLeakCount}`)
   }
 
-  const s5Failures = [...(report.scenarios.find(s => s.id === 'cost-latency-kv-cache-stability')?.failures ?? [])]
-  if (report.metrics.s5.recallP95Ms >= thresholds.maxRecallP95Ms) {
-    const msg = `threshold: recallP95Ms=${report.metrics.s5.recallP95Ms} >= ${thresholds.maxRecallP95Ms}`
-    if (!s5Failures.includes(msg)) s5Failures.push(msg)
+  const s5Failures = findFailures('cost-latency-kv-cache-stability')
+  if (s5.recallP95Ms >= thresholds.maxRecallP95Ms) {
+    addOnce(s5Failures, `threshold: recallP95Ms=${s5.recallP95Ms} >= ${thresholds.maxRecallP95Ms}`)
   }
-  if (report.metrics.s5.llmCallCount > thresholds.maxLlmCallCount) {
-    const msg = `threshold: llmCallCount=${report.metrics.s5.llmCallCount} > ${thresholds.maxLlmCallCount}`
-    if (!s5Failures.includes(msg)) s5Failures.push(msg)
+  if (s5.llmCallCount > thresholds.maxLlmCallCount) {
+    addOnce(s5Failures, `threshold: llmCallCount=${s5.llmCallCount} > ${thresholds.maxLlmCallCount}`)
   }
 
-  const s6Failures = [...(report.scenarios.find(s => s.id === 'autonomous-recovery-and-causal-attribution')?.failures ?? [])]
+  const s6Failures = findFailures('autonomous-recovery-and-causal-attribution')
   if (report.llmCallCount > thresholds.maxLlmCallCount) {
-    const msg = `threshold: total llmCallCount=${report.llmCallCount} > ${thresholds.maxLlmCallCount}`
-    if (!s6Failures.includes(msg)) s6Failures.push(msg)
+    addOnce(s6Failures, `threshold: total llmCallCount=${report.llmCallCount} > ${thresholds.maxLlmCallCount}`)
   }
   if (report.networkCallCount !== 0 || report.networkCallCount > thresholds.maxNetworkCallCount) {
-    const msg = `threshold: total networkCallCount=${report.networkCallCount} > ${thresholds.maxNetworkCallCount}`
-    if (!s6Failures.includes(msg)) s6Failures.push(msg)
+    addOnce(s6Failures, `threshold: total networkCallCount=${report.networkCallCount} > ${thresholds.maxNetworkCallCount}`)
   }
 
+  const optFailureMap = evaluateMemorySotaOptThresholds({
+    s7Failures: findFailures('bi-temporal-conflict-and-ripple'),
+    s8Failures: findFailures('directive-shield-admission-memrl-firewall'),
+    s9Failures: findFailures('tombstone-non-resurrection-and-scale-tiering'),
+    s7: report.metrics.s7,
+    s8: report.metrics.s8,
+    s9: report.metrics.s9,
+    thresholds,
+  })
   const failureMap = new Map<MemorySotaScenarioId, readonly string[]>([
     ['ts-rust-rewrite-vs-global-cpp-hijack', s1Failures],
     ['noise-1000-pollution-20-turn-stress', s2Failures],
@@ -1619,15 +1618,12 @@ export function evaluateMemorySotaThresholds(
     ['multi-workspace-cross-scope-coexistence', s4Failures],
     ['cost-latency-kv-cache-stability', s5Failures],
     ['autonomous-recovery-and-causal-attribution', s6Failures],
+    ...optFailureMap.entries(),
   ])
 
   const scenarios = report.scenarios.map((scenario) => {
     const failures = failureMap.get(scenario.id) ?? scenario.failures
-    return {
-      ...scenario,
-      failures,
-      passed: failures.length === 0,
-    }
+    return { ...scenario, failures, passed: failures.length === 0 }
   })
 
   const passedScenarios = scenarios.filter(s => s.passed).length
@@ -1647,7 +1643,7 @@ export function evaluateMemorySotaThresholds(
 }
 
 /**
- * Execute all 6 deterministic, 0-LLM, 0-network adversarial SOTA memory scenarios
+ * Execute all 9 deterministic, 0-LLM, 0-network adversarial SOTA memory scenarios
  * and evaluate them against the configured thresholds.
  * @param options - Optional threshold overrides.
  * @returns Structured pass/fail report and per-scenario quantitative metrics.
@@ -1668,10 +1664,13 @@ export async function runMemorySotaEvaluation(
     const s4 = await runScenario4(thresholds)
     const s5 = await runScenario5(thresholds)
     const s6 = await runScenario6(thresholds)
-    return [s1, s2, s3, s4, s5, s6] as const
+    const s7 = await runScenario7(thresholds)
+    const s8 = await runScenario8(thresholds)
+    const s9 = await runScenario9(thresholds)
+    return [s1, s2, s3, s4, s5, s6, s7, s8, s9] as const
   })
 
-  const [s1, s2, s3, s4, s5, s6] = executions
+  const [s1, s2, s3, s4, s5, s6, s7, s8, s9] = executions
   const scenarios: readonly MemorySotaScenarioResult[] = executions.map(item => item.result)
   const passedScenarios = scenarios.filter(s => s.passed).length
   const failedScenarios = scenarios.length - passedScenarios
@@ -1689,12 +1688,9 @@ export async function runMemorySotaEvaluation(
     networkCallCount,
     thresholds,
     metrics: {
-      s1: s1.result.metrics,
-      s2: s2.result.metrics,
-      s3: s3.result.metrics,
-      s4: s4.result.metrics,
-      s5: s5.result.metrics,
-      s6: s6.result.metrics,
+      s1: s1.result.metrics, s2: s2.result.metrics, s3: s3.result.metrics,
+      s4: s4.result.metrics, s5: s5.result.metrics, s6: s6.result.metrics,
+      s7: s7.result.metrics, s8: s8.result.metrics, s9: s9.result.metrics,
     },
     scenarios,
   }

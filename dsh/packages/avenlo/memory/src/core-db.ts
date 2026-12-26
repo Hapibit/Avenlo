@@ -4,8 +4,9 @@
  * 跨领域物理级联触发器、有界 WAL 连接池（LRU 上限 8 + `unref()` 空闲释放 + `statSync` 文件身份校验）、
  * 可嵌套 `BEGIN IMMEDIATE` 事务（内层自动降级 `SAVEPOINT`）与跨领域事件总线。
  */
-import { existsSync, mkdirSync, statSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { initAvenloCoreSchema } from './core-db-schema.ts'
 import { touchLruMap } from './internal-helpers.ts'
@@ -19,6 +20,10 @@ export const MAX_OPEN_CORE_DB_HANDLES = 8
 /** 单个池化核心 SQLite 句柄的默认空闲自动关闭阈值（毫秒）。 */
 export const DEFAULT_CORE_DB_IDLE_CLOSE_MS = 15_000
 const MAX_CACHED_STATEMENTS_PER_HANDLE = 96
+const READ_STAT_CACHE_TTL_MS = 250
+const MAX_READ_STAT_CACHE_ENTRIES = 64
+const NON_WINDOWS_MMAP_SIZE_BYTES = 134_217_728
+const DEFAULT_IDLE_VACUUM_PAGES = 200
 
 /** 跨领域变更广播支持的领域名。 */
 export type AvenloCoreDomain = 'memory' | 'companion' | 'pet' | 'commitments' | (string & {})
@@ -74,9 +79,69 @@ type DisposeReason = 'explicit' | 'lru' | 'idle' | 'identity' | 'upgrade' | 'err
 
 const coreDbPool = new Map<string, PooledCoreDbHandle>()
 const localWriteSeqByPath = new Map<string, number>()
+const readStatCache = new Map<string, { readonly identity: FileIdentity; readonly checkedAtMs: number }>()
+
+function invalidateReadStatCache(key?: string): void {
+  if (key === undefined) readStatCache.clear()
+  else readStatCache.delete(key)
+}
+
+function isInsideDir(targetPath: string, baseDir: string): boolean {
+  const rel = relative(resolve(baseDir), resolve(targetPath))
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+
+function isInMemorySqlitePath(filePath: string): boolean {
+  const trimmed = filePath.trim().toLowerCase()
+  if (trimmed.length === 0 || trimmed === ':memory:') return true
+  if (trimmed.startsWith('file::memory:')) return true
+  return trimmed.startsWith('file:') && /[?&]mode=memory(?:&|$)/iu.test(trimmed)
+}
+
+function resolveWithRealpathFallback(targetPath: string): string {
+  const resolved = resolve(targetPath)
+  const suffix: string[] = []
+  let cursor = resolved
+  while (!existsSync(cursor)) {
+    const parent = dirname(cursor)
+    if (parent === cursor) return resolved
+    suffix.unshift(relative(parent, cursor))
+    cursor = parent
+  }
+  try {
+    const realBase = realpathSync(cursor)
+    return suffix.length === 0 ? realBase : join(realBase, ...suffix)
+  } catch {
+    return resolved
+  }
+}
+
+/** 判断指定 SQLite 路径是否应强制禁用 `mmap_size`（Windows、空路径、内存库 URI 或临时目录及其真实路径）。 */
+export function shouldDisableSqliteMmap(filePath: string): boolean {
+  if (process.platform === 'win32' || isInMemorySqlitePath(filePath)) return true
+  const tmp = tmpdir()
+  if (isInsideDir(filePath, tmp)) return true
+  const realTmp = resolveWithRealpathFallback(tmp)
+  const realTarget = resolveWithRealpathFallback(filePath)
+  return isInsideDir(realTarget, realTmp) || isInsideDir(realTarget, tmp) || isInsideDir(filePath, realTmp)
+}
+
+function applyMmapPragma(db: DatabaseSync, filePath: string): void {
+  if (shouldDisableSqliteMmap(filePath)) {
+    db.exec('PRAGMA mmap_size = 0;')
+    return
+  }
+  try {
+    db.exec(`PRAGMA mmap_size = ${String(NON_WINDOWS_MMAP_SIZE_BYTES)};`)
+  } catch (error: unknown) {
+    console.warn('[avenlo-core-db] mmap_size fallback to 0:', error)
+    db.exec('PRAGMA mmap_size = 0;')
+  }
+}
 
 function bumpLocalWriteSeq(key: string): void {
   localWriteSeqByPath.set(key, (localWriteSeqByPath.get(key) ?? 0) + 1)
+  invalidateReadStatCache(key)
 }
 const coreDbCounters = {
   totalOpens: 0,
@@ -132,6 +197,21 @@ function readFileIdentity(filePath: string): FileIdentity | undefined {
   }
 }
 
+function readFileIdentityCached(key: string, filePath: string): FileIdentity | undefined {
+  const cached = readStatCache.get(key)
+  const now = Date.now()
+  if (cached !== undefined && now - cached.checkedAtMs < READ_STAT_CACHE_TTL_MS) {
+    return cached.identity
+  }
+  const identity = readFileIdentity(filePath)
+  if (identity === undefined) {
+    readStatCache.delete(key)
+    return undefined
+  }
+  touchLruMap(readStatCache, key, { identity, checkedAtMs: now }, MAX_READ_STAT_CACHE_ENTRIES)
+  return identity
+}
+
 function sameIdentity(a: FileIdentity, b: FileIdentity): boolean {
   return a.dev === b.dev
     && a.ino === b.ino
@@ -154,6 +234,7 @@ function clearIdleTimer(handle: PooledCoreDbHandle): void {
 
 function disposeHandle(handle: PooledCoreDbHandle, reason: DisposeReason): void {
   clearIdleTimer(handle)
+  invalidateReadStatCache(handle.key)
   if (coreDbPool.get(handle.key) === handle) coreDbPool.delete(handle.key)
   handle.statements.clear()
   closeSqliteSafely(handle.db)
@@ -202,10 +283,20 @@ function prepareCached(handle: PooledCoreDbHandle, sql: string): StatementSync {
   return compiled
 }
 
-function applyWritablePragmas(db: DatabaseSync): void {
-  db.exec('PRAGMA foreign_keys = ON;')
+function applyCommonPragmas(db: DatabaseSync, filePath: string): void {
   db.exec('PRAGMA busy_timeout = 5000;')
+  db.exec('PRAGMA cache_size = -32000;')
   db.exec('PRAGMA temp_store = MEMORY;')
+  applyMmapPragma(db, filePath)
+}
+
+function applyWritablePragmas(db: DatabaseSync, filePath: string): void {
+  applyCommonPragmas(db, filePath)
+  db.exec('PRAGMA foreign_keys = ON;')
+  const pageCountRow = db.prepare('PRAGMA page_count').get() as { page_count?: number } | undefined
+  if ((pageCountRow?.page_count ?? 0) === 0) {
+    db.exec('PRAGMA auto_vacuum = INCREMENTAL;')
+  }
   try {
     db.exec('PRAGMA journal_mode = WAL;')
   } catch (error: unknown) {
@@ -213,6 +304,7 @@ function applyWritablePragmas(db: DatabaseSync): void {
       throw error
     }
   }
+  db.exec('PRAGMA wal_autocheckpoint = 1000;')
   db.exec('PRAGMA synchronous = NORMAL;')
 }
 
@@ -227,12 +319,11 @@ function openFreshPooledHandle(
   try {
     if (mode === 'readonly') {
       db = new DatabaseSync(filePath, { readOnly: true, timeout: 5000 })
-      db.exec('PRAGMA busy_timeout = 5000;')
-      db.exec('PRAGMA temp_store = MEMORY;')
+      applyCommonPragmas(db, filePath)
     } else {
       if (mode === 'write-create') mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 })
       db = new DatabaseSync(filePath, { timeout: 5000 })
-      applyWritablePragmas(db)
+      applyWritablePragmas(db, filePath)
       initAvenloCoreSchema(db)
     }
     const identity = readFileIdentity(filePath)
@@ -277,16 +368,20 @@ function acquirePooledHandle(
   mode: 'readonly' | 'write-existing' | 'write-create',
   idleCloseMs: number,
   onError?: (error: unknown) => void,
+  useReadStatCache = false,
 ): PooledCoreDbHandle | undefined {
   const resolvedPath = resolve(filePath)
   const key = canonicalDbKey(resolvedPath)
+  if (mode !== 'readonly') invalidateReadStatCache(key)
   const existing = coreDbPool.get(key)
   if (existing !== undefined) {
     if (existing.txDepth > 0) {
       coreDbCounters.handleHits += 1
       return existing
     }
-    const currentIdentity = readFileIdentity(resolvedPath)
+    const currentIdentity = mode === 'readonly' && useReadStatCache
+      ? readFileIdentityCached(key, resolvedPath)
+      : readFileIdentity(resolvedPath)
     if (currentIdentity === undefined || !sameIdentity(existing.identity, currentIdentity)) {
       disposeHandle(existing, 'identity')
     } else if (mode !== 'readonly' && existing.readOnly) {
@@ -304,13 +399,14 @@ function acquirePooledHandle(
 }
 
 /**
- * 若磁盘文件被外部删除或替换，立即淘汰池化旧句柄。
+ * 若磁盘文件被外部删除或替换，立即淘汰池化旧句柄（绕过读路径 stat TTL 缓存）。
  * @param targetPath - 数据库文件路径或所在目录。
  * @returns 磁盘上存在有效数据库文件时返回 `true`。
  */
 export function evictCoreDbIfMissing(targetPath: string): boolean {
   const filePath = resolveCoreDbPath(targetPath)
   const key = canonicalDbKey(filePath)
+  invalidateReadStatCache(key)
   const existing = coreDbPool.get(key)
   const identity = readFileIdentity(filePath)
   if (identity === undefined) {
@@ -331,7 +427,9 @@ export function evictCoreDbIfMissing(targetPath: string): boolean {
 export function closeCoreDb(targetPath?: string): boolean {
   if (targetPath === undefined) return closeAllCoreDbs() > 0
   const filePath = resolveCoreDbPath(targetPath)
-  const handle = coreDbPool.get(canonicalDbKey(filePath))
+  const key = canonicalDbKey(filePath)
+  invalidateReadStatCache(key)
+  const handle = coreDbPool.get(key)
   if (handle === undefined) return false
   disposeHandle(handle, 'explicit')
   return true
@@ -342,6 +440,7 @@ export function closeCoreDb(targetPath?: string): boolean {
  * @returns 实际关闭的句柄数量。
  */
 export function closeAllCoreDbs(): number {
+  invalidateReadStatCache()
   const handles = [...coreDbPool.values()]
   for (const handle of handles) disposeHandle(handle, 'explicit')
   return handles.length
@@ -422,17 +521,11 @@ export class AvenloCoreDbService {
     return prepareCached(handle, sql)
   }
 
-  /**
-   * 在受控句柄上执行读写或纯只读回调（`readonly` / `write-existing` 在文件缺失时零落盘返回 `undefined`）。
-   * @param mode - 句柄访问模式。
-   * @param fn - 数据库操作回调。
-   * @param onError - 可选异常回调。
-   * @returns 回调返回值，或缺失/异常时的 `undefined`。
-   */
-  withDb<T>(
+  private withDbInternal<T>(
     mode: 'readonly' | 'write-existing' | 'write-create',
     fn: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T,
-    onError?: (error: unknown) => void,
+    onError: ((error: unknown) => void) | undefined,
+    useReadStatCache: boolean,
   ): T | undefined {
     if (this.closed) return undefined
     let handle: PooledCoreDbHandle | undefined
@@ -441,7 +534,7 @@ export class AvenloCoreDbService {
       handle = acquirePooledHandle(this.dbPath, mode, this.idleCloseMs, (err) => {
         openFailure.hasError = true
         openFailure.error = err
-      })
+      }, useReadStatCache)
       if (handle === undefined) {
         if (openFailure.hasError) onError?.(openFailure.error)
         return undefined
@@ -469,14 +562,36 @@ export class AvenloCoreDbService {
   }
 
   /**
-   * 纯只读查询辅助：数据库文件尚未创建时零落盘直接返回 `fallback`。
+   * 在受控句柄上执行读写或纯只读回调（`readonly` / `write-existing` 在文件缺失时零落盘返回 `undefined`）。
+   * @param mode - 句柄访问模式。
+   * @param fn - 数据库操作回调。
+   * @param onError - 可选异常回调。
+   * @returns 回调返回值，或缺失/异常时的 `undefined`。
+   */
+  withDb<T>(
+    mode: 'readonly' | 'write-existing' | 'write-create',
+    fn: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T,
+    onError?: (error: unknown) => void,
+  ): T | undefined {
+    return this.withDbInternal(mode, fn, onError, false)
+  }
+
+  /**
+   * 纯只读查询辅助：数据库文件尚未创建时零落盘直接返回 `fallback`（带 250ms 读路径 stat TTL 缓存）。
    * @param fn - 只读查询回调。
    * @param fallback - 文件不存在或查询降级时的回退值。
    * @returns 查询结果或回退值。
    */
   withRead<T>(fn: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T, fallback: T): T {
-    if (this.closed || !existsSync(this.dbPath)) return fallback
-    const result = this.withDb('readonly', fn)
+    if (this.closed) return fallback
+    const key = canonicalDbKey(this.dbPath)
+    const identity = readFileIdentityCached(key, this.dbPath)
+    if (identity === undefined) {
+      const existing = coreDbPool.get(key)
+      if (existing !== undefined && existing.txDepth === 0) disposeHandle(existing, 'identity')
+      return fallback
+    }
+    const result = this.withDbInternal('readonly', fn, undefined, true)
     return result === undefined ? fallback : result
   }
 
@@ -558,6 +673,54 @@ export class AvenloCoreDbService {
       db.exec(`PRAGMA wal_checkpoint(${mode})`)
       return true
     }) ?? false
+  }
+
+  /**
+   * 在空闲窗口安全执行 `PRAGMA optimize`、`PRAGMA wal_checkpoint(PASSIVE)` 与增量页回收。
+   * 增量回收前强制 `PRAGMA mmap_size = 0`，避免 Windows NTFS 或内存映射冲突。
+   * @param options - 可选维护配置（`vacuumPages` 指定增量回收页数上限，默认 200）。
+   * @returns 各项维护步骤是否执行成功。
+   */
+  runIdleMaintenance(options?: { readonly vacuumPages?: number }): {
+    readonly optimized: boolean
+    readonly checkpointed: boolean
+    readonly vacuumed: boolean
+  } {
+    const empty = { optimized: false, checkpointed: false, vacuumed: false }
+    if (this.closed || !existsSync(this.dbPath)) return empty
+    const reqPages = options?.vacuumPages
+    const vacuumPages = reqPages !== undefined && Number.isFinite(reqPages)
+      ? Math.max(0, Math.trunc(reqPages))
+      : DEFAULT_IDLE_VACUUM_PAGES
+    return this.withDb('write-existing', (db) => {
+      let optimized = false
+      let checkpointed = false
+      let vacuumed = false
+      try {
+        db.exec('PRAGMA optimize;')
+        optimized = true
+      } catch (error: unknown) {
+        console.warn('[avenlo-core-db] PRAGMA optimize warning:', error)
+      }
+      try {
+        db.exec('PRAGMA wal_checkpoint(PASSIVE);')
+        checkpointed = true
+      } catch (error: unknown) {
+        console.warn('[avenlo-core-db] wal_checkpoint(PASSIVE) warning:', error)
+      }
+      if (vacuumPages > 0) {
+        try {
+          db.exec('PRAGMA mmap_size = 0;')
+          db.exec(`PRAGMA incremental_vacuum(${String(vacuumPages)});`)
+          vacuumed = true
+        } catch (error: unknown) {
+          console.warn('[avenlo-core-db] incremental_vacuum warning:', error)
+        } finally {
+          applyMmapPragma(db, this.dbPath)
+        }
+      }
+      return { optimized, checkpointed, vacuumed }
+    }) ?? empty
   }
 
   /**

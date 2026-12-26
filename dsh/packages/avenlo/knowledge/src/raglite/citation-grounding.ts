@@ -283,7 +283,7 @@ async function extractQuoteSpanFromBytes(
     }
     case 'csv':
     case 'tsv': {
-      const lines = await extractCsvLines(bytes, format, raw => decodeSourceTextAsync(raw, signal), signal)
+      const lines = await extractCsvLines(bytes, format, undefined, signal)
       const mapped = mapNumberedLinesSpan(lines, quote, baseLine)
       return {
         span: mapped,

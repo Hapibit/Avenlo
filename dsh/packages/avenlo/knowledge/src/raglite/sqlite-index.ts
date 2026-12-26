@@ -4,7 +4,8 @@
  */
 
 import { mkdirSync, statSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import { dirname, resolve, sep } from 'node:path'
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import {
   hasOrderedProximity,
@@ -576,7 +577,7 @@ function openRagliteDb(dbPath: string): DatabaseSync {
   mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 })
   const db = new DatabaseSync(filePath, { timeout: 5000 })
   try {
-    ensureRagliteSchema(db)
+    ensureRagliteSchema(db, filePath)
   } catch (error) {
     closeDbQuietly(db)
     throw error
@@ -684,7 +685,60 @@ function migrateRagliteSchemaV2ToV3(db: DatabaseSync): void {
   }
 }
 
-function ensureRagliteSchema(db: DatabaseSync): void {
+const RAGLITE_SQLITE_CACHE_SIZE_KB = -32000
+const RAGLITE_SQLITE_WAL_AUTOCHECKPOINT = 1000
+const RAGLITE_SQLITE_POSIX_MMAP_BYTES = 64 * 1024 * 1024
+
+function isTempOrMemorySqlitePath(dbPath: string, platform: NodeJS.Platform): boolean {
+  const trimmed = dbPath.trim()
+  if (trimmed.length === 0 || trimmed === ':memory:' || /^file::memory:/iu.test(trimmed)) return true
+  const resolved = resolve(trimmed)
+  const tempRoot = resolve(tmpdir())
+  const normPath = platform === 'win32' ? resolved.toLowerCase() : resolved
+  const normTemp = platform === 'win32' ? tempRoot.toLowerCase() : tempRoot
+  return normPath === normTemp || normPath.startsWith(`${normTemp}${sep}`)
+}
+
+/**
+ * Compute the safe SQLite `PRAGMA mmap_size` byte budget for a RAGLite database path.
+ * Forces `0` on Windows (`win32`) and temporary or in-memory databases; returns a bounded 64 MiB limit
+ * only on non-Windows persistent databases.
+ * @param dbPath - Resolved SQLite database file path.
+ * @param platform - Target OS platform (defaults to `process.platform`).
+ * @returns Non-negative byte size passed to `PRAGMA mmap_size`.
+ */
+export function resolveRagliteSqliteMmapSize(
+  dbPath: string,
+  platform: NodeJS.Platform = process.platform,
+): number {
+  if (platform === 'win32' || isTempOrMemorySqlitePath(dbPath, platform)) return 0
+  return RAGLITE_SQLITE_POSIX_MMAP_BYTES
+}
+
+/** Snapshot of active per-connection SQLite performance pragmas on a RAGLite database handle. */
+export interface RagliteSqlitePragmas {
+  readonly cacheSize: number
+  readonly tempStore: number
+  readonly walAutocheckpoint: number
+  readonly mmapSize: number
+}
+
+/**
+ * Open (or reuse) a RAGLite SQLite connection and read its active performance PRAGMA settings.
+ * @param dbPath - Path to the RAGLite SQLite database file.
+ * @returns Active `cache_size`, `temp_store`, `wal_autocheckpoint`, and `mmap_size` pragma values.
+ */
+export function inspectRagliteSqlitePragmas(dbPath: string): RagliteSqlitePragmas {
+  return withRagliteDb(dbPath, (db) => {
+    const cacheSize = Number(db.prepare('PRAGMA cache_size').get()?.cache_size ?? 0)
+    const tempStore = Number(db.prepare('PRAGMA temp_store').get()?.temp_store ?? 0)
+    const walAutocheckpoint = Number(db.prepare('PRAGMA wal_autocheckpoint').get()?.wal_autocheckpoint ?? 0)
+    const mmapSize = Number(db.prepare('PRAGMA mmap_size').get()?.mmap_size ?? 0)
+    return { cacheSize, tempStore, walAutocheckpoint, mmapSize }
+  })
+}
+
+function ensureRagliteSchema(db: DatabaseSync, dbPath: string): void {
   db.exec('PRAGMA busy_timeout = 5000;')
   const rawAppId = db.prepare('PRAGMA application_id').get()?.application_id
   const rawVersion = db.prepare('PRAGMA user_version').get()?.user_version
@@ -712,7 +766,14 @@ function ensureRagliteSchema(db: DatabaseSync): void {
     throw new RagliteSchemaError('knowledge: RAGLite 数据库缺失有效 schema user_version，拒绝覆盖既有对象。')
   }
 
-  db.exec('PRAGMA synchronous = NORMAL;')
+  const mmapSize = resolveRagliteSqliteMmapSize(dbPath)
+  db.exec(`
+    PRAGMA synchronous = NORMAL;
+    PRAGMA cache_size = ${RAGLITE_SQLITE_CACHE_SIZE_KB};
+    PRAGMA temp_store = MEMORY;
+    PRAGMA wal_autocheckpoint = ${RAGLITE_SQLITE_WAL_AUTOCHECKPOINT};
+    PRAGMA mmap_size = ${mmapSize};
+  `)
   if (appId === RAGLITE_APP_ID && version === RAGLITE_SCHEMA_VERSION) return
   db.exec('PRAGMA journal_mode = WAL;')
 

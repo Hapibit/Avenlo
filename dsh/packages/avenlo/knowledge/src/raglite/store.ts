@@ -3,32 +3,18 @@ import { join, resolve } from 'node:path'
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { z } from 'zod'
 import {
-  DEFAULT_MAX_FILE_BYTES,
-  type KnowledgeSearchOptions,
-  type KnowledgeSyncOptions,
-  type WorkspaceKnowledgeAccess,
+  DEFAULT_MAX_FILE_BYTES, type KnowledgeSearchOptions, type KnowledgeSyncOptions, type WorkspaceKnowledgeAccess,
 } from '../access.ts'
 import { reportKnowledgeUnexpectedFallback } from '../events.ts'
 import {
-  detectKnowledgeFormat,
-  type DocumentSliceRequest,
-  extractDocumentOutline,
-  parseDocumentBytes,
-  type ParsedDocumentResult,
-  readDocumentSlice,
+  detectKnowledgeFormat, type DocumentSliceRequest, extractDocumentOutline,
+  parseDocumentBytes, type ParsedDocumentResult, readDocumentSlice,
 } from '../parsers.ts'
-import { mapWithBoundedConcurrency, pickDefined } from '../shared/utils.ts'
+import { ByteBudgetSemaphore, mapWithByteBudget, trySliceVerifiedPlainText } from '../parsers-streaming.ts'
+import { pickDefined } from '../shared/utils.ts'
 import type {
-  KnowledgeFileFormat,
-  KnowledgeFilePage,
-  KnowledgeOutlineResult,
-  KnowledgePdfOcr,
-  KnowledgeReadResult,
-  KnowledgeSearchHit,
-  KnowledgeSearchResponse,
-  KnowledgeStatus,
-  KnowledgeSyncSummary,
-  KnowledgeUploadReceipt,
+  KnowledgeFileFormat, KnowledgeFilePage, KnowledgeOutlineResult, KnowledgePdfOcr, KnowledgeReadResult,
+  KnowledgeSearchHit, KnowledgeSearchResponse, KnowledgeStatus, KnowledgeSyncSummary, KnowledgeUploadReceipt,
 } from '../types.ts'
 import { KnowledgeUploadError, type WorkspaceKnowledgeUpload } from '../upload.ts'
 import { resolveInsideWorkspace } from '../workspace.ts'
@@ -48,6 +34,7 @@ import {
   isMissing,
   logicalLibraryOriginalPath,
   logicalOriginalPath,
+  openVerifiedOriginalHandle,
   originalRevisionId,
   readStoredOriginal,
   resolveUploadLogicalPath,
@@ -78,17 +65,8 @@ import {
   versionConflict,
 } from './store-manifest.ts'
 
-export {
-  createNodeRagliteEngine,
-  type RagliteEngine,
-  type RagliteEngineSearchOutcome,
-  ragliteReadBatchScope,
-  type RagliteReadBatchScope,
-  ragliteSearchBatchScope,
-  type RagliteSearchBatchScope,
-}
-
-const SYNC_CONCURRENCY = 4
+export { createNodeRagliteEngine, ragliteReadBatchScope, ragliteSearchBatchScope }
+export type { RagliteEngine, RagliteEngineSearchOutcome, RagliteReadBatchScope, RagliteSearchBatchScope }
 
 /** Host-selected storage and extraction settings for the registered workspace or standalone library. */
 export interface RagliteWorkspaceStoreOptions {
@@ -114,6 +92,7 @@ export class RagliteWorkspaceStore implements WorkspaceKnowledgeAccess {
   private readonly activeMutations = new Set<Promise<unknown>>()
   private readonly activeReads = new Set<Promise<unknown>>()
   private readonly statusListeners = new Set<() => void>()
+  private readonly syncBudget = new ByteBudgetSemaphore()
   private manifestCache: ManifestCacheEntry | undefined
   private closed = false
 
@@ -755,22 +734,25 @@ export class RagliteWorkspaceStore implements WorkspaceKnowledgeAccess {
         | { readonly kind: 'revoked'; readonly source: Source }
         | { readonly kind: 'reindexed'; readonly previous: Source; readonly next: Source }
         | { readonly kind: 'unchanged' }
-      const outcomes = await mapWithBoundedConcurrency(targets, SYNC_CONCURRENCY, signal, async (source): Promise<SyncFileOutcome> => {
-        try {
-          await checkStoredOriginal(this.directory, source.path, source.current, signal)
-        } catch (error) {
-          if (!(error instanceof UnavailableOriginalError)) throw error
-          return { kind: 'revoked', source }
-        }
-        const ocr = this.currentPdfOcr()
-        const retryOcr = ocr !== undefined && (source.ocrKey !== ocr.key || options.retryFailedOcr !== false)
-          && (source.status === 'ocr_required' || !!source.blankPages?.length || source.diagnostic === OCR_INCOMPLETE)
-        if (source.pendingIndex || source.status === 'error' || retryOcr || this.needsVectors(source)) {
-          const next = await this.indexSource(source, signal, validateWorkspace, undefined, snapshotFiles, retryOcr)
-          return { kind: 'reindexed', previous: source, next }
-        }
-        return { kind: 'unchanged' }
-      })
+      const outcomes = await mapWithByteBudget(
+        targets, this.syncBudget, source => source.current.size, signal,
+        async (source): Promise<SyncFileOutcome> => {
+          try {
+            await checkStoredOriginal(this.directory, source.path, source.current, signal)
+          } catch (error) {
+            if (!(error instanceof UnavailableOriginalError)) throw error
+            return { kind: 'revoked', source }
+          }
+          const ocr = this.currentPdfOcr()
+          const retryOcr = ocr !== undefined && (source.ocrKey !== ocr.key || options.retryFailedOcr !== false)
+            && (source.status === 'ocr_required' || !!source.blankPages?.length || source.diagnostic === OCR_INCOMPLETE)
+          if (source.pendingIndex || source.status === 'error' || retryOcr || this.needsVectors(source)) {
+            const next = await this.indexSource(source, signal, validateWorkspace, undefined, snapshotFiles, retryOcr)
+            return { kind: 'reindexed', previous: source, next }
+          }
+          return { kind: 'unchanged' }
+        },
+      )
       for (const outcome of outcomes) {
         if (outcome.kind === 'revoked') {
           this.revoke(manifest, outcome.source)
@@ -1001,6 +983,14 @@ export class RagliteWorkspaceStore implements WorkspaceKnowledgeAccess {
           }),
         }
       }
+    }
+    if (parsed === undefined && source.format === 'text' && slice.sheet === undefined
+      && (batchKey === undefined || !readBatch?.originals.has(batchKey))) {
+      const streamed = await trySliceVerifiedPlainText(
+        () => openVerifiedOriginalHandle(this.directory, path, source.current, this.maxFileBytes, signal),
+        source.current.size, slice.startLine, slice.endLine, signal,
+      )
+      if (streamed !== null) parsed = { format: 'text', ...streamed }
     }
     if (parsed === undefined) {
       let bytes = batchKey === undefined ? undefined : readBatch?.originals.get(batchKey)

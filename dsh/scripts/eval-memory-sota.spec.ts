@@ -1,7 +1,7 @@
 /**
- * Unit & integration verification for the 6-scenario SOTA memory adversarial benchmark CLI
+ * Unit & integration verification for the 9-scenario SOTA memory adversarial benchmark CLI
  * (`scripts/eval-memory-sota.ts`), covering:
- *   - All 6 killer scenarios passing deterministically with 0 LLM / 0 network calls
+ *   - All 9 killer scenarios (`S1`–`S9`) passing deterministically with 0 LLM / 0 network calls
  *   - JSON report schema & summary metrics contract (`--json` parity)
  *   - Regression threshold detection (`evaluateMemorySotaThresholds`)
  */
@@ -16,19 +16,24 @@ import {
   type MemorySotaEvalReport,
 } from './eval-memory-sota.ts'
 
-describe('eval-memory-sota (6-scenario adversarial memory benchmark)', () => {
-  it('passes all 6 SOTA killer scenarios with 0 LLM calls, 0 network calls, and valid metrics', async () => {
+describe('eval-memory-sota (9-scenario adversarial memory benchmark)', () => {
+  it('passes all 9 SOTA killer scenarios with 0 LLM calls, 0 network calls, and valid metrics', async () => {
     const report = await runMemorySotaEvaluation({
       thresholds: { maxRecallP95Ms: 100 },
     })
 
     expect(report.passed).toBe(true)
-    expect(report.totalScenarios).toBe(6)
-    expect(report.passedScenarios).toBe(6)
+    expect(report.totalScenarios).toBe(9)
+    expect(report.passedScenarios).toBe(9)
     expect(report.failedScenarios).toBe(0)
     expect(report.llmCallCount).toBe(0)
     expect(report.networkCallCount).toBe(0)
-    expect(report.scenarios).toHaveLength(6)
+    expect(report.scenarios).toHaveLength(9)
+    expect(report.scenarios.map(s => s.id)).toEqual(expect.arrayContaining([
+      'bi-temporal-conflict-and-ripple',
+      'directive-shield-admission-memrl-firewall',
+      'tombstone-non-resurrection-and-scale-tiering',
+    ]))
 
     // S1: TS->Rust rewrite vs global C++ hijack
     expect(report.metrics.s1.globalCppCount).toBe(10)
@@ -74,14 +79,40 @@ describe('eval-memory-sota (6-scenario adversarial memory benchmark)', () => {
     expect(report.metrics.s6.pinnedPenaltyDelta).toBe(0)
     expect(report.metrics.s6.ownerUiPenaltyDelta).toBe(0)
     expect(report.metrics.s6.recoveryCircuitBrokenAfterRegression).toBe(true)
+
+    // S7: Bi-temporal conflict convergence & causal belief ripple
+    expect(report.metrics.s7.ghostLeakedInPresent).toBe(0)
+    expect(report.metrics.s7.historicalAdmittedAndTagged).toBe(true)
+    expect(report.metrics.s7.coreMemoryKvUnchanged).toBe(true)
+    expect(report.metrics.s7.conflictGuardVerified).toBe(true)
+    expect(report.metrics.s7.rippleRefuted).toBe(true)
+    expect(report.metrics.s7.ripplePersisted).toBe(true)
+    expect(report.metrics.s7.llmCallCount).toBe(0)
+
+    // S8: Directive shield, A-MAC admission, single-pass MemRL & scoped feedback firewall
+    expect(report.metrics.s8.directiveShieldCount).toBe(4)
+    expect(report.metrics.s8.amacVerified).toBe(true)
+    expect(report.metrics.s8.memrlVerified).toBe(true)
+    expect(report.metrics.s8.firewallAndBlameVerified).toBe(true)
+    expect(report.metrics.s8.llmCallCount).toBe(0)
+
+    // S9: Tombstone non-resurrection & 2,000-record scale tiering
+    expect(report.metrics.s9.resurrectedCount).toBe(0)
+    expect(report.metrics.s9.tombstoneHashIndexUsed).toBe(true)
+    expect(report.metrics.s9.seededRecords).toBe(2000)
+    expect(report.metrics.s9.recallP95Ms).toBeLessThan(100)
+    expect(report.metrics.s9.singleRowMutationVerified).toBe(true)
+    expect(report.metrics.s9.omittedBucketsVerified).toBe(true)
+    expect(report.metrics.s9.ledgerAndColdTierVerified).toBe(true)
+    expect(report.metrics.s9.llmCallCount).toBe(0)
   }, 60_000)
 
   it('detects regressions when any scenario metric violates configured thresholds', () => {
     const baseline: MemorySotaEvalReport = {
       generatedAt: '2026-12-10T00:00:00.000Z',
       passed: true,
-      totalScenarios: 6,
-      passedScenarios: 6,
+      totalScenarios: 9,
+      passedScenarios: 9,
       failedScenarios: 0,
       totalDurationMs: 500,
       llmCallCount: 0,
@@ -139,6 +170,33 @@ describe('eval-memory-sota (6-scenario adversarial memory benchmark)', () => {
           pinnedPenaltyDelta: 0,
           ownerUiPenaltyDelta: 0,
           recoveryCircuitBrokenAfterRegression: true,
+        },
+        s7: {
+          ghostLeakedInPresent: 0,
+          historicalAdmittedAndTagged: true,
+          coreMemoryKvUnchanged: true,
+          conflictGuardVerified: true,
+          rippleRefuted: true,
+          ripplePersisted: true,
+          llmCallCount: 0,
+        },
+        s8: {
+          directiveShieldCount: 4,
+          amacVerified: true,
+          memrlVerified: true,
+          firewallAndBlameVerified: true,
+          llmCallCount: 0,
+        },
+        s9: {
+          resurrectedCount: 0,
+          tombstoneHashIndexUsed: true,
+          seededRecords: 2000,
+          recallP50Ms: 3,
+          recallP95Ms: 8,
+          singleRowMutationVerified: true,
+          omittedBucketsVerified: true,
+          ledgerAndColdTierVerified: true,
+          llmCallCount: 0,
         },
       },
       scenarios: [
@@ -242,13 +300,64 @@ describe('eval-memory-sota (6-scenario adversarial memory benchmark)', () => {
           },
           failures: [],
         },
+        {
+          id: 'bi-temporal-conflict-and-ripple',
+          label: 'S7',
+          passed: true,
+          durationMs: 10,
+          summary: 'ok',
+          metrics: {
+            ghostLeakedInPresent: 0,
+            historicalAdmittedAndTagged: true,
+            coreMemoryKvUnchanged: true,
+            conflictGuardVerified: true,
+            rippleRefuted: true,
+            ripplePersisted: true,
+            llmCallCount: 0,
+          },
+          failures: [],
+        },
+        {
+          id: 'directive-shield-admission-memrl-firewall',
+          label: 'S8',
+          passed: true,
+          durationMs: 10,
+          summary: 'ok',
+          metrics: {
+            directiveShieldCount: 4,
+            amacVerified: true,
+            memrlVerified: true,
+            firewallAndBlameVerified: true,
+            llmCallCount: 0,
+          },
+          failures: [],
+        },
+        {
+          id: 'tombstone-non-resurrection-and-scale-tiering',
+          label: 'S9',
+          passed: true,
+          durationMs: 10,
+          summary: 'ok',
+          metrics: {
+            resurrectedCount: 0,
+            tombstoneHashIndexUsed: true,
+            seededRecords: 2000,
+            recallP50Ms: 3,
+            recallP95Ms: 8,
+            singleRowMutationVerified: true,
+            omittedBucketsVerified: true,
+            ledgerAndColdTierVerified: true,
+            llmCallCount: 0,
+          },
+          failures: [],
+        },
       ],
     }
 
     const regressed = evaluateMemorySotaThresholds(baseline)
     expect(regressed.passed).toBe(false)
     expect(regressed.failedScenarios).toBe(3)
-    expect(regressed.passedScenarios).toBe(3)
+    expect(regressed.passedScenarios).toBe(6)
     expect(regressed.scenarios.find(s => s.id === 'ts-rust-rewrite-vs-global-cpp-hijack')?.passed).toBe(false)
     expect(regressed.scenarios.find(s => s.id === 'noise-1000-pollution-20-turn-stress')?.passed).toBe(false)
     expect(regressed.scenarios.find(s => s.id === 'cost-latency-kv-cache-stability')?.passed).toBe(false)
@@ -280,8 +389,8 @@ describe('eval-memory-sota (6-scenario adversarial memory benchmark)', () => {
     const parsed: unknown = JSON.parse(cli.stdout)
     expect(parsed).toMatchObject({
       passed: true,
-      totalScenarios: 6,
-      passedScenarios: 6,
+      totalScenarios: 9,
+      passedScenarios: 9,
       failedScenarios: 0,
       llmCallCount: 0,
       networkCallCount: 0,

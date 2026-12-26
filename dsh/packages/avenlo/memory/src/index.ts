@@ -27,9 +27,7 @@ import { registerExperienceTools } from './experience-tools.ts'
 import { registerMemoryTools } from './tools.ts'
 import { isPetEphemeralSession } from './cues.ts'
 import { errorMessage, isAbortError, pickDefined, touchLruMap, touchLruSet } from './internal-helpers.ts'
-import {
-  CausalOutcomeTracker, computeAdoptedMemoryIds, inferRecallQueryDomain, type RetrievalFeedbackKind,
-} from './retrieval-harness.ts'
+import { CausalOutcomeTracker, inferRecallQueryDomain } from './retrieval-harness.ts'
 import { isStudyMemoryText, isUserCorrectionOrDissatisfaction } from './confirmation-policy.ts'
 import { experienceCandidates } from './experience.ts'
 import { isOwnerSource, isSkydiveContinuation, isSkydiveCueSession } from './sources.ts'
@@ -39,6 +37,7 @@ import {
   buildNextRootCoreProjection,
   buildRootCorePreStepDeltas,
   collectInvalidatedDeliveredCoreIds,
+  evaluateAndSettleTurnAdoptionFeedback,
   extractRecallTexts,
   isAgentInReadOnlyPlanMode,
   matchDeliveredCoreRecords,
@@ -48,9 +47,9 @@ import {
   renderVoiceAndRecentForSession,
   resolvePreStepTurnId,
   resolvePreStepWorkspaceName,
+  runPreStepV3EnrichmentWithDeferredProspective,
   schedulePreStepUsagePromotion,
   seedForkSubagentPrivacy,
-  settleTurnEndFeedbackAndPromotion,
   shouldRunPreStepRecall,
   type PendingRootDelta,
   type RecallMessageLike,
@@ -241,7 +240,7 @@ type VisibleSeqsCacheEntry = {
   readonly replaceGeneration: number
   readonly seqs: ReadonlySet<number>
 }
-type TurnAdoptionSignal = { turn: number; readonly assistantParts: string[]; readonly toolArgParts: string[] }
+type TurnAdoptionSignal = { turn: number; userText: string; readonly assistantParts: string[]; readonly toolArgParts: string[] }
 
 function joinNonCompanionText(content: readonly { readonly type: string; readonly text?: string }[]): string | undefined {
   const joined = content
@@ -387,6 +386,9 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       while (inFlightTasks.size > 0) await Promise.allSettled([...inFlightTasks])
       lifecycle.clearPluginState?.()
       if (lifecycle.store !== undefined) {
+        await lifecycle.store.flushPendingMaintenance().catch((error: unknown) => {
+          ctx.logger.warn('avenlo-memory: flushPendingMaintenance failed on dispose: %s', error)
+        })
         await lifecycle.store.flushDirtyUsageStats().catch((error: unknown) => {
           ctx.logger.warn('avenlo-memory: flushDirtyUsageStats failed on dispose: %s', error)
         })
@@ -904,6 +906,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     const subProj = subagentProjections.get(agent)
     if (subProj !== undefined) return handleSubagentPreStep(agent, decision, subProj)
     if (!isLiveNonSubagentRoot(ctx.get('agents'), agent)) return decision
+    store.notifyTurnStart()
 
     syncRegisteredWorkspaceAnchors()
     const syncedOnEntry = await store.syncIfStaleOnDisk({ readOnly: true }).then(
@@ -974,7 +977,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       pendingRemovedIds, pendingClearedInvalidationIds, pendingAddedEntries,
     } = deltaState
 
-    let studyDue = '', v3Block = '', topRecalledScore: number | undefined
+    let studyDue = '', v3Block = ''
     let recallExecuted = false, rawRecalledBlock = ''
     let rawRecalledIds: readonly MemoryId[] = []
     const combinedSignal = AbortSignal.any([signal, lifetime.signal])
@@ -995,23 +998,22 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       recallExecuted = true
       rawRecalledBlock = recalledOutcome.text
       rawRecalledIds = recalledOutcome.ids
-      topRecalledScore = rawRecalledIds.length > 0 ? recalledOutcome.topScore : undefined
       studyDue = (isStudyMemoryText(latestUserText) || /复习|复测|抽查|学习进度|薄弱|错题|测验|背诵/u.test(latestUserText))
         ? store.renderDueStudyContext(view, 3) : ''
 
-      const directHits = rawRecalledIds.map(id => store.get(id, view)).filter((rec): rec is MemoryRecord => rec !== undefined)
+      const directHits = rawRecalledIds
+        .map(id => store.getVisibleRecordIncludingHistorical(id, view))
+        .filter((rec): rec is MemoryRecord => rec !== undefined)
       const gateHits = directHits.length > 0
         ? directHits
         : matchDeliveredCoreRecords(store, effectiveDeliveredIds, view, latestUserText, 4)
       const hitContradictions = gateHits.length >= 2 ? detectScopedHitContradictions(gateHits) : []
       const workspaceName = resolvePreStepWorkspaceName(store, view)
       const turnId = resolvePreStepTurnId(latestUserMsgId, turnAdoptionSignals.get(agent.session.id)?.turn)
-      const minHitScore = topRecalledScore === undefined ? undefined : 0.05
-      const v3Enrichment = await store.v3.buildPreStepEnrichment({
-        userText: latestUserText, hits: gateHits, contradictions: hitContradictions,
-        readOnly: isAgentInReadOnlyPlanMode(ctx, agent), sessionId: String(agent.session.id), view,
-        ...pickDefined({ topHitScore: topRecalledScore, minHitScore, turnId, workspaceName }),
-        ...(view.workspaceId !== undefined ? { workspaceId: String(view.workspaceId), scope: { kind: 'workspace' as const, workspaceId: view.workspaceId } } : { scope: { kind: 'session' as const, sessionId: agent.session.id } }),
+      const v3Enrichment = await runPreStepV3EnrichmentWithDeferredProspective({
+        store, userText: latestUserText, hits: gateHits, contradictions: hitContradictions,
+        readOnly: isAgentInReadOnlyPlanMode(ctx, agent), sessionId: agent.session.id, view,
+        recalledOutcome, ...pickDefined({ turnId, workspaceName }),
       })
       v3Block = v3Enrichment.block
       if (v3Enrichment.epistemic.status === 'LOW_EVIDENCE_ABSTAIN' || v3Enrichment.epistemic.status === 'FORGOTTEN_TOMBSTONE') {
@@ -1279,6 +1281,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         }
       }
       if (userText !== undefined && userText.length > 0 && !isSkydiveCueSession(session.id)) {
+        const curSignal = turnAdoptionSignals.get(session.id)
+        if (curSignal !== undefined) curSignal.userText = userText
         const viewWs = memoryView(ctx, session.id).workspaceId
         void trackInFlight(store.recordUserCue(session.id, event.seq, userText).then((added) => {
           if (added !== undefined && !lifetime.signal.aborted) refreshDigest()
@@ -1318,42 +1322,13 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     const turnNum = event.data.turn
     const assistantParts = turnSignal?.turn === turnNum ? turnSignal.assistantParts : []
     const toolArgParts = turnSignal?.turn === turnNum ? turnSignal.toolArgParts : []
-    const assistantJoined = assistantParts.join('\n').trim()
-    const isSubstantiveTurn = assistantJoined.length >= 24 || toolArgParts.length > 0
     const readOnly = isAgentInReadOnlyPlanMode(ctx, liveRoot)
-    const singleDomain = candidateRecords.length > 0
-      && candidateRecords.every(r => r.domain !== undefined && r.domain === candidateRecords[0]?.domain)
-      ? candidateRecords[0]?.domain : undefined
-    const { adoptedIds, unadoptedIds } = candidateRecords.length === 0
-      ? { adoptedIds: [] as MemoryId[], unadoptedIds: [] as MemoryId[] }
-      : (isSubstantiveTurn
-        ? computeAdoptedMemoryIds(assistantJoined, toolArgParts, candidateRecords)
-        : { adoptedIds: candidateRecords.map(r => r.id), unadoptedIds: [] as MemoryId[] })
-    const injectedIds = candidateRecords.map(r => r.id)
-    const pinnedIds = new Set<MemoryId>(injectedIds.filter(id => store.isPinned(id)))
-    const hasTurnToolError = causalTracker.getToolCalls(session.id, turnNum).some(call => call.isError)
-    const causalDecision = causalTracker.evaluateTurn({
-      sessionId: session.id, turn: turnNum, reasonKind: event.data.reason.kind,
-      injectedIds, pinnedIds, adoptedIds, unadoptedIds,
+    evaluateAndSettleTurnAdoptionFeedback({
+      ctx, store, causalTracker, sessionId: session.id, turn: turnNum, reasonKind: event.data.reason.kind,
+      userText: turnSignal?.turn === turnNum ? turnSignal.userText : '',
+      assistantParts, toolArgParts, candidateRecords, readOnly, signal: lifetime.signal, trackInFlight,
     })
-    if (candidateRecords.length > 0) {
-      const emitFeedback = (kind: RetrievalFeedbackKind, ids: readonly MemoryId[], allowShortTermPromotion = true): void => {
-        settleTurnEndFeedbackAndPromotion({
-          ctx, store, kind, ids, domain: singleDomain, readOnly, allowShortTermPromotion, signal: lifetime.signal, trackInFlight,
-        })
-      }
-      if (causalDecision.kind === 'causal_verified_pass') {
-        emitFeedback('causal_verified_pass', causalDecision.positiveIds, true); emitFeedback('hit_unadopted', causalDecision.unadoptedIds, false)
-      } else if (causalDecision.kind === 'causal_regression') {
-        emitFeedback('causal_regression', causalDecision.penalizedIds, false)
-      } else if (causalDecision.kind === 'fallback_surface') {
-        if (!isSubstantiveTurn) {
-          if (!hasTurnToolError && causalDecision.helpfulIds.length > 0) emitFeedback('hit_helpful', injectedIds, false)
-        } else {
-          emitFeedback('hit_helpful', causalDecision.helpfulIds, true); emitFeedback('hit_unadopted', causalDecision.unadoptedIds, false)
-        }
-      }
-    }
+    void trackInFlight(store.flushPendingMaintenance().catch(report))
     void trackInFlight(store.pruneRecent().catch(report))
     const pendingRecalled = pendingTurnRecalledIdsBySession.get(session.id)
     pendingTurnRecalledIdsBySession.delete(session.id)
@@ -1466,7 +1441,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       const turnNum = event.data.turn
       let signal = turnAdoptionSignals.get(session.id)
       if (signal === undefined || signal.turn !== turnNum) {
-        signal = { turn: turnNum, assistantParts: [], toolArgParts: [] }; turnAdoptionSignals.set(session.id, signal)
+        signal = { turn: turnNum, userText: '', assistantParts: [], toolArgParts: [] }; turnAdoptionSignals.set(session.id, signal)
       }
       for (const blk of event.data.message.content) {
         if (blk.type === 'text' && blk.text.trim().length > 0) signal.assistantParts.push(blk.text)
@@ -1487,7 +1462,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       if (event.type === 'tool/call' && event.data.arguments.length > 0) {
         let sig = turnAdoptionSignals.get(session.id)
         if (sig === undefined || sig.turn !== event.data.turn) {
-          sig = { turn: event.data.turn, assistantParts: [], toolArgParts: [] }; turnAdoptionSignals.set(session.id, sig)
+          sig = { turn: event.data.turn, userText: '', assistantParts: [], toolArgParts: [] }; turnAdoptionSignals.set(session.id, sig)
         }
         if (!sig.toolArgParts.includes(event.data.arguments)) sig.toolArgParts.push(event.data.arguments)
       }
@@ -1507,9 +1482,12 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       }
     } else if (event.type === 'turn/start') {
       causalTracker.observeSessionEvent(session.id, event)
-      turnAdoptionSignals.set(session.id, { turn: event.data.turn, assistantParts: [], toolArgParts: [] })
-      if (modelIndexWarmupCtrl !== undefined && findLiveRoot(ctx, session.id) !== undefined) {
-        modelIndexWarmupCtrl.abort(new Error('preempted by active turn')); modelIndexWarmupCtrl = undefined
+      turnAdoptionSignals.set(session.id, { turn: event.data.turn, userText: '', assistantParts: [], toolArgParts: [] })
+      if (findLiveRoot(ctx, session.id) !== undefined) {
+        store.notifyTurnStart()
+        if (modelIndexWarmupCtrl !== undefined) {
+          modelIndexWarmupCtrl.abort(new Error('preempted by active turn')); modelIndexWarmupCtrl = undefined
+        }
       }
     } else if (event.type === 'turn/end') {
       handleTurnEndEvent(session, event)
@@ -1594,7 +1572,11 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     scope.on('agent/status', ({ agent, status }) => {
       if (status !== 'idle') return
       const proj = subagentProjections.get(agent)
-      if (proj !== undefined) trySettleSubagentProposals(proj.rootSessionId, agent)
+      if (proj !== undefined) { trySettleSubagentProposals(proj.rootSessionId, agent); return }
+      if (isLiveNonSubagentRoot(scope.agents, agent)) {
+        void trackInFlight(store.flushPendingMaintenance().catch(report))
+        store.notifyTurnIdle()
+      }
     })
     scope.on('agent/disposed', ({ agent }) => { installed.get(agent)?.(); installed.delete(agent) })
     scope.effect(() => () => {

@@ -49,6 +49,19 @@ export interface ProspectiveTriggerMatch {
   readonly matchedReason: string
 }
 
+/** `matchAndMarkFired` 的持久化模式选项。 */
+export interface ProspectiveMatchOptions {
+  /** 为 `true` 时先在内存标记触发并缓冲待刷盘记录，跳过热路径同步 `BEGIN IMMEDIATE` 写入，交由 L0 或 `close()` 持久化。 */
+  readonly deferPersist?: boolean
+}
+
+interface PendingFiredDelta {
+  readonly fireDelta: number
+  readonly lastFiredAt: string
+  readonly updatedAt: string
+  readonly nextStatus: ProspectiveStatus
+}
+
 /** 从自然语言识别出的前瞻意图草稿。 */
 export interface DetectedProspectiveIntent {
   readonly triggerType: ProspectiveTriggerType
@@ -445,6 +458,7 @@ export class ProspectiveMemoryStore {
   private readonly ownsCoreDb: boolean
   private cache: ProspectiveTrigger[] | undefined
   private cachedRev = -1
+  private readonly pendingFiredById = new Map<string, PendingFiredDelta>()
   private readonly lastFiredTurnById = new Map<string, string>()
   private readonly lastWorkspaceBySession = new Map<string, string>()
   private readonly onMutated?: (() => void) | undefined
@@ -579,39 +593,108 @@ export class ProspectiveMemoryStore {
     return added.trigger
   }
 
-  /** 匹配当前轮次上下文并持久化触发计数与 `once` 自动解除武装状态；无命中时不写盘。 */
-  matchAndMarkFired(context: ProspectiveMatchContext): Promise<ProspectiveTriggerMatch[]> {
-    try {
-      return Promise.resolve(this.matchAndMarkFiredSync(context))
-    } catch (error) {
+  /**
+   * 匹配当前轮次上下文并标记触发计数与 `once` 自动解除武装状态；无命中时不写盘。
+   * @param context - 当前轮次的前瞻匹配上下文。
+   * @param options - 传 `{ deferPersist: true }` 时仅内存标记并缓冲，由 L0 或 `close()` 刷盘。
+   * @returns 命中的前瞻触发器匹配明细列表。
+   */
+  matchAndMarkFired(context: ProspectiveMatchContext, options?: ProspectiveMatchOptions): Promise<ProspectiveTriggerMatch[]> {
+    try { return Promise.resolve(this.matchAndMarkFiredSync(context, options)) } catch (error) {
       return Promise.reject(error instanceof Error ? error : new Error(String(error)))
     }
   }
 
-  private matchAndMarkFiredSync(context: ProspectiveMatchContext): ProspectiveTriggerMatch[] {
+  /** @returns 尚未落盘的延迟触发记录 ID 快照。 */
+  getPendingFiredIds(): readonly string[] { return [...this.pendingFiredById.keys()] }
+  /** @returns 是否存在尚未持久化到 SQLite 的延迟触发标记。 */
+  hasPendingFired(): boolean { return this.pendingFiredById.size > 0 }
+
+  /**
+   * 将内存中缓冲的前瞻触发计数与状态更新批量原子写入 `avenlo-core.sqlite`。
+   * @returns 本次成功持久化更新的触发器条数。
+   */
+  flushPendingFired(): Promise<number> {
+    try { return Promise.resolve(this.flushPendingFiredSync()) } catch (error: unknown) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)))
+    }
+  }
+
+  private flushPendingFiredSync(): number {
+    if (this.pendingFiredById.size === 0) return 0
+    const pendingSnapshot = new Map(this.pendingFiredById)
+    const txOutcome = this.coreDb.withImmediateTx((_db, prepare) => {
+      const current = loadTriggersFromStmt(prepare)
+      if (current.length === 0) return { flushedCount: 0, nextCache: current, nextRev: readProspectiveRev(prepare) }
+      let flushedCount = 0
+      const nextList = current.map((item) => {
+        const delta = pendingSnapshot.get(item.id)
+        if (delta === undefined || item.status === 'resolved') return item
+        const updated = this.applyFiredDelta(item, delta)
+        upsertTriggerInTx(prepare, updated)
+        flushedCount += 1
+        return updated
+      })
+      return { flushedCount, nextCache: nextList, nextRev: flushedCount > 0 ? bumpProspectiveRev(prepare) : readProspectiveRev(prepare) }
+    })
+    for (const [id, flushed] of pendingSnapshot.entries()) {
+      const latest = this.pendingFiredById.get(id)
+      if (latest === undefined) continue
+      const remaining = latest.fireDelta - flushed.fireDelta
+      if (remaining <= 0) this.pendingFiredById.delete(id)
+      else this.pendingFiredById.set(id, { ...latest, fireDelta: remaining })
+    }
+    this.cache = txOutcome.nextCache
+    this.cachedRev = txOutcome.nextRev
+    return txOutcome.flushedCount
+  }
+
+  private applyFiredDelta(item: ProspectiveTrigger, delta: PendingFiredDelta): ProspectiveTrigger {
+    return {
+      id: item.id, triggerType: item.triggerType, condition: item.condition, actionPrompt: item.actionPrompt,
+      cadence: item.cadence, status: item.cadence === 'once' ? 'fired' : delta.nextStatus,
+      cooldownMs: item.cooldownMs, createdAt: item.createdAt, updatedAt: delta.updatedAt,
+      fireCount: item.fireCount + delta.fireDelta, lastFiredAt: delta.lastFiredAt,
+      ...pickDefined({
+        workspaceId: item.workspaceId, resolvedAt: item.resolvedAt, sourceText: item.sourceText,
+        createdTurnId: item.createdTurnId, sourceMessageKey: item.sourceMessageKey, utteranceStartedAt: item.utteranceStartedAt,
+      }),
+    }
+  }
+
+  private matchAndMarkFiredSync(context: ProspectiveMatchContext, options?: ProspectiveMatchOptions): ProspectiveTriggerMatch[] {
     const cachedSnapshot = this.load()
-    const previousWorkspaceId = context.previousWorkspaceId
+    const prevWs = context.previousWorkspaceId
       ?? (context.sessionId !== undefined ? this.lastWorkspaceBySession.get(context.sessionId) : undefined)
-    const effectiveContext: ProspectiveMatchContext = previousWorkspaceId === undefined
-      ? context
-      : { ...context, previousWorkspaceId }
+    const effectiveContext: ProspectiveMatchContext = prevWs === undefined ? context : { ...context, previousWorkspaceId: prevWs }
     const updateWorkspaceEdge = (): void => {
       if (context.sessionId !== undefined && context.workspaceId !== undefined) {
         touchLruMap(this.lastWorkspaceBySession, context.sessionId, context.workspaceId, 256)
       }
     }
-    if (cachedSnapshot.length === 0) {
-      updateWorkspaceEdge()
-      return []
-    }
+    if (cachedSnapshot.length === 0) { updateWorkspaceEdge(); return [] }
     const precheck = matchProspectiveTriggers(cachedSnapshot, effectiveContext).filter(m =>
       effectiveContext.turnId === undefined || this.lastFiredTurnById.get(m.trigger.id) !== effectiveContext.turnId,
     )
-    if (precheck.length === 0) {
+    if (precheck.length === 0) { updateWorkspaceEdge(); return [] }
+
+    if (options?.deferPersist === true) {
+      const nowIso = effectiveContext.nowIso ?? new Date().toISOString()
+      const mapped = precheck.map((m) => {
+        const prev = this.pendingFiredById.get(m.trigger.id)
+        const nextStatus: ProspectiveStatus = m.trigger.cadence === 'once' ? 'fired' : 'armed'
+        this.pendingFiredById.set(m.trigger.id, {
+          fireDelta: (prev?.fireDelta ?? 0) + 1, lastFiredAt: nowIso, updatedAt: nowIso, nextStatus,
+        })
+        return { ...m, trigger: this.applyFiredDelta(m.trigger, { fireDelta: 1, lastFiredAt: nowIso, updatedAt: nowIso, nextStatus }) }
+      })
+      if (effectiveContext.turnId !== undefined) for (const m of mapped) this.lastFiredTurnById.set(m.trigger.id, effectiveContext.turnId)
       updateWorkspaceEdge()
-      return []
+      if (mapped.length > 0) this.onMutated?.()
+      return mapped
     }
 
+    if (this.pendingFiredById.size > 0) this.flushPendingFiredSync()
     const txOutcome = this.coreDb.withImmediateTx((_db, prepare) => {
       const current = loadTriggersFromStmt(prepare)
       if (current.length === 0) return undefined
@@ -619,34 +702,13 @@ export class ProspectiveMemoryStore {
         effectiveContext.turnId === undefined || this.lastFiredTurnById.get(m.trigger.id) !== effectiveContext.turnId,
       )
       if (matches.length === 0) return undefined
-
       const nowIso = effectiveContext.nowIso ?? new Date().toISOString()
       const firedIds = new Set(matches.map(m => m.trigger.id))
-      const nextList: ProspectiveTrigger[] = current.map((item) => {
+      const nextList = current.map((item) => {
         if (!firedIds.has(item.id)) return item
-        const nextCount = item.fireCount + 1
-        const nextStatus: ProspectiveStatus = item.cadence === 'once' ? 'fired' : 'armed'
-        const updated: ProspectiveTrigger = {
-          id: item.id,
-          triggerType: item.triggerType,
-          condition: item.condition,
-          actionPrompt: item.actionPrompt,
-          cadence: item.cadence,
-          status: nextStatus,
-          cooldownMs: item.cooldownMs,
-          createdAt: item.createdAt,
-          updatedAt: nowIso,
-          fireCount: nextCount,
-          lastFiredAt: nowIso,
-          ...pickDefined({
-            workspaceId: item.workspaceId,
-            resolvedAt: item.resolvedAt,
-            sourceText: item.sourceText,
-            createdTurnId: item.createdTurnId,
-            sourceMessageKey: item.sourceMessageKey,
-            utteranceStartedAt: item.utteranceStartedAt,
-          }),
-        }
+        const updated = this.applyFiredDelta(item, {
+          fireDelta: 1, lastFiredAt: nowIso, updatedAt: nowIso, nextStatus: item.cadence === 'once' ? 'fired' : 'armed',
+        })
         upsertTriggerInTx(prepare, updated)
         return updated
       })
@@ -672,6 +734,7 @@ export class ProspectiveMemoryStore {
 
   private resolveOrCancel(id: string, statusOverride: 'done' | 'cancelled', reason: string): ProspectiveTrigger | undefined {
     if (this.load().length === 0) return undefined
+    this.pendingFiredById.delete(id)
     const committed = this.coreDb.withImmediateTx((_db, prepare) => {
       const current = loadTriggersFromStmt(prepare)
       const idx = current.findIndex(item => item.id === id)
@@ -742,6 +805,7 @@ export class ProspectiveMemoryStore {
   remove(id: string): Promise<boolean> {
     try {
       if (this.load().length === 0) return Promise.resolve(false)
+      this.pendingFiredById.delete(id)
       const committed = this.coreDb.withImmediateTx((_db, prepare) => {
         const current = loadTriggersFromStmt(prepare)
         const target = current.find(item => item.id === id)
@@ -782,13 +846,26 @@ export class ProspectiveMemoryStore {
       this.cachedRev = -1
       return this.cache
     }
-    if (this.cache !== undefined && this.cachedRev === rev) return this.cache
-    const triggers = this.coreDb.withRead((_db, prepare) => loadTriggersFromStmt(prepare), [] as ProspectiveTrigger[])
-    this.cache = triggers
-    this.cachedRev = rev
-    return triggers
+    if (this.cache === undefined || this.cachedRev !== rev) {
+      this.cache = this.coreDb.withRead((_db, prepare) => loadTriggersFromStmt(prepare), [] as ProspectiveTrigger[])
+      this.cachedRev = rev
+    }
+    if (this.pendingFiredById.size === 0) return this.cache
+    return this.cache.map((item) => {
+      const delta = this.pendingFiredById.get(item.id)
+      return delta === undefined || item.status === 'resolved' ? item : this.applyFiredDelta(item, delta)
+    })
   }
 
-  /** 释放自建核心数据库句柄。 */
-  close(): void { if (this.ownsCoreDb) this.coreDb.close() }
+  /** 刷盘未落盘的延迟触发标记并释放自建核心数据库句柄。 */
+  close(): void {
+    if (this.pendingFiredById.size > 0) {
+      try {
+        this.flushPendingFiredSync()
+      } catch (error: unknown) {
+        console.warn('[avenlo-memory] prospective flushPendingFired on close failed:', error instanceof Error ? error.message : error)
+      }
+    }
+    if (this.ownsCoreDb) this.coreDb.close()
+  }
 }

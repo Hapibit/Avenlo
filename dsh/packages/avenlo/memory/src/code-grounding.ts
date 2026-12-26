@@ -3,6 +3,7 @@
  * 严格遵循单向无环依赖：仅依赖 `node:fs`、`node:path` 与 `./types.ts`，绝不导入 `store.ts`。
  */
 import { lstatSync, realpathSync, statSync } from 'node:fs'
+import { lstat as lstatAsync, realpath as realpathAsync, stat as statAsync } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve } from 'node:path'
 import { touchLruMap } from './internal-helpers.ts'
 import type { MemoryDomain, MemoryKind, MemoryRecord } from './types.ts'
@@ -10,7 +11,9 @@ import type { MemoryDomain, MemoryKind, MemoryRecord } from './types.ts'
 const MAX_ANCHORED_PATHS = 16
 const MAX_ANCHORED_PATH_BYTES = 256
 const DEFAULT_MAX_LIVENESS_ENTRIES = 1024
-const DEFAULT_LIVENESS_TTL_MS = 500
+/** 默认代码活性缓存有效期（30 秒）；结合父目录 `mtimeMs` 与 25ms NTFS 合并窗口校验确保实时漂移失效。 */
+export const DEFAULT_LIVENESS_TTL_MS = 30_000
+const DEFAULT_ASYNC_REFRESH_MAX_PATHS = 64
 const NTFS_MTIME_COALESCE_WINDOW_MS = 25
 
 const INVALID_WORKSPACE_PATH_ERROR = 'memory: invalid workspace-relative path (path traversal rejected)'
@@ -72,6 +75,24 @@ export interface MemoryCodeLivenessCheckerOptions {
   readonly ttlMs?: number | undefined
 }
 
+/** 单次活性检查的可选控制参数。 */
+export interface CheckCodeLivenessOptions { readonly forceFresh?: boolean | undefined }
+
+/** `refreshLivenessAsync` 异步预热与刷新工作区代码活性缓存的配置项。 */
+export interface RefreshCodeLivenessOptions {
+  readonly signal?: AbortSignal | undefined
+  readonly maxPaths?: number | undefined
+  readonly nowMs?: number | undefined
+}
+
+/** `refreshLivenessAsync` 异步刷新统计结果。 */
+export interface RefreshCodeLivenessResult {
+  readonly checkedPaths: number
+  readonly livePaths: number
+  readonly driftedPaths: number
+  readonly aborted: boolean
+}
+
 interface LivenessCacheEntry {
   readonly exists: boolean
   readonly isSymlink: boolean
@@ -118,52 +139,26 @@ function isCleanNormalizedRelativePath(rawPath: string): boolean {
   if (len === 0) return false
   const first = rawPath.charCodeAt(0)
   const last = rawPath.charCodeAt(len - 1)
-  if (first <= 0x20 || first >= 0x7f || first === 0x2f) return false
-  if (last <= 0x20 || last >= 0x7f || last === 0x2f) return false
+  if (first <= 0x20 || first >= 0x7f || first === 0x2f || last <= 0x20 || last >= 0x7f || last === 0x2f) return false
 
   let segmentStart = 0
   for (let i = 0; i < len; i += 1) {
     const code = rawPath.charCodeAt(i)
     if (
-      code <= 0x1f
-      || code === 0x7f
-      || code === 0x25 // %
-      || code === 0x5c // \
-      || code === 0x3a // :
-      || code === 0x2a // *
-      || code === 0x3f // ?
-      || code === 0x5b // [
-      || code === 0x5d // ]
-      || code === 0x7b // {
-      || code === 0x7d // }
-    ) {
-      return false
-    }
+      code <= 0x1f || code === 0x7f || code === 0x25 || code === 0x5c || code === 0x3a
+      || code === 0x2a || code === 0x3f || code === 0x5b || code === 0x5d || code === 0x7b || code === 0x7d
+    ) return false
     if (code === 0x2f) {
       const segLen = i - segmentStart
       if (segLen === 0) return false
       if (segLen === 1 && rawPath.charCodeAt(segmentStart) === 0x2e) return false
-      if (
-        segLen === 2
-        && rawPath.charCodeAt(segmentStart) === 0x2e
-        && rawPath.charCodeAt(segmentStart + 1) === 0x2e
-      ) {
-        return false
-      }
+      if (segLen === 2 && rawPath.charCodeAt(segmentStart) === 0x2e && rawPath.charCodeAt(segmentStart + 1) === 0x2e) return false
       segmentStart = i + 1
     }
   }
   const tailLen = len - segmentStart
-  if (tailLen === 0) return false
-  if (tailLen === 1 && rawPath.charCodeAt(segmentStart) === 0x2e) return false
-  if (
-    tailLen === 2
-    && rawPath.charCodeAt(segmentStart) === 0x2e
-    && rawPath.charCodeAt(segmentStart + 1) === 0x2e
-  ) {
-    return false
-  }
-  return true
+  if (tailLen === 0 || (tailLen === 1 && rawPath.charCodeAt(segmentStart) === 0x2e)) return false
+  return !(tailLen === 2 && rawPath.charCodeAt(segmentStart) === 0x2e && rawPath.charCodeAt(segmentStart + 1) === 0x2e)
 }
 
 function isStrictlyInsideResolvedRoot(resolvedRoot: string, resolvedTarget: string): string | undefined {
@@ -240,24 +235,15 @@ function assertSafeGlobPattern(rawGlob: string, workspaceRoot?: string): void {
     throw new Error(INVALID_WORKSPACE_PATH_ERROR)
   }
   const slashNorm = trimmed.replaceAll('\\', '/')
-  if (WINDOWS_DRIVE_REL_RE.test(slashNorm)) {
-    throw new Error(INVALID_WORKSPACE_PATH_ERROR)
-  }
-  const rawSegments = slashNorm.split('/')
-  if (rawSegments.includes('..')) {
-    throw new Error(INVALID_WORKSPACE_PATH_ERROR)
-  }
+  if (WINDOWS_DRIVE_REL_RE.test(slashNorm)) throw new Error(INVALID_WORKSPACE_PATH_ERROR)
+  if (slashNorm.split('/').includes('..')) throw new Error(INVALID_WORKSPACE_PATH_ERROR)
   const isRooted = slashNorm.startsWith('/') || WINDOWS_DRIVE_ABS_RE.test(slashNorm)
   if (isRooted) {
-    if (workspaceRoot === undefined || workspaceRoot.trim().length === 0) {
-      throw new Error(INVALID_WORKSPACE_PATH_ERROR)
-    }
+    if (workspaceRoot === undefined || workspaceRoot.trim().length === 0) throw new Error(INVALID_WORKSPACE_PATH_ERROR)
     const sanitized = slashNorm.replaceAll(/[*?[\]{}]/gu, '_')
     const resolvedRoot = resolve(workspaceRoot)
     const resolvedTarget = resolve(sanitized)
-    if (isStrictlyInsideResolvedRoot(resolvedRoot, resolvedTarget) === undefined) {
-      throw new Error(INVALID_WORKSPACE_PATH_ERROR)
-    }
+    if (isStrictlyInsideResolvedRoot(resolvedRoot, resolvedTarget) === undefined) throw new Error(INVALID_WORKSPACE_PATH_ERROR)
   }
 }
 
@@ -389,36 +375,18 @@ function collectConcreteAnchoredPathsCached(
   const artifactRef = record.artifactRef
   const cached = concretePathsByRecord.get(record)
   if (
-    cached !== undefined
-    && cached.wsRootKey === wsRootKey
-    && cached.anchoredRef === anchoredRef
-    && cached.anchoredLen === anchoredLen
-    && cached.globsRef === globsRef
-    && cached.globsLen === globsLen
-    && cached.artifactRef === artifactRef
+    cached !== undefined && cached.wsRootKey === wsRootKey && cached.anchoredRef === anchoredRef
+    && cached.anchoredLen === anchoredLen && cached.globsRef === globsRef
+    && cached.globsLen === globsLen && cached.artifactRef === artifactRef
   ) {
     return cached.paths
   }
   const paths = collectConcreteAnchoredPaths(record, workspaceRoot)
-  concretePathsByRecord.set(record, {
-    wsRootKey,
-    anchoredRef,
-    anchoredLen,
-    globsRef,
-    globsLen,
-    artifactRef,
-    paths,
-  })
+  concretePathsByRecord.set(record, { wsRootKey, anchoredRef, anchoredLen, globsRef, globsLen, artifactRef, paths })
   return paths
 }
 
-/**
- * 收集单条记忆记录中可参与磁盘活性核验的全部具体工作区相对路径（合并 `anchoredPaths`、非通配 `globs` 与非 URL `artifactRef`）。
- *
- * @param record - 包含路径元数据的记忆记录摘要。
- * @param workspaceRoot - 可选工作区根目录绝对路径。
- * @returns 去重后的具体工作区相对路径列表。
- */
+/** 收集单条记忆记录中可参与磁盘活性核验的全部具体工作区相对路径（合并 `anchoredPaths`、非通配 `globs` 与非 URL `artifactRef`）。 */
 export function collectConcreteAnchoredPaths(
   record: Pick<MemoryRecord, 'anchoredPaths' | 'globs' | 'artifactRef'>,
   workspaceRoot?: string,
@@ -427,22 +395,14 @@ export function collectConcreteAnchoredPaths(
     (record.anchoredPaths === undefined || record.anchoredPaths.length === 0)
     && (record.globs === undefined || record.globs.length === 0)
     && record.artifactRef === undefined
-  ) {
-    return []
-  }
+  ) return []
   const seen = new Set<string>()
   const out: string[] = []
-  for (const anchored of record.anchoredPaths ?? []) {
-    appendBoundedUniquePath(anchored, workspaceRoot, seen, out)
-  }
-  for (const glob of record.globs ?? []) {
-    appendBoundedUniquePath(glob, workspaceRoot, seen, out)
-  }
+  for (const anchored of record.anchoredPaths ?? []) appendBoundedUniquePath(anchored, workspaceRoot, seen, out)
+  for (const glob of record.globs ?? []) appendBoundedUniquePath(glob, workspaceRoot, seen, out)
   if (record.artifactRef !== undefined) {
     const trimmed = record.artifactRef.trim()
-    if (trimmed.length > 0 && !URL_SCHEME_RE.test(trimmed)) {
-      appendBoundedUniquePath(trimmed, workspaceRoot, seen, out)
-    }
+    if (trimmed.length > 0 && !URL_SCHEME_RE.test(trimmed)) appendBoundedUniquePath(trimmed, workspaceRoot, seen, out)
   }
   return out
 }
@@ -463,6 +423,27 @@ function readDirMtimeMsUncached(dir: string): number {
   return stat?.isDirectory() === true ? stat.mtimeMs : -1
 }
 
+function classifyInsideRoot(
+  realRoot: string,
+  realTarget: string,
+  relPath: string,
+  directSymlink: boolean,
+): { readonly inside: boolean; readonly isSymlink: boolean } {
+  const realRel = isStrictlyInsideResolvedRoot(realRoot, realTarget)
+  if (realRel === undefined) return { inside: false, isSymlink: true }
+  if (directSymlink) return { inside: true, isSymlink: true }
+  const matches = process.platform === 'win32'
+    ? realRel.toLowerCase() === relPath.toLowerCase() : realRel === relPath
+  return { inside: true, isSymlink: !matches }
+}
+
+const EXPECTED_FS_PROBE_CODES = new Set(['ENOENT', 'ENOTDIR', 'ELOOP', 'EACCES', 'EPERM', 'ENAMETOOLONG', 'EINVAL', 'EBADF'])
+
+function isExpectedFsProbeError(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error
+    && typeof error.code === 'string' && EXPECTED_FS_PROBE_CODES.has(error.code)
+}
+
 function inspectTargetInsideRoot(
   resolvedTarget: string,
   relPath: string,
@@ -470,46 +451,79 @@ function inspectTargetInsideRoot(
 ): { readonly exists: boolean; readonly isSymlink: boolean } {
   const lstat = lstatSync(resolvedTarget, { throwIfNoEntry: false })
   if (lstat === undefined) return { exists: false, isSymlink: false }
-
-  let isSymlink = lstat.isSymbolicLink()
+  const directSymlink = lstat.isSymbolicLink()
   const realRoot = getRealRoot()
-  if (realRoot === undefined) return { exists: false, isSymlink }
-
+  if (realRoot === undefined) return { exists: false, isSymlink: directSymlink }
   let realTarget: string
   try {
     realTarget = realpathSync(resolvedTarget)
-  } catch {
+  } catch (error: unknown) {
+    if (!isExpectedFsProbeError(error)) throw error
     return { exists: false, isSymlink: true }
   }
-  const realRel = isStrictlyInsideResolvedRoot(realRoot, realTarget)
-  if (realRel === undefined) {
-    return { exists: false, isSymlink: true }
-  }
-  if (!isSymlink) {
-    const matchesDirectRel = process.platform === 'win32'
-      ? realRel.toLowerCase() === relPath.toLowerCase()
-      : realRel === relPath
-    if (!matchesDirectRel) {
-      isSymlink = true
-    }
-  }
-
-  if (lstat.isSymbolicLink()) {
+  const checked = classifyInsideRoot(realRoot, realTarget, relPath, directSymlink)
+  if (!checked.inside) return { exists: false, isSymlink: true }
+  if (directSymlink) {
     const targetStat = statSync(resolvedTarget, { throwIfNoEntry: false })
-    return {
-      exists: targetStat !== undefined && (targetStat.isFile() || targetStat.isDirectory()),
-      isSymlink: true,
-    }
+    return { exists: targetStat !== undefined && (targetStat.isFile() || targetStat.isDirectory()), isSymlink: true }
   }
-  return {
-    exists: lstat.isFile() || lstat.isDirectory(),
-    isSymlink,
+  return { exists: lstat.isFile() || lstat.isDirectory(), isSymlink: checked.isSymlink }
+}
+
+async function readDirMtimeMsAsync(dir: string, dirMtimeMemo: Map<string, number>): Promise<number> {
+  const cached = dirMtimeMemo.get(dir)
+  if (cached !== undefined) return cached
+  try {
+    const stat = await statAsync(dir)
+    const mtimeMs = stat.isDirectory() ? stat.mtimeMs : -1
+    dirMtimeMemo.set(dir, mtimeMs)
+    return mtimeMs
+  } catch (error: unknown) {
+    if (!isExpectedFsProbeError(error)) throw error
+    dirMtimeMemo.set(dir, -1)
+    return -1
   }
 }
 
+async function inspectTargetInsideRootAsync(
+  resolvedTarget: string,
+  relPath: string,
+  getRealRoot: () => Promise<string | undefined>,
+): Promise<{ readonly exists: boolean; readonly isSymlink: boolean }> {
+  let lstat: Awaited<ReturnType<typeof lstatAsync>>
+  try {
+    lstat = await lstatAsync(resolvedTarget)
+  } catch (error: unknown) {
+    if (!isExpectedFsProbeError(error)) throw error
+    return { exists: false, isSymlink: false }
+  }
+  const directSymlink = lstat.isSymbolicLink()
+  const realRoot = await getRealRoot()
+  if (realRoot === undefined) return { exists: false, isSymlink: directSymlink }
+  let realTarget: string
+  try {
+    realTarget = await realpathAsync(resolvedTarget)
+  } catch (error: unknown) {
+    if (!isExpectedFsProbeError(error)) throw error
+    return { exists: false, isSymlink: true }
+  }
+  const checked = classifyInsideRoot(realRoot, realTarget, relPath, directSymlink)
+  if (!checked.inside) return { exists: false, isSymlink: true }
+  if (directSymlink) {
+    try {
+      const s = await statAsync(resolvedTarget)
+      return { exists: s.isFile() || s.isDirectory(), isSymlink: true }
+    } catch (error: unknown) {
+      if (!isExpectedFsProbeError(error)) throw error
+      return { exists: false, isSymlink: true }
+    }
+  }
+  return { exists: lstat.isFile() || lstat.isDirectory(), isSymlink: checked.isSymlink }
+}
+
 /**
- * 有界（默认 1024 项）本地文件系统活性校验器：基于短 TTL、父目录 `mtimeMs` 单次 `statSync` 去重失效
- * 与 `realpathSync` 符号链接越界拦截，在 `<2ms` 内判定工作区锚定记忆是否代码漂移。
+ * 有界（默认 1024 项）本地文件系统活性校验器：基于 TTL、父目录 `mtimeMs` 单次 `statSync` 去重失效、
+ * `realpathSync` 符号链接越界拦截与 L1 异步预热，在 `<2ms` 内判定工作区锚定记忆是否代码漂移。
  */
 export class MemoryCodeLivenessChecker {
   private readonly maxEntries: number
@@ -540,7 +554,10 @@ export class MemoryCodeLivenessChecker {
   private getPerRootMap(resolvedRoot: string): Map<string, LivenessCacheEntry> | undefined {
     if (resolvedRoot === this.lastPerRootKey && this.lastPerRootMap !== undefined) return this.lastPerRootMap
     const map = this.perRootCache.get(resolvedRoot)
-    if (map !== undefined) { this.lastPerRootKey = resolvedRoot; this.lastPerRootMap = map }
+    if (map !== undefined) {
+      this.lastPerRootKey = resolvedRoot
+      this.lastPerRootMap = map
+    }
     return map
   }
 
@@ -554,7 +571,25 @@ export class MemoryCodeLivenessChecker {
       const real = realpathSync(resolvedRoot)
       touchLruMap(this.realRootCache, resolvedRoot, real, this.maxEntries)
       return real
-    } catch {
+    } catch (error: unknown) {
+      if (!isExpectedFsProbeError(error)) throw error
+      touchLruMap(this.realRootCache, resolvedRoot, null, this.maxEntries)
+      return undefined
+    }
+  }
+
+  private async getRealRootCachedAsync(resolvedRoot: string): Promise<string | undefined> {
+    const fromMap = this.realRootCache.get(resolvedRoot)
+    if (fromMap !== undefined) {
+      if (this.realRootCache.size >= this.lruPromoteThreshold) touchLruMap(this.realRootCache, resolvedRoot, fromMap, this.maxEntries)
+      return fromMap ?? undefined
+    }
+    try {
+      const real = await realpathAsync(resolvedRoot)
+      touchLruMap(this.realRootCache, resolvedRoot, real, this.maxEntries)
+      return real
+    } catch (error: unknown) {
+      if (!isExpectedFsProbeError(error)) throw error
       touchLruMap(this.realRootCache, resolvedRoot, null, this.maxEntries)
       return undefined
     }
@@ -585,6 +620,7 @@ export class MemoryCodeLivenessChecker {
    * @param workspaceRoot - 当前绑定工作区的绝对路径（缺省时安全跳过）。
    * @param nowMs - 可选当前时间戳（毫秒），用于 TTL 判定。
    * @param dirMtimeMemo - 可选单次请求内共用的父目录 `mtimeMs` 去重缓存。
+   * @param options - 可选控制项（如 `forceFresh: true` 强制实时探测）。
    * @returns 活性检查状态 {@link CodeLivenessStatus}。
    */
   checkRecord(
@@ -592,26 +628,22 @@ export class MemoryCodeLivenessChecker {
     workspaceRoot?: string,
     nowMs = Date.now(),
     dirMtimeMemo?: Map<string, number>,
+    options?: CheckCodeLivenessOptions,
   ): CodeLivenessStatus {
-    if (workspaceRoot === undefined || workspaceRoot.trim().length === 0) {
-      return { state: 'no-workspace-root' }
-    }
-    if (record.scope.kind === 'global') {
-      return { state: 'unanchored' }
-    }
+    if (workspaceRoot === undefined || workspaceRoot.trim().length === 0) return { state: 'no-workspace-root' }
+    if (record.scope.kind === 'global') return { state: 'unanchored' }
     const concretePaths = collectConcreteAnchoredPathsCached(record, workspaceRoot)
-    if (concretePaths.length === 0) {
-      return { state: 'unanchored' }
-    }
+    if (concretePaths.length === 0) return { state: 'unanchored' }
 
     const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now()
     const resolvedRoot = this.resolveRootCached(workspaceRoot)
     const rootMap = this.getPerRootMap(resolvedRoot)
+    const forceFresh = options?.forceFresh === true
 
     if (concretePaths.length === 1) {
       const [relPath] = concretePaths
       if (relPath !== undefined) {
-        const exists = this.checkPathExists(resolvedRoot, relPath, safeNowMs, dirMtimeMemo, rootMap)
+        const exists = this.checkPathExists(resolvedRoot, relPath, safeNowMs, dirMtimeMemo, rootMap, forceFresh)
         return exists
           ? { state: 'live', livePaths: concretePaths, missingPaths: EMPTY_PATHS }
           : { state: 'drifted', missingPaths: concretePaths }
@@ -622,7 +654,7 @@ export class MemoryCodeLivenessChecker {
     const livePaths: string[] = []
     const missingPaths: string[] = []
     for (const relPath of concretePaths) {
-      if (this.checkPathExists(resolvedRoot, relPath, safeNowMs, memo, rootMap)) {
+      if (this.checkPathExists(resolvedRoot, relPath, safeNowMs, memo, rootMap, forceFresh)) {
         livePaths.push(relPath)
       } else {
         missingPaths.push(relPath)
@@ -634,6 +666,77 @@ export class MemoryCodeLivenessChecker {
     }
     return { state: 'live', livePaths, missingPaths }
   }
+
+  /**
+   * 异步预热或刷新给定记录集合对应的工作区代码活性缓存（纯 `node:fs/promises`，适用于 L1 空闲切片）。
+   * @param records - 待刷新的记忆记录集合。
+   * @param workspaceRoot - 工作区根目录绝对路径。
+   * @param options - 可选取消信号、单次路径上限与当前时间戳。
+   * @returns 异步探测结果统计 {@link RefreshCodeLivenessResult}。
+   */
+  async refreshLivenessAsync(
+    records: readonly Pick<MemoryRecord, 'scope' | 'anchoredPaths' | 'globs' | 'artifactRef'>[],
+    workspaceRoot: string,
+    options?: RefreshCodeLivenessOptions,
+  ): Promise<RefreshCodeLivenessResult> {
+    if (workspaceRoot.trim().length === 0 || records.length === 0) {
+      return { checkedPaths: 0, livePaths: 0, driftedPaths: 0, aborted: false }
+    }
+    const signal = options?.signal
+    const isAborted = (): boolean => signal?.aborted === true
+    if (isAborted()) return { checkedPaths: 0, livePaths: 0, driftedPaths: 0, aborted: true }
+    const rawMax = options?.maxPaths
+    const maxPaths = rawMax !== undefined && Number.isFinite(rawMax) && rawMax >= 0
+      ? Math.floor(rawMax) : DEFAULT_ASYNC_REFRESH_MAX_PATHS
+    if (maxPaths === 0) return { checkedPaths: 0, livePaths: 0, driftedPaths: 0, aborted: false }
+
+    const resolvedRoot = this.resolveRootCached(workspaceRoot)
+    const uniquePaths: string[] = []
+    const seen = new Set<string>()
+    for (const record of records) {
+      if (record.scope.kind === 'global') continue
+      for (const relPath of collectConcreteAnchoredPathsCached(record, workspaceRoot)) {
+        if (!seen.has(relPath)) {
+          seen.add(relPath)
+          uniquePaths.push(relPath)
+        }
+        if (uniquePaths.length >= maxPaths) break
+      }
+      if (uniquePaths.length >= maxPaths) break
+    }
+    if (uniquePaths.length === 0) return { checkedPaths: 0, livePaths: 0, driftedPaths: 0, aborted: false }
+
+    const safeNowMs = options?.nowMs !== undefined && Number.isFinite(options.nowMs) ? options.nowMs : Date.now()
+    const dirMtimeMemo = new Map<string, number>()
+    let checkedPaths = 0
+    let livePaths = 0
+    let driftedPaths = 0
+    for (const relPath of uniquePaths) {
+      if (isAborted()) return { checkedPaths, livePaths, driftedPaths, aborted: true }
+      const resolvedTarget = resolve(resolvedRoot, relPath)
+      const parentDir = dirname(resolvedTarget)
+      const parentMtimeMs = await readDirMtimeMsAsync(parentDir, dirMtimeMemo)
+      if (isAborted()) return { checkedPaths, livePaths, driftedPaths, aborted: true }
+      const { exists, isSymlink } = await inspectTargetInsideRootAsync(
+        resolvedTarget, relPath, () => this.getRealRootCachedAsync(resolvedRoot),
+      )
+      if (isAborted()) return { checkedPaths, livePaths, driftedPaths, aborted: true }
+      this.storeEntry(`${resolvedRoot}\0${relPath}`, resolvedRoot, relPath, {
+        exists, isSymlink, checkedAtMs: safeNowMs, parentDir, parentMtimeMs, resolvedTarget,
+        settledOutsideCoalesce: !isSymlink && parentMtimeMs >= 0 && Math.abs(Date.now() - parentMtimeMs) >= NTFS_MTIME_COALESCE_WINDOW_MS,
+      })
+      checkedPaths += 1
+      if (exists) livePaths += 1
+      else driftedPaths += 1
+    }
+    return { checkedPaths, livePaths, driftedPaths, aborted: false }
+  }
+
+  /**
+   * 主动失效指定工作区的活性缓存条目（`invalidate(workspaceRoot)` 的语义化别名）。
+   * @param workspaceRoot - 待失效的工作区根目录绝对路径。
+   */
+  invalidateWorkspace(workspaceRoot: string): void { this.invalidate(workspaceRoot) }
 
   /**
    * 主动失效指定工作区（或全部工作区）的缓存条目。
@@ -658,9 +761,7 @@ export class MemoryCodeLivenessChecker {
       this.lastPerRootMap = undefined
     }
     for (const key of this.cache.keys()) {
-      if (key.startsWith(prefix)) {
-        this.deleteKey(key)
-      }
+      if (key.startsWith(prefix)) this.deleteKey(key)
     }
   }
 
@@ -682,10 +783,7 @@ export class MemoryCodeLivenessChecker {
    * @returns `realRootCache` 与 `resolvedRootCache` 的当前条目数。
    */
   getRootCacheSizes(): { readonly realRootCacheSize: number; readonly resolvedRootCacheSize: number } {
-    return {
-      realRootCacheSize: this.realRootCache.size,
-      resolvedRootCacheSize: this.resolvedRootCache.size,
-    }
+    return { realRootCacheSize: this.realRootCache.size, resolvedRootCacheSize: this.resolvedRootCache.size }
   }
 
   private checkPathExists(
@@ -694,17 +792,19 @@ export class MemoryCodeLivenessChecker {
     nowMs: number,
     dirMtimeMemo: Map<string, number> | undefined,
     rootMap: Map<string, LivenessCacheEntry> | undefined,
+    forceFresh = false,
   ): boolean {
     const cached = rootMap?.get(relPath)
-    if (cached !== undefined && !cached.isSymlink && nowMs - cached.checkedAtMs < this.ttlMs) {
+    if (!forceFresh && cached !== undefined && !cached.isSymlink && nowMs - cached.checkedAtMs < this.ttlMs) {
       const currentParentMtime = dirMtimeMemo !== undefined
         ? readDirMtimeMs(cached.parentDir, dirMtimeMemo) : readDirMtimeMsUncached(cached.parentDir)
       let cacheValid = currentParentMtime === cached.parentMtimeMs
       if (cacheValid && !cached.settledOutsideCoalesce && cached.parentMtimeMs >= 0) {
-        if (Math.abs(Date.now() - cached.parentMtimeMs) < NTFS_MTIME_COALESCE_WINDOW_MS) {
-          const currentLstat = lstatSync(cached.resolvedTarget, { throwIfNoEntry: false })
-          cacheValid = (currentLstat !== undefined) === cached.exists && currentLstat?.isSymbolicLink() !== true
-        } else cached.settledOutsideCoalesce = true
+        const currentLstat = lstatSync(cached.resolvedTarget, { throwIfNoEntry: false })
+        cacheValid = (currentLstat !== undefined) === cached.exists && currentLstat?.isSymbolicLink() !== true
+        if (cacheValid && Math.abs(Date.now() - cached.parentMtimeMs) >= NTFS_MTIME_COALESCE_WINDOW_MS) {
+          cached.settledOutsideCoalesce = true
+        }
       }
       if (cacheValid) {
         if (this.cache.size >= this.lruPromoteThreshold) {
@@ -720,23 +820,11 @@ export class MemoryCodeLivenessChecker {
     const resolvedTarget = cached?.resolvedTarget ?? resolve(resolvedRoot, relPath)
     const parentDir = dirname(resolvedTarget)
     const parentMtimeMs = dirMtimeMemo !== undefined
-      ? readDirMtimeMs(parentDir, dirMtimeMemo)
-      : readDirMtimeMsUncached(parentDir)
-    const { exists, isSymlink } = inspectTargetInsideRoot(
-      resolvedTarget,
-      relPath,
-      () => this.getRealRootCached(resolvedRoot),
-    )
+      ? readDirMtimeMs(parentDir, dirMtimeMemo) : readDirMtimeMsUncached(parentDir)
+    const { exists, isSymlink } = inspectTargetInsideRoot(resolvedTarget, relPath, () => this.getRealRootCached(resolvedRoot))
     this.storeEntry(cacheKey, resolvedRoot, relPath, {
-      exists,
-      isSymlink,
-      checkedAtMs: nowMs,
-      parentDir,
-      parentMtimeMs,
-      resolvedTarget,
-      settledOutsideCoalesce: !isSymlink
-        && parentMtimeMs >= 0
-        && Math.abs(Date.now() - parentMtimeMs) >= NTFS_MTIME_COALESCE_WINDOW_MS,
+      exists, isSymlink, checkedAtMs: nowMs, parentDir, parentMtimeMs, resolvedTarget,
+      settledOutsideCoalesce: !isSymlink && parentMtimeMs >= 0 && Math.abs(Date.now() - parentMtimeMs) >= NTFS_MTIME_COALESCE_WINDOW_MS,
     })
     return exists
   }
@@ -748,10 +836,9 @@ export class MemoryCodeLivenessChecker {
     const sepIdx = key.indexOf('\0')
     if (sepIdx > 0) {
       const rootKey = key.slice(0, sepIdx)
-      const relKey = key.slice(sepIdx + 1)
       const rootMap = this.perRootCache.get(rootKey)
       if (rootMap !== undefined) {
-        rootMap.delete(relKey)
+        rootMap.delete(key.slice(sepIdx + 1))
         if (rootMap.size === 0) {
           this.perRootCache.delete(rootKey)
           if (this.lastPerRootKey === rootKey) {
@@ -771,16 +858,13 @@ export class MemoryCodeLivenessChecker {
   private invalidateDirectory(parentDir: string): void {
     const keys = this.dirToKeys.get(parentDir)
     if (keys === undefined) return
-    for (const key of [...keys]) {
-      this.deleteKey(key)
-    }
+    for (const key of [...keys]) this.deleteKey(key)
     this.dirToKeys.delete(parentDir)
   }
 
   private storeEntry(key: string, resolvedRoot: string, relPath: string, entry: LivenessCacheEntry): void {
-    if (this.cache.has(key)) {
-      this.deleteKey(key)
-    } else if (this.cache.size >= this.maxEntries) {
+    if (this.cache.has(key)) this.deleteKey(key)
+    else if (this.cache.size >= this.maxEntries) {
       const oldest = this.cache.keys().next().value
       if (oldest !== undefined) this.deleteKey(oldest)
     }

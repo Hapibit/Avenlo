@@ -20,7 +20,11 @@ import { getOwnerMemoryUi } from './memory-test-helpers.ts'
 import { shouldRunPreStepRecall } from '../src/index-prestep-helpers.ts'
 import { isSilentComplianceBehavioralRecord } from '../src/memory-governance.ts'
 import { MAX_STAGE1_EXACT_IDENT_BOOST } from '../src/store-recall.ts'
-import { CORE_MEMORY_CIRCUIT_BREAK_SCORE, UNADOPTED_UTILITY_FLOOR } from '../src/store-usage.ts'
+import {
+  CORE_MEMORY_CIRCUIT_BREAK_SCORE,
+  SILENT_COMPLIANCE_SOFT_FLOOR,
+  UNADOPTED_UTILITY_FLOOR,
+} from '../src/store-usage.ts'
 import { MemoryStore } from '../src/store.ts'
 import { MemoryV3Companion } from '../src/v3-companion.ts'
 import type { MemoryRecord } from '../src/types.ts'
@@ -380,7 +384,7 @@ describe('memory privacy lens API, option-keyed pet digest cache, pre-step guard
     }
 
     for (const id of behavioralIds) {
-      expect(store.utilityScoreOf(id)).toBe(0)
+      expect(store.utilityScoreOf(id)).toBe(SILENT_COMPLIANCE_SOFT_FLOOR)
       expect(store.utilityScoreOf(id)).toBeGreaterThan(CORE_MEMORY_CIRCUIT_BREAK_SCORE)
     }
     expect(store.utilityScoreOf(noisyId)).toBe(UNADOPTED_UTILITY_FLOOR)
@@ -397,9 +401,9 @@ describe('memory privacy lens API, option-keyed pet digest cache, pre-step guard
     const firstBehavioral = behavioralIds[0]
     if (firstBehavioral === undefined) throw new Error('missing firstBehavioral')
     store.recordRetrievalFeedback({ kind: 'correction_after_recall', recordIds: [firstBehavioral] })
-    expect(store.utilityScoreOf(firstBehavioral)).toBe(-0.3)
+    expect(store.utilityScoreOf(firstBehavioral)).toBe(-1.3)
     store.recordRetrievalFeedback({ kind: 'noise_dismissed', recordIds: [firstBehavioral] })
-    expect(store.utilityScoreOf(firstBehavioral)).toBe(-0.8)
+    expect(store.utilityScoreOf(firstBehavioral)).toBe(-1.8)
   })
 
   it('invalidates cached getPetDigest across all option keys on setCautious/propose/cue revisions and isolates read-only dismissal writes without unhandled rejections', async () => {

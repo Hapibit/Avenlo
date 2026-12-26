@@ -107,16 +107,41 @@ describe('SemanticIndex Float32Array normalization and query embedding cache', (
       { id: 'best', revision: 'r1', text: 'best' },
     ]
     const index = new SemanticIndex(cache)
+    const getRawVector = (key: string): number[] => {
+      const vec = rawVectors[key]
+      if (vec === undefined) throw new Error(`missing raw vector: ${key}`)
+      return vec
+    }
 
-    // First call readOnly: true defers persistence while storing original raw vectors for later faithful flush.
-    const readOnlyRes = await index.recall(candidates, 'query', {
+    // Omitting maxNewEmbeddings under readOnly: true defaults to query-only (<= 1 embedding; 0 cold candidate embeddings).
+    const defaultReadOnlyTexts: string[] = []
+    const defaultReadOnlyRes = await index.recall(candidates, 'query', {
       fingerprint: 'fp-extreme',
-      embedBatch: async texts => texts.map(t => rawVectors[t]!),
+      embedBatch: async (texts) => {
+        defaultReadOnlyTexts.push(...texts)
+        return texts.map(t => getRawVector(t))
+      },
       limit: 3,
       keywordIds: [],
       signal: new AbortController().signal,
       isCurrent: () => true,
       readOnly: true,
+      minSimilarity: -1,
+    })
+    expect(defaultReadOnlyTexts.length).toBeLessThanOrEqual(1)
+    expect(defaultReadOnlyRes).toMatchObject({ mode: 'keyword', reason: 'index-incomplete', embedded: 0, missing: 3 })
+    expect(savedRaw.size).toBe(0)
+
+    // Explicit maxNewEmbeddings: 32 under readOnly: true defers persistence while keeping raw vectors for faithful flush.
+    const readOnlyRes = await index.recall(candidates, 'query', {
+      fingerprint: 'fp-extreme',
+      embedBatch: async texts => texts.map(t => getRawVector(t)),
+      limit: 3,
+      keywordIds: [],
+      signal: new AbortController().signal,
+      isCurrent: () => true,
+      readOnly: true,
+      maxNewEmbeddings: 32,
       minSimilarity: -1,
     })
     expect(readOnlyRes.mode).toBe('hybrid')
@@ -126,7 +151,7 @@ describe('SemanticIndex Float32Array normalization and query embedding cache', (
     // Subsequent writable recall flushes the EXACT original upstream vectors (not unit-normalized copies).
     const writeRes = await index.recall(candidates, 'query', {
       fingerprint: 'fp-extreme',
-      embedBatch: async texts => texts.map(t => rawVectors[t]!),
+      embedBatch: async texts => texts.map(t => getRawVector(t)),
       limit: 3,
       keywordIds: [],
       signal: new AbortController().signal,
@@ -473,5 +498,55 @@ describe('SemanticIndex Float32Array normalization and query embedding cache', (
     } finally {
       process.off('unhandledRejection', onUnhandled)
     }
+  })
+
+  it('fails closed on cloud warm() when both budgetLedger and reserveBudget are omitted or when reserveBudget throws', async () => {
+    const index = new SemanticIndex()
+    const candidates: SemanticCandidate[] = [
+      { id: 'c1', revision: '1', text: 'cloud warm candidate one' },
+      { id: 'c2', revision: '1', text: 'cloud warm candidate two' },
+    ]
+    let upstreamCalls = 0
+    const embedBatch = async (texts: readonly string[]) => {
+      upstreamCalls += 1
+      return texts.map(() => [1, 0])
+    }
+
+    // 1. Cloud provider without budgetLedger or reserveBudget MUST fail closed (0 warmed, 0 upstream calls).
+    const noBudgetWarmed = await index.warm(candidates, {
+      fingerprint: 'fp-cloud-fail-closed',
+      embedBatch,
+      signal: new AbortController().signal,
+      isCurrent: () => true,
+      isCloudProvider: true,
+    })
+    expect(noBudgetWarmed).toBe(0)
+    expect(upstreamCalls).toBe(0)
+
+    // 2. Throwing reserveBudget hook MUST also fail closed (0 warmed, 0 upstream calls).
+    const throwingHookWarmed = await index.warm(candidates, {
+      fingerprint: 'fp-cloud-fail-closed',
+      embedBatch,
+      signal: new AbortController().signal,
+      isCurrent: () => true,
+      isCloudProvider: true,
+      reserveBudget: () => {
+        throw new Error('budget store unavailable')
+      },
+    })
+    expect(throwingHookWarmed).toBe(0)
+    expect(upstreamCalls).toBe(0)
+
+    // 3. Explicit allowing reserveBudget proceeds normally.
+    const allowedWarmed = await index.warm(candidates, {
+      fingerprint: 'fp-cloud-fail-closed',
+      embedBatch,
+      signal: new AbortController().signal,
+      isCurrent: () => true,
+      isCloudProvider: true,
+      reserveBudget: () => true,
+    })
+    expect(allowedWarmed).toBe(2)
+    expect(upstreamCalls).toBe(1)
   })
 })

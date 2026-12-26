@@ -3,9 +3,12 @@
  * vector-index.js 指纹/维度/失效语义。Copyright (c) 2026 Modusensus, MIT；
  * 完整许可见 THIRD_PARTY_NOTICES.md。
  */
+import { type BudgetLedger, estimateMemoryTokenCount, reserveBackgroundExtraCall } from './budget-ledger.ts'
+import { memoryId } from './durable.ts'
 import { EMBEDDING_BATCH_LIMIT, embedTextsDetailed, type EmbeddingConfig } from './embedding.ts'
-import { isAbortError, pickDefined, touchLruMap } from './internal-helpers.ts'
+import { isAbortError, pickDefined, touchLruMap, touchLruSet } from './internal-helpers.ts'
 import type { VectorCacheLike } from './runtime-db.ts'
+import type { MemoryId } from './types.ts'
 
 /** 已由调用方筛选范围和有效性的记忆快照；revision 必须随正文变更。 */
 export interface SemanticCandidate { id: string; revision: string; text: string }
@@ -14,6 +17,8 @@ export interface SemanticRecall {
   mode: 'hybrid' | 'hybrid-partial' | 'keyword'
   reason?: string
   ids: string[]
+  /** 融合后的真实第一阶段候选得分（供下游单阶段 MemRL 保留真实分差）。 */
+  scores?: Record<string, number>
   /** 纯向量通道命中排序（不含词法重复计分，供部分云端授权场景执行单次通道归一化 RRF）。 */
   vectorIds?: string[]
   embedded: number
@@ -39,6 +44,20 @@ export const DEFAULT_SEMANTIC_QUERY_CACHE_MAX_ENTRIES = 128
 export const DEFAULT_SEMANTIC_QUERY_CACHE_TTL_MS = 10 * 60_000
 
 const MAX_SEMANTIC_CACHED_QUERY_CHARS = 8_192
+const MAX_PENDING_BACKFILL_IDS = 512
+
+/** {@link SemanticIndex.warm} 后台向量预热与云端预算门控配置。 */
+export interface SemanticWarmOptions {
+  readonly fingerprint: string
+  readonly embedBatch: (texts: readonly string[], signal: AbortSignal, meta?: SemanticBatchMeta) => Promise<number[][]>
+  readonly signal: AbortSignal
+  readonly isCurrent: (id: string, revision: string) => boolean
+  readonly maxNewEmbeddings?: number
+  readonly isCloudProvider?: boolean
+  readonly budgetLedger?: BudgetLedger
+  readonly budgetWindow?: string
+  readonly reserveBudget?: (estimatedTokens: number, batchSize: number) => boolean
+}
 
 /** 可选的 {@link SemanticIndex} 查询缓存配置，便于测试注入时钟与容量上限。 */
 export interface SemanticIndexOptions {
@@ -63,6 +82,7 @@ interface RecallOptions {
   maxNewEmbeddings?: number
   minSimilarity?: number
   includeVectorIds?: boolean
+  includeScores?: boolean
 }
 
 interface Entry {
@@ -191,10 +211,7 @@ function compileExactSemanticIdentMatcher(ident: string): RegExp | undefined {
 
 function containsExactSemanticIdent(textLower: string, ident: string, precompiled?: RegExp): boolean {
   const re = precompiled ?? compileExactSemanticIdentMatcher(ident)
-  if (re !== undefined) {
-    return re.test(textLower)
-  }
-  return textLower.includes(ident)
+  return re !== undefined ? re.test(textLower) : textLower.includes(ident)
 }
 
 async function runAbortably<T>(work: (signal: AbortSignal) => Promise<T>, signal: AbortSignal): Promise<T> {
@@ -218,6 +235,7 @@ async function runAbortably<T>(work: (signal: AbortSignal) => Promise<T>, signal
 export class SemanticIndex {
   private readonly entries = new Map<string, Entry>()
   private readonly pending = new Map<string, Set<Pending>>()
+  private readonly pendingBackfillIds = new Set<string>()
   private readonly queryCache = new Map<string, CachedQueryEntry>()
   private readonly inFlightQueries = new Map<string, InFlightSemanticQuery>()
   private readonly queryCacheMaxEntries: number
@@ -251,6 +269,7 @@ export class SemanticIndex {
       if (unit === undefined) continue
       this.dimension = unit.length
       this.entries.set(c.id, { revision: c.revision, fingerprint, vector: unit, persisted: true })
+      this.pendingBackfillIds.delete(c.id)
     }
   }
 
@@ -277,7 +296,20 @@ export class SemanticIndex {
         persisted,
         ...pickDefined({ rawVector: !persisted && this.cache !== undefined ? item.rawVector : undefined }),
       })
+      this.pendingBackfillIds.delete(item.id)
     }
+  }
+
+  private recordPendingBackfillId(id: string): void {
+    touchLruSet(this.pendingBackfillIds, id, MAX_PENDING_BACKFILL_IDS)
+  }
+
+  /**
+   * 返回因只读查询预算限制延后到 L2 空闲阶段异步回填的缺失向量记忆 ID 有界快照。
+   * @returns 待回填向量的记忆 ID 只读数组。
+   */
+  getPendingBackfillIds(): readonly MemoryId[] {
+    return [...this.pendingBackfillIds].map(id => memoryId(id))
   }
 
   private async resolveQueryVector(
@@ -402,7 +434,8 @@ export class SemanticIndex {
     signal.throwIfAborted()
     if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw new Error('memory: search limit must be 1–20')
     if (!fingerprint.trim()) throw new Error('memory: embedding fingerprint must not be empty')
-    const budget = options.maxNewEmbeddings ?? 32
+    const defaultBudget = options.readOnly === true ? 1 : 32
+    const budget = options.maxNewEmbeddings ?? defaultBudget
     if (!Number.isSafeInteger(budget) || budget < 0) throw new Error('memory: invalid embedding budget')
     const batchRunner: ((texts: readonly string[], abortSignal: AbortSignal, meta?: SemanticBatchMeta) => Promise<number[][]>) | undefined =
       embedBatch ?? (embeddingConfig === undefined
@@ -466,8 +499,16 @@ export class SemanticIndex {
     if (initial.length === 0) return keyword('no-candidates')
     this.hydrateMissingFromCache(initial, fingerprint)
 
-    // 留一个配额给查询；只有 1 次配额时先推进一条候选，下次再查询。
-    const candidateBudget = budget === 0 ? 0 : Math.max(1, budget - 1)
+    // 只读预步骤默认仅允许查询向量（candidateBudget=0），避免同步阻塞计算 30+ 候选向量；缺失候选记入待回填队列。
+    // 非只读模式留一个配额给查询；显式仅 1 次配额时先推进一条候选，下次再查询。
+    let candidateBudget: number
+    if (options.readOnly === true) {
+      candidateBudget = Math.max(0, budget - 1)
+    } else if (budget === 0) {
+      candidateBudget = 0
+    } else {
+      candidateBudget = Math.max(1, budget - 1)
+    }
     let attempts = 0
     let newCandidatesEmbedded = 0
     if (batchRunner !== undefined) {
@@ -485,11 +526,10 @@ export class SemanticIndex {
         }
         const current = this.entries.get(candidate.id)
         if (current !== undefined) {
+          this.pendingBackfillIds.delete(candidate.id)
           if (!current.persisted && !options.readOnly && this.cache !== undefined) {
             unpersisted.push({
-              entry: current,
-              id: candidate.id,
-              revision: candidate.revision,
+              entry: current, id: candidate.id, revision: candidate.revision,
               vector: current.rawVector ?? Array.from(current.vector),
             })
           }
@@ -497,6 +537,8 @@ export class SemanticIndex {
         }
         if (unembedded.length < candidateBudget) {
           unembedded.push(candidate)
+        } else {
+          this.recordPendingBackfillId(candidate.id)
         }
       }
       if (unpersisted.length > 0 && this.cache !== undefined) {
@@ -579,18 +621,19 @@ export class SemanticIndex {
         }
         const current = this.entries.get(candidate.id)
         if (current !== undefined) {
+          this.pendingBackfillIds.delete(candidate.id)
           if (!current.persisted && !options.readOnly && this.cache !== undefined) {
             current.persisted = this.cache.saveEmbedding(
-              candidate.id,
-              candidate.revision,
-              fingerprint,
-              current.rawVector ?? Array.from(current.vector),
+              candidate.id, candidate.revision, fingerprint, current.rawVector ?? Array.from(current.vector),
             )
             if (current.persisted) current.rawVector = undefined
           }
           continue
         }
-        if (attempts >= candidateBudget) break
+        if (attempts >= candidateBudget) {
+          this.recordPendingBackfillId(candidate.id)
+          continue
+        }
         const pending: Pending = { revision: candidate.revision, valid: true }
         const siblings = this.pending.get(candidate.id) ?? new Set<Pending>()
         siblings.add(pending)
@@ -619,12 +662,10 @@ export class SemanticIndex {
         this.dimension = unit.length
         const persisted = !options.readOnly && (this.cache?.saveEmbedding(candidate.id, candidate.revision, fingerprint, vector) ?? false)
         this.entries.set(candidate.id, {
-          revision: candidate.revision,
-          fingerprint,
-          vector: unit,
-          persisted,
+          revision: candidate.revision, fingerprint, vector: unit, persisted,
           ...pickDefined({ rawVector: !persisted && this.cache !== undefined ? [...vector] : undefined }),
         })
+        this.pendingBackfillIds.delete(candidate.id)
         newCandidatesEmbedded += 1
       }
     }
@@ -676,10 +717,8 @@ export class SemanticIndex {
     for (const candidate of rows) {
       const entry = this.entries.get(candidate.id)
       if (
-        entry !== undefined
-        && entry.revision === candidate.revision
-        && entry.fingerprint === fingerprint
-        && entry.vector.length === this.dimension
+        entry !== undefined && entry.revision === candidate.revision
+        && entry.fingerprint === fingerprint && entry.vector.length === this.dimension
       ) {
         vectorCandidates.push({ id: candidate.id, vector: entry.vector })
       }
@@ -728,47 +767,59 @@ export class SemanticIndex {
         }
       }
     }
-    const ids = [...scores.entries()]
+    const scoredEntries = [...scores.entries()]
       .sort((a, b) => b[1] - a[1])
-      .map(([id]) => id)
-      .filter((id) => {
+      .filter(([id]) => {
         const candidate = byId.get(id)
         return candidate !== undefined && isCurrent(id, candidate.revision)
       })
       .slice(0, limit)
+    const ids = scoredEntries.map(([id]) => id)
+    const scoreRecord: Record<string, number> = {}
+    for (const [id, score] of scoredEntries) scoreRecord[id] = score
     const currentCoverage = coverage(rows)
     return {
       mode: currentCoverage.complete ? 'hybrid' : 'hybrid-partial',
       ids,
-      ...pickDefined({ vectorIds: options.includeVectorIds ? vectorRank : undefined }),
+      ...pickDefined({
+        vectorIds: options.includeVectorIds ? vectorRank : undefined,
+        scores: options.includeScores ? scoreRecord : undefined,
+      }),
       ...currentCoverage,
     }
   }
 
+  private reserveWarmCloudBudget(slice: readonly SemanticCandidate[], options: SemanticWarmOptions): boolean {
+    if (options.isCloudProvider === false) return true
+    const hasHook = options.reserveBudget !== undefined
+    const hasLedger = options.budgetLedger !== undefined
+    if (options.isCloudProvider === true && !hasHook && !hasLedger) return false
+    if (!hasHook && !hasLedger) return true
+    let estimatedTokens = 0
+    for (const item of slice) estimatedTokens += estimateMemoryTokenCount(item.text)
+    const safeTokens = Math.max(1, estimatedTokens)
+    try {
+      if (options.reserveBudget !== undefined) return options.reserveBudget(safeTokens, slice.length)
+      if (options.budgetLedger === undefined) return false
+      return reserveBackgroundExtraCall({
+        ledger: options.budgetLedger, estimatedCost: safeTokens, ...pickDefined({ window: options.budgetWindow }),
+      }).allowed
+    } catch {
+      return false
+    }
+  }
+
   /**
-   * 后台非阻塞预热未缓存的活跃记忆向量并直接写入持久化 `VectorCache`，
-   * 使后续 `pre-step`（`readOnly: true`）只需嵌入 1 条查询向量即可秒级完成混合召回。
+   * 后台非阻塞预热未缓存的活跃记忆向量并写入持久化 `VectorCache`，支持云端预算门控。
    * @param candidates - 待检查或预热向量的活跃记忆候选列表。
-   * @param options - 嵌入指纹、批量嵌入函数、中止信号、现行检查回调及单轮上限配置。
+   * @param options - 嵌入指纹、批量嵌入函数、中止信号、现行检查回调及预算门控配置。
    * @returns 本次新嵌入并写入缓存的向量条数。
    */
-  async warm(
-    candidates: readonly SemanticCandidate[],
-    options: {
-      readonly fingerprint: string
-      readonly embedBatch: (texts: readonly string[], signal: AbortSignal, meta?: SemanticBatchMeta) => Promise<number[][]>
-      readonly signal: AbortSignal
-      readonly isCurrent: (id: string, revision: string) => boolean
-      readonly maxNewEmbeddings?: number
-    },
-  ): Promise<number> {
+  async warm(candidates: readonly SemanticCandidate[], options: SemanticWarmOptions): Promise<number> {
     const { fingerprint, embedBatch, signal, isCurrent } = options
     signal.throwIfAborted()
     if (!fingerprint.trim() || candidates.length === 0) return 0
-    if (this.fingerprint !== fingerprint) {
-      this.clear()
-      this.fingerprint = fingerprint
-    }
+    if (this.fingerprint !== fingerprint) { this.clear(); this.fingerprint = fingerprint }
     const generation = this.generation
     const active = () => this.generation === generation && this.fingerprint === fingerprint
     const budget = Math.max(0, options.maxNewEmbeddings ?? 32)
@@ -787,7 +838,7 @@ export class SemanticIndex {
     for (let offset = 0; offset < toEmbed.length; offset += EMBEDDING_BATCH_LIMIT) {
       if (!active() || signal.aborted) break
       const slice = toEmbed.slice(offset, offset + EMBEDDING_BATCH_LIMIT).filter(c => isCurrent(c.id, c.revision))
-      if (slice.length === 0) continue
+      if (slice.length === 0 || !this.reserveWarmCloudBudget(slice, options)) break
       let vectors: number[][]
       try {
         vectors = await runAbortably(
@@ -808,10 +859,7 @@ export class SemanticIndex {
         this.dimension = unit.length
         accepted.push({ id: c.id, revision: c.revision, rawVector: [...vec], unit })
       }
-      if (accepted.length > 0) {
-        this.commitAcceptedVectors(accepted, fingerprint, true)
-        warmed += accepted.length
-      }
+      if (accepted.length > 0) { this.commitAcceptedVectors(accepted, fingerprint, true); warmed += accepted.length }
     }
     return warmed
   }
@@ -819,13 +867,12 @@ export class SemanticIndex {
   /**
    * 删除一条派生向量，并阻止该条正在等待的旧嵌入结果回填。
    * @param id - 待失效的记忆版本身份。
-   * @param options - `memoryOnly: true` 时仅淘汰进程内缓存，不触发底层 SQLite 磁盘写入（保障只读/Plan 模式零写盘）。
+   * @param options - `memoryOnly: true` 时仅淘汰进程内缓存，不触发底层 SQLite 磁盘写入。
    */
   invalidate(id: string, options?: { readonly memoryOnly?: boolean }): void {
     this.entries.delete(id)
-    if (options?.memoryOnly !== true) {
-      this.cache?.deleteEmbedding(id)
-    }
+    this.pendingBackfillIds.delete(id)
+    if (options?.memoryOnly !== true) this.cache?.deleteEmbedding(id)
     for (const pending of this.pending.get(id) ?? []) pending.valid = false
     this.pending.delete(id)
   }
@@ -834,6 +881,7 @@ export class SemanticIndex {
   clear(): void {
     this.generation++
     this.entries.clear()
+    this.pendingBackfillIds.clear()
     this.queryCache.clear()
     for (const pending of this.pending.values()) for (const item of pending) item.valid = false
     this.pending.clear()
@@ -841,16 +889,11 @@ export class SemanticIndex {
     this.dimension = undefined
     const clearReason = new DOMException('Semantic index cleared', 'AbortError')
     for (const flight of [...this.inFlightQueries.values()]) {
-      if (!flight.settled && !flight.controller.signal.aborted) {
-        flight.controller.abort(clearReason)
-      }
+      if (!flight.settled && !flight.controller.signal.aborted) flight.controller.abort(clearReason)
     }
     this.inFlightQueries.clear()
   }
 
   /** 关闭底层常驻 SQLite 向量缓存连接并清空内存索引。 */
-  close(): void {
-    this.clear()
-    this.cache?.close()
-  }
+  close(): void { this.clear(); this.cache?.close() }
 }

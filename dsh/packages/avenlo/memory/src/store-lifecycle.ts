@@ -1,30 +1,19 @@
 /** 记忆存储的确定性文档级变更与治理引擎：写入、撤销/撤回、因果闭包回滚、原子迁移、FSRS 复测、Owner 命令规划与子代理 Lead-Gate 结算规划。 */
 import { isDeepStrictEqual } from 'node:util'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
+import type { DatabaseSync, StatementSync } from 'node:sqlite'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
+import { consolidateEpisodicCluster } from './associative-consolidation.ts'
 import { refuseDeniedWrite } from './authority.ts'
 import { assertSafeWorkspaceMetadataPaths, extractAnchoredWorkspacePaths } from './code-grounding.ts'
 import { inferMemoryMetadata } from './confirmation-policy.ts'
-import { hasEquivalentPendingMergeDraft } from './dream-hygiene.ts'
-import { memoryId, parseScope, type MemoryDocument } from './durable.ts'
-import {
-  audit,
-  canonicalFact,
-  contentRevision,
-  isExplicitPromiseText,
-  needsSensitiveConfirmation,
-  refuseSecrets,
-  sameFact,
-  visible as inScope,
-} from './evolution.ts'
-import {
-  advanceFsrsState,
-  classifyTransferability,
-  createInitialFsrsState,
-  extractDeterministicSlotKey,
-  isFsrsTrackedStudyRecord,
-} from './fsrs.ts'
+import { hasEquivalentPendingMergeDraft, runDreamHygieneStaging } from './dream-hygiene.ts'
+import { memoryId, parseScope, type MemoryDocument, type RecentDocument } from './durable.ts'
+import { computeEpisodicEntityKeyHashes, type EpisodicTombstonePurgeCriteria } from './episodic-timeline.ts'
+import { audit, canonicalFact, contentRevision, isExplicitPromiseText, needsSensitiveConfirmation, refuseSecrets, sameFact, visible as inScope } from './evolution.ts'
+import { advanceFsrsState, classifyTransferability, createInitialFsrsState, extractDeterministicSlotKey, isFsrsTrackedStudyRecord } from './fsrs.ts'
+import type { MemoryIdleScheduler } from './idle-scheduler.ts'
 import { errorMessage, newerIsoTimestamp, pickDefined, trustRankOf } from './internal-helpers.ts'
 export { newerIsoTimestamp, trustRankOf }
 import { computeBodySha256, computeCardRelativePath } from './memory-cards.ts'
@@ -32,51 +21,20 @@ import { computeVersionCausalClosure, scopeKeyOf } from './ops-log.ts'
 import type { SubagentProposalRecord } from './runtime-db.ts'
 import { copies, sameSource } from './store-context.ts'
 import {
-  applyEvolution,
-  boundedText,
-  closureRootsOf,
-  computeDraftEffectClosureHash,
-  conflictsWith,
-  effectiveRecordDomain,
-  hasExpiredActiveRecord,
-  invalidate,
-  isSessionSource,
-  requireFound,
-  resolveEvolution,
-  sameObservedEvent,
-  uniqueIds,
-  validateReferences,
+  applyEvolution, boundedText, closureRootsOf, computeDraftEffectClosureHash, conflictsWith, effectiveRecordDomain,
+  hasExpiredActiveRecord, invalidate, isSessionSource, requireFound, resolveEvolution, sameObservedEvent, uniqueIds, validateReferences,
 } from './store-evolution.ts'
-import {
-  appendPendingDraftRecord,
-  assertNonOwnerNotLowSignalNoise,
-  buildDraftRecord,
-  enrichProposalWithGovernanceValue,
-} from './store-governance-write.ts'
+import { appendPendingDraftRecord, assertNonOwnerNotLowSignalNoise, buildDraftRecord, enrichProposalWithGovernanceValue } from './store-governance-write.ts'
+import type { DualDocCommitPlan } from './store-persistence.ts'
+import { validateProposalMetadataFields, validateProposalWriteInputs } from './store-policy.ts'
 import { sanitizeEvidenceRefs } from './subagent-bridge.ts'
-import { validateProposalMetadataFields } from './store-policy.ts'
 import type {
-  MemoryCategory,
-  MemoryDecision,
-  MemoryDomain,
-  MemoryDraft,
-  MemoryId,
-  MemoryKind,
-  MemoryMastery,
-  MemoryOwnerCommand,
-  MemoryOwnerPlan,
-  MemoryOwnerResult,
-  MemoryProposal,
-  MemoryRecord,
-  MemoryRevertResult,
-  MemoryReview,
-  MemoryScope,
-  MemorySource,
-  MemoryView,
-  MemoryWriteResult,
-  RecentNote,
+  MemoryCategory, MemoryDecision, MemoryDomain, MemoryDraft, MemoryHealthReport, MemoryId, MemoryKind, MemoryMastery,
+  MemoryOwnerCommand, MemoryOwnerPlan, MemoryOwnerResult, MemoryProposal, MemoryRecord, MemoryRevertResult, MemoryReview,
+  MemoryScope, MemorySource, MemoryView, MemoryWriteResult, RecentNote,
 } from './types.ts'
 import { factDependency, forgetAffected, memoryValidity } from './validity.ts'
+import { captureWriteGateSnapshot, WriteGateStaleError, type WriteGateSnapshot } from './write-gate.ts'
 
 /** 原子迁移或复核恢复的可选更新载荷。 */
 export interface MoveOrPromoteUpdate {
@@ -178,10 +136,11 @@ export function semanticRevision(record: MemoryRecord): string {
 }
 
 /**
- * 将磁盘当前文档中较高的使用计数与较新使用时间单调合并回待提交文档，防止并发召回统计丢失。
+ * 合并磁盘与内存中的记忆使用计数，保留单调最大值。
  * @param next - 即将落盘的目标记忆文档（会被原地更新）。
  * @param current - 磁盘上最新读取的记忆文档快照。
-/** 合并磁盘与内存中的记忆使用计数，保留单调最大值。 */
+ * @returns 合并使用计数后的目标记忆文档。
+ */
 export function mergeUsage(next: MemoryDocument, current: MemoryDocument): MemoryDocument {
   const currentById = new Map(current.records.map(row => [row.id, row]))
   for (const row of next.records) {
@@ -986,20 +945,14 @@ export function applyStudyReviewInDocument(params: {
   if (row === undefined || (resolvedView !== undefined && !inScope(row.scope, resolvedView))) {
     throw new Error('memory: 学习条目不存在或不可见。')
   }
-  if (effectiveRecordDomain(row) !== 'study') {
-    throw new Error('memory: 仅学习域条目支持 FSRS 复测推进。')
-  }
+  if (effectiveRecordDomain(row) !== 'study') throw new Error('memory: 仅学习域条目支持 FSRS 复测推进。')
   const nowIso = providedNowIso ?? new Date().toISOString()
   const { fsrs, promotedToMastered } = advanceFsrsState(row.fsrs, rating, nowIso)
-  row.fsrs = fsrs
-  row.lastUsedAt = nowIso
-  const alreadyMastered = row.mastery === 'mastered'
-  row.mastery = rating === 1
-    ? 'weak'
-    : (promotedToMastered || (alreadyMastered && rating >= 3))
-      ? 'mastered'
-      : 'reviewing'
-  return { record: row, promotedToMastered: promotedToMastered || (alreadyMastered && rating >= 3) }
+  row.fsrs = fsrs; row.lastUsedAt = nowIso
+  const mastered = promotedToMastered || (row.mastery === 'mastered' && rating >= 3)
+  if (rating === 1) row.mastery = 'weak'
+  else row.mastery = mastered ? 'mastered' : 'reviewing'
+  return { record: row, promotedToMastered: mastered }
 }
 
 /**
@@ -1028,83 +981,70 @@ export function planSubagentSettlement(
   const rejectedIds: string[] = []
   const parsed: ParsedItem[] = []
   for (const item of pending) {
-    try {
-      if (item.workspaceId !== undefined && resolvedView.workspaceId !== undefined && item.workspaceId !== resolvedView.workspaceId) {
-        rejectedIds.push(item.proposalId)
-        continue
-      }
-      const body = JSON.parse(item.payloadJson) as {
-        text?: string
-        category?: MemoryCategory
-        domain?: MemoryDomain
-        kind?: MemoryKind
-        topic?: string
-        evidenceRefs?: unknown
-      }
-      const text = typeof body.text === 'string' ? body.text.trim() : ''
-      if (text.length === 0 || Buffer.byteLength(text, 'utf8') > 4096) {
-        rejectedIds.push(item.proposalId)
-        continue
-      }
-      refuseSecrets(text)
-      refuseDeniedWrite(text)
-      const domain = body.domain ?? 'project'
-      const kind = body.kind ?? 'pitfall'
-      const cleanTopic = typeof body.topic === 'string' ? body.topic.replaceAll(/[\x00-\x1f\x7f]/gu, '').trim() : ''
-      const safeTopic = cleanTopic.length > 0 && Buffer.byteLength(cleanTopic, 'utf8') <= 128 ? cleanTopic : undefined
-      const extractedSlot = extractDeterministicSlotKey(text, domain, kind)
-      parsed.push({
-        raw: item,
-        text,
-        category: body.category ?? 'user_fact',
-        domain,
-        kind,
-        evidenceRefs: sanitizeEvidenceRefs(body.evidenceRefs, 16),
-        ...pickDefined({ topic: safeTopic, slotKey: extractedSlot }),
-      })
-    } catch {
+    if (item.workspaceId !== undefined && resolvedView.workspaceId !== undefined && item.workspaceId !== resolvedView.workspaceId) {
       rejectedIds.push(item.proposalId)
+      continue
     }
+    let rawBody: unknown
+    try { rawBody = JSON.parse(item.payloadJson) } catch (error: unknown) {
+      if (!(error instanceof SyntaxError)) throw error
+      rejectedIds.push(item.proposalId)
+      continue
+    }
+    if (rawBody === null || typeof rawBody !== 'object') { rejectedIds.push(item.proposalId); continue }
+    const body = rawBody as {
+      text?: string
+      category?: MemoryCategory
+      domain?: MemoryDomain
+      kind?: MemoryKind
+      topic?: string
+      evidenceRefs?: unknown
+    }
+    const text = typeof body.text === 'string' ? body.text.trim() : ''
+    if (text.length === 0 || Buffer.byteLength(text, 'utf8') > 4096) { rejectedIds.push(item.proposalId); continue }
+    try { refuseSecrets(text); refuseDeniedWrite(text) } catch (error: unknown) {
+      if (error instanceof TypeError || error instanceof ReferenceError) throw error
+      rejectedIds.push(item.proposalId)
+      continue
+    }
+    const domain = body.domain ?? 'project', kind = body.kind ?? 'pitfall'
+    const cleanTopic = typeof body.topic === 'string' ? body.topic.replaceAll(/[\x00-\x1f\x7f]/gu, '').trim() : ''
+    const safeTopic = cleanTopic.length > 0 && Buffer.byteLength(cleanTopic, 'utf8') <= 128 ? cleanTopic : undefined
+    parsed.push({
+      raw: item, text, category: body.category ?? 'user_fact', domain, kind,
+      evidenceRefs: sanitizeEvidenceRefs(body.evidenceRefs, 16),
+      ...pickDefined({ topic: safeTopic, slotKey: extractDeterministicSlotKey(text, domain, kind) }),
+    })
   }
 
   const kindAuthorityRank = (k: MemoryKind): number =>
     k === 'feedback' ? 5 : k === 'convention' ? 4 : k === 'decision' ? 3 : k === 'pitfall' ? 2 : 1
   const byCanonical = new Map<string, ParsedItem[]>()
   for (const item of parsed) {
-    const key = canonicalFact(item.text)
-    const list = byCanonical.get(key) ?? []
-    list.push(item)
-    byCanonical.set(key, list)
+    const key = canonicalFact(item.text), list = byCanonical.get(key) ?? []
+    list.push(item); byCanonical.set(key, list)
   }
   const deduped: { item: ParsedItem; allProposals: ParsedItem[] }[] = []
   for (const group of byCanonical.values()) {
     const first = group[0]
     if (first === undefined) continue
     const highestAuthority = [...group].sort((a, b) => kindAuthorityRank(b.kind) - kindAuthorityRank(a.kind))[0] ?? first
-    deduped.push({
-      item: { ...first, kind: highestAuthority.kind },
-      allProposals: group,
-    })
+    deduped.push({ item: { ...first, kind: highestAuthority.kind }, allProposals: group })
   }
   const conflictingIndices = new Set<number>()
   for (let i = 0; i < deduped.length; i += 1) {
     const entryA = deduped[i]
     if (entryA === undefined) continue
-    const a = entryA.item
-    const canonA = canonicalFact(a.text)
+    const a = entryA.item, canonA = canonicalFact(a.text)
     const siblingSlotA = a.slotKey ?? extractDeterministicSlotKey(a.text, a.domain)
     for (let j = i + 1; j < deduped.length; j += 1) {
       const entryB = deduped[j]
       if (entryB === undefined) continue
       const b = entryB.item
-      const canonB = canonicalFact(b.text)
-      if (canonA === canonB) continue
+      if (canonA === canonicalFact(b.text)) continue
       const siblingSlotB = b.slotKey ?? extractDeterministicSlotKey(b.text, b.domain)
-      const sameSlot = siblingSlotA !== undefined && siblingSlotA === siblingSlotB
-      const factCollision = sameFact(a.text, { text: b.text })
-      if (sameSlot || factCollision) {
-        conflictingIndices.add(i)
-        conflictingIndices.add(j)
+      if ((siblingSlotA !== undefined && siblingSlotA === siblingSlotB) || sameFact(a.text, { text: b.text })) {
+        conflictingIndices.add(i); conflictingIndices.add(j)
       }
     }
   }
@@ -1122,44 +1062,26 @@ export function planSubagentSettlement(
     const mergedEvidence = sanitizeEvidenceRefs(allProposals.flatMap(p => p.evidenceRefs), 16)
     const isSiblingConflict = conflictingIndices.has(idx)
     const isHighAuthorityKind = allProposals.some(p => p.kind === 'feedback' || p.kind === 'convention' || p.kind === 'decision')
-    const missingEvidence = mergedEvidence.length === 0
-    const requiresReview = anyTainted
-      || isSiblingConflict
-      || isHighAuthorityKind
-      || missingEvidence
-      || needsSensitiveConfirmation(item.text)
+    const requiresReview = anyTainted || isSiblingConflict || isHighAuthorityKind
+      || mergedEvidence.length === 0 || needsSensitiveConfirmation(item.text)
 
     const proposal: MemoryProposal = {
-      category: item.category,
-      text: item.text,
-      scope: targetScope,
-      domain: item.domain,
-      kind: item.kind,
+      category: item.category, text: item.text, scope: targetScope, domain: item.domain, kind: item.kind,
       trustTier: anyTainted ? 'T3_UNTRUSTED' : 'T2_CONSOLIDATED',
       ...pickDefined({ topic: item.topic, slotKey: item.slotKey }),
       source: {
-        kind: 'subagent-proposal',
-        rootSessionId,
-        subagentSessionId: item.raw.subagentSessionId as SessionId,
-        proposalId: item.raw.proposalId,
-        baseCommitSeq: item.raw.baseCommitSeq,
-        detail: `子代理提案（${String(allProposals.length)} 份来源）`,
-        nature: 'reported',
-        ...pickDefined({ evidenceRefs: mergedEvidence.length > 0 ? mergedEvidence : undefined }),
-        taintedByExternal: anyTainted,
+        kind: 'subagent-proposal', rootSessionId, subagentSessionId: item.raw.subagentSessionId as SessionId,
+        proposalId: item.raw.proposalId, baseCommitSeq: item.raw.baseCommitSeq,
+        detail: `子代理提案（${String(allProposals.length)} 份来源）`, nature: 'reported',
+        ...pickDefined({ evidenceRefs: mergedEvidence.length > 0 ? mergedEvidence : undefined }), taintedByExternal: anyTainted,
       },
     }
     const draftReason: MemoryDraft['draftReason'] | undefined = requiresReview
       ? (isSiblingConflict ? 'concurrent-conflict' : anyTainted ? 'tool-derived' : 'subagent-proposal')
       : undefined
     entries.push({
-      proposal,
-      sourceText: item.text,
-      baseCommitSeq: item.raw.baseCommitSeq,
-      proposalIds: allProposals.map(p => p.raw.proposalId),
-      requiresReview,
-      isSiblingConflict,
-      ...pickDefined({ draftReason }),
+      proposal, sourceText: item.text, baseCommitSeq: item.raw.baseCommitSeq,
+      proposalIds: allProposals.map(p => p.raw.proposalId), requiresReview, isSiblingConflict, ...pickDefined({ draftReason }),
     })
   }
   return { rejectedIds, entries }
@@ -1176,41 +1098,26 @@ export function applyProposeInDocument(params: {
   readonly conflictPeerIds?: readonly MemoryId[]
 }): MemoryDraft {
   const { document, input, resolvedView, workspaceRoot, expectedTargets, draftReason, conflictPeerIds } = params
-  if (resolvedView !== undefined) {
-    if (!inScope(input.scope ?? { kind: 'global' }, resolvedView)) {
-      throw new Error('memory: 草稿 scope 不属于当前可见范围。')
-    }
+  if (resolvedView !== undefined && !inScope(input.scope ?? { kind: 'global' }, resolvedView)) {
+    throw new Error('memory: 草稿 scope 不属于当前可见范围。')
   }
   assertSafeWorkspaceMetadataPaths(
-    {
-      anchoredPaths: input.anchoredPaths,
-      globs: input.globs,
-      artifactRef: input.artifactRef,
-    },
-    workspaceRoot,
+    { anchoredPaths: input.anchoredPaths, globs: input.globs, artifactRef: input.artifactRef }, workspaceRoot,
   )
   const proposalScope = input.scope ?? { kind: 'global' as const }
   const active = memoryValidity(document)
   const scopedActive = document.records.filter(row => active(row.id) && (resolvedView === undefined || inScope(row.scope, resolvedView)))
   const baseProposal = attachExtractedAnchoredPaths(
-    resolveEvolution(document, input, proposalScope, resolvedView),
-    proposalScope,
-    workspaceRoot,
+    resolveEvolution(document, input, proposalScope, resolvedView), proposalScope, workspaceRoot,
   )
   const proposal = enrichProposalWithGovernanceValue({
-    proposal: baseProposal,
-    scope: proposalScope,
-    activeRecords: scopedActive,
+    proposal: baseProposal, scope: proposalScope, activeRecords: scopedActive,
     ownerConfirmed: input.source.kind === 'owner-ui' || input.trustTier === 'T0_OWNER',
   })
   if (draftReason === 'dream-hygiene' && proposal.merge !== undefined && proposal.merge.length >= 2) {
     const mergeIds = proposal.merge
-    const existingEquivalent = document.drafts.find(existing =>
-      hasEquivalentPendingMergeDraft([existing], mergeIds),
-    )
-    if (existingEquivalent !== undefined) {
-      return existingEquivalent
-    }
+    const existingEquivalent = document.drafts.find(existing => hasEquivalentPendingMergeDraft([existing], mergeIds))
+    if (existingEquivalent !== undefined) return existingEquivalent
   }
   if (document.drafts.length >= 256) throw new Error('memory: pending draft limit reached')
   const targets = proposal.merge ?? (proposal.replaces === undefined ? [] : [proposal.replaces])
@@ -1234,14 +1141,7 @@ export function applyProposeInDocument(params: {
     if (unavailable) throw new Error('memory: 草稿目标不可见。')
   }
   return appendPendingDraftRecord(
-    document,
-    proposal,
-    proposalScope,
-    closureRootsOf(proposal),
-    pickDefined({
-      draftReason,
-      conflictPeerIds,
-    }),
+    document, proposal, proposalScope, closureRootsOf(proposal), pickDefined({ draftReason, conflictPeerIds }),
   )
 }
 
@@ -1287,11 +1187,8 @@ export class MemoryReviewRegistry {
     readonly chosen: readonly MemoryId[]
   } {
     const expected = this.reviews.get(review)
-    if (expected === undefined || !isDeepStrictEqual(expected, review.drafts)) {
-      throw new Error('memory: invalid or consumed review')
-    }
-    const requested = new Set(review.drafts.map(item => item.id))
-    const chosen = [...decision.approve, ...decision.reject]
+    if (expected === undefined || !isDeepStrictEqual(expected, review.drafts)) throw new Error('memory: invalid or consumed review')
+    const requested = new Set(review.drafts.map(item => item.id)), chosen = [...decision.approve, ...decision.reject]
     if (new Set(chosen).size !== chosen.length || chosen.some(id => !requested.has(id))) {
       throw new Error('memory: decision does not match review')
     }
@@ -1312,8 +1209,7 @@ export class MemoryReviewRegistry {
     if (current.some(item => item === undefined) || !isDeepStrictEqual(current, expected)) {
       throw new Error('memory: reviewed draft changed or was already decided')
     }
-    const at = new Date().toISOString()
-    const evolutionsBefore = document.evolutions.length
+    const at = new Date().toISOString(), evolutionsBefore = document.evolutions.length
     for (const id of decision.approve) {
       const draft = requireFound(document.drafts.find(item => item.id === id), 'memory: reviewed draft changed or was already decided')
       refuseSecrets(draft.text); refuseSecrets(draft.source.detail); validateReferences(document, draft)
@@ -1331,13 +1227,11 @@ export class MemoryReviewRegistry {
     const addedEvos = document.evolutions.slice(evolutionsBefore)
     document.drafts = document.drafts.filter(item => !chosen.includes(item.id))
     document.approvals.push({
-      id: review.id, at, drafts: structuredClone(review.drafts),
-      approve: [...decision.approve], reject: [...decision.reject],
+      id: review.id, at, drafts: structuredClone(review.drafts), approve: [...decision.approve], reject: [...decision.reject],
     })
     return {
       result: { approve: [...decision.approve], reject: [...decision.reject] },
-      approvedReplacement: addedEvos.length > 0,
-      replacedIds: [...new Set(addedEvos.flatMap(evo => evo.oldIds))],
+      approvedReplacement: addedEvos.length > 0, replacedIds: [...new Set(addedEvos.flatMap(evo => evo.oldIds))],
     }
   }
 
@@ -1369,30 +1263,22 @@ export function applyForgetInDocument(params: {
 }): { readonly affected: Set<MemoryId>; readonly forgotten: MemoryRecord[]; readonly nextRecentNotes: RecentNote[] } {
   const { document, recentNotes, ids, expected, resolvedView, boundNotes } = params
   const recordById = new Map(document.records.map(row => [row.id, row]))
-  if (resolvedView !== undefined) {
-    if (ids.some((id) => {
-      const row = recordById.get(id)
-      return row === undefined || !inScope(row.scope, resolvedView)
-    })) {
-      throw new Error('memory: 忘记目标已不在当前可见范围。')
-    }
-  }
+  if (resolvedView !== undefined && ids.some((id) => {
+    const row = recordById.get(id)
+    return row === undefined || !inScope(row.scope, resolvedView)
+  })) throw new Error('memory: 忘记目标已不在当前可见范围。')
   if (expected !== undefined && expected.some((record) => {
     const row = recordById.get(record.id)
     return row === undefined || !isDeepStrictEqual(contentRevision(row), contentRevision(record))
-  })) {
-    throw new Error('memory: 条目已变化，请重新确认忘记范围。')
-  }
-  const { ids: affected, roots } = forgetAffected(document, ids)
-  const invalidator = ids[0]
+  })) throw new Error('memory: 条目已变化，请重新确认忘记范围。')
+  const { ids: affected, roots } = forgetAffected(document, ids), invalidator = ids[0]
   for (const record of document.records) {
     if (!affected.has(record.id)) continue
     record.status = roots.has(record.factId) ? 'deleted' : 'invalidated'
     if (invalidator !== undefined) record.invalidatedBy = invalidator
   }
   const forgotten = document.records.filter(record => affected.has(record.id))
-  const nextRecentNotes = filterRecentNotesForForgotten(recentNotes, affected, forgotten, document, boundNotes)
-  return { affected, forgotten, nextRecentNotes }
+  return { affected, forgotten, nextRecentNotes: filterRecentNotesForForgotten(recentNotes, affected, forgotten, document, boundNotes) }
 }
 
 /** Stored one-shot owner preview plan awaiting confirmation or cancellation. */
@@ -1423,16 +1309,12 @@ export class OwnerPlanRegistry {
     readonly effectiveLastUsedAtOf: (row: MemoryRecord) => string
   }): MemoryOwnerPlan {
     const {
-      memories, command, signal, workspaceRoot, resolveWorkspaceRoot,
-      scopeOverlap, effectiveUseCountOf, effectiveLastUsedAtOf,
+      memories, command, signal, workspaceRoot, resolveWorkspaceRoot, scopeOverlap, effectiveUseCountOf, effectiveLastUsedAtOf,
     } = params
     signal.throwIfAborted()
-    const expected = structuredClone(memories)
-    const id = randomUUID()
-    const at = Date.now()
+    const expected = structuredClone(memories), id = randomUUID(), at = Date.now()
     const { next, result, before, after, requiresConfirmation, validateRelations } = prepareOwnerCommandInDocument({
-      expected, command, planId: id, at,
-      ...pickDefined({ workspaceRoot, resolveWorkspaceRoot, scopeOverlap }),
+      expected, command, planId: id, at, ...pickDefined({ workspaceRoot, resolveWorkspaceRoot, scopeOverlap }),
       effectiveUseCountOf, effectiveLastUsedAtOf,
     })
     for (const [key, plan] of this.plans) if (at - plan.at >= 600_000) this.cancel(key)
@@ -1447,10 +1329,7 @@ export class OwnerPlanRegistry {
   }
 
   /** Discard a pending plan and detach its abort listener. */
-  cancel(id: string): void {
-    const plan = this.plans.get(id)
-    if (plan) { plan.release(); this.plans.delete(id) }
-  }
+  cancel(id: string): void { const plan = this.plans.get(id); if (plan) { plan.release(); this.plans.delete(id) } }
 
   /** Look up and pre-validate a pending plan, returning combined signal and commit guards. */
   beginCommit(id: string, signal: AbortSignal): {
@@ -1461,9 +1340,7 @@ export class OwnerPlanRegistry {
   } {
     const plan = this.plans.get(id)
     signal.throwIfAborted()
-    if (!plan || Date.now() - plan.at >= 600_000) {
-      throw new Error('memory: invalid, cancelled or consumed owner plan')
-    }
+    if (!plan || Date.now() - plan.at >= 600_000) throw new Error('memory: invalid, cancelled or consumed owner plan')
     const combinedSignal = AbortSignal.any([signal, plan.signal])
     combinedSignal.throwIfAborted()
     const validatePlan = (): void => {
@@ -1471,31 +1348,19 @@ export class OwnerPlanRegistry {
       plan.validateRelations()
       if (Date.now() - plan.at >= 600_000) throw new Error('memory: 预览已到期，请重新预览。')
       if (plan.expected.records.some(r =>
-        r.status === 'active'
-        && r.expiresAt !== undefined
-        && Date.parse(r.expiresAt) > plan.at
-        && Date.parse(r.expiresAt) <= Date.now(),
-      )) {
-        throw new Error('memory: 内容已变化，请重新预览。')
-      }
+        r.status === 'active' && r.expiresAt !== undefined && Date.parse(r.expiresAt) > plan.at && Date.parse(r.expiresAt) <= Date.now(),
+      )) throw new Error('memory: 内容已变化，请重新预览。')
     }
-    const consume = (): void => {
-      validatePlan()
-      this.cancel(id)
-    }
+    const consume = (): void => { validatePlan(); this.cancel(id) }
     const check = (document: MemoryDocument): void => {
       validatePlan()
-      if (!isDeepStrictEqual(stripUsage(document), stripUsage(plan.expected))) {
-        throw new Error('memory: 内容已变化，请重新预览。')
-      }
+      if (!isDeepStrictEqual(stripUsage(document), stripUsage(plan.expected))) throw new Error('memory: 内容已变化，请重新预览。')
     }
     return { plan, combinedSignal, consume, check }
   }
 
   /** Cancel every registered plan and detach all abort listeners on store close. */
-  clearAll(): void {
-    for (const id of [...this.plans.keys()]) this.cancel(id)
-  }
+  clearAll(): void { for (const id of [...this.plans.keys()]) this.cancel(id) }
 }
 
 /** Execute a deterministic {@link SubagentSettlementPlan} with conflict fallback and poison-pill isolation. */
@@ -1507,56 +1372,214 @@ export async function executeSubagentSettlementPlan(params: {
   readonly markStatus: (proposalId: string, status: 'settled' | 'abstained' | 'rejected') => void
 }): Promise<{ readonly committed: MemoryRecord[]; readonly drafts: MemoryDraft[]; readonly abstained: number }> {
   const { plan, signal, proposeDraft, commitDirect, markStatus } = params
-  for (const rejectedId of plan.rejectedIds) {
-    markStatus(rejectedId, 'rejected')
-  }
-  const committed: MemoryRecord[] = []
-  const drafts: MemoryDraft[] = []
+  for (const rejectedId of plan.rejectedIds) markStatus(rejectedId, 'rejected')
+  const committed: MemoryRecord[] = [], drafts: MemoryDraft[] = []
   let abstained = 0
 
   for (const entry of plan.entries) {
     try {
       if (entry.requiresReview) {
-        const draft = await proposeDraft(entry)
-        drafts.push(draft)
+        drafts.push(await proposeDraft(entry))
         if (entry.isSiblingConflict) abstained += 1
-        for (const proposalId of entry.proposalIds) {
-          markStatus(proposalId, entry.isSiblingConflict ? 'abstained' : 'settled')
-        }
+        for (const proposalId of entry.proposalIds) markStatus(proposalId, entry.isSiblingConflict ? 'abstained' : 'settled')
       } else {
         const written = await commitDirect(entry)
         if (written.state === 'active' && written.record !== undefined) committed.push(written.record)
         else if (written.draft !== undefined) drafts.push(written.draft)
-        for (const proposalId of entry.proposalIds) {
-          markStatus(proposalId, 'settled')
-        }
+        for (const proposalId of entry.proposalIds) markStatus(proposalId, 'settled')
       }
     } catch (err) {
       if (signal?.aborted) throw err
       let effectiveMsg = errorMessage(err)
       if (!entry.requiresReview && /(?:存在冲突|演化目标)/u.test(effectiveMsg)) {
         try {
-          const conflictDraft = await proposeDraft(entry, 'concurrent-conflict')
-          drafts.push(conflictDraft)
+          drafts.push(await proposeDraft(entry, 'concurrent-conflict'))
           abstained += 1
-          for (const proposalId of entry.proposalIds) {
-            markStatus(proposalId, 'abstained')
-          }
+          for (const proposalId of entry.proposalIds) markStatus(proposalId, 'abstained')
           continue
         } catch (fallbackErr) {
           if (signal?.aborted) throw fallbackErr
           effectiveMsg = errorMessage(fallbackErr)
         }
       }
-      if (/(?:pending draft limit reached|EBUSY|EAGAIN|lock|timeout|timed out)/iu.test(effectiveMsg)) {
-        // 瞬态容量或文件锁超时保留 pending 等待后续重试，不永久丢弃合法提案。
-        continue
-      }
-      // 单条确定性校验失败毒丸提案隔离标 rejected，绝不阻塞同批后续合法提案。
-      for (const proposalId of entry.proposalIds) {
-        markStatus(proposalId, 'rejected')
-      }
+      if (/(?:pending draft limit reached|EBUSY|EAGAIN|lock|timeout|timed out)/iu.test(effectiveMsg)) continue
+      for (const proposalId of entry.proposalIds) markStatus(proposalId, 'rejected')
     }
   }
   return { committed, drafts, abstained }
+}
+
+/**
+ * 从待遗忘记忆记录构造零明文情景清理条件（`memoryIds` + `sessionSeqs` + `entityKeyHashes` + `texts`），用于同事务关闭墓碑复活。
+ * @param forgotten - 本次遗忘事务覆盖的记忆记录集合。
+ * @returns 传入 `purgeBySessionSeqsOrEntityHashesInTx` 的清理条件。
+ */
+export function buildForgetEpisodicPurgeCriteria(forgotten: readonly MemoryRecord[]): EpisodicTombstonePurgeCriteria {
+  const sessionSeqs: { readonly sessionId: string; readonly seqs: readonly number[] }[] = []
+  const entityHashSet = new Set<string>(), texts: string[] = []
+  for (const row of forgotten) {
+    if (isSessionSource(row.source) && row.source.seqs.length > 0) {
+      sessionSeqs.push({ sessionId: String(row.source.sessionId), seqs: row.source.seqs })
+    }
+    texts.push(row.text)
+    for (const h of computeEpisodicEntityKeyHashes(row.text, pickDefined({ tags: row.tags, topic: row.topic }))) entityHashSet.add(h)
+  }
+  return {
+    memoryIds: forgotten.map(r => r.id),
+    ...(sessionSeqs.length > 0 ? { sessionSeqs } : {}),
+    ...(entityHashSet.size > 0 ? { entityKeyHashes: [...entityHashSet] } : {}),
+    ...(texts.length > 0 ? { texts } : {}),
+  }
+}
+
+/**
+ * 构建包含零明文 `cue`/`turn` 情景时间线级联清理的单事务遗忘提交计划。
+ * @param params - 文档/近期快照、目标 ID、可选预期快照与可见视图及事务内回调。
+ * @returns 可直接交由 `StorePersistenceEngine.runDualDocCommit` 执行的提交计划。
+ */
+export function buildForgetDualDocPlan(params: {
+  readonly document: MemoryDocument
+  readonly recent: RecentDocument
+  readonly nextCommitSeqFor: (doc: MemoryDocument) => number
+  readonly ids: readonly MemoryId[]
+  readonly expected?: readonly MemoryRecord[]
+  readonly resolvedView?: MemoryView
+  readonly boundNotes: (items: readonly RecentNote[], memories: MemoryDocument) => RecentNote[]
+  readonly onInTxAfterPrimary: (
+    db: DatabaseSync,
+    prepare: (sql: string) => StatementSync,
+    forgotten: readonly MemoryRecord[],
+    criteria: EpisodicTombstonePurgeCriteria,
+  ) => void
+}): DualDocCommitPlan<void> {
+  const { document, recent, nextCommitSeqFor, ids, expected, resolvedView, boundNotes, onInTxAfterPrimary } = params
+  const { affected, forgotten, nextRecentNotes } = applyForgetInDocument({
+    document, recentNotes: recent.notes, ids, ...pickDefined({ expected, resolvedView }), boundNotes,
+  })
+  recent.notes = nextRecentNotes
+  const nextCommitSeq = nextCommitSeqFor(document), txId = `tx_${randomUUID().slice(0, 12)}`
+  const criteria = buildForgetEpisodicPurgeCriteria(forgotten)
+  return {
+    document, recent, shouldWriteRecent: true, invalidatedIds: [...affected], purgeCueRows: forgotten, changedCardIds: affected,
+    nextCommitSeq, txId, result: undefined, forgottenIdsToTrack: forgotten.map(r => r.id),
+    opEntry: {
+      commitSeq: nextCommitSeq, txId, op: 'FORGET', scopeKey: forgotten[0] ? scopeKeyOf(forgotten[0].scope) : 'global',
+      recordIds: [...affected], replacesVersionIds: [], derivedFromVersionIds: [], summary: `忘记 ${String(affected.size)} 条记忆`,
+    },
+    changeEvent: { kind: 'forget', affectedIds: [...affected] },
+    inTxAfterPrimary: (db, prepare) => { onInTxAfterPrimary(db, prepare, forgotten, criteria) },
+  }
+}
+
+/**
+ * 在未巩固情景/短期记录达到阈值（默认 `>= 15`）时按作用域分桶聚合并生成可审阅合并草稿提案（墓碑与秘钥安全，绝不自动提交）。
+ * @param params - 文档快照、墓碑检测回调、最小情景阈值与单次最大草稿数。
+ * @returns 待暂存为 `dream-hygiene` 合并草稿的提案数组。
+ */
+export function collectEpisodicConsolidationProposals(params: {
+  readonly document: MemoryDocument
+  readonly isTombstoned: (text: string, scope: MemoryScope) => boolean
+  readonly minEpisodes?: number
+  readonly maxDrafts?: number
+}): MemoryProposal[] {
+  const { document, isTombstoned, minEpisodes = 15, maxDrafts = 2 } = params
+  const eligible = document.records.filter(r =>
+    r.status === 'active' && (r.category === 'shared_experience' || r.tier === 'short_term') && (r.sourceIds?.length ?? 0) <= 1)
+  if (eligible.length < minEpisodes) return []
+  const byScope = new Map<string, MemoryRecord[]>()
+  for (const row of eligible) {
+    const key = scopeKeyOf(row.scope), bucket = byScope.get(key)
+    if (bucket === undefined) byScope.set(key, [row]); else bucket.push(row)
+  }
+  const proposals: MemoryProposal[] = []
+  for (const group of byScope.values()) {
+    if (proposals.length >= maxDrafts || group.length < 2) continue
+    const activeIds = new Set(group.map(r => r.id))
+    for (const cluster of consolidateEpisodicCluster(group)) {
+      if (proposals.length >= maxDrafts || cluster.mergedCount < 2) continue
+      const memberIds = cluster.sourceIds.filter(id => activeIds.has(id)), text = cluster.canonicalText.trim()
+      if (memberIds.length < 2 || hasEquivalentPendingMergeDraft(document.drafts, memberIds) || text.length < 4) continue
+      if (isTombstoned(text, cluster.representative.scope)) continue
+      try { refuseSecrets(text) } catch (error: unknown) {
+        if (error instanceof TypeError || error instanceof ReferenceError) throw error
+        continue
+      }
+      proposals.push({
+        category: cluster.representative.category, text, scope: { ...cluster.representative.scope },
+        merge: memberIds, sourceIds: memberIds, trustTier: 'T2_CONSOLIDATED',
+        ...pickDefined({ domain: cluster.representative.domain, kind: cluster.representative.kind, topic: cluster.representative.topic }),
+        source: { kind: 'owner-ui', operationId: randomUUID(), detail: '空闲情景聚类自动合并草稿', nature: 'reported' },
+      })
+    }
+  }
+  return proposals
+}
+
+/**
+ * 为 {@link MemoryIdleScheduler} 注册 L1 维护任务（SQLite 空闲整理、只写草稿的 Dream Hygiene、情景聚类巩固）与 L2 缺失向量回填任务。
+ * @param scheduler - 记忆存储拥有的协作式空闲调度器。
+ * @param deps - 存储只读状态探针、只写草稿回调、墓碑检测、SQLite 维护与向量预热依赖。
+ * @returns 无返回值（所有任务均通过 `scheduler.register` 完成注册）。
+ */
+export function registerStoreIdleTasks(scheduler: MemoryIdleScheduler, deps: {
+  readonly runCoreDbMaintenance: () => void
+  readonly getMemories: () => MemoryDocument
+  readonly inspectHealth: () => MemoryHealthReport
+  readonly getRecord: (id: MemoryId) => MemoryRecord | undefined
+  readonly listLowReliabilityProceduralIds: () => readonly MemoryId[]
+  readonly isTombstoned: (text: string, scope: MemoryScope) => boolean
+  readonly getCommitSeq: () => number
+  readonly getPolicyEpoch: () => number
+  readonly mutateDraftOnly: <T>(change: (doc: MemoryDocument) => T, signal?: AbortSignal, writeGate?: WriteGateSnapshot) => Promise<T>
+  readonly isEmbeddingEnabled: () => boolean
+  readonly getPendingBackfillIds: () => readonly MemoryId[]
+  readonly warmVectorsAsync: (signal: AbortSignal, maxCards: number) => Promise<unknown>
+}): void {
+  const stageDraft = (proposal: MemoryProposal, signal: AbortSignal, writeGate?: WriteGateSnapshot) => {
+    validateProposalWriteInputs({ input: proposal })
+    return deps.mutateDraftOnly((doc) => {
+      const before = doc.drafts.length
+      const staged = applyProposeInDocument({ document: doc, input: proposal, draftReason: 'dream-hygiene' })
+      return doc.drafts.length > before ? staged : undefined
+    }, signal, writeGate)
+  }
+  scheduler.register({ id: 'core-db-maintenance', tier: 'L1', minIntervalMs: 300_000, run: () => { deps.runCoreDbMaintenance() } })
+  scheduler.register({
+    id: 'dream-hygiene-staging', tier: 'L1', minIntervalMs: 600_000,
+    shouldRun: () => deps.getMemories().records.length >= 2 && deps.getMemories().drafts.filter(d => d.draftReason === 'dream-hygiene').length < 3,
+    run: async (taskCtx) => {
+      await runDreamHygieneStaging({
+        sink: {
+          inspectHealth: deps.inspectHealth, listPendingDrafts: () => deps.getMemories().drafts, getRecord: deps.getRecord,
+          listLowReliabilityProceduralIds: deps.listLowReliabilityProceduralIds, isTombstonedText: deps.isTombstoned,
+          stageMergeDraft: (proposal, sig) => stageDraft(proposal, sig),
+        },
+        signal: taskCtx.signal, maxDrafts: 2,
+      })
+    },
+  })
+  scheduler.register({
+    id: 'episodic-cluster-consolidation', tier: 'L1', minIntervalMs: 300_000,
+    shouldRun: () => deps.getMemories().records.filter(r =>
+      r.status === 'active' && (r.category === 'shared_experience' || r.tier === 'short_term') && (r.sourceIds?.length ?? 0) <= 1).length >= 15,
+    run: async (taskCtx) => {
+      const proposals = collectEpisodicConsolidationProposals({ document: deps.getMemories(), isTombstoned: deps.isTombstoned })
+      const writeGate = captureWriteGateSnapshot(deps.getCommitSeq(), deps.getPolicyEpoch())
+      for (const proposal of proposals) {
+        if (taskCtx.signal.aborted) break
+        try { await stageDraft(proposal, taskCtx.signal, writeGate) } catch (error: unknown) {
+          if (error instanceof WriteGateStaleError) break
+          throw error
+        }
+      }
+    },
+  })
+  scheduler.register({
+    id: 'semantic-vector-backfill', tier: 'L2',
+    shouldRun: () => deps.isEmbeddingEnabled() && deps.getPendingBackfillIds().length > 0,
+    run: async (taskCtx) => {
+      const ids = deps.getPendingBackfillIds()
+      if (ids.length > 0) await deps.warmVectorsAsync(taskCtx.signal, Math.min(32, ids.length))
+    },
+  })
 }

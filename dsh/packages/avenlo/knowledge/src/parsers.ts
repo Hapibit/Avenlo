@@ -768,12 +768,7 @@ export async function parseDocumentBytes(
       }
       case 'csv':
       case 'tsv': {
-        const lines = await extractCsvLines(
-          bytes,
-          format,
-          raw => decodeSourceTextAsync(raw, options.signal),
-          options.signal,
-        )
+        const lines = await extractCsvLines(bytes, format, undefined, options.signal)
         return {
           format,
           status: 'indexed',

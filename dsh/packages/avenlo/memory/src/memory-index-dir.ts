@@ -28,6 +28,14 @@ interface MemoryIndexBlockItem {
   readonly hint?: string
 }
 
+/** 主题桶超出展示上限或预算截断时追加的显式省略哨兵条目。 */
+export interface MemoryIndexOmittedSentinel {
+  readonly omittedBuckets: number
+  readonly hint?: string
+}
+
+type MemoryIndexBlockEntry = MemoryIndexBlockItem | MemoryIndexOmittedSentinel
+
 function isSafeForIndex(text: string, detail = ''): boolean {
   if (needsSensitiveConfirmation(text, detail)) return false
   try {
@@ -182,8 +190,40 @@ function buildBucketHint(
   return assembled
 }
 
-function wrapMemoryIndex(items: readonly MemoryIndexBlockItem[]): string {
+function wrapMemoryIndex(items: readonly MemoryIndexBlockEntry[]): string {
   return `<memory_index>\n${JSON.stringify(items)}\n</memory_index>`
+}
+
+function buildOmittedSentinel(omittedBuckets: number, includeHint: boolean): MemoryIndexOmittedSentinel {
+  if (!includeHint) return { omittedBuckets }
+  return {
+    omittedBuckets,
+    hint: `+${String(omittedBuckets)} more topic buckets omitted; use avenlo_memory_search to query`,
+  }
+}
+
+function appendOmittedSentinelWithinBudget(
+  items: MemoryIndexBlockItem[],
+  initialOmitted: number,
+  maxBytes: number,
+): readonly MemoryIndexBlockEntry[] {
+  if (initialOmitted <= 0) return items
+  let omitted = initialOmitted
+  const kept = [...items]
+  while (kept.length > 0) {
+    const fullSentinel = buildOmittedSentinel(omitted, true)
+    if (Buffer.byteLength(wrapMemoryIndex([...kept, fullSentinel]), 'utf8') <= maxBytes) {
+      return [...kept, fullSentinel]
+    }
+    const bareSentinel = buildOmittedSentinel(omitted, false)
+    if (Buffer.byteLength(wrapMemoryIndex([...kept, bareSentinel]), 'utf8') <= maxBytes) {
+      return [...kept, bareSentinel]
+    }
+    if (kept.length === 1) break
+    kept.pop()
+    omitted += 1
+  }
+  return items
 }
 
 function fitHintWithinBudget(
@@ -278,8 +318,9 @@ export function buildMemoryTopicDirectory(params: {
 
 /**
  * 为未进入 `<core_memory>` 的长尾活跃记忆渲染紧凑、有字节硬顶的 `<memory_index>` 目录块。
- * 严格不包含 `id`、会话标识或任何敏感/凭据内容，确保总长度不超过 `maxBytes` UTF-8 字节。
- * @param params - 活跃记忆列表、已纳入核心上下文的 ID 集合、最大 UTF-8 字节预算与最小出窗门槛。
+ * 严格不包含 `id`、会话标识或任何敏感/凭据内容，确保总长度不超过 `maxBytes` UTF-8 字节；
+ * 当溢出主题桶数量超过展示上限或字节预算截断时，追加显式 `omittedBuckets` 哨兵条目避免静默丢弃。
+ * @param params - 活跃记忆列表、已纳入核心上下文的 ID 集合、最大 UTF-8 字节预算、最小出窗门槛与可选最大桶数。
  * @returns 有界的 `<memory_index>` XML 块；不满足出窗门槛或预算不足时返回空字符串。
  */
 export function renderMemoryIndexBlock(params: {
@@ -287,10 +328,19 @@ export function renderMemoryIndexBlock(params: {
   readonly coreIds: ReadonlySet<MemoryId>
   readonly maxBytes: number
   readonly minOverflow?: number | undefined
+  readonly maxBuckets?: number | undefined
 }): string {
-  const { approvedRecords, coreIds, maxBytes, minOverflow = MIN_OVERFLOW_FOR_INDEX } = params
+  const {
+    approvedRecords,
+    coreIds,
+    maxBytes,
+    minOverflow = MIN_OVERFLOW_FOR_INDEX,
+    maxBuckets = MAX_INDEX_BUCKETS,
+  } = params
   if (!Number.isFinite(maxBytes) || maxBytes < MIN_INDEX_BUDGET_BYTES) return ''
   const effectiveMinOverflow = Number.isFinite(minOverflow) ? Math.max(1, Math.trunc(minOverflow)) : MIN_OVERFLOW_FOR_INDEX
+  const effectiveMaxBuckets = Number.isFinite(maxBuckets) ? Math.max(0, Math.trunc(maxBuckets)) : MAX_INDEX_BUCKETS
+  if (effectiveMaxBuckets === 0) return ''
 
   let overflowCount = 0
   for (const record of approvedRecords) {
@@ -300,16 +350,17 @@ export function renderMemoryIndexBlock(params: {
   }
   if (overflowCount < effectiveMinOverflow) return ''
 
-  const overflowBuckets = buildMemoryTopicDirectory({
+  const allOverflowBuckets = buildMemoryTopicDirectory({
     approvedRecords,
     coreIds,
-    maxBuckets: MAX_INDEX_BUCKETS,
+    maxBuckets: Number.MAX_SAFE_INTEGER,
   }).filter(bucket => bucket.count > bucket.coreCount)
 
-  if (overflowBuckets.length === 0) return ''
+  if (allOverflowBuckets.length === 0) return ''
+  const candidateBuckets = allOverflowBuckets.slice(0, effectiveMaxBuckets)
 
   const items: MemoryIndexBlockItem[] = []
-  for (const bucket of overflowBuckets) {
+  for (const bucket of candidateBuckets) {
     const overflowInBucket = bucket.count - bucket.coreCount
     const fullItem: MemoryIndexBlockItem = bucket.hint.length > 0
       ? { bucket: bucket.bucket, count: overflowInBucket, hint: bucket.hint }
@@ -329,5 +380,8 @@ export function renderMemoryIndexBlock(params: {
     break
   }
 
-  return items.length === 0 ? '' : wrapMemoryIndex(items)
+  if (items.length === 0) return ''
+  const omittedCount = Math.max(0, allOverflowBuckets.length - items.length)
+  const finalEntries = appendOmittedSentinelWithinBudget(items, omittedCount, maxBytes)
+  return wrapMemoryIndex(finalEntries)
 }

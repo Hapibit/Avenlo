@@ -8,7 +8,7 @@ import { existsSync } from 'node:fs'
 import type { DatabaseSync, StatementSync } from 'node:sqlite'
 import { openCoreDb, resolveCoreDbPath, type AvenloCoreDbService } from './core-db.ts'
 import { canonicalFact } from './evolution.ts'
-import { extractDeterministicSlotKey } from './fsrs.ts'
+import { extractDeterministicSlotKey, extractEntityKeys } from './fsrs.ts'
 import { isPlainRecord, pickDefined } from './internal-helpers.ts'
 import type { MemoryCategory, MemoryContradictionPair, MemoryRecord, MemoryScope } from './types.ts'
 
@@ -17,11 +17,20 @@ export interface MemoryTombstoneEntry {
   readonly id: string
   readonly contentHash: string
   readonly shingleDigests: readonly string[]
+  readonly entityKeyHashes?: readonly string[]
   readonly forgottenAt: string
   readonly scopeKey: string
   readonly memoryIds?: readonly string[]
   readonly category?: MemoryCategory
   readonly reason?: string
+}
+
+/** 写入墓碑时所需的最小记忆字段切片（可选附带实体上下文用于零明文实体哈希）。 */
+export type TombstoneForgetInput = Pick<MemoryRecord, 'id' | 'text' | 'scope' | 'category'> & {
+  readonly topic?: string
+  readonly tags?: readonly string[]
+  readonly globs?: readonly string[]
+  readonly entityKeys?: readonly string[]
 }
 
 /** 四态元认知认知门控分类。 */
@@ -77,17 +86,25 @@ function shingleDigestHex(key: string): string {
   return digest
 }
 
+const ZERO_WIDTH_FORMAT_RE = /\p{Default_Ignorable_Code_Point}/gu
+
+function stripFormatChars(text: string): string {
+  return text.replace(ZERO_WIDTH_FORMAT_RE, '')
+}
+
 function normalizeForHash(text: string): string {
-  return canonicalFact(text)
+  return canonicalFact(stripFormatChars(text))
     .normalize('NFKC')
+    .replace(ZERO_WIDTH_FORMAT_RE, '')
     .toLowerCase()
     .replace(/[\s，。！？、；："'`~()[\]{}<>《》【】,.!?;:]+/gu, ' ')
     .trim()
 }
 
 function extractShingleDigests(text: string): string[] {
-  const cleaned = text
+  const cleaned = stripFormatChars(text)
     .normalize('NFKC')
+    .replace(ZERO_WIDTH_FORMAT_RE, '')
     .toLowerCase()
     .replace(/(?:^|[\s，。！？、；：])(?:用户(?!名|端|组|量|数)(?:的)?|咱(?:的)?|我(?!们)(?:的)?)/gu, ' ')
     .replace(/(?:请问|告诉我|你还记得|我之前|什么是|是多少|是什么|在哪儿|在哪里|吗|呢|吧|啊)/gu, ' ')
@@ -505,8 +522,12 @@ function parseTombstonePayload(raw: unknown): MemoryTombstoneEntry | undefined {
   const category: unknown = raw.category
   const reason: unknown = raw.reason
   const rawMemoryIds: unknown = raw.memoryIds
+  const rawEntityKeyHashes: unknown = raw.entityKeyHashes
   const memoryIds = Array.isArray(rawMemoryIds)
     ? rawMemoryIds.filter((memId): memId is string => typeof memId === 'string' && memId.length > 0)
+    : undefined
+  const entityKeyHashes = Array.isArray(rawEntityKeyHashes)
+    ? rawEntityKeyHashes.filter((digest): digest is string => typeof digest === 'string' && digest.length > 0)
     : undefined
   const validCategory = category === 'user_fact' || category === 'ai_background' || category === 'shared_experience'
     ? category : undefined
@@ -517,10 +538,51 @@ function parseTombstonePayload(raw: unknown): MemoryTombstoneEntry | undefined {
     forgottenAt,
     scopeKey,
     ...pickDefined({
+      entityKeyHashes: entityKeyHashes !== undefined && entityKeyHashes.length > 0 ? entityKeyHashes : undefined,
       memoryIds: memoryIds !== undefined && memoryIds.length > 0 ? memoryIds : undefined,
       category: validCategory,
       reason: typeof reason === 'string' ? reason : undefined,
     }),
+  }
+}
+
+const backfilledContentHashDbs = new WeakSet<DatabaseSync>()
+
+function extractEntityKeyHashes(rec: TombstoneForgetInput): readonly string[] | undefined {
+  const keys = new Set<string>(extractEntityKeys({
+    text: stripFormatChars(rec.text),
+    ...pickDefined({ topic: rec.topic, tags: rec.tags, globs: rec.globs }),
+  }))
+  for (const extra of rec.entityKeys ?? []) {
+    const clean = extra.trim().toLowerCase()
+    if (clean.length > 0) keys.add(clean)
+  }
+  if (keys.size === 0) return undefined
+  return [...keys].slice(0, 24).map(key => shingleDigestHex(`ent:${key}`))
+}
+
+function ensureTombstoneContentHashes(db: DatabaseSync, prepare: (sql: string) => StatementSync): void {
+  if (backfilledContentHashDbs.has(db)) return
+  const cols = db.prepare('PRAGMA table_info(memory_tombstones)').all() as { name?: unknown }[]
+  if (cols.length > 0 && !cols.some(col => col.name === 'content_hash')) {
+    db.exec('ALTER TABLE memory_tombstones ADD COLUMN content_hash TEXT;')
+    db.exec('CREATE INDEX IF NOT EXISTS idx_memory_tombstones_hash_scope ON memory_tombstones(content_hash, scope_key);')
+  }
+  const missingRows = prepare(
+    'SELECT id, payload_json FROM memory_tombstones WHERE content_hash IS NULL',
+  ).all() as { id: string; payload_json: string }[]
+  if (missingRows.length === 0) {
+    backfilledContentHashDbs.add(db)
+    return
+  }
+  const updateStmt = prepare('UPDATE memory_tombstones SET content_hash = ? WHERE id = ?')
+  for (const row of missingRows) {
+    try {
+      const parsed = parseTombstonePayload(JSON.parse(row.payload_json))
+      if (parsed !== undefined) updateStmt.run(parsed.contentHash, row.id)
+    } catch (error: unknown) {
+      console.warn('[avenlo-memory] tombstone content_hash backfill fallback:', error instanceof Error ? error.message : error)
+    }
   }
 }
 
@@ -627,19 +689,26 @@ export class MemoryTombstoneStore {
     return outcome.entries
   }
 
-  /** 在外部已开启的 `BEGIN IMMEDIATE` 事务中同步写入零明文哈希与双元组摘要墓碑（实现忘却单事务原子提交）。 */
+  /**
+   * 在外部已开启的 `BEGIN IMMEDIATE` 事务中同步写入零明文哈希、实体键哈希与双元组摘要墓碑（实现忘却单事务原子提交）。
+   * @param db - 事务关联的 `DatabaseSync` 连接句柄。
+   * @param prepare - 池化预编译语句构造器。
+   * @param records - 待生成墓碑的被遗忘记录批次。
+   * @param reason - 可选遗忘原因标签。
+   * @param nowIso - 可选遗忘时间戳（ISO-8601）。
+   * @returns 新写入的零明文墓碑条目列表。
+   */
   recordForgetInTx(
-    _db: DatabaseSync,
+    db: DatabaseSync,
     prepare: (sql: string) => StatementSync,
-    records: readonly Pick<MemoryRecord, 'id' | 'text' | 'scope' | 'category'>[],
+    records: readonly TombstoneForgetInput[],
     reason?: string,
     nowIso: string = new Date().toISOString(),
   ): MemoryTombstoneEntry[] {
     if (records.length === 0) return []
-    const existingCountRow = prepare('SELECT COUNT(*) AS c FROM memory_tombstones').get() as { c?: number } | undefined
-    const existingCount = existingCountRow?.c ?? 0
+    ensureTombstoneContentHashes(db, prepare)
     const batchByKey = new Map<string, MemoryTombstoneEntry>()
-    const bulkLoaded = existingCount > 0 && records.length > 32
+    const bulkLoaded = records.length > 32 && prepare('SELECT 1 FROM memory_tombstones LIMIT 1').get() !== undefined
     if (bulkLoaded) {
       const existingRows = prepare('SELECT payload_json FROM memory_tombstones ORDER BY rowid ASC')
         .all() as { payload_json: string }[]
@@ -652,13 +721,14 @@ export class MemoryTombstoneStore {
         }
       }
     }
-    const findPriorStmt = existingCount > 0 && !bulkLoaded
-      ? prepare('SELECT payload_json FROM memory_tombstones WHERE scope_key = ? AND instr(payload_json, ?) > 0 ORDER BY rowid DESC LIMIT 8')
+    const findPriorStmt = !bulkLoaded
+      ? prepare('SELECT payload_json FROM memory_tombstones WHERE content_hash = ? AND scope_key = ? ORDER BY rowid DESC LIMIT 8')
       : undefined
     const created: MemoryTombstoneEntry[] = []
     const deleteStmt = prepare('DELETE FROM memory_tombstones WHERE id = ?')
     const insertStmt = prepare(
-      'INSERT INTO memory_tombstones (id, memory_id, scope_key, category, created_at, payload_json) VALUES (?, ?, ?, ?, ?, ?)',
+      'INSERT INTO memory_tombstones (id, memory_id, scope_key, category, created_at, payload_json, content_hash) '
+      + 'VALUES (?, ?, ?, ?, ?, ?, ?)',
     )
     let netInserted = 0
     for (const rec of records) {
@@ -669,7 +739,7 @@ export class MemoryTombstoneStore {
       const mapKey = `${contentHash}\0${scopeKey}`
       let priorEntry = batchByKey.get(mapKey)
       if (priorEntry === undefined && findPriorStmt !== undefined) {
-        const candidates = findPriorStmt.all(scopeKey, `"contentHash":"${contentHash}"`) as { payload_json: string }[]
+        const candidates = findPriorStmt.all(contentHash, scopeKey) as { payload_json: string }[]
         for (const row of candidates) {
           try {
             const parsed = parseTombstonePayload(JSON.parse(row.payload_json))
@@ -684,6 +754,10 @@ export class MemoryTombstoneStore {
       }
       const priorIds = priorEntry?.memoryIds ?? []
       const mergedMemoryIds = [...new Set([...priorIds, rec.id].filter(Boolean))].slice(-32)
+      const entityKeyHashes = extractEntityKeyHashes(rec)
+      const mergedEntityHashes = priorEntry?.entityKeyHashes !== undefined || entityKeyHashes !== undefined
+        ? [...new Set([...(priorEntry?.entityKeyHashes ?? []), ...(entityKeyHashes ?? [])])].slice(0, 24)
+        : undefined
       const entry: MemoryTombstoneEntry = {
         id: `tomb_${randomUUID().replaceAll('-', '').slice(0, 14)}`,
         contentHash,
@@ -691,6 +765,7 @@ export class MemoryTombstoneStore {
         forgottenAt: nowIso,
         scopeKey,
         ...pickDefined({
+          entityKeyHashes: mergedEntityHashes !== undefined && mergedEntityHashes.length > 0 ? mergedEntityHashes : undefined,
           memoryIds: mergedMemoryIds.length > 0 ? mergedMemoryIds : undefined,
           category: rec.category,
           reason,
@@ -701,12 +776,12 @@ export class MemoryTombstoneStore {
       } else {
         netInserted += 1
       }
-      insertStmt.run(entry.id, rec.id, scopeKey, rec.category, nowIso, JSON.stringify(entry))
+      insertStmt.run(entry.id, rec.id, scopeKey, rec.category, nowIso, JSON.stringify(entry), contentHash)
       batchByKey.set(mapKey, entry)
       created.push(entry)
     }
     if (created.length === 0) return []
-    if (existingCount + netInserted > MAX_TOMBSTONES) {
+    if (netInserted > 0) {
       const totalRow = prepare('SELECT COUNT(*) AS c FROM memory_tombstones').get() as { c?: number } | undefined
       const total = totalRow?.c ?? 0
       if (total > MAX_TOMBSTONES) {
@@ -720,9 +795,15 @@ export class MemoryTombstoneStore {
     return created
   }
 
-  /** 为被遗忘/删除的一组记忆记录生成零明文哈希与双元组摘要墓碑（单事务原子提交）。 */
+  /**
+   * 为被遗忘/删除的一组记忆记录生成零明文哈希与双元组摘要墓碑（单事务原子提交）。
+   * @param records - 待遗忘的记录列表。
+   * @param reason - 可选遗忘原因标签。
+   * @param nowIso - 可选遗忘时间戳（ISO-8601）。
+   * @returns 新写入的零明文墓碑条目列表。
+   */
   recordForget(
-    records: readonly Pick<MemoryRecord, 'id' | 'text' | 'scope' | 'category'>[],
+    records: readonly TombstoneForgetInput[],
     reason?: string,
     nowIso: string = new Date().toISOString(),
   ): Promise<MemoryTombstoneEntry[]> {

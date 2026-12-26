@@ -214,10 +214,23 @@ CREATE TABLE IF NOT EXISTS memory_tombstones (
   scope_key TEXT NOT NULL,
   category TEXT NOT NULL,
   created_at TEXT NOT NULL,
-  payload_json TEXT NOT NULL
+  payload_json TEXT NOT NULL,
+  content_hash TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_memory_tombstones_mem ON memory_tombstones(memory_id);
 CREATE INDEX IF NOT EXISTS idx_memory_tombstones_scope ON memory_tombstones(scope_key);
+
+CREATE TABLE IF NOT EXISTS ripple_alerts (
+  id TEXT PRIMARY KEY,
+  scope_key TEXT NOT NULL,
+  source_memory_id TEXT NOT NULL,
+  target_memory_id TEXT NOT NULL,
+  severity TEXT NOT NULL,
+  confidence REAL NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ripple_alerts_scope_created ON ripple_alerts(scope_key, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS memory_ripple_dismissals (
   dismiss_key TEXT PRIMARY KEY,
@@ -236,11 +249,6 @@ CREATE INDEX IF NOT EXISTS idx_memory_ops_commit_seq ON memory_ops(commit_seq);
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS card_tokens (
-  card_id TEXT PRIMARY KEY,
-  revision_hash TEXT NOT NULL,
-  tokens_json TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS node_vectors (
   card_id TEXT NOT NULL,
@@ -524,11 +532,27 @@ CREATE TABLE IF NOT EXISTS token_usage_live_events (
 );
 `
 
+function upgradeMemoryTombstonesSchema(db: DatabaseSync): void {
+  const cols = db.prepare('PRAGMA table_info(memory_tombstones)').all() as { name?: unknown }[]
+  if (cols.length === 0) return
+  if (!cols.some(col => col.name === 'content_hash')) {
+    db.exec('ALTER TABLE memory_tombstones ADD COLUMN content_hash TEXT;')
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_memory_tombstones_hash_scope ON memory_tombstones(content_hash, scope_key);')
+}
+
+function dropDeprecatedCardTokensTable(db: DatabaseSync): void {
+  db.exec('DROP INDEX IF EXISTS idx_card_tokens_token;')
+  db.exec('DROP TABLE IF EXISTS card_tokens;')
+}
+
 /**
  * 幂等初始化 `avenlo-core.sqlite` 全部表结构、索引、FTS5 虚拟表与跨领域物理级联触发器。
  * @param db - 已打开的可写 `DatabaseSync` 实例。
  */
 export function initAvenloCoreSchema(db: DatabaseSync): void {
   db.exec(AVENLO_CORE_SCHEMA_SQL)
+  dropDeprecatedCardTokensTable(db)
+  upgradeMemoryTombstonesSchema(db)
   upgradeMemoriesCascadeTriggers(db)
 }

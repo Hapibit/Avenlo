@@ -10,7 +10,7 @@ import type { MemoryDocument, RecentDocument } from './durable.ts'
 import type { MemoryPreferencesDocument } from './preferences.ts'
 import type { MemoryRuntimeDb } from './runtime-db.ts'
 import type { MemoryCategory, MemoryId, MemoryPetDigestItem, MemoryRecord, MemoryView } from './types.ts'
-import { isRecordValidAtTime } from './validity.ts'
+import { isRecordValidBiTemporal, type BiTemporalQuery } from './validity.ts'
 
 /** 仅其他领域表推进 `data_version` 时用于刷新本实例探测水位的载荷。 */
 export interface CleanVersionRefreshPayload {
@@ -311,11 +311,11 @@ export function attachMemoryDomainSync(params: {
   return unsub
 }
 
-function isEligibleOwnerGlobalRecord(record: MemoryRecord, nowMs: number): boolean {
+function isEligibleOwnerGlobalRecord(record: MemoryRecord, query: BiTemporalQuery, nowIso: string): boolean {
   return record.scope.kind === 'global'
     && record.category !== 'ai_background'
     && record.source.nature !== 'fictional'
-    && isRecordValidAtTime(record, nowMs)
+    && isRecordValidBiTemporal(record, query, nowIso)
 }
 
 function extractOwnerRecallQueryTerms(query: string): readonly string[] {
@@ -346,9 +346,14 @@ function scoreFallbackQueryMatch(record: MemoryRecord, terms: readonly string[])
 /**
  * 基于真实 BM25 + PPR + 优先级降序召回主人全局记忆：
  * - 严格先执行同步只读跨进程磁盘新鲜度同步；
- * - 严格限定 `scope.kind === 'global'`、非 `ai_background`、非 `fictional` 且处于有效时间窗内；
+ * - 严格限定 `scope.kind === 'global'`、非 `ai_background`、非 `fictional` 且通过双时态有效性校验（无历史线索时屏蔽已闭合历史事实）；
  * - 支持在截断 `limit` 之前过滤 `excludeIds` 与 `excludeQqBridged`，避免 QQ 桥接记忆挤占桌面记忆配额；
  * - 查询为空或命中不足 `limit` 时按优先级补足并按 `id` 去重。
+ * @param store - 只读记忆存储契约。
+ * @param query - 自然语言查询文本（含历史线索时允许命中历史事实）。
+ * @param limit - 最多返回的全局记忆条数（默认 6，钳制于 1–20）。
+ * @param options - 可选过滤参数（排除 ID 与 QQ 桥接记录）。
+ * @returns 去重且符合双时态有效性的精简主人全局记忆列表。
  */
 export function recallOwnerGlobalMemories(
   store: OwnerGlobalRecallStore,
@@ -360,7 +365,9 @@ export function recallOwnerGlobalMemories(
     ? Math.min(20, Math.max(1, Math.trunc(limit)))
     : 6
   store.syncIfStaleOnDiskSyncReadOnly()
-  const nowMs = Date.now()
+  const nowIso = new Date().toISOString()
+  const trimmed = typeof query === 'string' ? query.trim() : ''
+  const biTemporalQuery: BiTemporalQuery = trimmed.length > 0 ? { queryText: trimmed } : {}
   const excludeIdSet = options?.excludeIds !== undefined && options.excludeIds.length > 0
     ? new Set(options.excludeIds)
     : undefined
@@ -370,7 +377,7 @@ export function recallOwnerGlobalMemories(
   const seen = new Set<string>()
   const isIncluded = (record: MemoryRecord): boolean => {
     const id = String(record.id)
-    if (seen.has(id) || !isEligibleOwnerGlobalRecord(record, nowMs)) return false
+    if (seen.has(id) || !isEligibleOwnerGlobalRecord(record, biTemporalQuery, nowIso)) return false
     if (excludeIdSet?.has(id) === true) return false
     if (excludeQqBridged && isQqBridgedMemoryRecord(record)) return false
     return true
@@ -381,7 +388,6 @@ export function recallOwnerGlobalMemories(
     seen.add(id)
     out.push({ id, category: record.category, text: record.text })
   }
-  const trimmed = typeof query === 'string' ? query.trim() : ''
   if (trimmed.length > 0) {
     const searchLimit = hasExclusions ? 20 : Math.min(20, cap * 4)
     for (const record of store.search(trimmed, undefined, searchLimit, undefined)) {

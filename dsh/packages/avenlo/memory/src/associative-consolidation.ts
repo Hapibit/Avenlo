@@ -47,12 +47,20 @@ export const PRIORITY_CONSTRAINT_HUBS: ReadonlySet<string> = new Set(['hub:dinin
 
 const ASSOCIATIVE_CONSTRAINT_RE = /(?:过敏|忌口|禁止|禁用|严禁|不能吃|切忌|红线|allergic|allergy|forbid|must\s+not|never\s+(?:eat|drink|use))/iu
 
-/** 判断记忆记录是否属于高优先级红线/忌口约束条目。 */
+/**
+ * 判断记忆记录是否属于高优先级红线/忌口约束条目。
+ * @param record - 待判定的记忆记录摘要。
+ * @returns 属于约束类别或正文含强禁止/过敏红线词时返回 `true`。
+ */
 export function isAssociativeConstraintRecord(record: Pick<MemoryRecord, 'reusableKind' | 'text'>): boolean {
   return record.reusableKind === 'constraint' || ASSOCIATIVE_CONSTRAINT_RE.test(record.text)
 }
 
-/** 判断查询文本是否命中高优先级约束概念枢纽（如饮食忌口/健康安全红线）。 */
+/**
+ * 判断查询文本是否命中高优先级约束概念枢纽（如饮食忌口/健康安全红线）。
+ * @param query - 待检测的查询文本。
+ * @returns 命中任一高优先级安全/饮食概念枢纽时返回 `true`。
+ */
 export function hasPriorityConstraintHubQuery(query: string): boolean {
   for (const hub of ASSOCIATIVE_CONCEPT_HUBS) {
     if (hub.constraintBoost === true && hub.pattern.test(query)) return true
@@ -99,7 +107,12 @@ interface IndexedNode {
   readonly isConstraint: boolean
 }
 
-/** 提取轻量、有界且归一化后的实体与概念枢纽锚点。 */
+/**
+ * 提取轻量、有界且归一化后的实体与概念枢纽锚点。
+ * @param record - 待提取锚点的记忆记录或查询文本切片。
+ * @param options - 可选锚点提取开关（默认包含概念枢纽）。
+ * @returns 去重并截断至上限的归一化锚点列表。
+ */
 export function extractAssociativeAnchors(
   record: Pick<MemoryRecord, 'text' | 'topic' | 'tags' | 'scene' | 'globs' | 'domain' | 'kind' | 'slotKey'>,
   options: { readonly includeConceptHubs?: boolean } = {},
@@ -143,28 +156,59 @@ export function extractAssociativeAnchors(
   return [...anchors].slice(0, MAX_RECORDS_PER_QUERY_ANCHORS)
 }
 
-/** 按 `contentGeneration` 缓存的实体-记忆倒排表与归一化小写文本索引。 */
+/** 按 `contentGeneration` 与记录快照引用缓存的实体-记忆倒排表与归一化小写文本索引。 */
 export class AssociativeGraphIndex {
   private generation = -1
   private sourceRecords: readonly MemoryRecord[] = []
+  private sourceLength = -1
   private graphBuiltGeneration = -1
+  private graphBuiltRecords: readonly MemoryRecord[] | undefined = undefined
+  private graphBuiltLength = -1
+  private cachedRecordById: ReadonlyMap<MemoryId, MemoryRecord> | undefined = undefined
+  private recordByIdRecords: readonly MemoryRecord[] | undefined = undefined
+  private recordByIdLength = -1
   private nodesById = new Map<MemoryId, IndexedNode>()
   private anchorToIds = new Map<string, MemoryId[]>()
   private readonly lowerMemo = new WeakMap<MemoryRecord, { readonly textLower: string; readonly metaLower: string }>()
 
+  /**
+   * 绑定当前记忆记录快照与内容代次；引用、长度与代次均未变化时直接 O(1) 复用缓存。
+   * @param records - 当前记忆记录快照数组。
+   * @param generation - 当前内容变更代次序号。
+   */
   ensureBuilt(records: readonly MemoryRecord[], generation: number): void {
-    if (this.generation !== generation) {
-      this.generation = generation
-      this.sourceRecords = records
-      if (this.graphBuiltGeneration !== generation) {
-        this.nodesById.clear()
-        this.anchorToIds.clear()
-      }
+    if (this.generation === generation && this.sourceRecords === records && this.sourceLength === records.length) {
+      return
+    }
+    this.generation = generation
+    this.sourceRecords = records
+    this.sourceLength = records.length
+    if (
+      this.graphBuiltGeneration !== generation
+      || this.graphBuiltRecords !== records
+      || this.graphBuiltLength !== records.length
+    ) {
+      this.graphBuiltGeneration = -1
+      this.graphBuiltRecords = undefined
+      this.graphBuiltLength = -1
+      this.nodesById.clear()
+      this.anchorToIds.clear()
+    }
+    if (this.recordByIdRecords !== records || this.recordByIdLength !== records.length) {
+      this.cachedRecordById = undefined
+      this.recordByIdRecords = undefined
+      this.recordByIdLength = -1
     }
   }
 
   private ensureGraphBuilt(): void {
-    if (this.graphBuiltGeneration === this.generation && this.nodesById.size > 0) return
+    if (
+      this.graphBuiltGeneration === this.generation
+      && this.graphBuiltRecords === this.sourceRecords
+      && this.graphBuiltLength === this.sourceLength
+    ) {
+      return
+    }
     const nextNodes = new Map<MemoryId, IndexedNode>()
     const nextInverted = new Map<string, MemoryId[]>()
 
@@ -188,37 +232,79 @@ export class AssociativeGraphIndex {
     }
 
     this.graphBuiltGeneration = this.generation
+    this.graphBuiltRecords = this.sourceRecords
+    this.graphBuiltLength = this.sourceLength
     this.nodesById = nextNodes
     this.anchorToIds = nextInverted
+  }
+
+  /**
+   * 返回按 `(recordsRef, records.length)` 缓存的记录 ID 映射，避免热路径反复构造 `new Map` 或同步重建全图。
+   * @param records - 可选记忆记录快照数组（默认使用最近绑定的快照）。
+   * @returns 记录 ID 到记忆记录的只读映射。
+   */
+  getRecordByIdMap(records: readonly MemoryRecord[] = this.sourceRecords): ReadonlyMap<MemoryId, MemoryRecord> {
+    if (
+      this.cachedRecordById !== undefined
+      && this.recordByIdRecords === records
+      && this.recordByIdLength === records.length
+    ) {
+      return this.cachedRecordById
+    }
+    const map = new Map<MemoryId, MemoryRecord>()
+    for (const rec of records) map.set(rec.id, rec)
+    this.cachedRecordById = map
+    this.recordByIdRecords = records
+    this.recordByIdLength = records.length
+    return map
   }
 
   private getLowerEntry(record: MemoryRecord): { readonly textLower: string; readonly metaLower: string } {
     const cached = this.lowerMemo.get(record)
     if (cached !== undefined) return cached
     const textLower = record.text.normalize('NFKC').toLocaleLowerCase()
-    const metaRaw = [record.topic ?? '', ...(record.tags ?? []), record.proceduralSkill?.goal ?? '', recScene(record)].filter(Boolean).join(' ')
+    const metaRaw = [
+      record.topic ?? '', ...(record.tags ?? []), record.proceduralSkill?.goal ?? '', recScene(record),
+    ].filter(Boolean).join(' ')
     const metaLower = metaRaw.length > 0 ? metaRaw.normalize('NFKC').toLocaleLowerCase() : ''
     const built = { textLower, metaLower }
     this.lowerMemo.set(record, built)
     return built
   }
 
+  /**
+   * 返回单条记忆正文的 NFKC 规范化小写缓存文本。
+   * @param record - 目标记忆记录。
+   * @returns 归一化后的正文小写字符串。
+   */
   getLowerText(record: MemoryRecord): string {
     return this.getLowerEntry(record).textLower
   }
 
+  /**
+   * 返回单条记忆元数据（主题、标签、技能目标、场景）的 NFKC 规范化小写缓存文本。
+   * @param record - 目标记忆记录。
+   * @returns 归一化后的元数据小写字符串。
+   */
   getMetaLower(record: MemoryRecord): string {
     return this.getLowerEntry(record).metaLower
   }
 
+  /**
+   * 按 ID 查找记录；优先命中已建图节点，未建图时回退至缓存的 `recordById` 而不触发同步全图构建。
+   * @param id - 记忆记录唯一标识。
+   * @returns 对应的记忆记录，不存在时返回 `undefined`。
+   */
   getRecord(id: MemoryId): MemoryRecord | undefined {
-    return this.nodesById.get(id)?.record
+    return this.nodesById.get(id)?.record ?? this.getRecordByIdMap().get(id)
   }
 
   /**
    * 0-LLM 1–3 跳带阻尼 Spreading Activation 联想扩散召回：
    * 从查询实体/概念锚点触发初始激活，沿实体-记忆倒排表多跳扩散（单锚点邻接封顶 `MAX_ANCHOR_DEGREE = 48`），
    * 并在零字面重合时通过共享实体/因果关联或约束枢纽拉出隐含约束。
+   * @param params - 查询文本、可见记忆集合、可选初始种子与扩散跳数/阻尼配置。
+   * @returns 按扩散激活得分降序排列的联想命中列表。
    */
   spreadActivation(params: {
     readonly query: string
@@ -280,7 +366,8 @@ export class AssociativeGraphIndex {
 
     // 2..maxHops damped spreading activation across inverted index (bounded by MAX_ANCHOR_DEGREE)
     let currentLayer = frontier
-    for (let hop: 2 | 3 = 2; hop <= maxHops; hop = (hop + 1) as 2 | 3) {
+    for (const hop of [2, 3] as const) {
+      if (hop > maxHops) break
       if (currentLayer.size === 0) break
       const nextLayer = new Map<MemoryId, number>()
       // Keep top-24 frontier nodes to guarantee O(1) ms tail latency even at 10k nodes
@@ -326,10 +413,17 @@ export class AssociativeGraphIndex {
     return out.slice(0, limit)
   }
 
+  /** 清空倒排图、记录映射与代次缓存。 */
   clear(): void {
     this.generation = -1
-    this.graphBuiltGeneration = -1
     this.sourceRecords = []
+    this.sourceLength = -1
+    this.graphBuiltGeneration = -1
+    this.graphBuiltRecords = undefined
+    this.graphBuiltLength = -1
+    this.cachedRecordById = undefined
+    this.recordByIdRecords = undefined
+    this.recordByIdLength = -1
     this.nodesById.clear()
     this.anchorToIds.clear()
   }
@@ -360,6 +454,9 @@ function jaccardSimilarity(a: ReadonlySet<string>, b: ReadonlySet<string>): numb
 /**
  * 情景→语义自动巩固（`consolidateEpisodicCluster`）：
  * 将一组重复或强相关的短期情景记录聚合并归并成不重复的长期语义摘要，完整保留 `sourceIds` 溯源且绝不编造新实体。
+ * @param episodes - 待聚类的情景记忆记录列表。
+ * @param options - 可选相似度聚类阈值配置。
+ * @returns 归并后的语义记忆草稿摘要列表。
  */
 export function consolidateEpisodicCluster(
   episodes: readonly MemoryRecord[],
@@ -422,6 +519,9 @@ export function consolidateEpisodicCluster(
 /**
  * 令牌/字符预算下的边际增益零冗余打包（`packMemoryContextByBudget`）：
  * 对高相似冗余候选施加 Jaccard 边际惩罚，在严格预算下最大化独立有效信息密度。
+ * @param candidates - 带基础相关性得分的候选记忆记录列表。
+ * @param options - 可选最大字符数、最大令牌数与最大条数预算。
+ * @returns 按边际信息增益挑出的打包条目列表。
  */
 export function packMemoryContextByBudget(
   candidates: readonly { readonly record: MemoryRecord; readonly score: number }[],
@@ -477,7 +577,11 @@ export function packMemoryContextByBudget(
   return selected
 }
 
-/** 将 Spreading Activation 联想召回命中（零字面重合、弱词法未满额或高优先级约束枢纽）与已有 BM25 scoredHits 融合。 */
+/**
+ * 将 Spreading Activation 联想召回命中（零字面重合、弱词法未满额或高优先级约束枢纽）与已有 BM25 scoredHits 融合。
+ * @param params - 联想图索引、记录快照、查询词、词法得分命中及可见性过滤参数。
+ * @returns 融合联想补齐条目后的得分命中列表。
+ */
 export function mergeAssociativeScoredHits(params: {
   readonly associativeIndex: AssociativeGraphIndex
   readonly records: readonly MemoryRecord[]
@@ -508,6 +612,7 @@ export function mergeAssociativeScoredHits(params: {
     limit: Math.max(4, limit),
   })
   if (spreadHits.length === 0) return scoredHits
+  const resolvedRecordById = recordById ?? associativeIndex.getRecordByIdMap(records)
   const seen = new Set(scoredHits.map(h => h.id))
   const remainingSlots = scoredHits.length >= limit ? 2 : Math.max(1, limit - scoredHits.length)
   const extra: { readonly id: MemoryId; readonly score: number; readonly lexicalScore: number }[] = []
@@ -517,7 +622,7 @@ export function mergeAssociativeScoredHits(params: {
     const isPriorityHit = hit.bridgeAnchors.some(anchor => PRIORITY_CONSTRAINT_HUBS.has(anchor))
     if (topHit !== undefined) {
       if (hit.hop > 1) continue
-      const rec = recordById?.get(hit.recordId) ?? associativeIndex.getRecord(hit.recordId)
+      const rec = resolvedRecordById.get(hit.recordId) ?? associativeIndex.getRecord(hit.recordId)
       if (rec === undefined || !isAssociativeConstraintRecord(rec)) continue
       if (hasPriorityHub) {
         if (!isPriorityHit) continue

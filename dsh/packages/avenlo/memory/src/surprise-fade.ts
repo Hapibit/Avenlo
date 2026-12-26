@@ -34,11 +34,53 @@ const REVERSAL_CUES_RE = new RegExp([
   String.raw`(?:其实|不再|改(?:成|用|为)|换(?:成|用|到)|搬(?:去|到)|离职|换工作|过敏|忌口|讨厌|别再|不喝|不吃`,
   String.raw`switched?\s+from|moved?\s+to|instead\s+of|no\s+longer|changed?\s+to|actually|allergic\s+to)`,
 ].join('|'), 'iu')
-const LOW_SIGNAL_CHITCHAT_RE = new RegExp([
-  String.raw`^(?:[\s,，、]*(?:嗯+|哦+|好(?:的|吧)?|行|谢谢|感谢|哈哈+|收到|`,
-  String.raw`ok(?:ay)?|thanks?|ty|lol|cool|nice|got\s+it))+[!！。.?\s]*$`,
+const SYCOPHANTIC_FILLER_RE = new RegExp([
+  String.raw`^(?:(?:嗯+|哦+|啊+|好(?:的|哒|吧|呀)?|行|收到|了解|知道(?:了|啦)?|明白(?:了|啦)?|没问题|`,
+  String.raw`谢谢(?:你|啦|了)?|感谢|多谢|不客气|别客气|不用谢|不用客气|哈哈+|呵呵+|`,
+  String.raw`好的没问题|收到马上处理|很乐意帮忙|很高兴为您服务|hello|hi|lol|`,
+  String.raw`ok(?:ay)?|got\s+it|roger|understood|will\s+do|sure|thanks?(?:\s+you)?|thx|ty|cool|nice|great|awesome|`,
+  String.raw`no\s+(?:problem|worries|probs?|biggie|thanks?|thank\s+you)|of\s+course|certainly|absolutely|my\s+pleasure|`,
+  String.raw`good\s+point|great\s+question|sounds?\s+good|makes?\s+sense|you(?:'re|\s+are)\s+(?:absolutely\s+)?right|`,
+  String.raw`(?:sure|of\s+course|glad|happy)[,\s]+(?:i(?:'m|\s+am)\s+)?(?:happy|glad)\s+to\s+help|`,
+  String.raw`happy\s+to\s+help|glad\s+to\s+help)[，,、!！。.~？?\s]*)+$`,
 ].join(''), 'iu')
 const NEGATIVE_POLARITY_RE = /(?:不(?:喜欢|用|要|喝|吃|去|住|再用)|讨厌|忌口|过敏|禁用|避免|never|hate|avoid|don't|do\s+not|stop\s+using|allergic)/iu
+const DIRECTIVE_CONSTRAINT_SHIELD_RE = new RegExp([
+  String.raw`^(?:(?:请|麻烦|务必|一律|统一|以后|今后|尽量)\s*)?`,
+  String.raw`(?:改?用|禁用|别用|不要用?|禁|不吃|不喝|别(?!客气|见外|在意|担心)|不许|严禁|禁止|必须)`,
+  String.raw`|^(?:(?:我|请|平时|吃饭|饮食)\s*)?忌(?!惮|妒|讳)[\p{Script=Han}]{1,4}`,
+  String.raw`|(?:^|(?:我|本人)?(?:对)?[\p{Script=Han}a-z0-9\s]{0,10})(?:过敏|忌口)`,
+  String.raw`|^(?:please\s+)?(?:use\b|never\b|avoid\b|don't\b|do\s+not\b|must\s+not\b|`,
+  String.raw`no(?:\s+(?!problem\b|worries\b|probs?\b|biggie\b|thanks?\b|thank\s+you\b|doubt\b|kidding\b|way\b)\S|[.!！]?$))`,
+  String.raw`|\ballergic(?:\s+to\b|\b)`,
+].join(''), 'iu')
+
+/**
+ * 判断候选文本是否为无持久价值的空泛应答或奉承寒暄（如 `"好的"`、`"收到"`、`"no problem"`、`"no worries"`、`"别客气"`）。
+ * 先于短指令护盾执行，确保礼貌寒暄绝不被 `^no\b` 或 `^别` 误救；真正的短指令/红线（如 `"用Go"`、`"忌辣"`、`"过敏"`、`"No"`）不判为寒暄。
+ * @param text - 待检测候选文本。
+ * @returns 属于空泛应答或奉承填充时返回 `true`。
+ */
+export function isSycophanticFiller(text: string): boolean {
+  const trimmed = text.trim()
+  if (trimmed.length === 0) return true
+  if (SYCOPHANTIC_FILLER_RE.test(trimmed)) return true
+  if (DIRECTIVE_CONSTRAINT_SHIELD_RE.test(trimmed)) return false
+  const nonWs = trimmed.replace(/\s+/gu, '')
+  return nonWs.length < 3 && !/[\p{Script=Han}]{2,}/u.test(nonWs)
+}
+
+/**
+ * 判断候选文本是否命中短指令/红线约束护盾（如 `"用Go"`、`"请用Go"`、`"忌辣"`、`"花生过敏"`、`"no npm"`、`"No"`），
+ * 豁免短长度过滤并保障文本级 RPE 惊奇度下限 `>= 0.85`；空泛寒暄（如 `"no problem"`、`"别客气"`）永远不命中护盾。
+ * @param text - 候选记忆原始文本。
+ * @returns 命中短指令/红线约束护盾时返回 `true`。
+ */
+export function matchesDirectiveConstraintShield(text: string): boolean {
+  const trimmed = text.trim()
+  if (trimmed.length === 0 || SYCOPHANTIC_FILLER_RE.test(trimmed)) return false
+  return DIRECTIVE_CONSTRAINT_SHIELD_RE.test(trimmed)
+}
 
 const TOKEN_STOPWORDS = new Set([
   '用户', '我', '我们', '自己', '喜欢', '习惯', '目前', '现在', '经常', '平时', '使用',
@@ -49,20 +91,27 @@ function clamp01(value: number): number {
   return Math.max(0, Math.min(1, value))
 }
 
-function tokenizeBilingual(text: string): Set<string> {
+/**
+ * 双语规范分词器：提取英文词元与中文 2-gram，并过滤基础停用词及可选扩展停用词表。
+ * @param text - 待分词原始文本。
+ * @param extraStopwords - 可选附加停用词集合。
+ * @returns 规范化词元集合。
+ */
+export function tokenizeBilingual(text: string, extraStopwords?: ReadonlySet<string>): Set<string> {
   const normalized = text.normalize('NFKC').toLowerCase()
   const tokens = new Set<string>()
+  const isStop = (tok: string): boolean => TOKEN_STOPWORDS.has(tok) || extraStopwords?.has(tok) === true
   for (const word of normalized.match(/[a-z0-9._-]{2,}/gu) ?? []) {
-    if (!TOKEN_STOPWORDS.has(word)) tokens.add(word)
+    if (!isStop(word)) tokens.add(word)
   }
   for (const han of normalized.match(/[\p{Script=Han}]+/gu) ?? []) {
     if (han.length === 1) {
-      if (!TOKEN_STOPWORDS.has(han)) tokens.add(han)
+      if (!isStop(han)) tokens.add(han)
       continue
     }
     for (let i = 0; i <= han.length - 2; i += 1) {
       const bg = han.slice(i, i + 2)
-      if (!TOKEN_STOPWORDS.has(bg)) tokens.add(bg)
+      if (!isStop(bg)) tokens.add(bg)
     }
   }
   return tokens
@@ -110,7 +159,11 @@ function getSurpriseFeatures(text: string): CachedSurpriseFeatures {
 
 /**
  * 评估候选记忆相对于既有活跃记忆的 Nemori 惊奇度 `[0, 1]`。
- * 显式更正/反转与新实体高分优先；近重复与无信息闲聊低分抑制写入拥堵。
+ * 显式更正/反转与新实体高分优先；短指令/红线护盾豁免长度截断且惊奇度保底 `>= 0.85`。
+ * @param candidateText - 候选记忆文本。
+ * @param existingRecords - 已有活跃记忆列表。
+ * @param options - 可选主题、分类、标签与极性上下文。
+ * @returns 惊奇度分值、原因、匹配记录 ID 及写入优先级。
  */
 export function scoreMemorySurprise(
   candidateText: string,
@@ -118,13 +171,14 @@ export function scoreMemorySurprise(
   options: SurpriseScoreOptions = {},
 ): SurpriseScoreResult {
   const trimmed = candidateText.trim()
-  if (trimmed.length === 0 || LOW_SIGNAL_CHITCHAT_RE.test(trimmed)) {
+  if (isSycophanticFiller(trimmed)) {
     return { score: 0.12, reason: 'low_signal_chitchat', priority: 'low' }
   }
+  const directiveShield = matchesDirectiveConstraintShield(trimmed)
 
   const normalizedCandidate = canonicalFact(trimmed).toLowerCase()
   const candTokens = tokenizeBilingual(trimmed)
-  if (candTokens.size === 0 || trimmed.length < 4) {
+  if (!directiveShield && (candTokens.size === 0 || trimmed.length < 4)) {
     return { score: 0.18, reason: 'low_signal_chitchat', priority: 'low' }
   }
 
@@ -176,7 +230,8 @@ export function scoreMemorySurprise(
 
   const richness = Math.min(0.18, candTokens.size * 0.022)
   const topicBoost = options.topic ? 0.04 : 0
-  const novelty = clamp01(Number((0.62 + richness + topicBoost - maxSim * 0.18).toFixed(3)))
+  const baseNovelty = clamp01(Number((0.62 + richness + topicBoost - maxSim * 0.18).toFixed(3)))
+  const novelty = directiveShield ? Math.max(0.85, baseNovelty) : baseNovelty
   return {
     score: novelty,
     reason: 'novel_fact',

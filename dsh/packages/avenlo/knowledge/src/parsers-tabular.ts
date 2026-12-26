@@ -6,7 +6,24 @@
 import { Readable } from 'node:stream'
 import Papa from 'papaparse'
 import { toAbortError } from './abort-error.ts'
+import {
+  hasDisallowedControlChar,
+  hasNonUtf8OrBinaryHeader,
+  truncateUtf16Safe,
+} from './parsers-streaming.ts'
+import {
+  createBoundedCsvState,
+  feedBoundedCsvPiece,
+  MAX_TABULAR_CELLS_PER_ROW,
+  SIMPLE_TABULAR_CHUNK_BYTES,
+  sliceSimpleTabularBytes,
+  TABULAR_TRUNCATED_SUFFIX,
+  type NumberedLine,
+} from './parsers-tabular-stream.ts'
 import { decodeSourceText, decodeSourceTextAsync } from './shared/decode.ts'
+
+export { MAX_TABULAR_CELLS_PER_ROW, sliceSimpleTabularBytes } from './parsers-tabular-stream.ts'
+export type { NumberedLine } from './parsers-tabular-stream.ts'
 
 /** Batch cadence for yielding back to the Node.js event loop during line/row loops. */
 export const YIELD_ROW_BATCH = 500
@@ -18,17 +35,6 @@ export const TEXT_EXTENSIONS: ReadonlySet<string> = new Set([
   '.ts', '.tsx', '.js', '.mjs', '.py', '.go', '.rs', '.java', '.c', '.cpp', '.sql',
 ])
 
-/** One extracted logical line, paragraph, or spreadsheet row with 1-based source coordinates. */
-export interface NumberedLine {
-  readonly lineNumber: number
-  readonly section?: string
-  readonly tableHeader?: string
-  readonly isTableHeaderRow?: true
-  readonly fenceGroupId?: number
-  readonly fenceGroupChars?: number
-  readonly text: string
-}
-
 /**
  * Yield control back to the Node.js event loop so timers, I/O, and UI RPC remain responsive.
  * @returns Promise resolved on the next `setImmediate` turn.
@@ -39,8 +45,170 @@ export function yieldToEventLoop(): Promise<void> {
   })
 }
 
+async function parseCsvChunkStream(
+  source: AsyncIterable<string>,
+  delimiter: string,
+  truncatedRows: Set<number>,
+  stopFlag: { stopped: boolean },
+  signal?: AbortSignal,
+  maxLine?: number | ((firstLine: number) => number),
+): Promise<NumberedLine[]> {
+  const lines: NumberedLine[] = []
+  let rowIndex = 0
+  let csvTableHeader: string | undefined
+  let resolvedMaxLine: number | undefined
+
+  await new Promise<void>((resolve, reject) => {
+    const stream = Readable.from(source, { objectMode: true, highWaterMark: 1 })
+    let settled = false
+    let activeParser: Papa.Parser | undefined
+
+    const finish = (cb: () => void): void => {
+      if (settled) return
+      settled = true
+      signal?.removeEventListener('abort', onAbort)
+      cb()
+    }
+    const onAbort = (): void => {
+      finish(() => {
+        stopFlag.stopped = true
+        activeParser?.abort()
+        stream.destroy()
+        reject(toAbortError(signal))
+      })
+    }
+    if (signal !== undefined) {
+      if (signal.aborted) {
+        onAbort()
+        return
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+
+    Papa.parse<string[]>(stream, {
+      delimiter,
+      skipEmptyLines: false,
+      step(result, parser) {
+        activeParser = parser
+        if (stopFlag.stopped || settled || signal?.aborted === true) {
+          parser.abort()
+          return
+        }
+        rowIndex += 1
+        const cellCount = result.data.length
+        const wasTruncated = truncatedRows.delete(rowIndex) || cellCount > MAX_TABULAR_CELLS_PER_ROW
+        const limited = cellCount > MAX_TABULAR_CELLS_PER_ROW
+          ? result.data.slice(0, MAX_TABULAR_CELLS_PER_ROW)
+          : result.data
+        const cleaned = limited.map(cell => cell.trim())
+        if (cleaned.some(cell => cell.length > 0)) {
+          const baseText = cleaned.join(' | ')
+          const rowText = wasTruncated ? `${baseText}${TABULAR_TRUNCATED_SUFFIX}` : baseText
+          if (csvTableHeader === undefined) {
+            csvTableHeader = truncateUtf16Safe(rowText, 300)
+            lines.push({ lineNumber: rowIndex, isTableHeaderRow: true, text: rowText })
+          } else {
+            lines.push({ lineNumber: rowIndex, tableHeader: csvTableHeader, text: rowText })
+          }
+          if (resolvedMaxLine === undefined && maxLine !== undefined) {
+            resolvedMaxLine = typeof maxLine === 'function' ? maxLine(rowIndex) : maxLine
+          }
+          if (resolvedMaxLine !== undefined && rowIndex >= resolvedMaxLine) {
+            stopFlag.stopped = true
+            parser.abort()
+            stream.destroy()
+            finish(resolve)
+          }
+        }
+      },
+      complete() {
+        if (settled) return
+        if (stopFlag.stopped) {
+          finish(resolve)
+          return
+        }
+        if (signal?.aborted) {
+          onAbort()
+          return
+        }
+        finish(resolve)
+      },
+      error(error: Error) {
+        if (stopFlag.stopped) {
+          finish(resolve)
+          return
+        }
+        finish(() => { reject(signal?.aborted ? toAbortError(signal) : error) })
+      },
+    })
+  })
+  return lines
+}
+
+async function tryParseStreamingUtf8Csv(
+  bytes: Uint8Array,
+  delimiter: string,
+  signal?: AbortSignal,
+  maxLine?: number | ((firstLine: number) => number),
+): Promise<NumberedLine[] | null> {
+  if (hasNonUtf8OrBinaryHeader(bytes)) return null
+  const truncatedRows = new Set<number>()
+  const stopFlag = { stopped: false }
+  const isStopped = (): boolean => stopFlag.stopped
+  const utf8State = { failed: false }
+  const recordState = createBoundedCsvState(delimiter)
+
+  async function* utf8ChunkSource(): AsyncGenerator<string> {
+    const decoder = new TextDecoder('utf-8', { fatal: true })
+    let chunksSinceYield = 0
+    for (let offset = 0; offset < bytes.byteLength && !isStopped(); offset += SIMPLE_TABULAR_CHUNK_BYTES) {
+      signal?.throwIfAborted()
+      const end = Math.min(bytes.byteLength, offset + SIMPLE_TABULAR_CHUNK_BYTES)
+      let decoded: string
+      try {
+        decoded = decoder.decode(bytes.subarray(offset, end), { stream: end < bytes.byteLength })
+      } catch {
+        utf8State.failed = true
+        return
+      }
+      if (hasDisallowedControlChar(decoded)) {
+        utf8State.failed = true
+        return
+      }
+      const bounded = feedBoundedCsvPiece(recordState, decoded, truncatedRows)
+      if (bounded.length > 0) yield bounded
+      chunksSinceYield += 1
+      if (chunksSinceYield >= 8 || bounded.length > 0) {
+        chunksSinceYield = 0
+        if (isStopped()) break
+        await yieldToEventLoop()
+        signal?.throwIfAborted()
+      }
+    }
+    if (!isStopped() && !utf8State.failed) {
+      let tail: string
+      try {
+        tail = decoder.decode()
+      } catch {
+        utf8State.failed = true
+        return
+      }
+      if (hasDisallowedControlChar(tail)) {
+        utf8State.failed = true
+        return
+      }
+      const boundedTail = feedBoundedCsvPiece(recordState, tail, truncatedRows)
+      if (boundedTail.length > 0) yield boundedTail
+    }
+  }
+
+  const lines = await parseCsvChunkStream(utf8ChunkSource(), delimiter, truncatedRows, stopFlag, signal, maxLine)
+  return utf8State.failed ? null : lines
+}
+
 /**
  * Stream-parse CSV or TSV bytes into numbered rows, recording the first non-empty row as `tableHeader` for continuation chunks.
+ * Enforces {@link MAX_STREAMING_LINE_CHARS} and {@link MAX_TABULAR_CELLS_PER_ROW} bounds across both fast and `Papa.parse` paths.
  * @param bytes - Complete CSV/TSV file bytes.
  * @param format - Delimiter format (`'csv'` or `'tsv'`).
  * @param decodeText - Optional byte-to-string text decoder.
@@ -56,6 +224,20 @@ export async function extractCsvLines(
   maxLine?: number | ((firstLine: number) => number),
 ): Promise<NumberedLine[]> {
   signal?.throwIfAborted()
+  if (bytes.byteLength === 0) return []
+  const isDefaultDecoder = decodeText === undefined || decodeText === decodeSourceText
+  if (maxLine !== undefined && isDefaultDecoder) {
+    const fastSliced = sliceSimpleTabularBytes(bytes, format, maxLine, signal)
+    if (fastSliced !== null) return fastSliced
+  }
+  const delimiter = format === 'tsv' ? '\t' : ','
+  if (isDefaultDecoder) {
+    const streamedUtf8 = await tryParseStreamingUtf8Csv(bytes, delimiter, signal, maxLine)
+    if (streamedUtf8 !== null) {
+      signal?.throwIfAborted()
+      return streamedUtf8
+    }
+  }
   const rawText = decodeText === undefined
     ? await decodeSourceTextAsync(bytes, signal)
     : await decodeText(bytes)
@@ -63,135 +245,33 @@ export async function extractCsvLines(
   if (rawText.length === 0) return []
   await yieldToEventLoop()
   signal?.throwIfAborted()
-  const delimiter = format === 'tsv' ? '\t' : ','
-  const lines: NumberedLine[] = []
-  let rowIndex = 0
-  let csvTableHeader: string | undefined
-  let resolvedMaxLine: number | undefined
-  let earlyStopped = false
-  const isEarlyStopped = (): boolean => earlyStopped
 
-  async function* chunkSource(): AsyncGenerator<string> {
+  const truncatedRows = new Set<number>()
+  const stopFlag = { stopped: false }
+  const isStopped = (): boolean => stopFlag.stopped
+  const recordState = createBoundedCsvState(delimiter)
+
+  async function* decodedChunkSource(): AsyncGenerator<string> {
     let offset = 0
-    while (offset < rawText.length && !isEarlyStopped()) {
+    while (offset < rawText.length && !isStopped()) {
       signal?.throwIfAborted()
       let end = Math.min(rawText.length, offset + CSV_STREAM_CHUNK_CHARS)
       // Keep CR+LF pairs and UTF-16 surrogate pairs intact across chunk boundaries.
-      if (end < rawText.length && rawText.charCodeAt(end - 1) === 0x0d) {
-        end += 1
-      }
+      if (end < rawText.length && rawText.charCodeAt(end - 1) === 0x0d) end += 1
       if (end < rawText.length) {
         const code = rawText.charCodeAt(end - 1)
-        if (code >= 0xd800 && code <= 0xdbff) {
-          end += 1
-        }
+        if (code >= 0xd800 && code <= 0xdbff) end += 1
       }
-      yield rawText.slice(offset, end).replace(/\r\n/g, '\n')
+      const bounded = feedBoundedCsvPiece(recordState, rawText.slice(offset, end), truncatedRows)
+      if (bounded.length > 0) yield bounded
       offset = end
-      if (isEarlyStopped()) break
+      if (isStopped()) break
       await yieldToEventLoop()
       signal?.throwIfAborted()
     }
   }
 
-  await new Promise<void>((resolve, reject) => {
-    const stream = Readable.from(chunkSource(), { objectMode: true })
-    let settled = false
-    let activeParser: Papa.Parser | undefined
-
-    const finish = (cb: () => void): void => {
-      if (settled) return
-      settled = true
-      signal?.removeEventListener('abort', onAbort)
-      cb()
-    }
-
-    const onAbort = (): void => {
-      finish(() => {
-        activeParser?.abort()
-        stream.destroy()
-        reject(toAbortError(signal))
-      })
-    }
-
-    if (signal !== undefined) {
-      if (signal.aborted) {
-        onAbort()
-        return
-      }
-      signal.addEventListener('abort', onAbort, { once: true })
-    }
-
-    Papa.parse<string[]>(stream, {
-      delimiter,
-      skipEmptyLines: false,
-      step(result, parser) {
-        activeParser = parser
-        if (earlyStopped) {
-          parser.abort()
-          return
-        }
-        if (settled || signal?.aborted === true) {
-          parser.abort()
-          return
-        }
-        rowIndex += 1
-        const cleaned = result.data.map(cell => cell.trim())
-        if (cleaned.some(cell => cell.length > 0)) {
-          const rowText = cleaned.join(' | ')
-          if (csvTableHeader === undefined) {
-            csvTableHeader = rowText.slice(0, 300)
-            lines.push({
-              lineNumber: rowIndex,
-              isTableHeaderRow: true,
-              text: rowText,
-            })
-          } else {
-            lines.push({
-              lineNumber: rowIndex,
-              tableHeader: csvTableHeader,
-              text: rowText,
-            })
-          }
-          if (resolvedMaxLine === undefined && maxLine !== undefined) {
-            resolvedMaxLine = typeof maxLine === 'function' ? maxLine(rowIndex) : maxLine
-          }
-          if (resolvedMaxLine !== undefined && rowIndex >= resolvedMaxLine) {
-            earlyStopped = true
-            parser.abort()
-            stream.destroy()
-            finish(resolve)
-          }
-        }
-      },
-      complete() {
-        if (settled) return
-        if (earlyStopped) {
-          finish(resolve)
-          return
-        }
-        if (signal?.aborted) {
-          onAbort()
-          return
-        }
-        finish(resolve)
-      },
-      error(error: Error) {
-        if (earlyStopped) {
-          finish(resolve)
-          return
-        }
-        finish(() => {
-          if (signal?.aborted) {
-            reject(toAbortError(signal))
-            return
-          }
-          reject(error)
-        })
-      },
-    })
-  })
-
+  const lines = await parseCsvChunkStream(decodedChunkSource(), delimiter, truncatedRows, stopFlag, signal, maxLine)
   signal?.throwIfAborted()
   return lines
 }

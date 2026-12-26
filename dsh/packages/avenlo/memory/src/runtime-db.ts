@@ -1,32 +1,22 @@
 /**
  * 复用 `avenlo-core.sqlite` WAL 连接池的记忆运行时派生索引内核：
- * - 缓存 `bm25.ts` 完整加权分词（绝不用丢失中文双字词与 `=>/::/∫` 的原生 FTS5）；
  * - 二进制 `Float32Array` BLOB 复合主键向量缓存 `(card_id, model_fingerprint)` + 批量加载；
- * - HippoRAG 2 无损原文–轻量实体二分图与有界 2-hop Personalized PageRank（PPR）；
+ * - HippoRAG 2 无损原文–轻量实体二分图与带度数阻尼的有界 2-hop Personalized PageRank（PPR）；
  * - 确定性唯一工程槽位表 `temporal_slots` + 双窗口循环震荡侦测 + `card_entity_refs` 失效反链；
  * - 跨进程巩固租约 `consolidation_leases`（带单调 `fencing_token` 防慢 LLM 僵尸写）；
- * - 子代理提案箱 `subagent_proposals` 与 Sleep-Time 模型别名索引 `model_index`。
+ * - 子代理提案箱 `subagent_proposals`、因果波纹告警 `ripple_alerts` 与 Sleep-Time 模型别名索引 `model_index`。
  */
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import type { DatabaseSync, StatementSync } from 'node:sqlite'
-import { prepareBM25Tokens } from './bm25.ts'
 import { isProjectMemoryText, isStudyMemoryText } from './confirmation-policy.ts'
 import {
-  closeAllCoreDbs,
-  closeCoreDb,
-  DEFAULT_CORE_DB_IDLE_CLOSE_MS,
-  evictCoreDbIfMissing, hasSqliteTable,
-  getCoreDbPoolStats,
-  MAX_OPEN_CORE_DB_HANDLES,
-  openCoreDb,
-  resolveCoreDbPath,
-  type AvenloCoreDbService,
-  type CoreDbPoolStats,
+  closeAllCoreDbs, closeCoreDb, DEFAULT_CORE_DB_IDLE_CLOSE_MS, evictCoreDbIfMissing, getCoreDbPoolStats, hasSqliteTable,
+  MAX_OPEN_CORE_DB_HANDLES, openCoreDb, resolveCoreDbPath, type AvenloCoreDbService, type CoreDbPoolStats,
 } from './core-db.ts'
 import { memoryId, parseBeliefState } from './durable.ts'
 import { extractDeterministicSlotKey, extractEntityKeys } from './fsrs.ts'
-import { computeRecordRevisionHash, errorMessage, parseJsonStringArray, pickDefined } from './internal-helpers.ts'
+import { errorMessage, parseJsonStringArray, pickDefined } from './internal-helpers.ts'
 import { reportMemoryUnexpectedFallback, scopeKeyOf } from './ops-log.ts'
 import type { MemoryBeliefState, MemoryId, MemoryIndexEntry, MemoryRecord, MemoryTrustTier } from './types.ts'
 import { isRecordValidAtTime } from './validity.ts'
@@ -63,9 +53,7 @@ function readStringColumn(row: unknown, key: string): string | undefined {
   return typeof value === 'string' ? value : undefined
 }
 
-function isTechOrPortEntityKey(key: string): boolean {
-  return key.startsWith('tech:') || key.startsWith('port:')
-}
+function isTechOrPortEntityKey(key: string): boolean { return key.startsWith('tech:') || key.startsWith('port:') }
 
 function pushMapArray<T>(map: Map<string, T[]>, key: string, value: T, dedupe = false): void {
   const list = map.get(key)
@@ -84,9 +72,7 @@ function entityKeysForRecord(row: Pick<MemoryRecord, 'text' | 'topic' | 'tags' |
 }
 
 type ModelIndexView = { summary: string; aliases: string[]; tags: string[]; enrichedBy: 'heuristic' | 'llm'; revisionHash: string }
-
 type LeaseRow = { fencing_token: number; owner_id: string; expires_at_ms: number }
-
 type ModelIndexDbRow = {
   card_id: string
   revision_hash: string
@@ -95,7 +81,6 @@ type ModelIndexDbRow = {
   tags_json: string
   enriched_by: string
 }
-
 type SubagentProposalRow = {
   proposal_id: string
   root_session_id: string
@@ -108,14 +93,39 @@ type SubagentProposalRow = {
   payload_json: string
   created_at: string
 }
+type RippleAlertRow = {
+  id: string
+  scope_key: string
+  source_memory_id: string
+  target_memory_id: string
+  severity: string
+  confidence: number
+  payload_json: string
+  created_at: string
+}
+
+/** 写入 `ripple_alerts` 表的因果信念波纹告警输入项。 */
+export interface PersistedRippleAlertInput {
+  readonly id: string
+  readonly sourceMemoryId: string
+  readonly targetMemoryId: string
+  readonly severity: string
+  readonly confidence: number
+  readonly payloadJson: string
+  readonly createdAt: string
+}
+
+/** 从 `ripple_alerts` 表读取的持久化因果信念波纹告警记录。 */
+export interface PersistedRippleAlert extends PersistedRippleAlertInput {
+  readonly scopeKey: string
+}
 
 function isStaleSuspectTargetKind(kind: MemoryRecord['kind']): boolean {
   return kind === 'pitfall' || kind === 'convention' || kind === 'experience'
 }
 
 function diffTechOrPortKeys(
-  oldRecord: MemoryRecord,
-  newRecord: MemoryRecord,
+  oldRecord: MemoryRecord, newRecord: MemoryRecord,
 ): { readonly retiredKeys: string[]; readonly addedKeys: Set<string> } {
   const oldKeys = new Set(entityKeysForRecord(oldRecord))
   const newKeys = new Set(entityKeysForRecord(newRecord))
@@ -147,9 +157,7 @@ export interface ConsolidationLeaseReceipt {
   readonly expiresAtMs: number
 }
 
-function hashString(value: string): string {
-  return createHash('sha256').update(value, 'utf8').digest('hex')
-}
+function hashString(value: string): string { return createHash('sha256').update(value, 'utf8').digest('hex') }
 
 function encodeFloat32(vector: readonly number[]): Uint8Array {
   const arr = new Float32Array(vector)
@@ -167,7 +175,14 @@ function decodeFloat32(blob: unknown, expectedDims: number): number[] | undefine
   return values
 }
 
-/** 内存有界 2-hop 二分图 Personalized PageRank（HippoRAG 2 无损原文节点 + 轻量实体节点）。 */
+/**
+ * 内存有界 2-hop 二分图 Personalized PageRank（HippoRAG 2 无损原文节点 + 轻量实体节点，带度数阻尼抑制超级枢纽）。
+ * @param seedCardWeights - 种子卡片初始权重映射。
+ * @param cardToEntities - 卡片到实体的邻接表。
+ * @param entityToCards - 实体到卡片的倒排邻接表。
+ * @param options - 可选阻尼系数、迭代步数、最小分阈值与双时态有效节点判定。
+ * @returns 扩展召回后的卡片分值映射。
+ */
 export function runBipartitePPR(
   seedCardWeights: ReadonlyMap<string, number>,
   cardToEntities: ReadonlyMap<string, readonly string[]>,
@@ -195,11 +210,18 @@ export function runBipartitePPR(
     validityMemo.set(cardId, valid)
     return valid
   }
+  const getValidNeighbors = (eid: string): readonly string[] => {
+    if (filteredNeighborsCache === undefined) return entityToCards.get(eid) ?? []
+    const cached = filteredNeighborsCache.get(eid)
+    if (cached !== undefined) return cached
+    const raw = entityToCards.get(eid)
+    const filtered = raw === undefined ? [] : raw.filter(checkValid)
+    filteredNeighborsCache.set(eid, filtered)
+    return filtered
+  }
 
   let totalSeed = 0
-  for (const [cardId, weight] of seedCardWeights.entries()) {
-    if (checkValid(cardId)) totalSeed += Math.max(0, weight)
-  }
+  for (const [cardId, weight] of seedCardWeights.entries()) if (checkValid(cardId)) totalSeed += Math.max(0, weight)
   if (totalSeed <= 0) return scores
 
   const normalizedSeeds = new Map<string, number>()
@@ -215,41 +237,28 @@ export function runBipartitePPR(
     for (const [cardId, mass] of scores.entries()) {
       const ents = cardToEntities.get(cardId)
       if (!ents || ents.length === 0) continue
-      const share = mass / ents.length
+      let totalWeight = 0
+      const weighted: Array<{ readonly eid: string; readonly w: number }> = []
       for (const eid of ents) {
-        entityMass.set(eid, (entityMass.get(eid) ?? 0) + share)
+        const deg = getValidNeighbors(eid).length
+        if (deg === 0 || deg > MAX_STALE_PROPAGATION_ENTITY_DEGREE) continue
+        const w = 1 / Math.sqrt(deg)
+        totalWeight += w
+        weighted.push({ eid, w })
       }
+      if (totalWeight <= 0) continue
+      for (const entry of weighted) entityMass.set(entry.eid, (entityMass.get(entry.eid) ?? 0) + mass * (entry.w / totalWeight))
     }
     const nextScores = new Map<string, number>()
-    for (const [cardId, seedW] of normalizedSeeds.entries()) {
-      nextScores.set(cardId, alpha * seedW)
-    }
+    for (const [cardId, seedW] of normalizedSeeds.entries()) nextScores.set(cardId, alpha * seedW)
     for (const [eid, eMass] of entityMass.entries()) {
-      let neighbors: readonly string[] | undefined
-      if (filteredNeighborsCache === undefined) {
-        neighbors = entityToCards.get(eid)
-      } else {
-        neighbors = filteredNeighborsCache.get(eid)
-        if (neighbors === undefined) {
-          const raw = entityToCards.get(eid)
-          neighbors = raw === undefined ? [] : raw.filter(checkValid)
-          filteredNeighborsCache.set(eid, neighbors)
-        }
-      }
-      if (!neighbors || neighbors.length === 0) continue
-      // 抑制超高频超级实体节点的发散噪声（反 GraphRAG-FI 噪声子图）
-      if (neighbors.length > 48) continue
-      const share = ((1 - alpha) * eMass) / neighbors.length
-      for (const cardId of neighbors) {
-        nextScores.set(cardId, (nextScores.get(cardId) ?? 0) + share)
-      }
+      const neighbors = getValidNeighbors(eid)
+      if (neighbors.length === 0 || neighbors.length > MAX_STALE_PROPAGATION_ENTITY_DEGREE) continue
+      const share = ((1 - alpha) * eMass * Math.min(1, 2 / Math.sqrt(neighbors.length))) / neighbors.length
+      for (const cardId of neighbors) nextScores.set(cardId, (nextScores.get(cardId) ?? 0) + share)
     }
     scores.clear()
-    for (const [cardId, value] of nextScores.entries()) {
-      if (value >= minScore || normalizedSeeds.has(cardId)) {
-        scores.set(cardId, value)
-      }
-    }
+    for (const [cardId, value] of nextScores.entries()) if (value >= minScore || normalizedSeeds.has(cardId)) scores.set(cardId, value)
   }
   return scores
 }
@@ -262,28 +271,14 @@ export const DEFAULT_RUNTIME_DB_IDLE_CLOSE_MS = DEFAULT_CORE_DB_IDLE_CLOSE_MS
 /** `MemoryRuntimeDb` 持久句柄池与预编译语句缓存的只读运行统计快照。 */
 export type RuntimeDbPoolStats = CoreDbPoolStats
 
-function evictPooledHandleIfMissing(filePath: string): boolean {
-  return evictCoreDbIfMissing(filePath)
-}
-
+function evictPooledHandleIfMissing(filePath: string): boolean { return evictCoreDbIfMissing(filePath) }
 /** 同步关闭当前路径在进程连接池中的核心 SQLite 句柄并清空预编译语句缓存。 */
-export function closeRuntimeDb(dbPathOrDirectory: string): boolean {
-  return closeCoreDb(dbPathOrDirectory)
-}
-
+export function closeRuntimeDb(dbPathOrDirectory: string): boolean { return closeCoreDb(dbPathOrDirectory) }
 /** 同步关闭当前进程句柄池内全部打开的核心 SQLite 句柄并清空预编译语句缓存。 */
-export function closeAllRuntimeDbs(): number {
-  return closeAllCoreDbs()
-}
-
+export function closeAllRuntimeDbs(): number { return closeAllCoreDbs() }
 /** 读取进程级核心 SQLite 持久句柄池与预编译语句缓存的只读运行指标快照。 */
-export function getRuntimeDbPoolStats(): RuntimeDbPoolStats {
-  return getCoreDbPoolStats()
-}
-
-class RuntimeTxRollbackSignal extends Error {
-  constructor() { super('runtime-db-tx-rollback') }
-}
+export function getRuntimeDbPoolStats(): RuntimeDbPoolStats { return getCoreDbPoolStats() }
+class RuntimeTxRollbackSignal extends Error { constructor() { super('runtime-db-tx-rollback') } }
 
 /** 持久化写失败诊断快照（用于追踪磁盘满、只读权限或 SQLite 异常并触发上层脏队列重试）。 */
 export interface RuntimeDbPersistenceError {
@@ -308,29 +303,20 @@ export class MemoryRuntimeDb {
 
   private recordPersistenceError(operation: string, error: unknown): void {
     this.persistenceFailureCount += 1
-    this.lastPersistenceError = {
-      operation,
-      message: errorMessage(error),
-      at: new Date().toISOString(),
-    }
+    this.lastPersistenceError = { operation, message: errorMessage(error), at: new Date().toISOString() }
   }
 
   private withTx<T>(
-    mode: 'write-existing' | 'write-create',
-    operation: string,
+    mode: 'write-existing' | 'write-create', operation: string,
     fn: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => { readonly result: T; readonly rollback?: boolean },
     onError?: () => void,
   ): T | undefined {
-    if (this.closed) return undefined
-    if (mode === 'write-existing' && !existsSync(this.dbPath)) return undefined
+    if (this.closed || (mode === 'write-existing' && !existsSync(this.dbPath))) return undefined
     let rollbackResult: T | undefined
     try {
       return this.coreDb.withImmediateTx((db, prepare) => {
         const outcome = fn(db, prepare)
-        if (outcome.rollback) {
-          rollbackResult = outcome.result
-          throw new RuntimeTxRollbackSignal()
-        }
+        if (outcome.rollback) { rollbackResult = outcome.result; throw new RuntimeTxRollbackSignal() }
         return outcome.result
       })
     } catch (error) {
@@ -342,27 +328,19 @@ export class MemoryRuntimeDb {
   }
 
   private queryChunkedByIds(
-    ids: readonly string[],
-    prepare: (sql: string) => StatementSync,
-    sql: string,
-    onRows: (rows: unknown[]) => void,
-    extraParams: readonly (string | number)[] = [],
+    ids: readonly string[], prepare: (sql: string) => StatementSync, sql: string,
+    onRows: (rows: unknown[]) => void, extraParams: readonly (string | number)[] = [],
   ): void {
     const stmt = prepare(sql)
-    for (let i = 0; i < ids.length; i += 200) {
-      onRows(stmt.all(...extraParams, JSON.stringify(ids.slice(i, i + 200))))
-    }
+    for (let i = 0; i < ids.length; i += 200) onRows(stmt.all(...extraParams, JSON.stringify(ids.slice(i, i + 200))))
   }
 
   /** 返回最近一次 SQLite 持久化写失败诊断信息（无失败时返回 `undefined`）。 */
   getLastPersistenceError(): RuntimeDbPersistenceError | undefined { return this.lastPersistenceError }
-
   /** 返回本实例累计观察到的 SQLite 持久化写失败次数。 */
   getPersistenceFailureCount(): number { return this.persistenceFailureCount }
-
   /** 清除最近一次持久化错误快照（累计失败次数单调保留供诊断）。 */
   clearLastPersistenceError(): void { this.lastPersistenceError = undefined }
-
   /** 返回当前 `MemoryRuntimeDb` 实例是否已被不可逆关闭。 */
   isClosed(): boolean { return this.closed }
 
@@ -372,15 +350,12 @@ export class MemoryRuntimeDb {
     operation = 'sqlite_op',
   ): T | undefined {
     if (this.closed) return undefined
-    return this.coreDb.withDb(mode, fn, mode === 'readonly' ? undefined : (err) => {
-      this.recordPersistenceError(operation, err)
-    })
+    return this.coreDb.withDb(mode, fn, mode === 'readonly' ? undefined : (err) => { this.recordPersistenceError(operation, err) })
   }
 
   /** 执行 WAL 检查点并同步刷新池化句柄文件身份，避免本进程写入后被后续池查询误淘汰。 */
   checkpointWal(mode: 'PASSIVE' | 'FULL' | 'RESTART' | 'TRUNCATE' = 'PASSIVE'): boolean {
-    if (this.closed) return false
-    return this.coreDb.checkpointWal(mode)
+    return this.closed ? false : this.coreDb.checkpointWal(mode)
   }
 
   private withReadOrRecover<T>(
@@ -399,16 +374,26 @@ export class MemoryRuntimeDb {
     return this.withDb('readonly', (db, prepare) => (hasSqliteTable(prepare, table) ? fn(db, prepare) : undefined), op)
   }
 
-  /** 检查底层 SQLite 派生库是否缺失、空表或水位线落后于主账本（用于删库/写失败后自动重建）。 */
+  /**
+   * 检查底层 SQLite 派生库是否缺失、空表或水位线落后于主账本（用于删库/写失败后自动重建）。
+   * @param expectedCommitSeq - 主账本期望的最小提交水位线。
+   * @returns 需要重建派生索引时返回 `true`。
+   */
   needsRebuild(expectedCommitSeq?: number): boolean {
     if (this.closed) return false
     if (!evictPooledHandleIfMissing(this.dbPath)) return true
-    const count = this.withReadTable('card_tokens', (_db, prepare) => {
-      const row = prepare('SELECT COUNT(*) AS cnt FROM card_tokens').get() as { cnt?: number } | undefined
-      return typeof row?.cnt === 'number' ? row.cnt : 0
+    const state = this.withDb('readonly', (_db, prepare) => {
+      if (!hasSqliteTable(prepare, 'meta') || !hasSqliteTable(prepare, 'card_entity_edges')) return undefined
+      const seqRow = prepare("SELECT value FROM meta WHERE key = 'commit_seq'").get() as { value?: string } | undefined
+      const parsedSeq = seqRow?.value !== undefined ? Number.parseInt(seqRow.value, 10) : 0
+      const commitSeq = Number.isSafeInteger(parsedSeq) && parsedSeq > 0 ? parsedSeq : 0
+      const hasEdge = prepare('SELECT 1 FROM card_entity_edges LIMIT 1').get() !== undefined
+      const hasSlot = hasSqliteTable(prepare, 'temporal_slots')
+        && prepare('SELECT 1 FROM temporal_slots LIMIT 1').get() !== undefined
+      return { commitSeq, hasDerived: hasEdge || hasSlot }
     })
-    if (count === undefined || count === 0) return true
-    return expectedCommitSeq !== undefined && expectedCommitSeq > 0 && this.getMetaCommitSeq() < expectedCommitSeq
+    if (state === undefined || (state.commitSeq <= 0 && !state.hasDerived)) return true
+    return expectedCommitSeq !== undefined && expectedCommitSeq > 0 && state.commitSeq < expectedCommitSeq
   }
 
   /** 主动失效内存二分图邻接缓存（供跨进程水位线同步后强制重读）。 */
@@ -435,7 +420,6 @@ export class MemoryRuntimeDb {
 
   /** 读取跨进程持久化的单调水位线 `meta.commit_seq`（严格只读，零磁盘写入）。 */
   getMetaCommitSeq(): number { return this.tryGetMetaCommitSeq(false) ?? 0 }
-
   /** 区分“库未建/空表（返回空串）”与“只读打开脏 WAL 失败（返回 undefined）”的模型别名版本指纹读取。 */
   tryGetModelIndexRevision(allowRecovery = false): string | undefined {
     return this.withReadMissingFallback(allowRecovery, '', (_db, prepare) => {
@@ -443,7 +427,6 @@ export class MemoryRuntimeDb {
       return typeof row?.rev === 'string' ? row.rev : ''
     }, 'model_index')
   }
-
   /** 读取 `model_index` 版本指纹（用于检测他进程异步更新双语别名后的只读同步，零写盘）。 */
   getModelIndexRevision(): string { return this.tryGetModelIndexRevision(false) ?? '' }
 
@@ -471,13 +454,16 @@ export class MemoryRuntimeDb {
     }
   }
 
-  /** 同步单批活跃/变更卡片的预分词、二分图实体边、反链与槽位索引；成功返回 `true`。 */
+  /**
+   * 同步单批活跃/变更卡片的二分图实体边、反链与槽位索引；成功返回 `true`。
+   * @param records - 待同步的记忆记录批次。
+   * @param commitSeq - 可选推进的提交水位线序号。
+   * @returns 事务成功提交时返回 `true`。
+   */
   syncRecords(records: readonly MemoryRecord[], commitSeq?: number): boolean {
     if (records.length === 0) return true
     const updatedCardEids = new Map<string, string[]>()
     return this.withTx('write-create', 'syncRecords', (_db, prepare) => {
-      const upsertToken = prepare('INSERT OR REPLACE INTO card_tokens (card_id, revision_hash, tokens_json) VALUES (?, ?, ?)')
-      const delToken = prepare('DELETE FROM card_tokens WHERE card_id = ?')
       const delEdges = prepare('DELETE FROM card_entity_edges WHERE card_id = ?')
       const delRefs = prepare('DELETE FROM card_entity_refs WHERE card_id = ?')
       const selectModelIndex = prepare('SELECT aliases_json, tags_json FROM model_index WHERE card_id = ?')
@@ -485,14 +471,11 @@ export class MemoryRuntimeDb {
       const upsertAlias = prepare('INSERT OR IGNORE INTO entity_aliases (alias_norm, eid, origin) VALUES (?, ?, ?)')
       const upsertEdge = prepare('INSERT OR REPLACE INTO card_entity_edges (card_id, eid, weight) VALUES (?, ?, ?)')
       const upsertRef = prepare('INSERT OR REPLACE INTO card_entity_refs (card_id, scope_key, entity_key) VALUES (?, ?, ?)')
-      const upsertSlot = prepare(`
-        INSERT INTO temporal_slots (scope_key, slot_key, active_card_id, max_serial, updated_at)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(scope_key, slot_key) DO UPDATE SET
-          active_card_id = excluded.active_card_id,
-          max_serial = MAX(temporal_slots.max_serial, excluded.max_serial),
-          updated_at = excluded.updated_at
-      `)
+      const upsertSlot = prepare(
+        'INSERT INTO temporal_slots (scope_key, slot_key, active_card_id, max_serial, updated_at) VALUES (?, ?, ?, ?, ?) '
+        + 'ON CONFLICT(scope_key, slot_key) DO UPDATE SET active_card_id = excluded.active_card_id, '
+        + 'max_serial = MAX(temporal_slots.max_serial, excluded.max_serial), updated_at = excluded.updated_at',
+      )
       const delSlotByCard = prepare('DELETE FROM temporal_slots WHERE active_card_id = ?')
       const upsertMeta = prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)')
 
@@ -500,25 +483,28 @@ export class MemoryRuntimeDb {
         delEdges.run(row.id)
         delRefs.run(row.id)
         if (row.status !== 'active') {
-          delToken.run(row.id)
           delSlotByCard.run(row.id)
           updatedCardEids.set(row.id, [])
           continue
         }
-        const rev = computeRecordRevisionHash(row)
         const modelRow = selectModelIndex.get(row.id) as { aliases_json?: string; tags_json?: string } | undefined
-        const extraAliases = parseJsonStringArray(modelRow?.aliases_json, (err) => { reportMemoryUnexpectedFallback(`model_index corrupt aliases_json (${row.id})`, err) })
-        const extraTags = parseJsonStringArray(modelRow?.tags_json, (err) => { reportMemoryUnexpectedFallback(`model_index corrupt tags_json (${row.id})`, err) })
-        const enrichedText = [row.text, row.topic ?? '', ...(row.tags ?? []), ...extraTags, ...extraAliases].filter(Boolean).join(' ')
-        upsertToken.run(row.id, rev, JSON.stringify(prepareBM25Tokens(enrichedText)))
-
+        const extraAliases = parseJsonStringArray(modelRow?.aliases_json, (err) => {
+          reportMemoryUnexpectedFallback(`model_index corrupt aliases_json (${row.id})`, err)
+        })
+        const extraTags = parseJsonStringArray(modelRow?.tags_json, (err) => {
+          reportMemoryUnexpectedFallback(`model_index corrupt tags_json (${row.id})`, err)
+        })
         const scopeKey = scopeKeyOf(row.scope)
         const rowCombined = `${row.text}\n${row.source.detail}`
-        const effDomain = row.domain ?? (row.scope.kind === 'workspace' ? 'project' : isStudyMemoryText(rowCombined) ? 'study' : isProjectMemoryText(rowCombined) ? 'project' : 'daily')
-        const slotKey = row.slotKey ?? extractDeterministicSlotKey(row.text, effDomain, row.kind)
-        if (slotKey !== undefined) {
-          upsertSlot.run(scopeKey, slotKey, row.id, row.serialNo ?? 0, row.lastUsedAt)
+        let effDomain = row.domain
+        if (effDomain === undefined) {
+          if (row.scope.kind === 'workspace') effDomain = 'project'
+          else if (isStudyMemoryText(rowCombined)) effDomain = 'study'
+          else if (isProjectMemoryText(rowCombined)) effDomain = 'project'
+          else effDomain = 'daily'
         }
+        const slotKey = row.slotKey ?? extractDeterministicSlotKey(row.text, effDomain, row.kind)
+        if (slotKey !== undefined) upsertSlot.run(scopeKey, slotKey, row.id, row.serialNo ?? 0, row.lastUsedAt)
         const cardEids: string[] = []
         const entityKeys = extractEntityKeys({
           text: row.text,
@@ -550,13 +536,20 @@ export class MemoryRuntimeDb {
     }, () => { this.graphCache = undefined }) === true
   }
 
-  /** 显式清除已失效/撤销卡片的全部派生边、分词、信念与槽位，并同步推进 `meta.commit_seq`。 */
+  /**
+   * 显式清除已失效/撤销卡片的全部派生边、信念与槽位，并同步推进 `meta.commit_seq`。
+   * @param ids - 待清除的记忆 ID 列表。
+   * @param commitSeq - 可选推进的提交水位线序号。
+   */
   purgeCards(ids: readonly MemoryId[], commitSeq?: number): void {
     if (ids.length === 0 && commitSeq === undefined) return
     this.withTx('write-existing', 'purgeCards', (_db, prepare) => {
       if (ids.length > 0) {
-        const tables = ['card_tokens', 'card_entity_edges', 'card_entity_refs', 'model_index', 'retrieval_stats', 'node_vectors', 'belief_states']
-        const delStmts = [...tables.map(t => prepare(`DELETE FROM ${t} WHERE card_id = ?`)), prepare('DELETE FROM temporal_slots WHERE active_card_id = ?')]
+        const tables = ['card_entity_edges', 'card_entity_refs', 'model_index', 'retrieval_stats', 'node_vectors', 'belief_states']
+        const delStmts = [
+          ...tables.map(t => prepare(`DELETE FROM ${t} WHERE card_id = ?`)),
+          prepare('DELETE FROM temporal_slots WHERE active_card_id = ?'),
+        ]
         for (const id of ids) for (const stmt of delStmts) stmt.run(id)
         if (this.graphCache !== undefined) this.applyGraphCacheDelta(new Map<string, readonly string[]>(ids.map(id => [id, []])))
       }
@@ -567,11 +560,7 @@ export class MemoryRuntimeDb {
 
   /** 双窗口循环震荡侦测；触发防震荡熔断返回 `true` 并转草稿而不写入 `slot_history`。 */
   recordSlotTransitionAndCheckOscillation(
-    scopeKey: string,
-    slotKey: string,
-    text: string,
-    previousText?: string,
-    nowMs = Date.now(),
+    scopeKey: string, slotKey: string, text: string, previousText?: string, nowMs = Date.now(),
   ): boolean {
     const hashOf = (raw: string): string =>
       createHash('sha256').update(raw.normalize('NFKC').trim().toLowerCase(), 'utf8').digest('hex').slice(0, 16)
@@ -588,7 +577,6 @@ export class MemoryRuntimeDb {
         recent.push({ value_hash: prevHash, at_ms: nowMs - 1 })
         seededPrevious = true
       }
-
       const windowStart = nowMs - 15 * 60_000
       const longWindowStart = nowMs - 30 * 86_400_000
       const recentHashes = [valueHash, ...recent.map(r => r.value_hash)]
@@ -602,10 +590,7 @@ export class MemoryRuntimeDb {
       const isCycle = longWindowRecent.length >= 2
         && longWindowRecent[0]?.value_hash !== valueHash
         && longWindowRecent.slice(1).some(entry => entry.value_hash === valueHash)
-
-      if (shortWindowFlips >= 3 || isCycle) {
-        return { result: true, rollback: !seededPrevious }
-      }
+      if (shortWindowFlips >= 3 || isCycle) return { result: true, rollback: !seededPrevious }
       insertHistory.run(scopeKey, slotKey, valueHash, nowMs)
       return { result: false }
     }) ?? false
@@ -668,10 +653,8 @@ export class MemoryRuntimeDb {
     const suspectSet = new Set<MemoryId>()
     const hop1Seeds: MemoryId[] = []
     const tryAdd = (row: MemoryRecord | undefined, isHop1: boolean): boolean => {
-      if (row === undefined) return false
-      if (suspectSet.has(row.id) || suspects.length >= maxResults) return false
-      if (!isStaleSuspectTargetKind(row.kind)) return false
-      if (mentionsNewEntity(row.id)) return false
+      if (row === undefined || suspectSet.has(row.id) || suspects.length >= maxResults) return false
+      if (!isStaleSuspectTargetKind(row.kind) || mentionsNewEntity(row.id)) return false
       suspectSet.add(row.id)
       suspects.push(row.id)
       if (isHop1) hop1Seeds.push(row.id)
@@ -750,8 +733,7 @@ export class MemoryRuntimeDb {
 
   /** 在当前可见候选范围内执行双时态过滤后的有界 2-hop 二分图 PPR 扩展召回（零重复 SQLite 打开）。 */
   expandWithBipartitePPR(
-    seedCardWeights: ReadonlyMap<string, number>,
-    visibleIds: ReadonlySet<string>,
+    seedCardWeights: ReadonlyMap<string, number>, visibleIds: ReadonlySet<string>,
     temporalFilter?: ((cardId: string) => boolean) | BipartitePprTemporalFilter,
   ): Map<string, number> {
     if (this.closed || seedCardWeights.size === 0 || visibleIds.size === 0) return new Map()
@@ -775,10 +757,8 @@ export class MemoryRuntimeDb {
     const isValidCard = (cardId: string): boolean => {
       const memoized = validityMemo.get(cardId)
       if (memoized !== undefined) return memoized
-      let valid = true
-      if (!visibleIds.has(cardId)) {
-        valid = false
-      } else if (temporalFilter !== undefined) {
+      let valid = visibleIds.has(cardId)
+      if (valid && temporalFilter !== undefined) {
         if (typeof temporalFilter === 'function') valid = temporalFilter(cardId)
         else if (temporalFilter.validIds !== undefined && !temporalFilter.validIds.has(cardId)) valid = false
         else if (temporalFilter.isRecordValidAt !== undefined && !temporalFilter.isRecordValidAt(cardId)) valid = false
@@ -791,18 +771,9 @@ export class MemoryRuntimeDb {
       return valid
     }
     const filteredSeedWeights = new Map<string, number>()
-    for (const [cardId, weight] of seedCardWeights.entries()) {
-      if (isValidCard(cardId)) {
-        filteredSeedWeights.set(cardId, weight)
-      }
-    }
+    for (const [cardId, weight] of seedCardWeights.entries()) if (isValidCard(cardId)) filteredSeedWeights.set(cardId, weight)
     if (filteredSeedWeights.size === 0) return new Map()
-    return runBipartitePPR(
-      filteredSeedWeights,
-      this.graphCache.cardToEntities,
-      this.graphCache.entityToCards,
-      { isCardValid: isValidCard },
-    )
+    return runBipartitePPR(filteredSeedWeights, this.graphCache.cardToEntities, this.graphCache.entityToCards, { isCardValid: isValidCard })
   }
 
   /** 批量保存复合主键 `(card_id, model_fingerprint)` Float32 向量，并在同事务维护模型维度校验。 */
@@ -816,13 +787,11 @@ export class MemoryRuntimeDb {
     const now = new Date().toISOString()
     return this.withTx('write-create', 'saveVectors', (_db, prepare) => {
       prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(`vector_dim:${modelKey}`, String(dimensions))
-      const stmt = prepare(`
-        INSERT OR REPLACE INTO node_vectors (card_id, revision_hash, model_fingerprint, dimensions, vector, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `)
-      for (const item of entries) {
-        stmt.run(item.id, hashString(item.revision), modelKey, dimensions, encodeFloat32(item.vector), now)
-      }
+      const stmt = prepare(
+        'INSERT OR REPLACE INTO node_vectors (card_id, revision_hash, model_fingerprint, dimensions, vector, updated_at) '
+        + 'VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      for (const item of entries) stmt.run(item.id, hashString(item.revision), modelKey, dimensions, encodeFloat32(item.vector), now)
       return { result: true }
     }) ?? false
   }
@@ -833,14 +802,15 @@ export class MemoryRuntimeDb {
     if (candidates.length === 0) return out
     const modelKey = hashString(fingerprint)
     this.withReadTable('node_vectors', (_db, prepare) => {
-      const dimRow = hasSqliteTable(prepare, 'meta') ? prepare('SELECT value FROM meta WHERE key = ?').get(`vector_dim:${modelKey}`) as { value?: string } | undefined : undefined
+      const dimRow = hasSqliteTable(prepare, 'meta')
+        ? prepare('SELECT value FROM meta WHERE key = ?').get(`vector_dim:${modelKey}`) as { value?: string } | undefined
+        : undefined
       const expectedMetaDim = dimRow?.value !== undefined ? Number.parseInt(dimRow.value, 10) : undefined
       const revRawById = new Map(candidates.map(c => [c.id, c.revision]))
       const revHashById = new Map(candidates.map(c => [c.id, hashString(c.revision)]))
       type NodeVecRow = { card_id: string; revision_hash: string; dimensions: number; vector: Uint8Array }
       this.queryChunkedByIds(
-        candidates.map(c => c.id),
-        prepare,
+        candidates.map(c => c.id), prepare,
         'SELECT card_id, revision_hash, dimensions, vector FROM node_vectors '
           + 'WHERE model_fingerprint IN (?, ?) AND card_id IN (SELECT value FROM json_each(?))',
         (rows) => {
@@ -850,8 +820,7 @@ export class MemoryRuntimeDb {
             const vec = decodeFloat32(row.vector, row.dimensions)
             if (vec !== undefined) out.set(row.card_id, vec)
           }
-        },
-        [modelKey, fingerprint],
+        }, [modelKey, fingerprint],
       )
     })
     return out
@@ -876,10 +845,10 @@ export class MemoryRuntimeDb {
   saveModelIndexEntries(entries: readonly MemoryIndexEntry[]): void {
     if (entries.length === 0) return
     this.withTx('write-create', 'saveModelIndexEntries', (_db, prepare) => {
-      const stmt = prepare(`
-        INSERT OR REPLACE INTO model_index (card_id, revision_hash, summary, aliases_json, tags_json, enriched_by, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-      `)
+      const stmt = prepare(
+        'INSERT OR REPLACE INTO model_index (card_id, revision_hash, summary, aliases_json, tags_json, enriched_by, updated_at) '
+        + 'VALUES (?, ?, ?, ?, ?, ?, ?)',
+      )
       for (const e of entries) {
         stmt.run(e.id, e.revisionHash, e.summary ?? '', JSON.stringify(e.aliases), JSON.stringify(e.tags), e.enrichedBy, e.updatedAt)
       }
@@ -898,8 +867,12 @@ export class MemoryRuntimeDb {
         out.set(row.card_id, {
           revisionHash: row.revision_hash,
           summary: row.summary,
-          aliases: parseJsonStringArray(row.aliases_json, (err) => { reportMemoryUnexpectedFallback(`model_index corrupt aliases_json (${row.card_id})`, err) }),
-          tags: parseJsonStringArray(row.tags_json, (err) => { reportMemoryUnexpectedFallback(`model_index corrupt tags_json (${row.card_id})`, err) }),
+          aliases: parseJsonStringArray(row.aliases_json, (err) => {
+            reportMemoryUnexpectedFallback(`model_index corrupt aliases_json (${row.card_id})`, err)
+          }),
+          tags: parseJsonStringArray(row.tags_json, (err) => {
+            reportMemoryUnexpectedFallback(`model_index corrupt tags_json (${row.card_id})`, err)
+          }),
           enrichedBy: row.enriched_by === 'llm' ? 'llm' : 'heuristic',
         })
       }
@@ -908,9 +881,7 @@ export class MemoryRuntimeDb {
   }
 
   /** 严格只读加载 `model_index` 映射，只读受阻时回退为空映射。 */
-  loadModelIndexMap(): Map<string, ModelIndexView> {
-    return this.tryLoadModelIndexMap(false) ?? new Map<string, ModelIndexView>()
-  }
+  loadModelIndexMap(): Map<string, ModelIndexView> { return this.tryLoadModelIndexMap(false) ?? new Map<string, ModelIndexView>() }
 
   /** 读取 `retrieval_stats` 派生使用统计（纯只读零写盘）。 */
   loadRetrievalStats(
@@ -932,10 +903,8 @@ export class MemoryRuntimeDb {
         addRows(prepare('SELECT card_id, retrieval_count, last_retrieved_at, utility_score FROM retrieval_stats').all() as StatsRow[])
       } else if (cardIds.length > 0) {
         this.queryChunkedByIds(
-          cardIds,
-          prepare,
-          'SELECT card_id, retrieval_count, last_retrieved_at, utility_score '
-            + 'FROM retrieval_stats WHERE card_id IN (SELECT value FROM json_each(?))',
+          cardIds, prepare,
+          'SELECT card_id, retrieval_count, last_retrieved_at, utility_score FROM retrieval_stats WHERE card_id IN (SELECT value FROM json_each(?))',
           (rows) => { addRows(rows as StatsRow[]) },
         )
       }
@@ -951,21 +920,15 @@ export class MemoryRuntimeDb {
     const out = new Map<MemoryId, { readonly count: number; readonly lastRetrievedAt: string }>()
     if (items.length === 0) return out
     const normalized = items.map(entry =>
-      typeof entry === 'string'
-        ? { id: entry, baseUseCount: 0 }
-        : { id: entry.id, baseUseCount: Math.max(0, Math.trunc(entry.baseUseCount)) },
+      typeof entry === 'string' ? { id: entry, baseUseCount: 0 } : { id: entry.id, baseUseCount: Math.max(0, Math.trunc(entry.baseUseCount)) },
     )
     this.withTx('write-create', 'recordRetrievalStats', (_db, prepare) => {
-      const upsert = prepare(`
-        INSERT INTO retrieval_stats (card_id, retrieval_count, last_retrieved_at, utility_score)
-        VALUES (?, ?, ?, 0)
-        ON CONFLICT(card_id) DO UPDATE SET
-          retrieval_count = MAX(retrieval_stats.retrieval_count, excluded.retrieval_count - 1) + 1,
-          last_retrieved_at = CASE
-            WHEN excluded.last_retrieved_at > retrieval_stats.last_retrieved_at THEN excluded.last_retrieved_at
-            ELSE retrieval_stats.last_retrieved_at
-          END
-      `)
+      const upsert = prepare(
+        'INSERT INTO retrieval_stats (card_id, retrieval_count, last_retrieved_at, utility_score) VALUES (?, ?, ?, 0) '
+        + 'ON CONFLICT(card_id) DO UPDATE SET retrieval_count = MAX(retrieval_stats.retrieval_count, excluded.retrieval_count - 1) + 1, '
+        + 'last_retrieved_at = CASE WHEN excluded.last_retrieved_at > retrieval_stats.last_retrieved_at '
+        + 'THEN excluded.last_retrieved_at ELSE retrieval_stats.last_retrieved_at END',
+      )
       const readBack = prepare('SELECT retrieval_count, last_retrieved_at FROM retrieval_stats WHERE card_id = ?')
       for (const item of normalized) {
         upsert.run(item.id, item.baseUseCount + 1, nowIso)
@@ -987,18 +950,12 @@ export class MemoryRuntimeDb {
     const effectiveFloor = roundedDelta < 0 && boundedFloor > -5.0 ? boundedFloor : -5.0
     const initialScore = Math.max(effectiveFloor, Math.min(10.0, roundedDelta))
     return this.withTx('write-create', 'updateRetrievalUtility', (_db, prepare) => {
-      const stmt = prepare(`
-        INSERT INTO retrieval_stats (card_id, retrieval_count, last_retrieved_at, utility_score)
-        VALUES (?, 0, '', ?)
-        ON CONFLICT(card_id) DO UPDATE SET
-          utility_score = CASE
-            WHEN ? < 0 AND ? > -5.0 AND retrieval_stats.utility_score <= ? THEN retrieval_stats.utility_score
-            ELSE MAX(?, MIN(10.0, ROUND(retrieval_stats.utility_score + ?, 4)))
-          END
-      `)
-      for (const id of cardIds) {
-        stmt.run(id, initialScore, roundedDelta, effectiveFloor, effectiveFloor, effectiveFloor, roundedDelta)
-      }
+      const stmt = prepare(
+        "INSERT INTO retrieval_stats (card_id, retrieval_count, last_retrieved_at, utility_score) VALUES (?, 0, '', ?) "
+        + 'ON CONFLICT(card_id) DO UPDATE SET utility_score = CASE WHEN ? < 0 AND ? > -5.0 AND retrieval_stats.utility_score <= ? '
+        + 'THEN retrieval_stats.utility_score ELSE MAX(?, MIN(10.0, ROUND(retrieval_stats.utility_score + ?, 4))) END',
+      )
+      for (const id of cardIds) stmt.run(id, initialScore, roundedDelta, effectiveFloor, effectiveFloor, effectiveFloor, roundedDelta)
       return { result: 'ok' as const }
     }) ?? 'error'
   }
@@ -1023,9 +980,7 @@ export class MemoryRuntimeDb {
         parseAndAdd(prepare('SELECT card_id, belief_json FROM belief_states').all() as BeliefRow[])
       } else {
         this.queryChunkedByIds(
-          cardIds,
-          prepare,
-          'SELECT card_id, belief_json FROM belief_states WHERE card_id IN (SELECT value FROM json_each(?))',
+          cardIds, prepare, 'SELECT card_id, belief_json FROM belief_states WHERE card_id IN (SELECT value FROM json_each(?))',
           (rows) => { parseAndAdd(rows as BeliefRow[]) },
         )
       }
@@ -1087,10 +1042,10 @@ export class MemoryRuntimeDb {
       }
       const nextToken = (existing?.fencing_token ?? 0) + 1
       const expiresAtMs = nowMs + ttlMs
-      prepare(`
-        INSERT OR REPLACE INTO consolidation_leases (scope_key, fencing_token, owner_pid, owner_id, expires_at_ms)
-        VALUES (?, ?, ?, ?, ?)
-      `).run(scopeKey, nextToken, process.pid, ownerId, expiresAtMs)
+      prepare(
+        'INSERT OR REPLACE INTO consolidation_leases (scope_key, fencing_token, owner_pid, owner_id, expires_at_ms) '
+        + 'VALUES (?, ?, ?, ?, ?)',
+      ).run(scopeKey, nextToken, process.pid, ownerId, expiresAtMs)
       return { result: { scopeKey, fencingToken: nextToken, ownerId, expiresAtMs } }
     })
   }
@@ -1118,11 +1073,10 @@ export class MemoryRuntimeDb {
   /** 子代理追加记忆提案至隔离提案箱 Outbox（严禁直写真源）；返回是否真正持久落盘。 */
   enqueueSubagentProposal(record: Omit<SubagentProposalRecord, 'status'>): boolean {
     return this.withDb('write-create', (_db, prepare) => {
-      prepare(`
-        INSERT OR REPLACE INTO subagent_proposals
-        (proposal_id, root_session_id, subagent_session_id, workspace_id, base_commit_seq, trust_tier, tainted, status, payload_json, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-      `).run(
+      prepare(
+        'INSERT OR REPLACE INTO subagent_proposals (proposal_id, root_session_id, subagent_session_id, workspace_id, '
+        + "base_commit_seq, trust_tier, tainted, status, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+      ).run(
         record.proposalId, record.rootSessionId, record.subagentSessionId, record.workspaceId ?? null,
         record.baseCommitSeq, record.trustTier, record.tainted ? 1 : 0, record.payloadJson, record.createdAt,
       )
@@ -1135,61 +1089,101 @@ export class MemoryRuntimeDb {
     return this.withReadOrRecover(true, (_db, prepare) => {
       if (!hasSqliteTable(prepare, 'subagent_proposals')) return []
       const rows = prepare(
-        'SELECT proposal_id, root_session_id, subagent_session_id, workspace_id, base_commit_seq, '
-        + 'trust_tier, tainted, status, payload_json, created_at '
-        + "FROM subagent_proposals WHERE root_session_id = ? AND status = 'pending' ORDER BY created_at ASC",
+        'SELECT proposal_id, root_session_id, subagent_session_id, workspace_id, base_commit_seq, trust_tier, tainted, '
+        + "status, payload_json, created_at FROM subagent_proposals WHERE root_session_id = ? AND status = 'pending' ORDER BY created_at ASC",
       ).all(rootSessionId) as SubagentProposalRow[]
       return rows.map(row => ({
-        proposalId: row.proposal_id,
-        rootSessionId: row.root_session_id,
-        subagentSessionId: row.subagent_session_id,
+        proposalId: row.proposal_id, rootSessionId: row.root_session_id, subagentSessionId: row.subagent_session_id,
         ...pickDefined({ workspaceId: row.workspace_id ?? undefined }),
-        baseCommitSeq: row.base_commit_seq,
-        trustTier: row.trust_tier as MemoryTrustTier,
-        tainted: row.tainted === 1,
-        status: row.status as SubagentProposalRecord['status'],
-        payloadJson: row.payload_json,
-        createdAt: row.created_at,
+        baseCommitSeq: row.base_commit_seq, trustTier: row.trust_tier as MemoryTrustTier,
+        tainted: row.tainted === 1, status: row.status as SubagentProposalRecord['status'],
+        payloadJson: row.payload_json, createdAt: row.created_at,
       }))
     }) ?? []
   }
 
+  /**
+   * 原子持久化指定作用域的因果信念波纹告警（支持跨重启恢复）。
+   * @param scopeKey - 记忆作用域键。
+   * @param alerts - 待写入的告警记录列表。
+   * @returns 事务成功提交时返回 `true`。
+   */
+  saveRippleAlerts(scopeKey: string, alerts: readonly PersistedRippleAlertInput[]): boolean {
+    if (alerts.length === 0) return true
+    return this.withTx('write-create', 'saveRippleAlerts', (_db, prepare) => {
+      const stmt = prepare(
+        'INSERT OR REPLACE INTO ripple_alerts (id, scope_key, source_memory_id, target_memory_id, severity, confidence, '
+        + 'payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      for (const a of alerts) {
+        const conf = Number.isFinite(a.confidence) ? Math.max(0, Math.min(1, a.confidence)) : 0
+        stmt.run(a.id, scopeKey, a.sourceMemoryId, a.targetMemoryId, a.severity, conf, a.payloadJson, a.createdAt)
+      }
+      return { result: true }
+    }) === true
+  }
+
+  /**
+   * 按创建时间倒序读取指定作用域的持久化因果波纹告警（纯只读零写盘）。
+   * @param scopeKey - 记忆作用域键。
+   * @param limit - 最多返回的告警条数，默认 50。
+   * @returns 持久化波纹告警列表。
+   */
+  loadRippleAlerts(scopeKey: string, limit = 50): PersistedRippleAlert[] {
+    const bounded = Math.max(1, Math.min(500, Math.trunc(limit)))
+    return this.withReadTable('ripple_alerts', (_db, prepare) => {
+      const rows = prepare(
+        'SELECT id, scope_key, source_memory_id, target_memory_id, severity, confidence, payload_json, created_at '
+        + 'FROM ripple_alerts WHERE scope_key = ? ORDER BY created_at DESC LIMIT ?',
+      ).all(scopeKey, bounded) as RippleAlertRow[]
+      return rows.map(r => ({
+        id: r.id, scopeKey: r.scope_key, sourceMemoryId: r.source_memory_id, targetMemoryId: r.target_memory_id,
+        severity: r.severity, confidence: r.confidence, payloadJson: r.payload_json, createdAt: r.created_at,
+      }))
+    }) ?? []
+  }
+
+  /**
+   * 清空指定作用域（或全部作用域）的持久化因果波纹告警。
+   * @param scopeKey - 可选作用域键；省略时清空全表。
+   * @returns 清理成功或库尚未创建时返回 `true`。
+   */
+  clearRippleAlerts(scopeKey?: string): boolean {
+    if (this.closed) return false
+    if (!existsSync(this.dbPath)) return true
+    return this.withDb('write-existing', (_db, prepare) => {
+      if (!hasSqliteTable(prepare, 'ripple_alerts')) return true
+      if (scopeKey === undefined) prepare('DELETE FROM ripple_alerts').run()
+      else prepare('DELETE FROM ripple_alerts WHERE scope_key = ?').run(scopeKey)
+      return true
+    }, 'clearRippleAlerts') ?? false
+  }
+
   /** 标记子代理提案已结算/弃权/拒绝。 */
   markSubagentProposalStatus(proposalId: string, status: SubagentProposalRecord['status']): void {
-    this.withDb('write-existing', (_db, prepare) => {
-      prepare('UPDATE subagent_proposals SET status = ? WHERE proposal_id = ?').run(status, proposalId)
-    })
+    this.withDb('write-existing', (_db, prepare) => { prepare('UPDATE subagent_proposals SET status = ? WHERE proposal_id = ?').run(status, proposalId) })
   }
-
   /** 返回当前实例对应的派生 SQLite 绝对文件路径。 */
   getDbPath(): string { return this.dbPath }
-
   /** 同步关闭当前路径在进程连接池中的 SQLite 句柄并清空内存二分图缓存，确保 Windows 零残留文件锁。 */
-  close(): void {
-    this.closed = true
-    this.graphCache = undefined
-    closeRuntimeDb(this.dbPath)
-  }
+  close(): void { this.closed = true; this.graphCache = undefined; closeRuntimeDb(this.dbPath) }
 }
 
-/** 基于 `MemoryRuntimeDb`（`avenlo-core.sqlite` `node_vectors` 表）构建 `VectorCacheLike` 适配器。 */
+/**
+ * 基于 `MemoryRuntimeDb`（`avenlo-core.sqlite` `node_vectors` 表）构建 `VectorCacheLike` 适配器。
+ * @param runtimeDb - 底层记忆运行时派生数据库实例。
+ * @returns 符合 `VectorCacheLike` 契约的向量缓存适配器。
+ */
 export function createRuntimeVectorCache(runtimeDb: MemoryRuntimeDb): VectorCacheLike {
   let closed = false
   const isDisposed = () => closed || runtimeDb.isClosed()
   return {
-    load(keys, fingerprint) {
-      if (isDisposed() || keys.length === 0) return new Map()
-      return runtimeDb.loadVectorsBatch(keys, fingerprint)
-    },
+    load: (keys, fingerprint) => (isDisposed() || keys.length === 0 ? new Map() : runtimeDb.loadVectorsBatch(keys, fingerprint)),
     saveEmbeddings: (entries, fingerprint) => (isDisposed() ? false : runtimeDb.saveVectors(entries, fingerprint)),
     saveEmbedding: (id, revision, fingerprint, vector) =>
       (isDisposed() ? false : runtimeDb.saveVectors([{ id, revision, vector }], fingerprint)),
-    deleteEmbedding(id) {
-      if (!isDisposed()) runtimeDb.deleteVector(id)
-    },
-    resetModel(fingerprint) {
-      if (!isDisposed()) runtimeDb.resetVectorModel(fingerprint)
-    },
-    close() { closed = true },
+    deleteEmbedding: (id) => { if (!isDisposed()) runtimeDb.deleteVector(id) },
+    resetModel: (fingerprint) => { if (!isDisposed()) runtimeDb.resetVectorModel(fingerprint) },
+    close: () => { closed = true },
   }
 }

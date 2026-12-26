@@ -1,13 +1,31 @@
 /**
  * 因果信念波纹引擎（Causal Belief Ripple Engine）。
- * 当某条核心记忆被取代或反转时，零模型（0-LLM <5ms）构建局部实体-话题邻接图并做 1..3 跳因果传播，
- * 识别下游衍生记忆中的直接矛盾（如 北京->上海 导致“去北京咖啡馆”失效，npm->pnpm 导致“npm run build”冲突），
- * 生成可审查的修复提案（绝不静默删库）。
+ * 当某条核心记忆被取代或反转时，零模型（0-LLM <5ms）构建基于规范实体键 + 显式 `derivedFrom`/`historyFrom` 谱系
+ * + IDF 门控重合度的局部邻接图并做 1..3 跳因果传播，识别下游衍生记忆中的直接矛盾，生成可审查修复提案并可驱动信念衰减。
  */
-import type { MemoryId, MemoryRecord, MemoryScope } from './types.ts'
+import type { MemoryBeliefState, MemoryId, MemoryRecord, MemoryScope } from './types.ts'
+import {
+  AVOIDANCE_OR_REVERSAL_RE,
+  HISTORICAL_PAST_RE,
+  applyPureBeliefRefute,
+  collectSharedBridgeEntities,
+  formatAnchorLabel,
+  getCachedRippleAnchors,
+  isIdfEligibleAnchor,
+  resolveRippleAnchors,
+  sameRippleScopeLineage,
+  sameStringList,
+  type ResolvedRippleAnchors,
+} from './causal-belief-ripple-helpers.ts'
 
 /** 因果波纹实体倒排超级节点最大度数上限，避免 10k 规模高频锚点邻接雪崩。 */
 export const MAX_RIPPLE_ANCHOR_DEGREE = 48
+
+/** 1-hop 直接矛盾因果波纹触发信念反驳的默认最低置信度门槛。 */
+export const RIPPLE_BELIEF_REFUTE_MIN_CONFIDENCE = 0.85
+
+/** 1-hop 直接矛盾因果波纹注入贝叶斯反驳的默认权重。 */
+export const RIPPLE_BELIEF_REFUTE_WEIGHT = 2.0
 
 /** 因果波纹节点受影响等级。 */
 export type CausalRippleClassification = 'contradicted_consequence' | 'needs_recheck' | 'unaffected'
@@ -56,6 +74,8 @@ export interface CausalRippleAlert {
 export interface CausalRippleReport {
   readonly triggerRecordId: MemoryId
   readonly supersededRecordId?: MemoryId
+  /** 本次波纹分析覆盖的全部被取代记忆 ID 列表（支持多条取代/合并场景不丢弃 `[1..N]`）。 */
+  readonly supersededRecordIds?: readonly MemoryId[]
   readonly oldAnchors: readonly string[]
   readonly newAnchors: readonly string[]
   readonly durationMs: number
@@ -73,99 +93,59 @@ export type RippleFactInput = Pick<MemoryRecord, 'id' | 'text'> & {
   readonly scene?: string
   readonly createdAt?: string
   readonly scope?: MemoryScope
+  readonly slotKey?: string
+  readonly globs?: readonly string[]
 }
 
-function sameRippleScopeLineage(triggerScope: MemoryScope | undefined, candidateScope: MemoryScope): boolean {
-  if (triggerScope === undefined || triggerScope.kind === 'global' || candidateScope.kind === 'global') return true
-  if (triggerScope.kind === 'workspace') {
-    return candidateScope.kind === 'workspace' && candidateScope.workspaceId === triggerScope.workspaceId
-  }
-  return candidateScope.kind === 'session' && candidateScope.sessionId === triggerScope.sessionId
+/** 信念更新方向（与 `BeliefUpdateOutcome` 结构一致，保持客户端构建零 Node 依赖）。 */
+export type CausalRippleBeliefOutcome = 'support' | 'refute' | 'condition_split'
+
+/** 可选信念更新回调接口（与 `MemoryUsageTracker.recordBeliefUpdate` 签名完全对齐）。 */
+export interface CausalRippleBeliefRecorder {
+  recordBeliefUpdate(
+    id: MemoryId,
+    outcome: CausalRippleBeliefOutcome,
+    options?: {
+      readonly baseBelief?: MemoryBeliefState | undefined
+      readonly weight?: number | undefined
+      readonly condition?: string | undefined
+      readonly nowIso?: string | undefined
+    },
+  ): MemoryBeliefState
 }
 
-const AVOIDANCE_OR_REVERSAL_RE = new RegExp([
-  String.raw`(?:过敏|忌口|不再(?:用|去|住|吃|喝)?|讨厌|禁用|避免|戒掉|`,
-  String.raw`allergic\s+to|no\s+longer|stop\s+using|avoid)`,
-].join(''), 'iu')
-const HISTORICAL_PAST_RE = /(?:以前曾|曾经|过去曾|当年|used\s+to|previously|formerly)/iu
-const TRANSITION_FROM_RE = new RegExp([
-  String.raw`(?:从|由|把|originally|switched\s+from|migrated\s+from|moved\s+from)\s*`,
-  String.raw`([a-z0-9._-]+|[\p{Script=Han}]{2,6})\s*`,
-  String.raw`(?:搬(?:去|到)|迁(?:移)?(?:到|往)|切(?:换)?(?:到|为|成)|换(?:成|用|到)|改(?:成|用|为)|to|->|→)`,
-].join(''), 'iu')
-const INSTEAD_OF_RE = /(?:instead\s+of|替代|放弃|不再使用)\s*([a-z0-9._-]+|[\p{Script=Han}]{2,6})/iu
-
-const RIPPLE_STOPWORDS = new Set([
-  '用户', '我们', '自己', '已经', '目前', '现在', '以前', '曾经', '喜欢', '爱吃', '习惯',
-  '经常', '总是', '平时', '默认', '使用', '统一', '需要', '注意', '避免', '过敏', '忌口',
-  '不再', '换成', '改成', '搬到', '搬去', '迁到', '执行', '运行', '工作', '定居', '常驻',
-  '住在', '生活', '朋友', '周末', '附近', '项目', '脚本', '构建', '工具', '依赖', '管理',
-  '严重', '同样', '一家', '不错', '推荐', '远程', '办公', '查出', '必点', '三期', '约朋友',
-  'the', 'and', 'for', 'with', 'from', 'into', 'that', 'this', 'user', 'prefers', 'always',
-  'usually', 'using', 'used', 'work', 'works', 'project', 'default', 'build', 'run',
-])
-
-const CJK_SPLIT_DELIMS = new RegExp([
-  String.raw`(?:已经|目前|现在|喜欢|爱吃|习惯|经常|总是|平时|默认|使用|统一|执行|运行|常去|搬到|搬去|迁到|换成|改成|`,
-  String.raw`查出|过敏|忌口|不再|避免|需要|注意|附近|约|在|去|到|从|由|对|把|和|与|及|的|了|着)`,
-].join(''), 'gu')
-
-interface CachedAnchorEntry {
-  readonly text: string
-  readonly topic: string
-  readonly tagsSnap: readonly string[] | undefined
-  readonly anchors: Set<string>
+/** 单条下游受波及记录经 1-hop 矛盾反驳后的信念增量结果（仅用于 `<recalled_memory>` 排序，绝不改写 `<core_memory>`）。 */
+export interface CausalRippleBeliefDelta {
+  readonly recordId: MemoryId
+  readonly previousBelief: MemoryBeliefState | undefined
+  readonly nextBelief: MemoryBeliefState
+  readonly triggerRecordId: MemoryId
+  readonly confidence: number
+  readonly reason: string
 }
 
 interface CachedRippleGraph {
   readonly len: number
+  readonly activeCount: number
   readonly refs: readonly (MemoryRecord | undefined)[]
   readonly texts: readonly string[]
   readonly topicChecks: readonly { readonly idx: number; readonly topic: string }[]
   readonly tagsChecks: readonly { readonly idx: number; readonly snap: readonly string[] }[]
   readonly historyChecks: readonly { readonly idx: number; readonly snap: readonly string[] }[]
+  readonly derivedChecks: readonly { readonly idx: number; readonly snap: readonly string[] }[]
   readonly anchorList: ReadonlySet<string>[]
   readonly invertedIndex: Map<string, number[]>
+  readonly docFreq: Map<string, number>
   readonly historyIndex: Map<MemoryId, number[]>
+  readonly derivedIndex: Map<MemoryId, number[]>
 }
 
-const rippleAnchorCache = new WeakMap<object, CachedAnchorEntry>()
 const rippleGraphCache = new WeakMap<readonly MemoryRecord[], CachedRippleGraph>()
-
-function sameStringList(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
-  if (a === undefined && b === undefined) return true
-  if (a === undefined || b === undefined || a.length !== b.length) return false
-  for (let i = 0; i < a.length; i += 1) {
-    if (a[i] !== b[i]) return false
-  }
-  return true
-}
-
-function getCachedAnchors(fact: Pick<RippleFactInput, 'text' | 'tags' | 'topic'>): Set<string> {
-  const topic = fact.topic ?? ''
-  const cached = rippleAnchorCache.get(fact)
-  if (
-    cached !== undefined
-    && cached.text === fact.text
-    && cached.topic === topic
-    && sameStringList(fact.tags, cached.tagsSnap)
-  ) {
-    return cached.anchors
-  }
-  const anchors = extractAnchors(fact)
-  rippleAnchorCache.set(fact, {
-    text: fact.text,
-    topic,
-    tagsSnap: fact.tags === undefined ? undefined : fact.tags.slice(),
-    anchors,
-  })
-  return anchors
-}
 
 function isGraphSnapshotCurrent(existing: CachedRippleGraph, allRecords: readonly MemoryRecord[]): boolean {
   const len = allRecords.length
   if (existing.len !== len) return false
-  const { refs, texts, topicChecks, tagsChecks, historyChecks } = existing
+  const { refs, texts, topicChecks, tagsChecks, historyChecks, derivedChecks } = existing
   for (let i = 0; i < len; i += 1) {
     const rec = allRecords[i]
     if (refs[i] !== rec) return false
@@ -183,6 +163,10 @@ function isGraphSnapshotCurrent(existing: CachedRippleGraph, allRecords: readonl
     const entry = historyChecks[i]
     if (entry !== undefined && !sameStringList(allRecords[entry.idx]?.historyFrom, entry.snap)) return false
   }
+  for (let i = 0; i < derivedChecks.length; i += 1) {
+    const entry = derivedChecks[i]
+    if (entry !== undefined && !sameStringList(allRecords[entry.idx]?.derivedFrom, entry.snap)) return false
+  }
   return true
 }
 
@@ -197,9 +181,14 @@ function getOrBuildRippleGraph(allRecords: readonly MemoryRecord[]): CachedRippl
   const topicChecks: { readonly idx: number; readonly topic: string }[] = []
   const tagsChecks: { readonly idx: number; readonly snap: readonly string[] }[] = []
   const historyChecks: { readonly idx: number; readonly snap: readonly string[] }[] = []
+  const derivedChecks: { readonly idx: number; readonly snap: readonly string[] }[] = []
   const anchorList = new Array<ReadonlySet<string>>(len)
   const invertedIndex = new Map<string, number[]>()
+  const docFreq = new Map<string, number>()
   const historyIndex = new Map<MemoryId, number[]>()
+  const derivedIndex = new Map<MemoryId, number[]>()
+  let activeCount = 0
+
   for (let i = 0; i < len; i += 1) {
     const rec = allRecords[i]
     refs[i] = rec
@@ -212,7 +201,8 @@ function getOrBuildRippleGraph(allRecords: readonly MemoryRecord[]): CachedRippl
     if (rec.topic !== undefined) topicChecks.push({ idx: i, topic: rec.topic })
     if (rec.tags !== undefined) tagsChecks.push({ idx: i, snap: rec.tags.slice() })
     if (rec.historyFrom !== undefined) historyChecks.push({ idx: i, snap: rec.historyFrom.slice() })
-    const anchors = getCachedAnchors(rec)
+    if (rec.derivedFrom !== undefined) derivedChecks.push({ idx: i, snap: rec.derivedFrom.slice() })
+    const anchors = getCachedRippleAnchors(rec)
     anchorList[i] = anchors
     if (rec.historyFrom !== undefined) {
       for (const hid of rec.historyFrom) {
@@ -221,8 +211,17 @@ function getOrBuildRippleGraph(allRecords: readonly MemoryRecord[]): CachedRippl
         else hb.push(i)
       }
     }
+    if (rec.derivedFrom !== undefined) {
+      for (const did of rec.derivedFrom) {
+        const db = derivedIndex.get(did)
+        if (db === undefined) derivedIndex.set(did, [i])
+        else db.push(i)
+      }
+    }
     if (rec.status !== 'active') continue
+    activeCount += 1
     for (const anchor of anchors) {
+      docFreq.set(anchor, (docFreq.get(anchor) ?? 0) + 1)
       const bucket = invertedIndex.get(anchor)
       if (bucket === undefined) invertedIndex.set(anchor, [i])
       else if (bucket.length < MAX_RIPPLE_ANCHOR_DEGREE) bucket.push(i)
@@ -230,161 +229,167 @@ function getOrBuildRippleGraph(allRecords: readonly MemoryRecord[]): CachedRippl
   }
   const built: CachedRippleGraph = {
     len,
+    activeCount,
     refs,
     texts,
     topicChecks,
     tagsChecks,
     historyChecks,
+    derivedChecks,
     anchorList,
     invertedIndex,
+    docFreq,
     historyIndex,
+    derivedIndex,
   }
   rippleGraphCache.set(allRecords, built)
   return built
 }
 
-function extractAnchors(fact: Pick<RippleFactInput, 'text' | 'tags' | 'topic'>): Set<string> {
-  const anchors = new Set<string>()
-  const addAnchor = (raw: string): void => {
-    const clean = raw.normalize('NFKC').trim().toLowerCase()
-    if (clean.length < 2 || RIPPLE_STOPWORDS.has(clean)) return
-    anchors.add(clean)
-  }
-
-  for (const tag of fact.tags ?? []) addAnchor(tag)
-  if (fact.topic) {
-    for (const part of fact.topic.split(/[/|>·、,，\s]+/u)) addAnchor(part)
-  }
-
-  const normalized = fact.text.normalize('NFKC')
-  for (const word of normalized.match(/[a-z][a-z0-9._-]{1,24}/giu) ?? []) {
-    addAnchor(word)
-  }
-
-  const cjkFragments = normalized.replace(/[a-z0-9._-]+/giu, ' ').replace(CJK_SPLIT_DELIMS, ' ')
-  for (const span of cjkFragments.match(/[\p{Script=Han}]{2,12}/gu) ?? []) {
-    if (span.length <= 4) addAnchor(span)
-    for (let i = 0; i <= span.length - 2; i += 1) {
-      addAnchor(span.slice(i, i + 2))
-    }
-  }
-  return anchors
+function isRippleFactList(
+  value: RippleFactInput | readonly RippleFactInput[],
+): value is readonly RippleFactInput[] {
+  return Array.isArray(value)
 }
 
-function extractTransitionFromAnchors(newText: string): string[] {
-  const results: string[] = []
-  const m1 = TRANSITION_FROM_RE.exec(newText)
-  if (m1?.[1]) results.push(m1[1].normalize('NFKC').trim().toLowerCase())
-  const m2 = INSTEAD_OF_RE.exec(newText)
-  if (m2?.[1]) results.push(m2[1].normalize('NFKC').trim().toLowerCase())
-  return results
+function isRippleReportList(
+  value: CausalRippleReport | readonly CausalRippleReport[],
+): value is readonly CausalRippleReport[] {
+  return Array.isArray(value)
 }
 
-/**
- * 分析一条新写入/更正事实及被取代记忆对全量活跃记忆的 1..3 跳因果波纹影响。
- * 覆盖两类典型波纹：
- * 1) 实体迁移/替换波纹（如 北京->上海、npm->pnpm）；
- * 2) 极性反转/禁忌波纹（如 爱吃花生 -> 对花生过敏）。
- */
-export function analyzeCausalBeliefRipple(
-  newFact: RippleFactInput,
-  supersededRecord: RippleFactInput | undefined,
-  allActiveRecords: readonly MemoryRecord[],
-  options: { readonly maxHops?: 1 | 2 | 3 } = {},
-): CausalRippleReport {
-  const startedAt = performance.now()
-  const maxHops = options.maxHops ?? 3
-  const baseNewAnchors = getCachedAnchors(newFact)
-  const oldAnchorsRaw = supersededRecord !== undefined ? getCachedAnchors(supersededRecord) : new Set<string>()
-  const transitionTokens = extractTransitionFromAnchors(newFact.text)
-  const newAnchors = transitionTokens.length > 0 ? new Set<string>(baseNewAnchors) : baseNewAnchors
-  const departedAnchors = new Set<string>()
+type RippleVisitKind = 'lineage' | 'departed' | 'reversal' | 'propagated'
 
-  for (const oldToken of oldAnchorsRaw) {
-    if (!newAnchors.has(oldToken)) departedAnchors.add(oldToken)
-  }
-  for (const transToken of transitionTokens) {
-    if (!RIPPLE_STOPWORDS.has(transToken)) {
-      departedAnchors.add(transToken)
-      newAnchors.delete(transToken)
-    }
-  }
+interface RippleVisitedNode {
+  readonly hop: 1 | 2 | 3
+  readonly shared: string[]
+  readonly kind: RippleVisitKind
+}
 
-  const isPolarityReversal = AVOIDANCE_OR_REVERSAL_RE.test(newFact.text)
-  const reversalSharedAnchors = new Set<string>()
-  if (isPolarityReversal) {
-    for (const token of newAnchors) {
-      if (supersededRecord === undefined || oldAnchorsRaw.has(token)) {
-        reversalSharedAnchors.add(token)
-      }
-    }
-  }
+function normalizeSupersededFacts(
+  supersededRecord: RippleFactInput | readonly RippleFactInput[] | undefined,
+): readonly RippleFactInput[] {
+  if (supersededRecord === undefined) return []
+  return isRippleFactList(supersededRecord) ? supersededRecord : [supersededRecord]
+}
 
-  const triggerOldAnchors = new Set<string>([...departedAnchors, ...reversalSharedAnchors])
-  if (triggerOldAnchors.size === 0) {
-    return {
-      triggerRecordId: newFact.id,
-      ...(supersededRecord ? { supersededRecordId: supersededRecord.id } : {}),
-      oldAnchors: [],
-      newAnchors: [...newAnchors],
-      durationMs: Number((performance.now() - startedAt).toFixed(3)),
-      affected: [],
-      contradictedCount: 0,
-      recheckCount: 0,
-      proposals: [],
-    }
+function evaluateHop1Candidate(
+  rec: MemoryRecord,
+  recAnchors: ReadonlySet<string>,
+  eligibleDeparted: readonly string[],
+  eligibleReversal: readonly string[],
+  supersededIdSet: ReadonlySet<MemoryId>,
+): RippleVisitedNode | undefined {
+  const recAvoids = AVOIDANCE_OR_REVERSAL_RE.test(rec.text)
+  const hitDeparted = eligibleDeparted.filter(a => recAnchors.has(a))
+  const hitReversal = recAvoids ? [] : eligibleReversal.filter(a => recAnchors.has(a))
+  const linkedByDerived = rec.derivedFrom?.some(pid => supersededIdSet.has(pid)) ?? false
+  const linkedByHistory = rec.historyFrom?.some(hid => supersededIdSet.has(hid)) ?? false
+  if (!linkedByDerived && hitDeparted.length === 0 && hitReversal.length === 0 && !linkedByHistory) {
+    return undefined
   }
+  const shared = [...new Set([...hitDeparted, ...hitReversal].map(formatAnchorLabel))]
+  let kind: RippleVisitKind = 'propagated'
+  if (linkedByDerived) kind = 'lineage'
+  else if (hitDeparted.length > 0) kind = 'departed'
+  else if (hitReversal.length > 0) kind = 'reversal'
+  return { hop: 1, shared, kind }
+}
 
-  const { anchorList, invertedIndex, historyIndex } = getOrBuildRippleGraph(allActiveRecords)
-  const isEligibleCandidate = (idx: number): MemoryRecord | undefined => {
-    const rec = allActiveRecords[idx]
-    if (rec === undefined || rec.status !== 'active') return undefined
-    if (rec.id === newFact.id || rec.id === supersededRecord?.id) return undefined
-    if (!sameRippleScopeLineage(newFact.scope, rec.scope)) return undefined
-    return rec
+function collectHop1RippleSeeds(params: {
+  readonly graph: CachedRippleGraph
+  readonly supersededList: readonly RippleFactInput[]
+  readonly supersededIdSet: ReadonlySet<MemoryId>
+  readonly eligibleDeparted: readonly string[]
+  readonly eligibleReversal: readonly string[]
+  readonly isEligibleCandidate: (idx: number) => MemoryRecord | undefined
+}): { readonly visited: Map<number, RippleVisitedNode>; readonly queue: number[] } {
+  const { graph, supersededList, supersededIdSet, eligibleDeparted, eligibleReversal, isEligibleCandidate } = params
+  const seedIndices = new Set<number>()
+  for (const a of eligibleDeparted) {
+    for (const idx of graph.invertedIndex.get(a) ?? []) seedIndices.add(idx)
+  }
+  for (const a of eligibleReversal) {
+    for (const idx of graph.invertedIndex.get(a) ?? []) seedIndices.add(idx)
+  }
+  for (const sup of supersededList) {
+    for (const idx of graph.derivedIndex.get(sup.id) ?? []) seedIndices.add(idx)
+    for (const idx of graph.historyIndex.get(sup.id) ?? []) seedIndices.add(idx)
   }
 
-  const departedList = [...departedAnchors]
-  const reversalList = [...reversalSharedAnchors]
-  const activeNewAnchors = [...newAnchors].filter(na => !reversalSharedAnchors.has(na))
-  const visited = new Map<number, { hop: 1 | 2 | 3; shared: string[]; kind: 'departed' | 'reversal' | 'propagated' }>()
+  const visited = new Map<number, RippleVisitedNode>()
   const queue: number[] = []
-
-  // Hop 1: directly probe inverted anchor buckets + historyFrom links instead of O(N) full-table regex scans
-  const hop1SeedIndices = new Set<number>()
-  for (const a of departedList) {
-    for (const idx of invertedIndex.get(a) ?? []) hop1SeedIndices.add(idx)
-  }
-  for (const a of reversalList) {
-    for (const idx of invertedIndex.get(a) ?? []) hop1SeedIndices.add(idx)
-  }
-  if (supersededRecord !== undefined) {
-    for (const idx of historyIndex.get(supersededRecord.id) ?? []) hop1SeedIndices.add(idx)
-  }
-
-  for (const i of hop1SeedIndices) {
+  for (const i of seedIndices) {
     const rec = isEligibleCandidate(i)
-    if (rec === undefined) continue
-    if (HISTORICAL_PAST_RE.test(rec.text)) continue
-
-    const recAnchors = anchorList[i] ?? new Set<string>()
-    const recAvoids = AVOIDANCE_OR_REVERSAL_RE.test(rec.text)
-    const hitDeparted = departedList.filter(a => recAnchors.has(a))
-    const hitReversal = recAvoids ? [] : reversalList.filter(a => recAnchors.has(a))
-    const linkedByHistory = supersededRecord !== undefined && (rec.historyFrom?.includes(supersededRecord.id) ?? false)
-
-    if (hitDeparted.length > 0 || hitReversal.length > 0 || linkedByHistory) {
-      const shared = [...new Set([...hitDeparted, ...hitReversal])]
-      visited.set(i, {
-        hop: 1,
-        shared,
-        kind: hitDeparted.length > 0 ? 'departed' : hitReversal.length > 0 ? 'reversal' : 'propagated',
-      })
+    if (rec === undefined || HISTORICAL_PAST_RE.test(rec.text)) continue
+    const node = evaluateHop1Candidate(
+      rec,
+      graph.anchorList[i] ?? new Set<string>(),
+      eligibleDeparted,
+      eligibleReversal,
+      supersededIdSet,
+    )
+    if (node !== undefined) {
+      visited.set(i, node)
       queue.push(i)
     }
   }
+  return { visited, queue }
+}
 
-  // Hop 2..maxHops BFS propagation across shared non-generic entities (excluding newAnchors unless reversal)
+function enqueueDerivedNeighbors(params: {
+  readonly srcRec: MemoryRecord | undefined
+  readonly nextHop: 2 | 3
+  readonly derivedIndex: ReadonlyMap<MemoryId, readonly number[]>
+  readonly isEligibleCandidate: (idx: number) => MemoryRecord | undefined
+  readonly visited: Map<number, RippleVisitedNode>
+  readonly queue: number[]
+}): void {
+  const { srcRec, nextHop, derivedIndex, isEligibleCandidate, visited, queue } = params
+  if (srcRec === undefined) return
+  for (const nextIdx of derivedIndex.get(srcRec.id) ?? []) {
+    if (visited.has(nextIdx)) continue
+    const neighborRec = isEligibleCandidate(nextIdx)
+    if (neighborRec === undefined || HISTORICAL_PAST_RE.test(neighborRec.text)) continue
+    visited.set(nextIdx, { hop: nextHop, shared: ['derivedFrom'], kind: 'propagated' })
+    queue.push(nextIdx)
+  }
+}
+
+function enqueueBridgeAnchorNeighbors(params: {
+  readonly bridgeAnchor: string
+  readonly srcAnchors: ReadonlySet<string>
+  readonly nextHop: 2 | 3
+  readonly graph: CachedRippleGraph
+  readonly activeNewAnchors: readonly string[]
+  readonly isEligibleCandidate: (idx: number) => MemoryRecord | undefined
+  readonly visited: Map<number, RippleVisitedNode>
+  readonly queue: number[]
+}): void {
+  const { bridgeAnchor, srcAnchors, nextHop, graph, activeNewAnchors, isEligibleCandidate, visited, queue } = params
+  for (const nextIdx of graph.invertedIndex.get(bridgeAnchor) ?? []) {
+    if (visited.has(nextIdx)) continue
+    const neighborRec = isEligibleCandidate(nextIdx)
+    if (neighborRec === undefined || HISTORICAL_PAST_RE.test(neighborRec.text)) continue
+    const neighborAnchors = graph.anchorList[nextIdx] ?? new Set<string>()
+    if (activeNewAnchors.some(na => neighborAnchors.has(na))) continue
+    const sharedWithSrc = collectSharedBridgeEntities(srcAnchors, neighborAnchors, graph.docFreq, graph.activeCount)
+    if (sharedWithSrc.length === 0) continue
+    visited.set(nextIdx, { hop: nextHop, shared: [...new Set(sharedWithSrc)], kind: 'propagated' })
+    queue.push(nextIdx)
+  }
+}
+
+function propagateMultiHopRipple(params: {
+  readonly maxHops: 1 | 2 | 3
+  readonly graph: CachedRippleGraph
+  readonly allActiveRecords: readonly MemoryRecord[]
+  readonly anchors: ResolvedRippleAnchors
+  readonly isEligibleCandidate: (idx: number) => MemoryRecord | undefined
+  readonly visited: Map<number, RippleVisitedNode>
+  readonly queue: number[]
+}): void {
+  const { maxHops, graph, allActiveRecords, anchors, isEligibleCandidate, visited, queue } = params
   let head = 0
   while (head < queue.length) {
     const idx = queue[head]
@@ -393,56 +398,82 @@ export function analyzeCausalBeliefRipple(
     const state = visited.get(idx)
     if (state === undefined || state.hop >= maxHops) continue
     const nextHop = (state.hop + 1) as 2 | 3
-    const srcAnchors = anchorList[idx] ?? new Set<string>()
+    const srcAnchors = graph.anchorList[idx] ?? new Set<string>()
+
+    enqueueDerivedNeighbors({
+      srcRec: allActiveRecords[idx],
+      nextHop,
+      derivedIndex: graph.derivedIndex,
+      isEligibleCandidate,
+      visited,
+      queue,
+    })
 
     for (const bridgeAnchor of srcAnchors) {
-      if (newAnchors.has(bridgeAnchor) && !reversalSharedAnchors.has(bridgeAnchor)) continue
-      const neighbors = invertedIndex.get(bridgeAnchor) ?? []
-      for (const nextIdx of neighbors) {
-        if (visited.has(nextIdx)) continue
-        const neighborRec = isEligibleCandidate(nextIdx)
-        if (neighborRec === undefined || HISTORICAL_PAST_RE.test(neighborRec.text)) continue
-        const neighborAnchors = anchorList[nextIdx] ?? new Set<string>()
-        let mentionsNewReplacement = false
-        for (const na of activeNewAnchors) {
-          if (neighborAnchors.has(na)) { mentionsNewReplacement = true; break }
-        }
-        if (mentionsNewReplacement) continue
-
-        const sharedWithSrc: string[] = []
-        for (const a of srcAnchors) {
-          if (neighborAnchors.has(a)) {
-            sharedWithSrc.push(a)
-            if (sharedWithSrc.length >= 5) break
-          }
-        }
-        if (sharedWithSrc.length === 0) continue
-
-        visited.set(nextIdx, { hop: nextHop, shared: sharedWithSrc, kind: 'propagated' })
-        queue.push(nextIdx)
-      }
+      if (anchors.newAnchors.has(bridgeAnchor) && !anchors.reversalSharedAnchors.has(bridgeAnchor)) continue
+      if (!isIdfEligibleAnchor(bridgeAnchor, graph.docFreq, graph.activeCount, true)) continue
+      enqueueBridgeAnchorNeighbors({
+        bridgeAnchor,
+        srcAnchors,
+        nextHop,
+        graph,
+        activeNewAnchors: anchors.activeNewAnchors,
+        isEligibleCandidate,
+        visited,
+        queue,
+      })
     }
   }
+}
 
+function classifyVisitedRippleNode(info: RippleVisitedNode): {
+  readonly classification: Exclude<CausalRippleClassification, 'unaffected'>
+  readonly suggestedAction: CausalRippleSuggestedAction
+  readonly rippleReason: string
+  readonly confidence: number
+} {
+  const isDirectContradiction = info.hop === 1
+    && (info.kind === 'lineage' || info.kind === 'departed' || info.kind === 'reversal')
+  const classification: Exclude<CausalRippleClassification, 'unaffected'> = isDirectContradiction
+    ? 'contradicted_consequence'
+    : 'needs_recheck'
+  const suggestedAction: CausalRippleSuggestedAction = isDirectContradiction ? 'invalidate' : 'review'
+  const sharedLabel = info.shared.length > 0 ? info.shared.join('、') : '前置因果链'
+  let rippleReason: string
+  if (info.kind === 'lineage') {
+    rippleReason = '显式派生依赖（derivedFrom）所指向的前置事实已被取代，可能与当前新事实矛盾'
+  } else if (info.kind === 'departed') {
+    rippleReason = `受失效实体「${sharedLabel}」直接波及，可能与当前新事实矛盾`
+  } else if (info.kind === 'reversal') {
+    rippleReason = `新事实对「${sharedLabel}」做出否定/禁忌反转，原偏好存在直接冲突`
+  } else {
+    rippleReason = `经 ${info.hop} 跳关联（${sharedLabel}）间接波及，建议复核是否仍适用`
+  }
+  let confidence: number
+  if (info.kind === 'lineage') confidence = 0.94
+  else if (isDirectContradiction) confidence = 0.92
+  else if (info.hop === 1) confidence = 0.78
+  else if (info.hop === 2) confidence = 0.72
+  else confidence = 0.56
+  return { classification, suggestedAction, rippleReason, confidence }
+}
+
+function buildRippleAssessmentsAndProposals(
+  newFact: RippleFactInput,
+  visited: ReadonlyMap<number, RippleVisitedNode>,
+  isEligibleCandidate: (idx: number) => MemoryRecord | undefined,
+): {
+  readonly affected: CausalRippleNodeAssessment[]
+  readonly proposals: RippleRepairProposal[]
+  readonly contradictedCount: number
+  readonly recheckCount: number
+} {
   const affected: CausalRippleNodeAssessment[] = []
   const proposals: RippleRepairProposal[] = []
-
   for (const [idx, info] of visited.entries()) {
     const rec = isEligibleCandidate(idx)
     if (rec === undefined) continue
-    const isDirectContradiction = info.hop === 1 && (info.kind === 'departed' || info.kind === 'reversal')
-    const classification: Exclude<CausalRippleClassification, 'unaffected'> = isDirectContradiction
-      ? 'contradicted_consequence'
-      : 'needs_recheck'
-    const suggestedAction: CausalRippleSuggestedAction = isDirectContradiction ? 'invalidate' : 'review'
-    const sharedLabel = info.shared.length > 0 ? info.shared.join('、') : '前置因果链'
-    const rippleReason = info.kind === 'departed'
-      ? `受失效实体「${sharedLabel}」直接波及，可能与当前新事实矛盾`
-      : info.kind === 'reversal'
-        ? `新事实对「${sharedLabel}」做出否定/禁忌反转，原偏好存在直接冲突`
-        : `经 ${info.hop} 跳关联（${sharedLabel}）间接波及，建议复核是否仍适用`
-    const confidence = isDirectContradiction ? 0.92 : info.hop === 2 ? 0.72 : 0.56
-
+    const { classification, suggestedAction, rippleReason, confidence } = classifyVisitedRippleNode(info)
     affected.push({
       recordId: rec.id,
       text: rec.text,
@@ -453,7 +484,6 @@ export function analyzeCausalBeliefRipple(
       suggestedAction,
       confidence,
     })
-
     proposals.push({
       targetRecordId: rec.id,
       targetText: rec.text,
@@ -466,30 +496,49 @@ export function analyzeCausalBeliefRipple(
       sharedEntities: info.shared,
     })
   }
-
   affected.sort((a, b) => a.hopDistance - b.hopDistance || b.confidence - a.confidence)
   proposals.sort((a, b) => a.hopDistance - b.hopDistance)
-
   const contradictedCount = affected.filter(a => a.classification === 'contradicted_consequence').length
   const recheckCount = affected.filter(a => a.classification === 'needs_recheck').length
-  const createdAt = newFact.createdAt ?? new Date().toISOString()
+  return { affected, proposals, contradictedCount, recheckCount }
+}
+
+function buildRippleReport(params: {
+  readonly newFact: RippleFactInput
+  readonly supersededList: readonly RippleFactInput[]
+  readonly oldAnchors: readonly string[]
+  readonly newAnchors: readonly string[]
+  readonly startedAt: number
+  readonly affected: readonly CausalRippleNodeAssessment[]
+  readonly proposals: readonly RippleRepairProposal[]
+  readonly contradictedCount: number
+  readonly recheckCount: number
+}): CausalRippleReport {
+  const {
+    newFact, supersededList, oldAnchors, newAnchors, startedAt,
+    affected, proposals, contradictedCount, recheckCount,
+  } = params
+  const primarySuperseded = supersededList[0]
   const alert: CausalRippleAlert | undefined = proposals.length > 0
     ? {
       id: `ripple_${newFact.id}`,
-      createdAt,
+      createdAt: newFact.createdAt ?? new Date().toISOString(),
       triggerRecordId: newFact.id,
       triggerText: newFact.text,
       ...(newFact.scope ? { scope: newFact.scope } : {}),
-      ...(supersededRecord ? { supersededRecordId: supersededRecord.id, supersededText: supersededRecord.text } : {}),
+      ...(primarySuperseded !== undefined
+        ? { supersededRecordId: primarySuperseded.id, supersededText: primarySuperseded.text }
+        : {}),
       proposals,
     }
     : undefined
 
   return {
     triggerRecordId: newFact.id,
-    ...(supersededRecord ? { supersededRecordId: supersededRecord.id } : {}),
-    oldAnchors: [...triggerOldAnchors],
-    newAnchors: [...newAnchors],
+    ...(primarySuperseded !== undefined ? { supersededRecordId: primarySuperseded.id } : {}),
+    ...(supersededList.length > 0 ? { supersededRecordIds: supersededList.map(s => s.id) } : {}),
+    oldAnchors,
+    newAnchors,
     durationMs: Number((performance.now() - startedAt).toFixed(3)),
     affected,
     contradictedCount,
@@ -497,4 +546,150 @@ export function analyzeCausalBeliefRipple(
     proposals,
     ...(alert ? { alert } : {}),
   }
+}
+
+/**
+ * 分析一条新写入/更正事实及单条或多条被取代记忆对全量活跃记忆的 1..3 跳因果波纹影响。
+ * 使用规范实体键 + 显式 `derivedFrom`/`historyFrom` 谱系 + IDF 门控重合度，彻底摒弃噪声 CJK 2-gram。
+ * @param newFact - 新写入或演进后的事实摘要。
+ * @param supersededRecord - 被取代的单条或多条旧记忆（数组形式会遍历全部 `[0..N]`，不丢弃后续条目）。
+ * @param allActiveRecords - 当前全量候选记忆快照。
+ * @param options - 可选最大传播跳数配置（默认 `3`）。
+ * @returns 因果波纹传播分析报告与非破坏性修复提案。
+ */
+export function analyzeCausalBeliefRipple(
+  newFact: RippleFactInput,
+  supersededRecord: RippleFactInput | readonly RippleFactInput[] | undefined,
+  allActiveRecords: readonly MemoryRecord[],
+  options: { readonly maxHops?: 1 | 2 | 3 } = {},
+): CausalRippleReport {
+  const startedAt = performance.now()
+  const maxHops = options.maxHops ?? 3
+  const supersededList = normalizeSupersededFacts(supersededRecord)
+  const supersededIdSet = new Set<MemoryId>(supersededList.map(item => item.id))
+  const anchors = resolveRippleAnchors(newFact, supersededList)
+
+  const graph = getOrBuildRippleGraph(allActiveRecords)
+  const eligibleDeparted = [...anchors.departedAnchors].filter(a => isIdfEligibleAnchor(a, graph.docFreq, graph.activeCount, false))
+  const eligibleReversal = [...anchors.reversalSharedAnchors].filter(a => isIdfEligibleAnchor(a, graph.docFreq, graph.activeCount, false))
+  const triggerOldAnchors = new Set<string>([...eligibleDeparted, ...eligibleReversal])
+  const hasLineageSeeds = supersededList.some(
+    sup => (graph.derivedIndex.get(sup.id)?.length ?? 0) > 0 || (graph.historyIndex.get(sup.id)?.length ?? 0) > 0,
+  )
+
+  if (triggerOldAnchors.size === 0 && !hasLineageSeeds) {
+    return buildRippleReport({
+      newFact,
+      supersededList,
+      oldAnchors: [],
+      newAnchors: [...anchors.newAnchors].map(formatAnchorLabel),
+      startedAt,
+      affected: [],
+      proposals: [],
+      contradictedCount: 0,
+      recheckCount: 0,
+    })
+  }
+
+  const isEligibleCandidate = (idx: number): MemoryRecord | undefined => {
+    const rec = allActiveRecords[idx]
+    if (rec === undefined || rec.status !== 'active') return undefined
+    if (rec.id === newFact.id || supersededIdSet.has(rec.id)) return undefined
+    return sameRippleScopeLineage(newFact.scope, rec.scope) ? rec : undefined
+  }
+
+  const { visited, queue } = collectHop1RippleSeeds({
+    graph, supersededList, supersededIdSet, eligibleDeparted, eligibleReversal, isEligibleCandidate,
+  })
+  propagateMultiHopRipple({ maxHops, graph, allActiveRecords, anchors, isEligibleCandidate, visited, queue })
+  const summary = buildRippleAssessmentsAndProposals(newFact, visited, isEligibleCandidate)
+
+  return buildRippleReport({
+    newFact,
+    supersededList,
+    oldAnchors: [...new Set([...triggerOldAnchors].map(formatAnchorLabel))],
+    newAnchors: [...new Set([...anchors.newAnchors].map(formatAnchorLabel))],
+    startedAt,
+    ...summary,
+  })
+}
+
+/**
+ * 批量检测一条或多条新写入事实及其全部被取代记忆引发的因果信念波纹，遍历所有 `supersededRecords` 不丢弃后续条目。
+ * @param newFacts - 单条或多条新提交事实。
+ * @param supersededRecords - 本次被取代或失效的全部旧记忆列表。
+ * @param allActiveRecords - 当前全量活跃记忆快照。
+ * @param options - 可选最大传播跳数配置（默认 `3`）。
+ * @returns 每条新事实对应的因果波纹分析报告列表。
+ */
+export function detectCausalBeliefRipples(
+  newFacts: RippleFactInput | readonly RippleFactInput[],
+  supersededRecords: RippleFactInput | readonly RippleFactInput[] | undefined,
+  allActiveRecords: readonly MemoryRecord[],
+  options: { readonly maxHops?: 1 | 2 | 3 } = {},
+): CausalRippleReport[] {
+  const factList: readonly RippleFactInput[] = isRippleFactList(newFacts) ? newFacts : [newFacts]
+  return factList.map(fact => analyzeCausalBeliefRipple(fact, supersededRecords, allActiveRecords, options))
+}
+
+/**
+ * 将因果波纹中 1-hop 直接矛盾（`contradicted_consequence` 且 `confidence >= 0.85`）反馈至贝叶斯信念反驳
+ * （`recordBeliefUpdate(..., 'refute', { weight: 2.0 })`），仅返回供 `<recalled_memory>` 排序降权的信念增量，
+ * 绝不原地改写输入记录或中途篡改 `<core_memory>` KV。
+ * @param ripples - 单条或多条因果波纹分析报告。
+ * @param records - 当前记忆记录切片（只读，不原地修改）。
+ * @param nowIso - 信念更新时间戳（ISO UTC，默认当前时间）。
+ * @param options - 可选最低置信度门槛、反驳权重与外部 `recordBeliefUpdate` 记录器（如 `MemoryUsageTracker`）。
+ * @returns 实际触发信念反驳的下游记录信念增量列表。
+ */
+export function applyCausalRipplesToBeliefs(
+  ripples: CausalRippleReport | readonly CausalRippleReport[],
+  records: readonly Pick<MemoryRecord, 'id' | 'beliefState'>[],
+  nowIso: string = new Date().toISOString(),
+  options: {
+    readonly minConfidence?: number
+    readonly weight?: number
+    readonly recorder?: CausalRippleBeliefRecorder
+  } = {},
+): CausalRippleBeliefDelta[] {
+  const reportList: readonly CausalRippleReport[] = isRippleReportList(ripples) ? ripples : [ripples]
+  const minConfidence = options.minConfidence ?? RIPPLE_BELIEF_REFUTE_MIN_CONFIDENCE
+  const weight = options.weight ?? RIPPLE_BELIEF_REFUTE_WEIGHT
+  const recordById = new Map<MemoryId, Pick<MemoryRecord, 'id' | 'beliefState'>>()
+  for (const row of records) recordById.set(row.id, row)
+
+  const latestBeliefById = new Map<MemoryId, MemoryBeliefState>()
+  const appliedPairs = new Set<string>()
+  const deltas: CausalRippleBeliefDelta[] = []
+
+  for (const report of reportList) {
+    for (const node of report.affected) {
+      if (node.hopDistance !== 1) continue
+      if (node.classification !== 'contradicted_consequence') continue
+      if (node.confidence < minConfidence) continue
+      const pairKey = `${report.triggerRecordId}:${node.recordId}`
+      if (appliedPairs.has(pairKey)) continue
+      appliedPairs.add(pairKey)
+
+      const matched = recordById.get(node.recordId)
+      const previousBelief = latestBeliefById.get(node.recordId) ?? matched?.beliefState
+      const nextBelief = options.recorder !== undefined
+        ? options.recorder.recordBeliefUpdate(node.recordId, 'refute', {
+          baseBelief: previousBelief,
+          weight,
+          nowIso,
+        })
+        : applyPureBeliefRefute(previousBelief, weight, RIPPLE_BELIEF_REFUTE_WEIGHT, nowIso)
+      latestBeliefById.set(node.recordId, nextBelief)
+      deltas.push({
+        recordId: node.recordId,
+        previousBelief,
+        nextBelief,
+        triggerRecordId: report.triggerRecordId,
+        confidence: node.confidence,
+        reason: node.rippleReason,
+      })
+    }
+  }
+  return deltas
 }

@@ -516,8 +516,8 @@ function inspectWorkspaceManifests(workspaceRoot: string): ReadonlyMap<Canonical
 
 /**
  * Bounded LRU + TTL + `mtimeMs`-invalidated cache for P1 workspace manifest stack detection.
- * Re-validates `statSync(workspaceRoot).mtimeMs` and `package.json` `mtimeMs` on every hit so
- * newly added, deleted, or modified manifests invalidate immediately with zero stale reads.
+ * Serves cached slots directly while within `ttlMs` to avoid hot-path `statSync` syscalls,
+ * and re-validates `workspaceRoot` / `package.json` `mtimeMs` once `ttlMs` elapses.
  */
 export class WorkspaceManifestCache {
   private readonly maxEntries: number
@@ -554,6 +554,12 @@ export class WorkspaceManifestCache {
       return new Map()
     }
     const resolvedRoot = resolve(workspaceRoot)
+    const cached = this.entries.get(resolvedRoot)
+    if (cached !== undefined && this.ttlMs > 0 && nowMs - cached.checkedAtMs < this.ttlMs) {
+      touchLruMap(this.entries, resolvedRoot, cached, this.maxEntries)
+      return cached.slots
+    }
+
     let dirMtimeMs: number
     try {
       const dirStat = statSync(resolvedRoot)
@@ -573,9 +579,8 @@ export class WorkspaceManifestCache {
       pkgMtimeMs = undefined
     }
 
-    const cached = this.entries.get(resolvedRoot)
     if (cached !== undefined && cached.dirMtimeMs === dirMtimeMs && cached.pkgMtimeMs === pkgMtimeMs) {
-      if (nowMs - cached.checkedAtMs >= this.ttlMs) cached.checkedAtMs = nowMs
+      cached.checkedAtMs = nowMs
       touchLruMap(this.entries, resolvedRoot, cached, this.maxEntries)
       return cached.slots
     }
@@ -669,18 +674,60 @@ export function resolveActiveSlotProfile(params: ResolveActiveSlotProfileParams)
   return { slots, mentionedValues }
 }
 
-/** Evaluate whether a candidate memory record may enter passive `<recalled_memory>` or fresh `<core_memory>`. */
+const FEEDBACK_CONCESSION_CLAUSE_RE = /(?:哪怕|即使|就算|无论|不管|\beven\s+(?:when|if)\b|\bregardless\s+of\b|\bno\s+matter\b)/iu
+
+function referencesActiveProfileStack(
+  recordSlots: ReadonlyMap<CanonicalTechSlot, ReadonlySet<string>>,
+  activeProfile: ActiveSlotProfile,
+): boolean {
+  for (const slot of CANONICAL_TECH_SLOTS) {
+    const recordValues = recordSlots.get(slot)
+    if (recordValues === undefined || recordValues.size === 0) continue
+    const active = activeProfile.slots.get(slot)
+    if (active === undefined || active.values.size === 0) continue
+    for (const val of recordValues) {
+      if (active.values.has(val)) return true
+    }
+  }
+  return false
+}
+
+/**
+ * Evaluate whether a candidate memory record may enter passive `<recalled_memory>` or fresh `<core_memory>`.
+ * Stack-bound `feedback` records (`domain === 'project'` or `slotKey !== undefined` with extracted slots) are subject
+ * to firewall suppression; a concession clause (`哪怕`/`even if`/etc.) only grants `feedback-exempt` when the record
+ * explicitly references at least one active stack value from the current workspace profile.
+ * @param record - Candidate memory record slice.
+ * @param activeProfile - Resolved active technical stack profile (`P0 > P1 > P2 > P3`).
+ * @returns Deterministic {@link SlotFirewallDecision}.
+ */
 export function evaluateSlotFirewall(
-  record: Pick<MemoryRecord, 'kind' | 'scope' | 'text' | 'topic' | 'tags' | 'slotKey'>,
+  record: Pick<MemoryRecord, 'kind' | 'scope' | 'text' | 'topic' | 'tags' | 'slotKey' | 'domain'>,
   activeProfile: ActiveSlotProfile,
 ): SlotFirewallDecision {
-  if (record.kind === 'feedback') return { action: 'allow', reason: 'feedback-exempt' }
-  if (record.scope.kind !== 'global') return { action: 'allow', reason: 'non-global-scope' }
-  if (activeProfile.slots.size === 0) return { action: 'allow', reason: 'no-active-lock' }
+  const isFeedback = record.kind === 'feedback'
+  if (record.scope.kind !== 'global') {
+    return isFeedback ? { action: 'allow', reason: 'feedback-exempt' } : { action: 'allow', reason: 'non-global-scope' }
+  }
+  if (activeProfile.slots.size === 0) {
+    return isFeedback ? { action: 'allow', reason: 'feedback-exempt' } : { action: 'allow', reason: 'no-active-lock' }
+  }
+  if (isFeedback && record.domain !== 'project' && record.slotKey === undefined) {
+    return { action: 'allow', reason: 'feedback-exempt' }
+  }
   const recordSlots = extractSlotsFromTextCachedReadonly(record.text, {
     mode: 'record', ...pickDefined({ topic: record.topic, tags: record.tags, slotKey: record.slotKey }),
   })
-  if (recordSlots.size === 0) return { action: 'allow', reason: 'no-slot-on-record' }
+  if (recordSlots.size === 0) {
+    return isFeedback ? { action: 'allow', reason: 'feedback-exempt' } : { action: 'allow', reason: 'no-slot-on-record' }
+  }
+  if (
+    isFeedback
+    && FEEDBACK_CONCESSION_CLAUSE_RE.test(record.text)
+    && referencesActiveProfileStack(recordSlots, activeProfile)
+  ) {
+    return { action: 'allow', reason: 'feedback-exempt' }
+  }
 
   let hasActiveLockForSlot = false
   let anyMatchedActive = false

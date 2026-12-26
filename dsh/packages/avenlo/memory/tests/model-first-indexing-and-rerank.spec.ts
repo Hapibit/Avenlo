@@ -270,6 +270,7 @@ describe('model-first indexing, vector pre-warming & remote embedding', () => {
       source: { sessionId: s1, seqs: [2], detail: 'g', nature: 'reported' },
     }, view)
 
+    await store.warmVectorsAsync()
     const partial = await store.recallDetailed('蓝牙耳机 固件', view, undefined, 2, undefined, { readOnly: true })
     expect(partial.mode).toBe('hybrid-partial')
     expect(partial.records[0]?.text).toContain('蓝牙耳机低延迟固件')
@@ -384,6 +385,7 @@ describe('model-first indexing, vector pre-warming & remote embedding', () => {
       scope: { kind: 'global' },
       source: { sessionId: s1, seqs: [5], detail: 'noncloud', nature: 'reported' },
     }, view)
+    await store.warmVectorsAsync()
     const mono = await store.recallDetailed('量子纠缠协议 配置参数', view, undefined, 3, undefined, { readOnly: true })
     expect(mono.mode).toBe('hybrid-partial')
     expect(mono.records[0]?.id).toBe(dualHit.record!.id)
@@ -435,6 +437,7 @@ describe('model-first indexing, vector pre-warming & remote embedding', () => {
       scope: { kind: 'workspace', workspaceId: wsId },
       source: { sessionId: s1, seqs: [23], detail: 'dual', nature: 'reported' },
     }, view)).record!
+    await storeMono.warmVectorsAsync()
     const bivar = await storeMono.recallDetailed('星云引擎 调优', view, undefined, 4, undefined, { readOnly: true })
     expect(bivar.mode).toBe('hybrid-partial')
     const idxDual = bivar.records.findIndex(r => r.id === dualWeakLex.id)

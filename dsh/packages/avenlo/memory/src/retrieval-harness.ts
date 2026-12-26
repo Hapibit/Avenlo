@@ -12,6 +12,8 @@ import type { MemoryDomain, MemoryId } from './types.ts'
 
 /** Maximum negative decay reachable via passive `hit_unadopted` feedback alone. */
 export const UNADOPTED_UTILITY_FLOOR = -2.0
+/** Soft passive `hit_unadopted` floor for silent-compliance behavioral rules (never hits core circuit breaker). */
+export const SILENT_COMPLIANCE_SOFT_FLOOR = -1.0
 /** Hard lower bound on cumulative utility score across all negative feedback signals. */
 export const UTILITY_MIN_SCORE = -5.0
 /** Hard upper bound on cumulative utility score across all positive feedback signals. */
@@ -20,6 +22,14 @@ export const UTILITY_MAX_SCORE = 10.0
 export const CORE_MEMORY_CIRCUIT_BREAK_SCORE = -2.0
 /** Non-pinned utility threshold (`< -3.0`) excluding chronically polluted records from passive `<recalled_memory>`. */
 export const AUTO_RECALL_CIRCUIT_BREAK_SCORE = -3.0
+/** Full positive utility credit awarded only when explicit verification tool checks pass. */
+export const CAUSAL_VERIFIED_PASS_CREDIT = 0.8
+/** Modest positive credit awarded for non-verification successful turns (e.g. `read_file`-only turns). */
+export const CAUSAL_GENERIC_PASS_CREDIT = 0.35
+/** Blame weight applied to explicitly adopted records in a regressed turn. */
+export const BLAME_WEIGHT_ADOPTED = 1.0
+/** Reduced blame weight applied to merely injected co-recalled records in a regressed turn. */
+export const BLAME_WEIGHT_INJECTED = 0.25
 
 /** Discriminated local retrieval feedback signal observed during memory recall. */
 export type RetrievalFeedbackKind =
@@ -29,6 +39,7 @@ export type RetrievalFeedbackKind =
   | 'noise_dismissed'
   | 'correction_after_recall'
   | 'causal_verified_pass'
+  | 'causal_generic_pass'
   | 'causal_regression'
 
 /** One bounded retrieval feedback event feeding MemoHarness calibration. */
@@ -36,6 +47,10 @@ export interface RetrievalFeedbackEvent {
   readonly kind: RetrievalFeedbackKind
   readonly domain?: MemoryDomain
   readonly recordIds?: readonly MemoryId[]
+  /** Optional per-record blame/credit weights (e.g. `1.0` adopted vs `0.25` merely injected). */
+  readonly recordWeights?: Readonly<Record<string, number>>
+  /** Optional subset of `recordIds` actually adopted in the turn for adoption-weighted blame. */
+  readonly adoptedRecordIds?: readonly MemoryId[]
   readonly at?: string
 }
 
@@ -79,30 +94,18 @@ export interface MemoHarnessState {
 
 /** Default retrieval knobs matching the uncalibrated baseline verbatim. */
 export const DEFAULT_MEMO_HARNESS_KNOBS: MemoHarnessKnobs = {
-  lexicalNoiseRatio: 0.3,
-  pprMinScore: 0.03,
-  recommendedLimit: 5,
-  listwiseTriggerCount: 2,
+  lexicalNoiseRatio: 0.3, pprMinScore: 0.03, recommendedLimit: 5, listwiseTriggerCount: 2,
 }
 
-const MIN_LEXICAL_NOISE_RATIO = 0.2
-const MAX_LEXICAL_NOISE_RATIO = 0.48
-const MIN_PPR_SCORE = 0.02
-const MAX_PPR_SCORE = 0.06
-const MIN_RECOMMENDED_LIMIT = 3
-const MAX_RECOMMENDED_LIMIT = 5
-const MIN_LISTWISE_TRIGGER = 2
-const MAX_LISTWISE_TRIGGER = 5
+const MIN_LEXICAL_NOISE_RATIO = 0.2, MAX_LEXICAL_NOISE_RATIO = 0.48
+const MIN_PPR_SCORE = 0.02, MAX_PPR_SCORE = 0.06
+const MIN_RECOMMENDED_LIMIT = 3, MAX_RECOMMENDED_LIMIT = 5
+const MIN_LISTWISE_TRIGGER = 2, MAX_LISTWISE_TRIGGER = 5
 
-function round4(value: number): number {
-  return Math.round(value * 10_000) / 10_000
-}
-
+function round4(value: number): number { return Math.round(value * 10_000) / 10_000 }
 function clamp(value: number, min: number, max: number): number {
-  if (!Number.isFinite(value)) return min
-  return Math.max(min, Math.min(max, value))
+  return Number.isFinite(value) ? Math.max(min, Math.min(max, value)) : min
 }
-
 function nudgeToward(current: number, target: number, step: number): number {
   if (Math.abs(target - current) <= step) return target
   return current < target ? current + step : current - step
@@ -128,9 +131,7 @@ export function defaultMemoHarnessState(nowIso = ''): MemoHarnessState {
  * @returns Validated, bounded MemoHarness state.
  */
 export function parseMemoHarnessState(rawJson: string | undefined): MemoHarnessState {
-  if (rawJson === undefined || rawJson.trim().length === 0) {
-    return defaultMemoHarnessState()
-  }
+  if (rawJson === undefined || rawJson.trim().length === 0) return defaultMemoHarnessState()
   try {
     const parsed: unknown = JSON.parse(rawJson)
     if (typeof parsed !== 'object' || parsed === null) return defaultMemoHarnessState()
@@ -146,8 +147,7 @@ export function parseMemoHarnessState(rawJson: string | undefined): MemoHarnessS
     const parseKnobs = (raw: unknown): MemoHarnessKnobs => {
       const obj = isPlainRecord(raw) ? raw : {}
       const readNum = (key: string, fallback: number): number => {
-        const value = obj[key]
-        return typeof value === 'number' && Number.isFinite(value) ? value : fallback
+        const v = obj[key]; return typeof v === 'number' && Number.isFinite(v) ? v : fallback
       }
       return {
         lexicalNoiseRatio: round4(clamp(readNum('lexicalNoiseRatio', DEFAULT_MEMO_HARNESS_KNOBS.lexicalNoiseRatio), MIN_LEXICAL_NOISE_RATIO, MAX_LEXICAL_NOISE_RATIO)),
@@ -159,17 +159,11 @@ export function parseMemoHarnessState(rawJson: string | undefined): MemoHarnessS
     const parseStats = (raw: unknown): MemoHarnessStats => {
       const obj = isPlainRecord(raw) ? raw : {}
       const readInt = (key: string): number => {
-        const value = obj[key]
-        return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0
+        const v = obj[key]; return typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.trunc(v)) : 0
       }
-      const unadopted = readInt('unadopted')
-      const causalVerifiedPasses = readInt('causalVerifiedPasses')
-      const causalRegressions = readInt('causalRegressions')
+      const unadopted = readInt('unadopted'), causalVerifiedPasses = readInt('causalVerifiedPasses'), causalRegressions = readInt('causalRegressions')
       return {
-        helpful: readInt('helpful'),
-        misses: readInt('misses'),
-        noise: readInt('noise'),
-        corrections: readInt('corrections'),
+        helpful: readInt('helpful'), misses: readInt('misses'), noise: readInt('noise'), corrections: readInt('corrections'),
         ...pickDefined({
           unadopted: unadopted > 0 ? unadopted : undefined,
           causalVerifiedPasses: causalVerifiedPasses > 0 ? causalVerifiedPasses : undefined,
@@ -180,19 +174,14 @@ export function parseMemoHarnessState(rawJson: string | undefined): MemoHarnessS
     const parseDomainMap = <T>(rawMap: unknown, parser: (v: unknown) => T): Partial<Record<MemoryDomain, T>> | undefined => {
       if (!isPlainRecord(rawMap)) return undefined
       const out: Partial<Record<MemoryDomain, T>> = {}
-      for (const d of ['project', 'study', 'daily'] as const) {
-        if (rawMap[d] !== undefined) out[d] = parser(rawMap[d])
-      }
+      for (const d of ['project', 'study', 'daily'] as const) if (rawMap[d] !== undefined) out[d] = parser(rawMap[d])
       return Object.keys(out).length > 0 ? out : undefined
     }
     const domainKnobs = parseDomainMap(doc.domainKnobs, parseKnobs)
     const domainStats = parseDomainMap(doc.domainStats, parseStats)
     return {
-      version: 1,
-      knobs: parseKnobs(doc.knobs),
-      stats: parseStats(doc.stats),
-      ...pickDefined({ domainKnobs, domainStats }),
-      updatedAt: typeof doc.updatedAt === 'string' ? doc.updatedAt : '',
+      version: 1, knobs: parseKnobs(doc.knobs), stats: parseStats(doc.stats),
+      ...pickDefined({ domainKnobs, domainStats }), updatedAt: typeof doc.updatedAt === 'string' ? doc.updatedAt : '',
     }
   } catch {
     return defaultMemoHarnessState()
@@ -259,9 +248,12 @@ function calibratePair(
       causalVerifiedPasses += 1
       lexicalNoiseRatio = round4(nudgeToward(lexicalNoiseRatio, DEFAULT_MEMO_HARNESS_KNOBS.lexicalNoiseRatio, 0.015))
       pprMinScore = round4(nudgeToward(pprMinScore, DEFAULT_MEMO_HARNESS_KNOBS.pprMinScore, 0.002))
-      if (recommendedLimit < MAX_RECOMMENDED_LIMIT && helpful > noise) {
-        recommendedLimit += 1
-      }
+      if (recommendedLimit < MAX_RECOMMENDED_LIMIT && helpful > noise) recommendedLimit += 1
+      break
+    }
+    case 'causal_generic_pass': {
+      helpful += 1
+      lexicalNoiseRatio = round4(nudgeToward(lexicalNoiseRatio, DEFAULT_MEMO_HARNESS_KNOBS.lexicalNoiseRatio, 0.008))
       break
     }
     case 'causal_regression': {
@@ -517,52 +509,30 @@ export type TurnCausalDecision =
     readonly nextFailedVerificationStreak: 0
   }
   | {
-    readonly kind: 'causal_regression'
-    readonly penalizedIds: readonly MemoryId[]
+    readonly kind: 'causal_generic_pass'
+    readonly positiveIds: readonly MemoryId[]
+    readonly unadoptedIds: readonly MemoryId[]
+    readonly creditDelta: number
     readonly nextFailedVerificationStreak: number
   }
+  | { readonly kind: 'causal_regression'; readonly penalizedIds: readonly MemoryId[]; readonly nextFailedVerificationStreak: number }
   | {
     readonly kind: 'fallback_surface'
     readonly helpfulIds: readonly MemoryId[]
     readonly unadoptedIds: readonly MemoryId[]
     readonly nextFailedVerificationStreak: number
   }
-  | {
-    readonly kind: 'noop'
-    readonly nextFailedVerificationStreak: number
-  }
+  | { readonly kind: 'noop'; readonly nextFailedVerificationStreak: number }
 
 function isMemorySelfTool(name: string): boolean {
   return name.startsWith('avenlo_memory_') || name === 'avenlo_recent_note'
 }
 
 const NON_VERIFICATION_TOOL_NAMES = new Set([
-  'read',
-  'read_file',
-  'view_file',
-  'view_file_outline',
-  'view_code_item',
-  'list_dir',
-  'find_by_name',
-  'grep',
-  'grep_search',
-  'ripgrep',
-  'glob',
-  'edit',
-  'edit_file',
-  'replace_file_content',
-  'multi_replace_file_content',
-  'write',
-  'write_file',
-  'write_to_file',
-  'create_file',
-  'delete_file',
-  'apply_edits',
-  'web_fetch',
-  'web_search',
-  'search_web',
-  'read_url_content',
-  'send_message',
+  'read', 'read_file', 'view_file', 'view_file_outline', 'view_code_item', 'list_dir', 'find_by_name',
+  'grep', 'grep_search', 'ripgrep', 'glob', 'edit', 'edit_file', 'replace_file_content',
+  'multi_replace_file_content', 'write', 'write_file', 'write_to_file', 'create_file', 'delete_file',
+  'apply_edits', 'web_fetch', 'web_search', 'search_web', 'read_url_content', 'send_message',
 ])
 
 const VERIFICATION_TOOL_NAME_RE = new RegExp(
@@ -633,8 +603,36 @@ export function isVerificationToolCall(name: string, args: string): boolean {
 }
 
 /**
+ * Compute adoption-weighted blame weights (`1.0` for adopted records vs `0.25` for merely injected
+ * co-recalled records, excluding pinned IDs) so innocent co-recalled memories avoid collateral collapse.
+ * @param injectedIds - All recalled memory IDs injected during the turn.
+ * @param adoptedIds - Subset of memory IDs actually adopted in assistant output or tool args.
+ * @param pinnedIds - Optional pinned record IDs exempt from regression blame.
+ * @returns Map from non-pinned {@link MemoryId} to blame weight (`1.0` or `0.25`).
+ */
+export function computeAdoptionBlameWeights(
+  injectedIds: readonly MemoryId[],
+  adoptedIds: readonly MemoryId[],
+  pinnedIds?: ReadonlySet<MemoryId>,
+): Map<MemoryId, number> {
+  const adoptedSet = new Set(adoptedIds)
+  const weights = new Map<MemoryId, number>()
+  for (const id of injectedIds) {
+    if (pinnedIds?.has(id) === true) continue
+    weights.set(id, adoptedSet.has(id) ? BLAME_WEIGHT_ADOPTED : BLAME_WEIGHT_INJECTED)
+  }
+  for (const id of adoptedIds) {
+    if (pinnedIds?.has(id) === true) continue
+    weights.set(id, BLAME_WEIGHT_ADOPTED)
+  }
+  return weights
+}
+
+/**
  * Pure turn-end causal outcome evaluator derived strictly from non-memory tool calls,
  * verification streaks, and turn completion reason (`completed` vs `error` / `aborted` / `max-tokens`).
+ * Awards full `causal_verified_pass (+0.8)` strictly when `hasVerificationPass === true`; non-verification
+ * successful turns receive modest `causal_generic_pass (+0.35)` so `read_file` cannot farm `+0.8`.
  * @param input - Turn inputs including injected/adopted memory IDs, tool call outcomes, and prior streak.
  * @returns Deterministic {@link TurnCausalDecision} and updated `nextFailedVerificationStreak`.
  */
@@ -647,10 +645,8 @@ export function evaluateTurnCausalOutcome(input: TurnCausalInput): TurnCausalDec
     && errorCount === 0
     && nonMemoryCalls.some(call => call.isVerification && call.settled && !call.isError)
   const streakBefore = Math.max(
-    0,
-    Math.trunc(Number.isFinite(input.failedVerificationStreakBefore) ? input.failedVerificationStreakBefore : 0),
+    0, Math.trunc(Number.isFinite(input.failedVerificationStreakBefore) ? input.failedVerificationStreakBefore : 0),
   )
-
   const nonPinnedInjected = input.injectedIds.filter(id => !input.pinnedIds.has(id))
   const nonPinnedAdopted = input.adoptedIds.filter(id => !input.pinnedIds.has(id))
 
@@ -664,20 +660,10 @@ export function evaluateTurnCausalOutcome(input: TurnCausalInput): TurnCausalDec
   ) {
     const nextFailedVerificationStreak = (errorCount >= 2 || verificationFailures > 0) ? streakBefore + 1 : 0
     const penalizedIds = nonPinnedAdopted.length > 0 ? nonPinnedAdopted : nonPinnedInjected
-    return {
-      kind: 'causal_regression',
-      penalizedIds,
-      nextFailedVerificationStreak,
-    }
+    return { kind: 'causal_regression', penalizedIds, nextFailedVerificationStreak }
   }
 
-  if (
-    input.reasonKind === 'completed'
-    && nonMemoryCalls.length >= 1
-    && errorCount === 0
-    && successCount >= 1
-    && nonPinnedAdopted.length > 0
-  ) {
+  if (hasVerificationPass && nonPinnedAdopted.length > 0) {
     return {
       kind: 'causal_verified_pass',
       positiveIds: nonPinnedAdopted,
@@ -686,11 +672,26 @@ export function evaluateTurnCausalOutcome(input: TurnCausalInput): TurnCausalDec
     }
   }
 
-  const nextFailedVerificationStreak = (errorCount >= 2 || verificationFailures > 0)
-    ? streakBefore + 1
-    : hasVerificationPass
-      ? 0
-      : streakBefore
+  if (
+    input.reasonKind === 'completed'
+    && !hasVerificationPass
+    && nonMemoryCalls.length >= 1
+    && errorCount === 0
+    && successCount >= 1
+    && nonPinnedAdopted.length > 0
+  ) {
+    return {
+      kind: 'causal_generic_pass',
+      positiveIds: nonPinnedAdopted,
+      unadoptedIds: [...input.unadoptedIds],
+      creditDelta: CAUSAL_GENERIC_PASS_CREDIT,
+      nextFailedVerificationStreak: streakBefore,
+    }
+  }
+
+  let nextFailedVerificationStreak = streakBefore
+  if (errorCount >= 2 || verificationFailures > 0) nextFailedVerificationStreak = streakBefore + 1
+  else if (hasVerificationPass) nextFailedVerificationStreak = 0
 
   if (input.reasonKind === 'completed' && input.injectedIds.length > 0) {
     return {
@@ -700,11 +701,7 @@ export function evaluateTurnCausalOutcome(input: TurnCausalInput): TurnCausalDec
       nextFailedVerificationStreak,
     }
   }
-
-  return {
-    kind: 'noop',
-    nextFailedVerificationStreak,
-  }
+  return { kind: 'noop', nextFailedVerificationStreak }
 }
 
 interface ActiveCausalTurnState {

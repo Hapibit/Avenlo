@@ -9,31 +9,21 @@ import { assertSafeWorkspaceMetadataPaths } from './code-grounding.ts'
 import type { MemoryStore } from './store.ts'
 import type { MemoryHost } from './approval.ts'
 import { pickDefined } from './internal-helpers.ts'
-import type { MemoryDomain, MemoryId, MemoryMastery, MemoryProposal, MemoryRecallStrategy, MemoryScope, MemorySource, MemoryWriteResult } from './types.ts'
+import type { MemoryDomain, MemoryId, MemoryMastery, MemoryProposal, MemoryRecallStrategy, MemoryRecord, MemoryScope, MemorySource, MemoryWriteResult } from './types.ts'
 import { MEMORY_DOMAINS, MEMORY_KINDS, MEMORY_MASTERIES } from './types.ts'
-import {
-  buildConflictGroupId,
-  evaluateMemoryValue,
-  isLowSignalMemoryChatter,
-  resolveMemoryConflict,
-} from './memory-governance.ts'
+import { buildConflictGroupId, resolveMemoryConflict } from './memory-governance.ts'
+import { evaluateMemoryAdmission } from './memory-admission.ts'
+import { extractDeterministicSlotKey, extractEntityKeys, normalizeFactSlotKey } from './fsrs.ts'
 import { rerankRecallCandidates } from './llm-index.ts'
 import { inferMemoryMetadata, PROMISE_DEFAULT_TTL_MS } from './confirmation-policy.ts'
-import { defaultScope, isExplicitPromiseText, isTemporaryMemory, needsSensitiveConfirmation, refuseSecrets, sameFact, visible } from './evolution.ts'
+import { canonicalFact, defaultScope, includesPlan, isExplicitPromiseText, isTemporaryMemory, needsSensitiveConfirmation, refuseSecrets, sameFact, visible } from './evolution.ts'
 import { hasSameLanguageZeroOverlap, isKnowledgeBaseDuplicateText, isRelatedReplacementTarget, matchesWrite, matchesForget, matchesMerge, matchesReplacement, passesSemanticSafetyGate, refuseDeniedWrite } from './authority.ts'
 import { memoryView } from './workspace.ts'
 import { createLiveMemoryToolControl, isAgentInReadOnlyPlanMode } from './subagent-bridge.ts'
 import { isOwnerSource, isSkydiveContinuation } from './sources.ts'
 import {
-  companionRoutingHintForMemoryText,
-  normalizeMemoryDraftArgs,
-  normalizeMemoryForgetArgs,
-  normalizeMemoryIndexArgs,
-  normalizeMemoryReviewArgs,
-  normalizeMemorySearchArgs,
-  normalizeMemoryWriteArgs,
-  normalizeRecentNoteArgs,
-  normalizeStudyReviewArgs,
+  companionRoutingHintForMemoryText, normalizeMemoryDraftArgs, normalizeMemoryForgetArgs, normalizeMemoryIndexArgs,
+  normalizeMemoryReviewArgs, normalizeMemorySearchArgs, normalizeMemoryWriteArgs, normalizeRecentNoteArgs, normalizeStudyReviewArgs,
 } from './tools-arg-aliases.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -282,6 +272,33 @@ function sourceOf(agent: Agent, events: readonly SessionEvent[], detail: string,
     ownUserSeqs: inputs.map(event => event.seq), ...pickDefined({ diagnosticAnchor }) }
 }
 
+const CONFLICT_POLARITY_RE = new RegExp([
+  String.raw`(?:不(?:喜欢|用|要|喝|吃|住|再|去|支持)|讨厌|忌口|过敏|禁用|禁止|严禁|避免|戒掉|改为|改用|换成|不再|`,
+  String.raw`never|hate|avoid|forbid|no\s+longer|allergic|don't|instead\s+of)`,
+].join(''), 'iu')
+
+function hasConflictOverlap(
+  text: string, canon: string, domain: MemoryDomain, slot: string | undefined, factSlot: string | undefined,
+  entities: ReadonlySet<string>, hasPolarity: boolean, row: MemoryRecord,
+): boolean {
+  if (canonicalFact(row.text) === canon) return false
+  if (sameFact(text, row) || includesPlan(text, row)) return true
+  const rowDomain = row.domain ?? domain
+  const rowSlot = row.slotKey ?? extractDeterministicSlotKey(row.text, rowDomain, row.kind)
+  if (slot !== undefined && rowSlot !== undefined && slot === rowSlot) return true
+  if (factSlot !== undefined) {
+    const rowFactSlot = normalizeFactSlotKey(row.text, {
+      domain: rowDomain, ...pickDefined({ kind: row.kind, slotKey: rowSlot }),
+    })
+    if (rowFactSlot === factSlot) return true
+  }
+  if (entities.size === 0) return false
+  const rowEnts = extractEntityKeys({
+    text: row.text, ...pickDefined({ topic: row.topic, tags: row.tags, globs: row.globs, slotKey: rowSlot }),
+  })
+  return rowEnts.some(key => entities.has(key)) && (hasPolarity || CONFLICT_POLARITY_RE.test(row.text))
+}
+
 /** 在一个 Agent scope 注册工具，返回幂等的登记清理函数。 */
 export function registerMemoryTools(
   agent: Agent, store: MemoryStore, host: MemoryHost, lifetime: AbortSignal,
@@ -491,9 +508,6 @@ export function registerMemoryTools(
         const args = normalizeMemoryWriteArgs(rawArgs, operation)
         assertNotFictionalOrKbDuplicate(args.category, args.nature, args.text, args.detail)
         const evidence = await readVerifiedEvidence(args.detail, args.nature, signal, args.source_seq, exec.rootCallId, args.text)
-        if (!evidence.direct && isLowSignalMemoryChatter(args.text)) {
-          throw new Error('memory: 该表述属于低价值寒暄或无实义内容，不予写入长期记忆。')
-        }
         const view = memoryView(agent.ctx, agent.session.id)
         assertSafeWorkspaceMetadataPaths(
           pickDefined({ globs: args.globs, artifactRef: args.artifact_ref }),
@@ -612,29 +626,54 @@ export function registerMemoryTools(
         const trustTier = evidence.direct && !reliesOnDiagnosticAnchor ? 'T0_OWNER' : 'T1_CONFIRMED'
         const activeSnapshot = store.listApproved(view)
         const nowIso = new Date(Date.now()).toISOString()
-        const valueAssessment = evaluateMemoryValue(
+        const replacesId = toOptId(args.replaces), mergeIds = args.merge?.map(memoryId)
+        const admission = evaluateMemoryAdmission(
           {
-            text: args.text, category: args.category, scope, trustTier,
-            domain: inferredMeta.domain, kind: inferredMeta.kind,
-            ...pickDefined({
-              topic: inferredMeta.topic,
-              replaces: toOptId(args.replaces),
-              merge: args.merge?.map(memoryId),
-            }),
+            text: args.text, category: args.category, domain: inferredMeta.domain, kind: inferredMeta.kind,
+            scope, source: evidence.source, trustTier, evidence: { direct: evidence.direct },
+            ...pickDefined({ topic: inferredMeta.topic, tags: args.tags, replaces: replacesId, merge: mergeIds }),
           },
           activeSnapshot,
           { scope, explicitOwnerConfirmed: evidence.direct },
         )
-        const candidateConflictPeer = old === undefined && args.merge === undefined && args.replaces === undefined
+        if (admission.decision === 'discard_noise' && replacesId === undefined && mergeIds === undefined) {
+          const payload = { discarded: true, decision: admission.decision, score: admission.score, reasons: admission.reasons }
+          return { result: JSON.stringify(payload), state: 'cancelled' as const }
+        }
+        if (admission.decision === 'reinforce_existing' && replacesId === undefined && mergeIds === undefined
+          && admission.matchedRecordId !== undefined) {
+          const matchedRow = activeSnapshot.find(row => row.id === admission.matchedRecordId)
+          if (evidence.direct && !reliesOnDiagnosticAnchor && matchedRow !== undefined && matchedRow.category === args.category
+            && matchedRow.expiresAt === effectiveExpiresAt && (args.scope === undefined || matchedRow.scope.kind === scope.kind)
+            && CONFLICT_POLARITY_RE.test(args.text) === CONFLICT_POLARITY_RE.test(matchedRow.text)
+            && (args.derived_from === undefined || args.derived_from.length === 0)
+            && !needsSensitiveConfirmation(args.text, args.detail)) {
+            const reinforced = await store.reinforceExisting(admission.matchedRecordId, signal)
+            if (reinforced !== undefined) {
+              const hint = operation === 'remember' ? companionRoutingHintForMemoryText(args.text) : undefined
+              return describeWrite({ state: 'active', record: reinforced, duplicate: true }, hint)
+            }
+          }
+        }
+        const candSlot = extractDeterministicSlotKey(args.text, inferredMeta.domain, inferredMeta.kind)
+        const candFactSlot = normalizeFactSlotKey(args.text, {
+          domain: inferredMeta.domain, ...pickDefined({ kind: inferredMeta.kind, slotKey: candSlot }),
+        })
+        const candCanon = canonicalFact(args.text), candPol = CONFLICT_POLARITY_RE.test(args.text)
+        const candEnts = new Set(extractEntityKeys({
+          text: args.text, ...pickDefined({ topic: inferredMeta.topic, tags: args.tags, globs: args.globs, slotKey: candSlot }),
+        }))
+        const candidateConflictPeer = old === undefined && mergeIds === undefined && replacesId === undefined
           ? activeSnapshot.find((row) => {
             if (row.category !== args.category) return false
+            if (!hasConflictOverlap(args.text, candCanon, inferredMeta.domain, candSlot, candFactSlot, candEnts, candPol, row)) return false
             const arb = resolveMemoryConflict(
               {
                 text: args.text, scope, source: evidence.source, trustTier, createdAt: nowIso,
                 domain: inferredMeta.domain, kind: inferredMeta.kind,
+                ...pickDefined({ slotKey: candSlot ?? candFactSlot, topic: inferredMeta.topic }),
               },
-              row,
-              { ownerConfirmed: evidence.direct },
+              row, { ownerConfirmed: evidence.direct },
             )
             return arb.decision === 'flag_ambiguous_conflict'
               || (arb.decision === 'authority_override' && arb.evolutionPrimitive !== 'correct')
@@ -645,18 +684,18 @@ export function registerMemoryTools(
           : undefined
         const evolutionIntent = operation === 'correct'
           ? (args.evolution_intent ?? 'correct')
-          : (args.evolution_intent ?? (args.replaces !== undefined || args.merge !== undefined ? 'change' : undefined))
+          : (args.evolution_intent ?? (replacesId !== undefined || mergeIds !== undefined ? 'change' : undefined))
         const proposal: MemoryProposal = {
           category: args.category, text: args.text, source: evidence.source, scope,
           domain: inferredMeta.domain, kind: inferredMeta.kind, mastery: inferredMeta.mastery, facets: inferredMeta.facets,
           trustTier,
-          tier: valueAssessment.tier,
-          reusableKind: valueAssessment.reusableKind,
-          valueScore: valueAssessment.score,
+          tier: admission.tier,
+          reusableKind: admission.reusableKind,
+          valueScore: admission.score,
           ...pickDefined({
             topic: inferredMeta.topic, contextCondition: inferredMeta.contextCondition,
             tags: args.tags, globs: args.globs, artifactRef: args.artifact_ref, expiresAt: effectiveExpiresAt,
-            replaces: toOptId(args.replaces), merge: args.merge?.map(memoryId), derivedFrom: args.derived_from?.map(memoryId),
+            replaces: replacesId, merge: mergeIds, derivedFrom: args.derived_from?.map(memoryId),
             conflictGroupId, evolutionIntent,
           }),
         }
