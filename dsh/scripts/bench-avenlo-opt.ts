@@ -30,10 +30,28 @@ import type { RequestMessage, ToolSchema } from '../packages/llm/llm/src/types.t
 import { toPiContext } from '../packages/llm/llm-pi-ai/src/context.ts'
 import { bindThinkingToPrefix, type PrefixDigests } from '../packages/llm/llm-pi-ai/src/prefix-binding.ts'
 import {
+  selectMarathonPrefixFoldRange,
+  selectProactiveFoldRange,
+} from '../packages/compaction/compaction-basic/src/agent-fold.ts'
+import {
   buildPreCompactionKey,
   PreCompactionCache,
 } from '../packages/compaction/compaction-basic/src/precompact.ts'
-import type { SessionId } from '../packages/core/session/src/index.ts'
+import {
+  extractStructuredAnchors,
+  formatStructuredAnchors,
+} from '../packages/compaction/compaction-basic/src/summarizer.ts'
+import { BlockStatsTracker } from '../packages/compaction/compaction-tool-result-pruner/src/json-prune.ts'
+import {
+  getOrBuildLayer1Snapshot,
+  planStaleReadReplacements,
+  type CachedSurfaceLayer1Snapshot,
+} from '../packages/compaction/compaction-tool-result-pruner/src/layer1-planners.ts'
+import { AutoSpillManager } from '../packages/compaction/compaction-tool-result-pruner/src/spill.ts'
+import type { SessionToolCallIndex } from '../packages/compaction/compaction-tool-result-pruner/src/tool-parsers.ts'
+import ToolResultPruner from '../packages/compaction/compaction-tool-result-pruner/src/index.ts'
+import TokenMeter from '../packages/llm/token-meter/src/index.ts'
+import { SessionSeq, type Session, type SessionId } from '../packages/core/session/src/index.ts'
 import SessionStore from '../packages/core/session-store/src/index.ts'
 import { canonicalHeader, headerEquals } from '../packages/core/session-store/src/request-header.ts'
 import type { ToolDefinition } from '../packages/core/tools/src/contracts.ts'
@@ -719,6 +737,368 @@ async function benchRound2(): Promise<MetricSummary[]> {
   return metrics
 }
 
+async function buildStaleReadBenchSession(
+  sessCtx: Context,
+  sessionId: string,
+  rangeFor: (seqInFile: number) => { readonly startLine: number; readonly lineLimit: number },
+): Promise<Session> {
+  const session = await createDetachedSession(sessCtx, {
+    id: brandString<SessionId>(sessionId),
+  })
+  session.append('request/header', {
+    reason: 'initial',
+    header: { config: { provider: 'deepseek-official', model: 'deepseek-chat' } },
+  })
+  session.append('user/message', createUserMessage({
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: 'Inspect all hot modules.' }],
+  }), { surfaceOp: 'append' })
+  for (let r = 0; r < 400; r += 1) {
+    const fileIdx = r % 4
+    const seqInFile = Math.floor(r / 4)
+    const callId = ToolCallId(`sr_tc_${String(r)}`)
+    const { startLine, lineLimit } = rangeFor(seqInFile)
+    const lineHeader = `// file-${String(fileIdx)} lines ${String(startLine)}..${String(startLine + lineLimit - 1)}\n`
+    session.append('assistant/message', {
+      turn: 1,
+      step: r + 1,
+      stream: [],
+      message: {
+        role: 'assistant',
+        id: MessageId(`sr_asst_${String(r)}`),
+        source: { kind: 'model', provider: 'deepseek-official', model: 'deepseek-chat' },
+        content: [{
+          type: 'tool-call',
+          id: callId,
+          name: 'read_file',
+          arguments: JSON.stringify({
+            path: `packages/avenlo/hot/file-${String(fileIdx)}.ts`,
+            offset: startLine,
+            limit: lineLimit,
+          }),
+        }],
+      },
+    }, { surfaceOp: 'append' })
+    session.append('tool/result', {
+      turn: 1,
+      step: r + 1,
+      message: {
+        role: 'tool',
+        id: MessageId(`sr_tool_${String(r)}`),
+        source: { kind: 'tool', callId },
+        toolCallId: callId,
+        content: [{ type: 'text', text: lineHeader.repeat(16) }],
+      },
+    }, { surfaceOp: 'append' })
+  }
+  session.append('user/message', createUserMessage({
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: 'Proceed to next step.' }],
+  }), { surfaceOp: 'append' })
+  session.append('user/message', createUserMessage({
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: 'Verify summary.' }],
+  }), { surfaceOp: 'append' })
+  return session
+}
+
+async function benchRound3(): Promise<MetricSummary[]> {
+  const metrics: MetricSummary[] = []
+  const sessCtx = new Context()
+  await sessCtx.plugin(SessionStore)
+  await sessCtx.plugin(MemorySessionDataService)
+  await sessCtx.plugin(SessionProjectionRegistry)
+  await sessCtx.plugin(TokenMeter)
+  await sessCtx.plugin(ToolResultPruner, {
+    spillDir: 'auto',
+  })
+  try {
+    // 1. AgentFold span detection + proactive & marathon selection over 224 realistic events (16 subtasks)
+    const foldSession = await createDetachedSession(sessCtx, {
+      id: brandString<SessionId>('bench-r3-agent-fold'),
+    })
+    foldSession.append('request/header', {
+      reason: 'initial',
+      header: { config: { provider: 'deepseek-official', model: 'deepseek-chat' } },
+    })
+    for (let task = 0; task < 16; task += 1) {
+      foldSession.append('user/message', createUserMessage({
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: `子任务 ${String(task)}：排查模块 packages/mod-${String(task)}/src/index.ts 的性能热点与边界条件。` }],
+      }), { surfaceOp: 'append' })
+      for (let step = 0; step < 6; step += 1) {
+        const callId = ToolCallId(`fold_tc_${String(task)}_${String(step)}`)
+        foldSession.append('step/start', { turn: task + 1, step: step + 1 })
+        foldSession.append('assistant/message', {
+          turn: task + 1,
+          step: step + 1,
+          stream: [],
+          message: {
+            role: 'assistant',
+            id: MessageId(`fold_asst_${String(task)}_${String(step)}`),
+            source: { kind: 'model', provider: 'deepseek-official', model: 'deepseek-chat' },
+            content: [
+              { type: 'text', text: `Inspecting module ${String(task)} step ${String(step)}.` },
+              {
+                type: 'tool-call',
+                id: callId,
+                name: step % 2 === 0 ? 'read_file' : 'grep',
+                arguments: JSON.stringify({ path: `packages/mod-${String(task)}/src/file-${String(step)}.ts`, offset: 1, limit: 120 }),
+              },
+            ],
+          },
+        }, { surfaceOp: 'append' })
+        foldSession.append('tool/result', {
+          turn: task + 1,
+          step: step + 1,
+          message: {
+            role: 'tool',
+            id: MessageId(`fold_tool_${String(task)}_${String(step)}`),
+            source: { kind: 'tool', callId },
+            toolCallId: callId,
+            content: [{ type: 'text', text: `export function handler_${String(step)}() { return ${String(task * 10 + step)} }\n`.repeat(14) }],
+          },
+        }, { surfaceOp: 'append' })
+        foldSession.append('step/end', { turn: task + 1, step: step + 1 })
+      }
+      foldSession.append('step/start', { turn: task + 1, step: 7 })
+      foldSession.append('assistant/message', {
+        turn: task + 1,
+        step: 7,
+        stream: [],
+        message: {
+          role: 'assistant',
+          id: MessageId(`fold_done_${String(task)}`),
+          source: { kind: 'model', provider: 'deepseek-official', model: 'deepseek-chat' },
+          content: [{ type: 'text', text: `子任务 ${String(task)} 检查完成，已记录关键结论。` }],
+        },
+      }, { surfaceOp: 'append' })
+      foldSession.append('step/end', { turn: task + 1, step: 7 })
+    }
+    const foldMeasurement = sessCtx.tokenMeter.measure(foldSession)
+    const runFoldOnce = (): void => {
+      const proactive = selectProactiveFoldRange(foldSession, foldMeasurement, {
+        retainTokens: 1200,
+        minSpanTokens: 400,
+        minToolCalls: 2,
+        retainRecentSubtasks: 2,
+      })
+      if (proactive === null) throw new Error('benchRound3: expected non-null selectProactiveFoldRange')
+      selectMarathonPrefixFoldRange(foldSession, foldMeasurement, {
+        retainTokens: 1200,
+        minSpanTokens: 400,
+        minBatches: 4,
+        retainRecentSteps: 2,
+      })
+    }
+    for (let w = 0; w < 3; w += 1) runFoldOnce()
+    const foldTimes: number[] = []
+    for (let r = 0; r < 25; r += 1) {
+      const t0 = performance.now()
+      for (let rep = 0; rep < 20; rep += 1) runFoldOnce()
+      foldTimes.push(performance.now() - t0)
+    }
+    metrics.push(summarize(
+      'r3.agent_fold_detect_select_20x_ms',
+      'ms',
+      foldTimes,
+      '20x selectProactiveFoldRange + selectMarathonPrefixFoldRange over 224-event 16-subtask detached Session',
+    ))
+
+    // 2. Summarizer `extractStructuredAnchors` + `formatStructuredAnchors` over 300 realistic messages
+    const anchorMessages: RequestMessage[] = []
+    const toolNames = ['edit_file', 'bash', 'read_file'] as const
+    for (let i = 0; i < 100; i += 1) {
+      const callId = ToolCallId(`anc_tc_${String(i)}`)
+      const file = `packages/avenlo/mod-${String(i % 12)}/src/service-${String(i % 5)}.ts`
+      const toolName = toolNames[i % 3] ?? 'read_file'
+      anchorMessages.push(deepFreeze({
+        role: 'user',
+        content: [{ type: 'text', text: `请修复 ${file} 中的边界 bug，并确保 \`runVerification_${String(i)}\` 全部通过。` }],
+      }))
+      anchorMessages.push(deepFreeze({
+        role: 'assistant',
+        id: MessageId(`anc_asst_${String(i)}`),
+        source: { kind: 'model', provider: 'deepseek-official', model: 'deepseek-chat' },
+        content: [
+          { type: 'text', text: `Updating ${file} and running targeted tests.` },
+          {
+            type: 'tool-call',
+            id: callId,
+            name: toolName,
+            arguments: JSON.stringify(
+              i % 3 === 1
+                ? { command: `pnpm exec vitest run ${file}` }
+                : { path: file, old_string: `fn_${String(i)}`, new_string: `fn_${String(i)}_fixed` },
+            ),
+          },
+        ],
+      }))
+      anchorMessages.push(deepFreeze({
+        role: 'tool',
+        id: MessageId(`anc_tool_${String(i)}`),
+        source: { kind: 'tool', callId },
+        toolCallId: callId,
+        content: [{
+          type: 'text',
+          text: i % 10 === 0
+            ? [
+              `FAIL ${file}: TypeError: cannot read property 'id' of undefined`,
+              `Full output saved: /tmp/avenlo-spill-${String(i)}/out-${String(i)}.txt`,
+            ].join('\n')
+            : `Updated ${file} cleanly. Tests passed (12/12). Full output saved: /tmp/avenlo-spill-${String(i)}/log-${String(i)}.txt`,
+        }],
+      }))
+    }
+    const runAnchorsOnce = (): string => {
+      const anchors = extractStructuredAnchors(anchorMessages)
+      return formatStructuredAnchors(anchors, 4000)
+    }
+    for (let w = 0; w < 3; w += 1) {
+      const anchors = extractStructuredAnchors(anchorMessages)
+      if ((anchors.spillLocators?.length ?? 0) === 0) {
+        throw new Error('benchRound3: expected extracted spillLocators')
+      }
+      if (formatStructuredAnchors(anchors, 4000).length === 0) {
+        throw new Error('benchRound3: expected non-empty formatted anchors')
+      }
+    }
+    const anchorTimes: number[] = []
+    for (let r = 0; r < 20; r += 1) {
+      const t0 = performance.now()
+      for (let rep = 0; rep < 10; rep += 1) runAnchorsOnce()
+      anchorTimes.push(performance.now() - t0)
+    }
+    metrics.push(summarize(
+      'r3.summarizer_extract_format_300msgs_10x_ms',
+      'ms',
+      anchorTimes,
+      '10x extractStructuredAnchors + formatStructuredAnchors over 300 realistic tool/error/spill messages',
+    ))
+
+    // 3. Layer-1 `planStaleReadReplacements` over 400 overlapping/covered file reads across 4 files (100 reads/file)
+    const staleSession = await buildStaleReadBenchSession(
+      sessCtx,
+      'bench-r3-stale-reads',
+      seqInFile => ({
+        startLine: seqInFile === 99 ? 1 : (seqInFile % 20) * 10 + 1,
+        lineLimit: seqInFile === 99 ? 400 : 40,
+      }),
+    )
+    const surfaceCache = new WeakMap<Session, CachedSurfaceLayer1Snapshot>()
+    const callIndexCache = new WeakMap<Session, SessionToolCallIndex>()
+    const statsTracker = new BlockStatsTracker()
+    const staleSnapshot = getOrBuildLayer1Snapshot({
+      session: staleSession,
+      surfaceSnapshotCache: surfaceCache,
+      toolCallIndexCache: callIndexCache,
+      statsTracker,
+    })
+    const runStalePlanOnce = (): number => planStaleReadReplacements(staleSnapshot, {
+      minStaleReadChars: 200,
+      protectRecentUserTurns: 1,
+    }).length
+    for (let w = 0; w < 3; w += 1) {
+      if (runStalePlanOnce() < 300) throw new Error('benchRound3: expected >= 300 superseded stale reads')
+    }
+    const staleTimes: number[] = []
+    for (let r = 0; r < 25; r += 1) {
+      const t0 = performance.now()
+      for (let rep = 0; rep < 20; rep += 1) runStalePlanOnce()
+      staleTimes.push(performance.now() - t0)
+    }
+    metrics.push(summarize(
+      'r3.pruner_stale_read_400_20x_ms',
+      'ms',
+      staleTimes,
+      '20x planStaleReadReplacements over 400 overlapping file reads across 4 files (100 reads/file)',
+    ))
+
+    // 4. Layer-1 `planStaleReadReplacements` over 400 sequential top-to-bottom disjoint 40-line reads (100/file)
+    const disjointStaleSession = await buildStaleReadBenchSession(
+      sessCtx,
+      'bench-r3-stale-reads-disjoint',
+      seqInFile => ({
+        startLine: seqInFile * 40 + 1,
+        lineLimit: 40,
+      }),
+    )
+    const disjointSnapshot = getOrBuildLayer1Snapshot({
+      session: disjointStaleSession,
+      surfaceSnapshotCache: surfaceCache,
+      toolCallIndexCache: callIndexCache,
+      statsTracker,
+    })
+    const runDisjointStalePlanOnce = (): number => planStaleReadReplacements(disjointSnapshot, {
+      minStaleReadChars: 200,
+      protectRecentUserTurns: 1,
+    }).length
+    for (let w = 0; w < 3; w += 1) {
+      if (runDisjointStalePlanOnce() !== 0) {
+        throw new Error('benchRound3: expected 0 superseded stale reads for disjoint windows')
+      }
+    }
+    const disjointStaleTimes: number[] = []
+    for (let r = 0; r < 25; r += 1) {
+      const t0 = performance.now()
+      for (let rep = 0; rep < 20; rep += 1) runDisjointStalePlanOnce()
+      disjointStaleTimes.push(performance.now() - t0)
+    }
+    metrics.push(summarize(
+      'r3.pruner_stale_read_disjoint_400_20x_ms',
+      'ms',
+      disjointStaleTimes,
+      '20x planStaleReadReplacements over 400 sequential top-to-bottom disjoint 40-line reads across 4 files (100 reads/file)',
+    ))
+
+    // 5. `AutoSpillManager.maybeSpillOriginalContent` over 40 x 16 KiB tool outputs (auto spillDir)
+    const spillPayload = 'Line output payload with mixed ASCII & 中文日志诊断内容用于模拟真实超长工具返回。\n'.repeat(220)
+    const spillBlocks = [{ type: 'text' as const, text: spillPayload }]
+    const spillManager = new AutoSpillManager()
+    const runSpillBatch = async (): Promise<void> => {
+      const sid = `bench-r3-spill-${String(Math.random()).slice(2, 10)}`
+      try {
+        for (let i = 0; i < 40; i += 1) {
+          const info = spillManager.maybeSpillOriginalContent({
+            sessionId: sid,
+            seq: SessionSeq(i + 1),
+            blocks: spillBlocks,
+            totalChars: spillPayload.length,
+            spillDir: 'auto',
+            spillMinChars: 4096,
+            toolName: 'bash',
+          })
+          if (info === undefined) throw new Error('benchRound3: expected spill info')
+        }
+        await spillManager.flush(sid)
+      } finally {
+        spillManager.cleanupSessionSpill(sid)
+      }
+    }
+    try {
+      await runSpillBatch()
+      const spillTimes: number[] = []
+      for (let r = 0; r < 10; r += 1) {
+        const t0 = performance.now()
+        await runSpillBatch()
+        spillTimes.push(performance.now() - t0)
+      }
+      metrics.push(summarize(
+        'r3.pruner_spill_40x16kb_ms',
+        'ms',
+        spillTimes,
+        'AutoSpillManager (default async mode, maxConcurrency=8) maybeSpillOriginalContent'
+          + ' + flush() barrier over 40 x 16 KiB outputs (spillDir: auto)',
+      ))
+    } finally {
+      spillManager.dispose()
+    }
+  } finally {
+    await sessCtx.fiber.dispose()
+  }
+  return metrics
+}
+
 async function main(): Promise<void> {
   const { values } = parseArgs({
     options: {
@@ -737,6 +1117,9 @@ async function main(): Promise<void> {
       break
     case 2:
       metrics = await benchRound2()
+      break
+    case 3:
+      metrics = await benchRound3()
       break
     default:
       throw new Error(`bench-avenlo-opt: round ${String(round)} is not wired yet`)

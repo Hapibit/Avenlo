@@ -2,7 +2,7 @@
  * Deterministic, zero-LLM Factory-style compaction fidelity & context-economics
  * probe benchmark (`scripts/eval-compaction-probes.ts`).
  *
- * Proves 6 quantitative compaction & long-horizon invariants:
+ * Proves 8 quantitative compaction & long-horizon invariants:
  * - P1: Reversible spill-to-disk lossless recovery of omitted middle lines
  * - P2: Protected tool immunity (`avenlo_memory_*`, goal, todo, plan)
  * - P3: Error-preserving tail masking (unresolved 3x tail vs resolved compact)
@@ -14,6 +14,10 @@
  * - P6: Layer-1 context economics (>=60% reduction, 0 LLM calls via adapter spy,
  *       2,000-turn aged prune latency <25ms, stale-read + superseded-search +
  *       `compaction/prune` + temp spill cleanup verification)
+ * - P7: >6k-char anchor overflow Tier-1 priority (spill locators, unresolved open errors,
+ *       and rejected approaches survive 100% under heavy >8k-char Tier-2 noise within <=6000 cap)
+ * - P8: Async spill flush barrier + `avenlo_observe_*` privacy no-spill + CJK-interleaved
+ *       AgentFold (`selectProactiveFoldRange` / `selectMarathonPrefixFoldRange`) zero-orphan pairs
  *
  * Usage:
  *   pnpm exec tsx scripts/eval-compaction-probes.ts [--json]
@@ -65,6 +69,10 @@ import {
   type CompactionProbesReport,
   type ProbeOutcome,
 } from './eval-compaction-probes-harness.ts'
+import {
+  runP7AnchorOverflowPriority,
+  runP8SpillBarrierAndCjkFold,
+} from './eval-compaction-probes-opt.ts'
 
 export type { CompactionProbeResult, CompactionProbesReport }
 
@@ -853,7 +861,7 @@ async function runP6Layer1Economics(): Promise<ProbeOutcome> {
 }
 
 /**
- * Execute all 6 deterministic compaction fidelity and context-economics probes.
+ * Execute all 8 deterministic compaction fidelity and context-economics probes.
  * @returns Structured benchmark report with exact per-probe metrics and pass/fail verdicts.
  */
 export async function runCompactionProbes(): Promise<CompactionProbesReport> {
@@ -865,6 +873,8 @@ export async function runCompactionProbes(): Promise<CompactionProbesReport> {
     await runP4AnchoredPromptContract(),
     await runP5TailTaskAnchor(),
     await runP6Layer1Economics(),
+    runP7AnchorOverflowPriority(),
+    await runP8SpillBarrierAndCjkFold(),
   ]
   const probes = outcomes.map(o => o.probe)
   const passedProbes = probes.filter(p => p.passed).length

@@ -126,6 +126,49 @@ const SEARCH_TRUNCATION_RE = new RegExp(
 
 const JSON_ARRAY_PREFIX_RE = /^\[\s*(?:\{|"|\[)/u
 
+const POSITIVE_INT_RE = /^[1-9]\d*$/
+const NON_NEGATIVE_INT_RE = /^(?:0|[1-9]\d*)$/
+const PATH_TAG_RE = /^\s*<path>([^<\r\n]+)<\/path>/
+const TRUNCATION_FOOTER_RE = /\boutput capped\b|\btruncated\b/i
+const CAPPED_FOOTER_RE = /(?:^|\r?\n)\(Output capped\. Showing lines (\d+)-(\d+)\.[^\r\n]*\)\s*(?:<\/content>\s*)?$/
+const SHOWING_FOOTER_RE = /(?:^|\r?\n)\(Showing lines (\d+)-(\d+) of (\d+)\.[^\r\n]*\)\s*(?:<\/content>\s*)?$/
+const EOF_FOOTER_RE = /(?:^|\r?\n)\(End of file - total (\d+) lines\)\s*(?:<\/content>\s*)?$/
+const DRIVE_PREFIX_RE = /^[a-z]:\//i
+const GREP_FOUND_RE = /^Found (?:\d+ of )?\d+ match(?:es)?$/u
+const GREP_LINE_RE = /^Line \d+: /u
+const UNICODE_WS_RE = /\s/
+
+function isAsciiWhitespace(code: number): boolean {
+  return code === 32 || code === 10 || code === 13 || code === 9 || code === 11 || code === 12
+}
+
+function trimEndIndex(text: string, limit = text.length): number {
+  let end = limit
+  while (end > 0) {
+    const code = text.charCodeAt(end - 1)
+    if (isAsciiWhitespace(code)) {
+      end -= 1
+      continue
+    }
+    if (code >= 128 && UNICODE_WS_RE.test(text.charAt(end - 1))) {
+      end -= 1
+      continue
+    }
+    break
+  }
+  return end
+}
+
+function hasNonWhitespace(text: string, start: number, end: number): boolean {
+  for (let i = start; i < end; i += 1) {
+    const code = text.charCodeAt(i)
+    if (isAsciiWhitespace(code)) continue
+    if (code >= 128 && UNICODE_WS_RE.test(text.charAt(i))) continue
+    return true
+  }
+  return false
+}
+
 /**
  * Type guard verifying `value` is a non-null, non-array object record.
  * @param value - arbitrary unknown value.
@@ -157,7 +200,7 @@ export function parsePositiveInt(value: unknown): number | undefined {
   }
   if (typeof value === 'string') {
     const trimmed = value.trim()
-    if (/^[1-9]\d*$/.test(trimmed)) {
+    if (POSITIVE_INT_RE.test(trimmed)) {
       const parsed = Number(trimmed)
       return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : undefined
     }
@@ -176,7 +219,7 @@ export function parseNonNegativeInt(value: unknown): number | undefined {
   }
   if (typeof value === 'string') {
     const trimmed = value.trim()
-    if (/^(?:0|[1-9]\d*)$/.test(trimmed)) {
+    if (NON_NEGATIVE_INT_RE.test(trimmed)) {
       const parsed = Number(trimmed)
       return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined
     }
@@ -209,7 +252,12 @@ function canonicalizeValue(value: unknown): unknown {
     for (const key of Object.keys(value).sort()) {
       const field = value[key]
       if (field !== undefined) {
-        sorted[key] = canonicalizeValue(field)
+        Object.defineProperty(sorted, key, {
+          value: canonicalizeValue(field),
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        })
       }
     }
     return sorted
@@ -368,9 +416,14 @@ export function normalizeFilePath(rawPath: string): string {
   }
   if (
     normalized.length > 1
-    && normalized.endsWith('/')
+    && normalized.charCodeAt(normalized.length - 1) === 47
     && normalized !== '//'
-    && !/^[a-z]:\/$/.test(normalized)
+    && !(
+      normalized.length === 3
+      && normalized.charCodeAt(1) === 58
+      && normalized.charCodeAt(0) >= 97
+      && normalized.charCodeAt(0) <= 122
+    )
   ) {
     normalized = normalized.slice(0, -1)
   }
@@ -391,15 +444,23 @@ export function extractFilePath(
   args: Record<string, unknown>,
   parsedJson?: Record<string, unknown>,
 ): { readonly displayPath: string; readonly normalizedPath: string } | undefined {
-  const metaPath = isPlainRecord(meta) ? trimNonEmptyString(meta['path']) : undefined
-  const tagMatch = /^\s*<path>([^<\r\n]+)<\/path>/.exec(text)
-  const tagPath = tagMatch === null ? undefined : trimNonEmptyString(tagMatch[1])
-  const argPath = trimNonEmptyString(args['file_path'])
-    ?? trimNonEmptyString(args['path'])
-    ?? trimNonEmptyString(args['filePath'])
-  const jsonPath = parsedJson !== undefined ? trimNonEmptyString(parsedJson['path']) : undefined
+  let rawPath = isPlainRecord(meta) ? trimNonEmptyString(meta['path']) : undefined
+  if (rawPath === undefined && text.length > 0) {
+    const c0 = text.charCodeAt(0)
+    if (c0 === 60 || c0 <= 32 || c0 >= 128) {
+      const tagMatch = PATH_TAG_RE.exec(text)
+      if (tagMatch !== null) {
+        rawPath = trimNonEmptyString(tagMatch[1])
+      }
+    }
+  }
+  if (rawPath === undefined) {
+    rawPath = trimNonEmptyString(args['file_path'])
+      ?? trimNonEmptyString(args['path'])
+      ?? trimNonEmptyString(args['filePath'])
+      ?? (parsedJson !== undefined ? trimNonEmptyString(parsedJson['path']) : undefined)
+  }
 
-  const rawPath = metaPath ?? tagPath ?? argPath ?? jsonPath
   if (rawPath === undefined) return undefined
   const normalizedPath = normalizeFilePath(rawPath)
   if (normalizedPath.length === 0) return undefined
@@ -425,10 +486,10 @@ export function pathBasename(normalizedPath: string): string {
 export function pathMatchesTarget(candidate: string, target: string): boolean {
   if (candidate === target) return true
   if (candidate.length === 0 || target.length === 0) return false
-  if (candidate.includes('/') && !target.startsWith('/') && !/^[a-z]:\//i.test(target) && candidate.endsWith(`/${target}`)) {
+  if (candidate.includes('/') && !target.startsWith('/') && !DRIVE_PREFIX_RE.test(target) && candidate.endsWith(`/${target}`)) {
     return true
   }
-  if (target.includes('/') && !candidate.startsWith('/') && !/^[a-z]:\//i.test(candidate) && target.endsWith(`/${candidate}`)) {
+  if (target.includes('/') && !candidate.startsWith('/') && !DRIVE_PREFIX_RE.test(candidate) && target.endsWith(`/${candidate}`)) {
     return true
   }
   return false
@@ -482,14 +543,16 @@ export function extractKbReadMetadata(
  * @param args - parsed tool arguments.
  * @param parsedJson - optional parsed JSON payload.
  * @param text - concatenated tool-result text.
+ * @param hasPruneMarker - optional precomputed `text.includes(PRUNE_MARKER)` result.
  * @returns inclusive line range, or `undefined` when pruned or invalid.
  */
 export function extractKbReadLineRange(
   args: Record<string, unknown>,
   parsedJson: Record<string, unknown> | undefined,
   text: string,
+  hasPruneMarker?: boolean,
 ): LineRange | undefined {
-  if (text.includes(PRUNE_MARKER)) return undefined
+  if (hasPruneMarker ?? text.includes(PRUNE_MARKER)) return undefined
   const start = parsePositiveInt(args['start_line'] ?? args['startLine'])
     ?? (parsedJson !== undefined ? parsePositiveInt(parsedJson['startLine']) : undefined)
   const end = parsePositiveInt(args['end_line'] ?? args['endLine'])
@@ -507,15 +570,28 @@ export function extractKbReadLineRange(
 }
 
 function hasTruncationFooter(text: string): boolean {
-  let trimmed = text.trimEnd()
-  if (trimmed.endsWith('</content>')) {
-    trimmed = trimmed.slice(0, -'</content>'.length).trimEnd()
+  let end = trimEndIndex(text)
+  if (end >= 10 && text.startsWith('</content>', end - 10)) {
+    end = trimEndIndex(text, end - 10)
   }
-  if (trimmed.length === 0) return false
-  const tailWindow = trimmed.length > 512 ? trimmed.slice(trimmed.length - 512) : trimmed
-  const lines = tailWindow.split(/\r?\n/).filter(line => line.trim().length > 0)
-  const footerSample = lines.slice(-2).join('\n')
-  return /\boutput capped\b|\btruncated\b/i.test(footerSample)
+  if (end === 0) return false
+  const windowStart = end > 512 ? end - 512 : 0
+  let pos = end
+  let nonEmptyCount = 0
+  while (pos > windowStart && nonEmptyCount < 2) {
+    const nl = text.lastIndexOf('\n', pos - 1)
+    const lineStart = nl >= windowStart ? nl + 1 : windowStart
+    const lineEnd = pos > lineStart && text.charCodeAt(pos - 1) === 13 ? pos - 1 : pos
+    if (hasNonWhitespace(text, lineStart, lineEnd)) {
+      nonEmptyCount += 1
+      if (TRUNCATION_FOOTER_RE.test(text.slice(lineStart, lineEnd))) {
+        return true
+      }
+    }
+    if (nl < windowStart) break
+    pos = nl
+  }
+  return false
 }
 
 function extractMetaLineRange(meta: unknown): LineRange | undefined {
@@ -564,36 +640,44 @@ function extractFooterLineRange(text: string, args: Record<string, unknown>): {
   readonly matched: boolean
   readonly range: LineRange | undefined
 } {
-  const trimmed = text.trimEnd()
-  if (trimmed.length === 0) return { matched: false, range: undefined }
-  let tailWindow = trimmed
-  if (trimmed.length > FOOTER_TAIL_WINDOW_CHARS) {
-    const firstNewline = trimmed.indexOf('\n', trimmed.length - FOOTER_TAIL_WINDOW_CHARS)
-    if (firstNewline === -1) return { matched: false, range: undefined }
-    tailWindow = trimmed.slice(firstNewline)
+  const end = trimEndIndex(text)
+  if (end === 0) return { matched: false, range: undefined }
+  // All three recognized footer formats end with ')' or '</content>'.
+  const lastCode = text.charCodeAt(end - 1)
+  if (lastCode !== 41 && lastCode !== 62) {
+    return { matched: false, range: undefined }
   }
 
-  const cappedMatch = /(?:^|\r?\n)\(Output capped\. Showing lines (\d+)-(\d+)\.[^\r\n]*\)\s*(?:<\/content>\s*)?$/.exec(tailWindow)
+  let tailWindow: string
+  if (end > FOOTER_TAIL_WINDOW_CHARS) {
+    const firstNewline = text.indexOf('\n', end - FOOTER_TAIL_WINDOW_CHARS)
+    if (firstNewline === -1 || firstNewline >= end) return { matched: false, range: undefined }
+    tailWindow = text.slice(firstNewline, end)
+  } else {
+    tailWindow = end === text.length ? text : text.slice(0, end)
+  }
+
+  const cappedMatch = CAPPED_FOOTER_RE.exec(tailWindow)
   if (cappedMatch !== null) {
     const start = parsePositiveInt(cappedMatch[1])
-    const end = parsePositiveInt(cappedMatch[2])
+    const rangeEnd = parsePositiveInt(cappedMatch[2])
     return {
       matched: true,
-      range: start !== undefined && end !== undefined && end >= start ? { start, end } : undefined,
+      range: start !== undefined && rangeEnd !== undefined && rangeEnd >= start ? { start, end: rangeEnd } : undefined,
     }
   }
 
-  const showingMatch = /(?:^|\r?\n)\(Showing lines (\d+)-(\d+) of (\d+)\.[^\r\n]*\)\s*(?:<\/content>\s*)?$/.exec(tailWindow)
+  const showingMatch = SHOWING_FOOTER_RE.exec(tailWindow)
   if (showingMatch !== null) {
     const start = parsePositiveInt(showingMatch[1])
-    const end = parsePositiveInt(showingMatch[2])
+    const rangeEnd = parsePositiveInt(showingMatch[2])
     return {
       matched: true,
-      range: start !== undefined && end !== undefined && end >= start ? { start, end } : undefined,
+      range: start !== undefined && rangeEnd !== undefined && rangeEnd >= start ? { start, end: rangeEnd } : undefined,
     }
   }
 
-  const eofMatch = /(?:^|\r?\n)\(End of file - total (\d+) lines\)\s*(?:<\/content>\s*)?$/.exec(tailWindow)
+  const eofMatch = EOF_FOOTER_RE.exec(tailWindow)
   if (eofMatch !== null) {
     const total = parsePositiveInt(eofMatch[1])
     if (total === undefined) return { matched: true, range: undefined }
@@ -604,8 +688,12 @@ function extractFooterLineRange(text: string, args: Record<string, unknown>): {
   return { matched: false, range: undefined }
 }
 
-function extractArgLineRange(text: string, args: Record<string, unknown>): LineRange | undefined {
-  if (text.includes(PRUNE_MARKER) || hasTruncationFooter(text)) {
+function extractArgLineRange(
+  text: string,
+  args: Record<string, unknown>,
+  hasPruneMarker?: boolean,
+): LineRange | undefined {
+  if ((hasPruneMarker ?? text.includes(PRUNE_MARKER)) || hasTruncationFooter(text)) {
     return undefined
   }
   const rawViewRange: unknown = args['view_range'] ?? args['viewRange']
@@ -648,18 +736,20 @@ function extractArgLineRange(text: string, args: Record<string, unknown>): LineR
  * @param meta - structured `tool/result` event metadata.
  * @param text - concatenated tool-result text.
  * @param args - parsed tool call arguments.
+ * @param hasPruneMarker - optional precomputed `text.includes(PRUNE_MARKER)` result.
  * @returns covered inclusive line interval or `undefined` when incomplete/unresolvable.
  */
 export function extractReadLineRange(
   meta: unknown,
   text: string,
   args: Record<string, unknown>,
+  hasPruneMarker?: boolean,
 ): LineRange | undefined {
   const fromMeta = extractMetaLineRange(meta)
   if (fromMeta !== undefined) return fromMeta
   const fromFooter = extractFooterLineRange(text, args)
   if (fromFooter.matched) return fromFooter.range
-  return extractArgLineRange(text, args)
+  return extractArgLineRange(text, args, hasPruneMarker)
 }
 
 /**
@@ -676,11 +766,11 @@ export function isIntactSearchWitness(
   parsedJson?: Record<string, unknown>,
 ): boolean {
   if (text.length === 0) return false
+  if (isPlainRecord(meta) && meta['truncated'] === true) return false
   if (isOmissionNotice(text)) return false
   if (text.includes(PRUNE_MARKER)) return false
   if (hasTruncationFooter(text)) return false
   if (SEARCH_TRUNCATION_RE.test(text)) return false
-  if (isPlainRecord(meta) && meta['truncated'] === true) return false
 
   const trimmed = text.trim()
   if (trimmed.length === 0) return false
@@ -784,8 +874,8 @@ export function extractSearchMatchedPaths(
         line.length === 0
         || line === 'No matches found'
         || line === '[... tool result middle pruned ...]'
-        || /^Found (?:\d+ of )?\d+ match(?:es)?$/u.test(line)
-        || /^Line \d+: /u.test(line)
+        || GREP_FOUND_RE.test(line)
+        || GREP_LINE_RE.test(line)
         || line.startsWith('(Full grep result stored at:')
         || line.startsWith('(The complete result ')
       ) {
@@ -820,25 +910,25 @@ export function canonicalSearchArgsKey(toolName: string, args: Record<string, un
       const multiline = args['multiline'] === true
       const contextLines = parseNonNegativeInt(args['context_lines']) ?? 0
       const maxResults = parsePositiveInt(args['max_results']) ?? 0
-      return canonicalJsonString({
-        toolName,
-        pattern,
-        path: pathNorm,
-        include,
-        output_mode: outputMode,
+      return JSON.stringify({
         case_insensitive: caseInsensitive,
         case_sensitive: caseSensitive,
-        fixed_strings: fixedStrings,
-        multiline,
         context_lines: contextLines,
+        fixed_strings: fixedStrings,
+        include,
         max_results: maxResults,
+        multiline,
+        output_mode: outputMode,
+        path: pathNorm,
+        pattern,
+        toolName,
       })
     }
     case 'glob': {
       const pattern = trimNonEmptyString(args['pattern']) ?? ''
       const rawPath = trimNonEmptyString(args['path'])
       const pathNorm = rawPath === undefined ? '' : normalizeFilePath(rawPath)
-      return canonicalJsonString({ toolName, pattern, path: pathNorm })
+      return JSON.stringify({ path: pathNorm, pattern, toolName })
     }
     case 'avenlo_kb_search': {
       const query = trimNonEmptyString(args['query']) ?? ''
@@ -846,13 +936,13 @@ export function canonicalSearchArgsKey(toolName: string, args: Record<string, un
       const pathPrefix = rawPrefix === undefined ? '' : normalizeFilePath(rawPrefix)
       const libraryId = trimNonEmptyString(args['library_id']) ?? ''
       const topK = parsePositiveInt(args['top_k']) ?? 6
-      return canonicalJsonString({ toolName, query, path_prefix: pathPrefix, library_id: libraryId, top_k: topK })
+      return JSON.stringify({ library_id: libraryId, path_prefix: pathPrefix, query, toolName, top_k: topK })
     }
     case 'avenlo_kb_outline': {
       const rawPath = trimNonEmptyString(args['path'])
       const pathNorm = rawPath === undefined ? '' : normalizeFilePath(rawPath)
       const libraryId = trimNonEmptyString(args['library_id']) ?? ''
-      return canonicalJsonString({ toolName, path: pathNorm, library_id: libraryId })
+      return JSON.stringify({ library_id: libraryId, path: pathNorm, toolName })
     }
     case 'avenlo_memory_search': {
       const query = trimNonEmptyString(args['query']) ?? ''
@@ -861,14 +951,14 @@ export function canonicalSearchArgsKey(toolName: string, args: Record<string, un
       const topic = trimNonEmptyString(args['topic']) ?? ''
       const crossWorkspace = args['cross_workspace'] === true
       const limit = parsePositiveInt(args['limit']) ?? 5
-      return canonicalJsonString({
-        toolName,
-        query,
+      return JSON.stringify({
         category,
-        domain,
-        topic,
         cross_workspace: crossWorkspace,
+        domain,
         limit,
+        query,
+        toolName,
+        topic,
       })
     }
     default:
@@ -968,7 +1058,7 @@ function extractShellCheckTargets(
         normalizedWorkdir.length > 0
         && norm.length > 0
         && !norm.startsWith('/')
-        && !/^[a-z]:\//i.test(norm)
+        && !DRIVE_PREFIX_RE.test(norm)
       ) {
         norm = normalizeFilePath(`${normalizedWorkdir}/${norm}`)
       }

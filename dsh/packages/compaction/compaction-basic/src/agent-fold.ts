@@ -87,6 +87,8 @@ export interface SelectProactiveFoldOptions {
   readonly retainRecentSubtasks?: number
   /** Optional override forcing `'granular'` or `'deep'` selection mode. */
   readonly preferredMode?: CompactionFoldMode
+  /** Pre-computed subtask spans from {@link detectSubtaskSpans} to avoid rescanning the surface. */
+  readonly spans?: readonly SubtaskSpan[]
 }
 
 /** Selection options for single-span marathon prefix folding via {@link selectMarathonPrefixFoldRange}. */
@@ -99,6 +101,8 @@ export interface SelectMarathonFoldOptions {
   readonly minBatches?: number
   /** Number of trailing balanced assistant-tool-call batches kept verbatim. Defaults to `3`. */
   readonly retainRecentSteps?: number
+  /** Pre-computed subtask spans from {@link detectSubtaskSpans} to avoid rescanning the surface. */
+  readonly spans?: readonly SubtaskSpan[]
 }
 
 /** Selected proactive subtask fold range ready for {@link compactSurfaceRegion}. */
@@ -111,9 +115,9 @@ export interface ProactiveFoldSelection {
   readonly spanCount: number
 }
 
-function isSystemHeadEvent(session: Session, headSeq: SessionSeq): boolean {
-  // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
-  return session.eventAt(headSeq)!.type === 'system/message'
+function readSurfaceEvent(session: Session, seq: SessionSeq): SessionEvent | undefined {
+  // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
+  return session.eventAt(seq)
 }
 
 /** Explicit whitelist of user-authored / user-scheduled turn origins that start a new subtask span. */
@@ -130,26 +134,6 @@ const SUBTASK_START_SOURCE_KINDS: ReadonlySet<string> = new Set([
   'webhook',
 ])
 
-function isCompactCheckpointEvent(event: SessionEvent): boolean {
-  if (event.type !== 'user/message') return false
-  const source: { readonly kind: string } = event.data.source
-  return source.kind === 'compact-checkpoint'
-}
-
-function isUserSubtaskStartEvent(event: SessionEvent): boolean {
-  if (event.type !== 'user/message') return false
-  const source: { readonly kind: string } = event.data.source
-  return SUBTASK_START_SOURCE_KINDS.has(source.kind)
-}
-
-function isNonSubtaskContextUserEvent(event: SessionEvent): boolean {
-  return event.type === 'user/message' && !isCompactCheckpointEvent(event) && !isUserSubtaskStartEvent(event)
-}
-
-function isSpanStartEvent(event: SessionEvent): boolean {
-  return isUserSubtaskStartEvent(event) || isCompactCheckpointEvent(event)
-}
-
 function countToolCallsInEvent(event: SessionEvent): number {
   if (event.type !== 'assistant/message') return 0
   let count = 0
@@ -157,6 +141,23 @@ function countToolCallsInEvent(event: SessionEvent): number {
     if (block.type === 'tool-call') count += 1
   }
   return count
+}
+
+function computeKeepFromIdx(
+  pricedNodes: TokenMeasurement['nodes'],
+  retainTokens: number,
+): number {
+  let keepFromIdx = pricedNodes.length
+  if (retainTokens <= 0) return keepFromIdx
+  let accumulated = 0
+  for (let idx = pricedNodes.length - 1; idx >= 0; idx -= 1) {
+    const node = pricedNodes[idx]
+    if (node === undefined) continue
+    accumulated += node.tokens
+    keepFromIdx = idx
+    if (accumulated >= retainTokens) break
+  }
+  return keepFromIdx
 }
 
 /**
@@ -171,95 +172,110 @@ export function detectSubtaskSpans(
   measurement: TokenMeasurement,
 ): readonly SubtaskSpan[] {
   const pricedNodes = measurement.nodes
-  if (pricedNodes.length === 0) return []
+  const nodeCount = pricedNodes.length
+  if (nodeCount === 0) return []
 
   const surfaceNodes = session.surface.nodes
-  if (surfaceNodes.length !== pricedNodes.length
-    || surfaceNodes.some((seq, index) => seq !== pricedNodes[index]?.seq)) {
+  if (surfaceNodes.length !== nodeCount) {
     throw /* plain-error: surface/measurement mismatch guard matching selectCompactableRange. */ new Error(
       'compaction: token-meter surface does not match the current session surface',
     )
   }
-
-  // oxlint-disable-next-line typescript/no-non-null-assertion
-  const firstIdx = isSystemHeadEvent(session, surfaceNodes[0]!) ? 1 : 0
-  if (firstIdx >= surfaceNodes.length) return []
-
-  const boundaryStarts: number[] = []
-  for (let idx = firstIdx; idx < surfaceNodes.length; idx += 1) {
-    // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
-    const event = session.eventAt(surfaceNodes[idx]!)!
-    if (isSpanStartEvent(event)) {
-      boundaryStarts.push(idx)
+  for (let index = 0; index < nodeCount; index += 1) {
+    if (surfaceNodes[index] !== pricedNodes[index]?.seq) {
+      throw /* plain-error: surface/measurement mismatch guard matching selectCompactableRange. */ new Error(
+        'compaction: token-meter surface does not match the current session surface',
+      )
     }
   }
 
-  const hasNonTransientNode = (startIdx: number, endIdx: number): boolean => {
-    for (let idx = startIdx; idx <= endIdx; idx += 1) {
-      // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
-      if (!isNonSubtaskContextUserEvent(session.eventAt(surfaceNodes[idx]!)!)) return true
-    }
-    return false
-  }
-
-  const rawRanges: { readonly startIdx: number; readonly endIdx: number }[] = []
-  if (boundaryStarts.length === 0) {
-    if (hasNonTransientNode(firstIdx, surfaceNodes.length - 1)) {
-      rawRanges.push({ startIdx: firstIdx, endIdx: surfaceNodes.length - 1 })
-    }
-  } else {
-    // oxlint-disable-next-line typescript/no-non-null-assertion
-    const firstBoundaryIdx = boundaryStarts[0]!
-    if (firstBoundaryIdx > firstIdx && hasNonTransientNode(firstIdx, firstBoundaryIdx - 1)) {
-      rawRanges.push({ startIdx: firstIdx, endIdx: firstBoundaryIdx - 1 })
-    }
-    for (let i = 0; i < boundaryStarts.length; i += 1) {
-      // oxlint-disable-next-line typescript/no-non-null-assertion
-      const startIdx = boundaryStarts[i]!
-      const nextStart = boundaryStarts[i + 1]
-      const endIdx = nextStart === undefined ? surfaceNodes.length - 1 : nextStart - 1
-      if (startIdx <= endIdx) {
-        rawRanges.push({ startIdx, endIdx })
-      }
-    }
-  }
+  const headSeq = surfaceNodes[0]
+  if (headSeq === undefined) return []
+  const headEvent = readSurfaceEvent(session, headSeq)
+  const firstIdx = headEvent?.type === 'system/message' ? 1 : 0
+  if (firstIdx >= nodeCount) return []
 
   const spans: SubtaskSpan[] = []
-  for (let i = 0; i < rawRanges.length; i += 1) {
-    // oxlint-disable-next-line typescript/no-non-null-assertion
-    const { startIdx, endIdx } = rawRanges[i]!
-    // oxlint-disable-next-line typescript/no-non-null-assertion
-    const start = surfaceNodes[startIdx]!
-    // oxlint-disable-next-line typescript/no-non-null-assertion
-    const end = surfaceNodes[endIdx]!
-    let tokens = 0
-    let toolCallCount = 0
-    let hasCheckpoint = false
-    for (let idx = startIdx; idx <= endIdx; idx += 1) {
-      // oxlint-disable-next-line typescript/no-non-null-assertion
-      tokens += pricedNodes[idx]!.tokens
-      // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
-      const event = session.eventAt(surfaceNodes[idx]!)!
-      toolCallCount += countToolCallsInEvent(event)
-      if (!hasCheckpoint && isCompactCheckpointEvent(event)) {
-        hasCheckpoint = true
-      }
-    }
+  let spanStartIdx = firstIdx
+  let spanStartedByBoundary = false
+  let spanHasNonTransient = false
+  let spanTokens = 0
+  let spanToolCalls = 0
+  let spanHasCheckpoint = false
+
+  const flushSpan = (endIdx: number, isFinal: boolean): void => {
+    if (endIdx < spanStartIdx || (!spanStartedByBoundary && !spanHasNonTransient)) return
+    const start = surfaceNodes[spanStartIdx]
+    const end = surfaceNodes[endIdx]
+    if (start === undefined || end === undefined) return
     const balanced = toolPairingBalancedBefore(session, start) && toolPairingBalancedAfter(session, end)
     spans.push({
-      index: i,
-      startIdx,
+      index: spans.length,
+      startIdx: spanStartIdx,
       endIdx,
       start,
       end,
-      nodeCount: endIdx - startIdx + 1,
-      tokens,
-      toolCallCount,
-      hasCheckpoint,
-      completed: balanced && i < rawRanges.length - 1,
+      nodeCount: endIdx - spanStartIdx + 1,
+      tokens: spanTokens,
+      toolCallCount: spanToolCalls,
+      hasCheckpoint: spanHasCheckpoint,
+      completed: !isFinal && balanced,
     })
   }
+
+  for (let idx = firstIdx; idx < nodeCount; idx += 1) {
+    const seq = surfaceNodes[idx]
+    const pricedNode = pricedNodes[idx]
+    if (seq === undefined || pricedNode === undefined) continue
+    const event = idx === 0 ? headEvent : readSurfaceEvent(session, seq)
+
+    let isCheckpoint = false
+    let isSpanStart = false
+    let isTransientUser = false
+    let toolCalls = 0
+    if (event !== undefined) {
+      if (event.type === 'user/message') {
+        const source: { readonly kind: string } = event.data.source
+        isCheckpoint = source.kind === 'compact-checkpoint'
+        isSpanStart = isCheckpoint || SUBTASK_START_SOURCE_KINDS.has(source.kind)
+        isTransientUser = !isSpanStart
+      } else if (event.type === 'assistant/message') {
+        toolCalls = countToolCallsInEvent(event)
+      }
+    }
+
+    if (isSpanStart) {
+      if (idx > spanStartIdx) {
+        flushSpan(idx - 1, false)
+      }
+      spanStartIdx = idx
+      spanStartedByBoundary = true
+      spanHasNonTransient = true
+      spanTokens = 0
+      spanToolCalls = 0
+      spanHasCheckpoint = false
+    } else if (!spanStartedByBoundary && !spanHasNonTransient && !isTransientUser) {
+      spanHasNonTransient = true
+    }
+
+    spanTokens += pricedNode.tokens
+    spanToolCalls += toolCalls
+    if (isCheckpoint) {
+      spanHasCheckpoint = true
+    }
+  }
+
+  flushSpan(nodeCount - 1, true)
   return spans
+}
+
+interface EligibleRun {
+  first: SubtaskSpan
+  last: SubtaskSpan
+  spanCount: number
+  tokens: number
+  toolCallCount: number
+  checkpointCount: number
 }
 
 /**
@@ -275,7 +291,7 @@ export function selectProactiveFoldRange(
   measurement: TokenMeasurement,
   options: SelectProactiveFoldOptions,
 ): ProactiveFoldSelection | null {
-  const spans = detectSubtaskSpans(session, measurement)
+  const spans = options.spans ?? detectSubtaskSpans(session, measurement)
   if (spans.length < 2) return null
 
   const minSpanTokens = Math.max(1, Math.trunc(options.minSpanTokens ?? DEFAULT_PROACTIVE_FOLD_CONFIG.minSpanTokens))
@@ -283,27 +299,9 @@ export function selectProactiveFoldRange(
   const retainRecentSubtasks = Math.max(1, Math.trunc(options.retainRecentSubtasks ?? DEFAULT_PROACTIVE_FOLD_CONFIG.retainRecentSubtasks))
   const retainTokens = Math.max(0, Math.trunc(options.retainTokens))
 
-  const pricedNodes = measurement.nodes
-  let keepFromIdx = pricedNodes.length
-  if (retainTokens > 0) {
-    let accumulated = 0
-    for (let idx = pricedNodes.length - 1; idx >= 0; idx -= 1) {
-      // oxlint-disable-next-line typescript/no-non-null-assertion
-      accumulated += pricedNodes[idx]!.tokens
-      keepFromIdx = idx
-      if (accumulated >= retainTokens) break
-    }
-  }
-
+  const keepFromIdx = computeKeepFromIdx(measurement.nodes, retainTokens)
   const maxCandidateIndex = spans.length - retainRecentSubtasks - 1
   if (maxCandidateIndex < 0) return null
-
-  const eligible = spans.filter(span => (
-    span.completed
-    && span.index <= maxCandidateIndex
-    && span.endIdx < keepFromIdx
-  ))
-  if (eligible.length === 0) return null
 
   const meetsGranularThreshold = (span: SubtaskSpan): boolean => (
     !span.hasCheckpoint
@@ -311,92 +309,104 @@ export function selectProactiveFoldRange(
       || span.tokens >= minSpanTokens * 2)
   )
 
-  const buildDeepSelection = (slice: readonly SubtaskSpan[]): ProactiveFoldSelection | null => {
-    if (slice.length === 0) return null
-    for (let i = 1; i < slice.length; i += 1) {
-      // oxlint-disable-next-line typescript/no-non-null-assertion
-      if (slice[i]!.index !== slice[i - 1]!.index + 1) return null
+  const granularOnly = options.preferredMode === 'granular'
+  let firstGranularPick: SubtaskSpan | undefined
+  const runs: EligibleRun[] = []
+  let activeRun: EligibleRun | undefined
+
+  for (const span of spans) {
+    if (!span.completed || span.index > maxCandidateIndex || span.endIdx >= keepFromIdx) {
+      continue
     }
-    // oxlint-disable-next-line typescript/no-non-null-assertion
-    const first = slice[0]!
-    // oxlint-disable-next-line typescript/no-non-null-assertion
-    const last = slice[slice.length - 1]!
-    if (!toolPairingBalancedBefore(session, first.start) || !toolPairingBalancedAfter(session, last.end)) {
+    if (firstGranularPick === undefined && meetsGranularThreshold(span)) {
+      firstGranularPick = span
+      if (granularOnly) {
+        return {
+          mode: 'granular',
+          start: span.start,
+          end: span.end,
+          estimatedTokens: span.tokens,
+          toolCallCount: span.toolCallCount,
+          spanCount: 1,
+        }
+      }
+    }
+    if (granularOnly) continue
+
+    if (activeRun !== undefined && activeRun.last.index === span.index - 1) {
+      activeRun.last = span
+      activeRun.spanCount += 1
+      activeRun.tokens += span.tokens
+      activeRun.toolCallCount += span.toolCallCount
+      if (span.hasCheckpoint) activeRun.checkpointCount += 1
+    } else {
+      activeRun = {
+        first: span,
+        last: span,
+        spanCount: 1,
+        tokens: span.tokens,
+        toolCallCount: span.toolCallCount,
+        checkpointCount: span.hasCheckpoint ? 1 : 0,
+      }
+      runs.push(activeRun)
+    }
+  }
+
+  if (granularOnly || runs.length === 0) return null
+
+  const buildDeepSelection = (run: EligibleRun): ProactiveFoldSelection | null => {
+    if (!toolPairingBalancedBefore(session, run.first.start) || !toolPairingBalancedAfter(session, run.last.end)) {
       return null
     }
-    const estimatedTokens = slice.reduce((sum, item) => sum + item.tokens, 0)
-    const toolCallCount = slice.reduce((sum, item) => sum + item.toolCallCount, 0)
-    if (estimatedTokens < minSpanTokens) return null
-    if (slice.length === 1 && !first.hasCheckpoint && toolCallCount < minToolCalls && estimatedTokens < minSpanTokens * 2) {
+    if (run.tokens < minSpanTokens) return null
+    if (
+      run.spanCount === 1
+      && !run.first.hasCheckpoint
+      && run.toolCallCount < minToolCalls
+      && run.tokens < minSpanTokens * 2
+    ) {
       return null
     }
     return {
       mode: 'deep',
-      start: first.start,
-      end: last.end,
-      estimatedTokens,
-      toolCallCount,
-      spanCount: slice.length,
-    }
-  }
-
-  const contiguousRuns: SubtaskSpan[][] = []
-  for (const span of eligible) {
-    const currentRun = contiguousRuns.at(-1)
-    if (currentRun !== undefined && currentRun.at(-1)?.index === span.index - 1) {
-      currentRun.push(span)
-    } else {
-      contiguousRuns.push([span])
-    }
-  }
-
-  if (options.preferredMode === 'granular') {
-    const pick = eligible.find(meetsGranularThreshold)
-    if (pick === undefined) return null
-    return {
-      mode: 'granular',
-      start: pick.start,
-      end: pick.end,
-      estimatedTokens: pick.tokens,
-      toolCallCount: pick.toolCallCount,
-      spanCount: 1,
+      start: run.first.start,
+      end: run.last.end,
+      estimatedTokens: run.tokens,
+      toolCallCount: run.toolCallCount,
+      spanCount: run.spanCount,
     }
   }
 
   if (options.preferredMode === 'deep') {
-    for (const run of contiguousRuns) {
+    for (const run of runs) {
       const deep = buildDeepSelection(run)
       if (deep !== null) return deep
     }
     return null
   }
 
-  for (const run of contiguousRuns) {
-    if (run.length < 2) continue
-    const checkpointCount = run.filter(item => item.hasCheckpoint).length
-    if (run[0]?.hasCheckpoint === true || checkpointCount >= 2) {
+  for (const run of runs) {
+    if (run.spanCount < 2) continue
+    if (run.first.hasCheckpoint || run.checkpointCount >= 2) {
       const deep = buildDeepSelection(run)
       if (deep !== null) return deep
     }
   }
 
-  const granularPick = eligible.find(meetsGranularThreshold)
-  if (granularPick !== undefined) {
+  if (firstGranularPick !== undefined) {
     return {
       mode: 'granular',
-      start: granularPick.start,
-      end: granularPick.end,
-      estimatedTokens: granularPick.tokens,
-      toolCallCount: granularPick.toolCallCount,
+      start: firstGranularPick.start,
+      end: firstGranularPick.end,
+      estimatedTokens: firstGranularPick.tokens,
+      toolCallCount: firstGranularPick.toolCallCount,
       spanCount: 1,
     }
   }
 
-  for (const run of contiguousRuns) {
-    if (run.length < 2) continue
-    const combinedTokens = run.reduce((sum, item) => sum + item.tokens, 0)
-    const combinedTools = run.reduce((sum, item) => sum + item.toolCallCount, 0)
-    if ((combinedTokens >= minSpanTokens && combinedTools >= minToolCalls) || combinedTokens >= minSpanTokens * 2) {
+  for (const run of runs) {
+    if (run.spanCount < 2) continue
+    if ((run.tokens >= minSpanTokens && run.toolCallCount >= minToolCalls) || run.tokens >= minSpanTokens * 2) {
       const deep = buildDeepSelection(run)
       if (deep !== null) return deep
     }
@@ -419,7 +429,7 @@ export function selectMarathonPrefixFoldRange(
   measurement: TokenMeasurement,
   options: SelectMarathonFoldOptions = {},
 ): ProactiveFoldSelection | null {
-  const spans = detectSubtaskSpans(session, measurement)
+  const spans = options.spans ?? detectSubtaskSpans(session, measurement)
   if (spans.length === 0) return null
 
   const span = spans.at(-1)
@@ -429,28 +439,31 @@ export function selectMarathonPrefixFoldRange(
   const minBatches = Math.max(retainRecentSteps + 1, Math.trunc(options.minBatches ?? 6))
   const retainTokens = Math.max(0, Math.trunc(options.retainTokens ?? 0))
 
+  if (span.toolCallCount < minBatches || span.tokens < minSpanTokens) return null
+
   const surfaceNodes = session.surface.nodes
   const pricedNodes = measurement.nodes
-  const batches: { readonly startIdx: number; readonly endIdx: number; readonly toolCallCount: number }[] = []
+  const batches: { readonly endIdx: number; readonly cumulativeToolCalls: number }[] = []
 
   let idx = span.startIdx
+  let cumulativeToolCalls = 0
   while (idx <= span.endIdx) {
-    // oxlint-disable-next-line typescript/no-non-null-assertion
-    const seq = surfaceNodes[idx]!
-    // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
-    const event = session.eventAt(seq)!
-    const toolCallCount = countToolCallsInEvent(event)
+    const seq = surfaceNodes[idx]
+    if (seq === undefined) break
+    const event = readSurfaceEvent(session, seq)
+    const toolCallCount = event === undefined ? 0 : countToolCallsInEvent(event)
     if (toolCallCount > 0 && toolPairingBalancedBefore(session, seq)) {
       let batchEndIdx = -1
       for (let j = idx; j <= span.endIdx; j += 1) {
-        // oxlint-disable-next-line typescript/no-non-null-assertion
-        if (toolPairingBalancedAfter(session, surfaceNodes[j]!)) {
+        const candidateSeq = surfaceNodes[j]
+        if (candidateSeq !== undefined && toolPairingBalancedAfter(session, candidateSeq)) {
           batchEndIdx = j
           break
         }
       }
       if (batchEndIdx !== -1) {
-        batches.push({ startIdx: idx, endIdx: batchEndIdx, toolCallCount })
+        cumulativeToolCalls += toolCallCount
+        batches.push({ endIdx: batchEndIdx, cumulativeToolCalls })
         idx = batchEndIdx + 1
         continue
       }
@@ -460,53 +473,39 @@ export function selectMarathonPrefixFoldRange(
 
   if (batches.length < minBatches) return null
 
-  let keepFromIdx = pricedNodes.length
-  if (retainTokens > 0) {
-    let accumulated = 0
-    for (let nodeIdx = pricedNodes.length - 1; nodeIdx >= 0; nodeIdx -= 1) {
-      // oxlint-disable-next-line typescript/no-non-null-assertion
-      accumulated += pricedNodes[nodeIdx]!.tokens
-      keepFromIdx = nodeIdx
-      if (accumulated >= retainTokens) break
-    }
-  }
+  const keepFromIdx = computeKeepFromIdx(pricedNodes, retainTokens)
 
   let foldBatchEnd = batches.length - retainRecentSteps - 1
   while (foldBatchEnd >= 0) {
-    // oxlint-disable-next-line typescript/no-non-null-assertion
-    if (batches[foldBatchEnd]!.endIdx < keepFromIdx) break
+    const batch = batches[foldBatchEnd]
+    if (batch !== undefined && batch.endIdx < keepFromIdx) break
     foldBatchEnd -= 1
   }
   if (foldBatchEnd < 0) return null
 
-  // oxlint-disable-next-line typescript/no-non-null-assertion
-  const lastFoldedBatch = batches[foldBatchEnd]!
+  const lastFoldedBatch = batches[foldBatchEnd]
+  if (lastFoldedBatch === undefined) return null
   const start = span.start
-  // oxlint-disable-next-line typescript/no-non-null-assertion
-  const end = surfaceNodes[lastFoldedBatch.endIdx]!
+  const end = surfaceNodes[lastFoldedBatch.endIdx]
+  if (end === undefined) return null
   if (!toolPairingBalancedBefore(session, start) || !toolPairingBalancedAfter(session, end)) {
     return null
   }
 
   let estimatedTokens = 0
   for (let nodeIdx = span.startIdx; nodeIdx <= lastFoldedBatch.endIdx; nodeIdx += 1) {
-    // oxlint-disable-next-line typescript/no-non-null-assertion
-    estimatedTokens += pricedNodes[nodeIdx]!.tokens
+    const node = pricedNodes[nodeIdx]
+    if (node === undefined) return null
+    estimatedTokens += node.tokens
   }
   if (estimatedTokens < minSpanTokens) return null
-
-  let foldedToolCalls = 0
-  for (let b = 0; b <= foldBatchEnd; b += 1) {
-    // oxlint-disable-next-line typescript/no-non-null-assertion
-    foldedToolCalls += batches[b]!.toolCallCount
-  }
 
   return {
     mode: span.hasCheckpoint ? 'deep' : 'granular',
     start,
     end,
     estimatedTokens,
-    toolCallCount: foldedToolCalls,
+    toolCallCount: lastFoldedBatch.cumulativeToolCalls,
     spanCount: 1,
   }
 }

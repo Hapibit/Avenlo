@@ -89,7 +89,7 @@ export const NO_SPILL_TOOL_PREFIXES: readonly string[] = deepFreeze([
  * @returns `true` when disk spilling is strictly forbidden for this tool.
  */
 export function isNoSpillToolName(toolName: string | undefined): boolean {
-  const normalized = toolName?.trim()
+  const normalized = toolName?.trim().toLowerCase()
   if (normalized === undefined || normalized.length === 0) return true
   for (const prefix of NO_SPILL_TOOL_PREFIXES) {
     if (normalized.startsWith(prefix)) return true
@@ -185,6 +185,44 @@ export function utf16IndexForCodePointOffset(text: string, targetCodePoints: num
   return utf16
 }
 
+const NT_DEVICE_PREFIX_RE = /^[\\/]{1,2}\?\?(?:[\\/]|$)/u
+const WIN32_DEVICE_NAMESPACE_RE = /^[\\/]{2}[.?](?:[\\/]|$)/u
+const UNC_BACKSLASH_RE = /^\\\\[^?\\]/u
+const UNC_SLASH_RE = /^\/\/[^/]/u
+const MIXED_UNC_RE = /^(?:\\\/|\/\\)[^\\/]/u
+
+/**
+ * Determine whether a raw spill path contains NUL bytes, Windows NT/Win32 device
+ * prefixes (`\??\`, `/??/`, `\\?\`, `\\.\`, `//?/`, `//./`), or UNC/SMB remote prefixes.
+ * @param raw - raw path string to inspect before resolution or filesystem calls.
+ * @returns `true` when the path is unsafe and must be rejected.
+ */
+export function isUnsafeSpillPath(raw: string): boolean {
+  if (raw.includes('\0')) return true
+  const trimmed = raw.trim()
+  return NT_DEVICE_PREFIX_RE.test(trimmed)
+    || WIN32_DEVICE_NAMESPACE_RE.test(trimmed)
+    || UNC_BACKSLASH_RE.test(trimmed)
+    || UNC_SLASH_RE.test(trimmed)
+    || MIXED_UNC_RE.test(trimmed)
+}
+
+/**
+ * Assert that a raw spill path does not contain NUL bytes, Windows NT/Win32 device
+ * prefixes, or UNC/SMB remote prefixes prior to `path.resolve` or `fs.lstat`.
+ * @param raw - raw path string to validate.
+ * @param label - optional context label included in the thrown error message.
+ * @throws when `raw` matches an unsafe device, UNC/SMB, or NUL-byte pattern.
+ */
+export function assertSafeSpillPath(raw: string, label: string = 'spill path'): void {
+  if (isUnsafeSpillPath(raw)) {
+    const printable = raw.replaceAll('\0', '\\0')
+    throw /* plain-error: reject unsafe device, UNC/SMB, or NUL-byte spill paths before fs calls. */ new Error(
+      `${label}: unsafe spill path rejected (device prefix, UNC/SMB share, or NUL byte): ${printable}`,
+    )
+  }
+}
+
 /**
  * Normalize `'auto'` or an explicit filesystem directory for reversible tool-result spilling.
  * `'auto'` stays symbolic so config resolution stays side-effect-free and each pruner lazily
@@ -206,7 +244,9 @@ export function normalizeSpillDir(raw: string | undefined, scope: string): strin
       `${scope}: spillDir must be a non-empty string`,
     )
   }
-  return trimmed === 'auto' ? 'auto' : resolve(trimmed)
+  if (trimmed === 'auto' && !raw.includes('\0')) return 'auto'
+  assertSafeSpillPath(raw, `${scope}: spillDir`)
+  return resolve(trimmed)
 }
 
 function normalizeProtectedToolNames(

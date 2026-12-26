@@ -14,7 +14,6 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { isDeepStrictEqual } from 'node:util'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { CompactionId } from '@deepseek-ai/dsh-compaction/types'
 import {
@@ -28,9 +27,9 @@ import type { CompactionResult } from '@deepseek-ai/dsh-compaction'
 import type { CommandId } from '@deepseek-ai/dsh-commands/types'
 import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError, createUserMessage, errorChain, freezeMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, Message, ToolResultMessage, UserMessage } from '@deepseek-ai/dsh-llm'
-import type { TokenMeasurement, TokenMeter } from '@deepseek-ai/dsh-token-meter'
+import type { TokenMeasurement, TokenMeter, TokenSurfaceNode } from '@deepseek-ai/dsh-token-meter'
 import { estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
-import { SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionSeq, type EpochHeader, type Session, type SessionEvent, type SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CompactionFoldMode } from './agent-fold.ts'
 import { fromCachedBareSummary, type CachedBareSummary } from './precompact.ts'
@@ -78,6 +77,112 @@ interface SurfaceSelection {
   readonly shadowedSeqs: readonly SessionSeq[]
 }
 
+/** Revision-stamped token measurement captured at one session log and surface state. */
+export interface MeasuredSurfaceSnapshot {
+  /** Unified token measurement priced at the captured revisions. */
+  readonly measurement: TokenMeasurement
+  /** Session log offset (`session.seq`) when the measurement was captured. */
+  readonly seq: SessionLogOffset
+  /** Surface replace generation when the measurement was captured. */
+  readonly replaceGeneration: number
+  /** Surface content generation when the measurement was captured. */
+  readonly contentGeneration: number
+  /** Request header override used for pricing, or `undefined` when priced against `session.requestHeader()`. */
+  readonly requestHeader: EpochHeader | undefined
+}
+
+/**
+ * Pair a token measurement with the session's current log and surface revisions.
+ * @param session - Session whose current revisions are stamped onto the snapshot.
+ * @param measurement - Unified token measurement captured for `session`.
+ * @param requestHeader - Optional effective request header override used to price `measurement`.
+ * @returns Revision-stamped snapshot safe for unchanged-revision reuse.
+ */
+export function captureSurfaceMeasurement(
+  session: Session,
+  measurement: TokenMeasurement,
+  requestHeader?: EpochHeader,
+): MeasuredSurfaceSnapshot {
+  return {
+    measurement,
+    seq: session.seq,
+    replaceGeneration: session.surface.replaceGeneration,
+    contentGeneration: session.surface.contentGeneration,
+    requestHeader,
+  }
+}
+
+/** Whether a captured measurement still matches the session's current log, surface revisions, and request header. */
+function isSnapshotFresh(
+  session: Session,
+  snapshot: MeasuredSurfaceSnapshot | undefined,
+  requestHeader?: EpochHeader,
+): snapshot is MeasuredSurfaceSnapshot {
+  return snapshot !== undefined
+    && snapshot.seq === session.seq
+    && snapshot.measurement.logRevision === session.seq
+    && snapshot.replaceGeneration === session.surface.replaceGeneration
+    && snapshot.contentGeneration === session.surface.contentGeneration
+    && snapshot.requestHeader === requestHeader
+}
+
+/**
+ * Reuse a revision-checked measurement when the session has not mutated and
+ * the request header matches, otherwise measure fresh through `meter`.
+ * @param meter - Singleton conversation token meter.
+ * @param session - Session to measure.
+ * @param cached - Prior revision-stamped measurement captured for the same request header, if any.
+ * @param requestHeader - Optional effective request header overriding the latest logged envelope.
+ * @returns Fresh or reused revision-stamped measurement snapshot.
+ */
+export function measureAtCurrentRevision(
+  meter: TokenMeter,
+  session: Session,
+  cached: MeasuredSurfaceSnapshot | undefined,
+  requestHeader?: EpochHeader,
+): MeasuredSurfaceSnapshot {
+  if (isSnapshotFresh(session, cached, requestHeader)) return cached
+  const measurement = requestHeader === undefined
+    ? meter.measure(session)
+    : meter.measure(session, requestHeader)
+  return captureSurfaceMeasurement(session, measurement, requestHeader)
+}
+
+/** Compare two seq spans element-by-element without allocating copies. */
+function sameSeqs(left: readonly SessionSeq[], right: readonly SessionSeq[]): boolean {
+  if (left.length !== right.length) return false
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false
+  }
+  return true
+}
+
+/** Compare priced node slices at `leftOffset` without cloning or deep-equality overhead. */
+function samePricedNodeSlice(
+  left: readonly TokenSurfaceNode[],
+  leftOffset: number,
+  right: readonly TokenSurfaceNode[],
+): boolean {
+  if (leftOffset + right.length > left.length) return false
+  for (let i = 0; i < right.length; i += 1) {
+    const a = left[leftOffset + i]
+    const b = right[i]
+    if (a === undefined || b === undefined) return false
+    if (a.seq !== b.seq || a.tokens !== b.tokens || a.heuristicTokens !== b.heuristicTokens) {
+      return false
+    }
+  }
+  return true
+}
+
+/** Compare two complete priced node arrays for exact length and element equality. */
+function samePricedNodes(
+  left: readonly TokenSurfaceNode[],
+  right: readonly TokenSurfaceNode[],
+): boolean {
+  return left.length === right.length && samePricedNodeSlice(left, 0, right)
+}
+
 /** A selection with its priced snapshot and the replay input built from it. */
 interface PreparedCompaction extends SurfaceSelection {
   readonly measurement: TokenMeasurement
@@ -97,6 +202,12 @@ interface PreparedCompaction extends SurfaceSelection {
   readonly fixedTokens: number
   /** The meter's request total over the heuristic size of tools and surface, at least `1`; fixed by the first request. */
   readonly inputScale: number
+  /** Session revisions captured when `input` was built, for zero-rework `<recent-messages>` reuse. */
+  readonly preparedSeq: SessionLogOffset
+  readonly preparedReplaceGeneration: number
+  readonly preparedContentGeneration: number
+  /** Full unshortened derived messages for `shadowedSeqs` when no nodes were omitted or shortened. */
+  readonly replayMessages?: readonly Message[]
   readonly foldMode?: CompactionFoldMode
   readonly focusInstruction?: string
   readonly input: SummarizationInput
@@ -132,6 +243,8 @@ export interface CompactionTransactionOptions {
   readonly foldMode?: CompactionFoldMode
   /** Optional user-supplied focus directive prioritizing retained facts in manual compaction. */
   readonly focusInstruction?: string
+  /** Optional revision-checked measurement captured immediately before this transaction began. */
+  readonly initialMeasurement?: MeasuredSurfaceSnapshot
 }
 
 interface CompactionEntryState {
@@ -147,12 +260,18 @@ interface CompactionEntryState {
  */
 class SurfaceChangedError extends Error {}
 
+/** Fresh surface selection and measurement confirmed by one stability check. */
+interface VerifiedSurfaceState {
+  readonly selection: SurfaceSelection
+  readonly snapshot: MeasuredSurfaceSnapshot
+}
+
 /** Whether the summary may still replace the span it was built from. */
 type StabilityCheck = (
   dependencies: RegionDependencies,
   session: Session,
   prepared: PreparedCompaction,
-) => void
+) => VerifiedSurfaceState
 
 /** Failure captured after `compaction/start` has committed. */
 interface TransactionFailure {
@@ -174,10 +293,12 @@ function systemHead(session: Session, headSeq: SessionSeq): SessionEvent<'system
 
 /** The log event behind one current surface node. */
 function surfaceEvent(session: Session, seq: SessionSeq): SessionEvent {
-  // Surface nodes are current log seqs, so the event exists.
-  // Existing Session history read; migration deferred.
-  // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
-  return session.eventAt(seq)!
+  // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
+  const event = session.eventAt(seq)
+  if (event === undefined) {
+    throw /* plain-error: surface node seq invariant violation. */ new Error(`compaction: missing event at seq ${seq}`)
+  }
+  return event
 }
 
 /**
@@ -195,11 +316,22 @@ function isAssistantReply(session: Session, event: SessionEvent): boolean {
  * with a tool call still lacking its result does not count.
  */
 function unreadStepIndex(session: Session, surfaceNodes: readonly SessionSeq[]): number | undefined {
-  const assistantIdx = surfaceNodes.findLastIndex(seq => isAssistantReply(session, surfaceEvent(session, seq)))
-  const resultIdx = surfaceNodes.findLastIndex(seq => surfaceEvent(session, seq).type === 'tool/result')
-  if (assistantIdx < 0 || resultIdx < assistantIdx) return undefined
-  // oxlint-disable-next-line typescript/no-non-null-assertion
-  return toolPairingBalancedAfter(session, surfaceNodes[resultIdx]!) ? assistantIdx : undefined
+  let resultIdx = -1
+  for (let i = surfaceNodes.length - 1; i >= 0; i -= 1) {
+    const seq = surfaceNodes[i]
+    if (seq === undefined) continue
+    const event = surfaceEvent(session, seq)
+    if (resultIdx < 0 && event.type === 'tool/result') {
+      resultIdx = i
+      continue
+    }
+    if (isAssistantReply(session, event)) {
+      if (resultIdx < 0) return undefined
+      const resultSeq = surfaceNodes[resultIdx]
+      return resultSeq !== undefined && toolPairingBalancedAfter(session, resultSeq) ? i : undefined
+    }
+  }
+  return undefined
 }
 
 /**
@@ -238,20 +370,20 @@ export function selectCompactableRange(
     || surfaceNodes.some((seq, index) => seq !== pricedNodes[index]?.seq)) {
     throw new Error('compaction: token-meter surface does not match the current session surface')
   }
-  // oxlint-disable-next-line typescript/no-non-null-assertion
-  const firstIdx = systemHead(session, surfaceNodes[0]!) === undefined ? 0 : 1
+  const firstSurfaceSeq = surfaceNodes[0]
+  if (firstSurfaceSeq === undefined) return null
+  const firstIdx = systemHead(session, firstSurfaceSeq) === undefined ? 0 : 1
 
   const unreadIdx = keepUnread ? unreadStepIndex(session, surfaceNodes) : undefined
   let keepFromIdx = surfaceNodes.length
   let retained = 0
   while (keepFromIdx > firstIdx && (keepFromIdx > (unreadIdx ?? surfaceNodes.length) || retained < retainTokens)) {
     keepFromIdx -= 1
-    // oxlint-disable-next-line typescript/no-non-null-assertion
-    retained += pricedNodes[keepFromIdx]!.tokens
+    retained += pricedNodes[keepFromIdx]?.tokens ?? 0
   }
   while (keepFromIdx > firstIdx) {
-    // oxlint-disable-next-line typescript/no-non-null-assertion
-    const seq = surfaceNodes[keepFromIdx - 1]!
+    const seq = surfaceNodes[keepFromIdx - 1]
+    if (seq === undefined) break
     const event = surfaceEvent(session, seq)
     // The unread step's assistant message has answered the node before it, whatever its
     // type. A checkpoint there holds nothing a new summary could add to.
@@ -262,11 +394,14 @@ export function selectCompactableRange(
   }
   if (keepFromIdx <= firstIdx) return null
 
-  // oxlint-disable-next-line typescript/no-non-null-assertion
-  const first = surfaceNodes[firstIdx]!
-  // oxlint-disable-next-line typescript/no-non-null-assertion
-  const cutoff = surfaceNodes[keepFromIdx - 1]!
-  const tokens = pricedNodes.slice(firstIdx, keepFromIdx).reduce((total, node) => total + node.tokens, 0)
+  const first = surfaceNodes[firstIdx]
+  const cutoff = surfaceNodes[keepFromIdx - 1]
+  if (first === undefined || cutoff === undefined) return null
+  let tokens = 0
+  for (let i = firstIdx; i < keepFromIdx; i += 1) {
+    const node = pricedNodes[i]
+    if (node !== undefined) tokens += node.tokens
+  }
   return { start: first, end: cutoff, tokens }
 }
 
@@ -323,7 +458,22 @@ export async function compactSurfaceRegion(
     ...options.sourceCommandId === undefined ? {} : { sourceCommandId: options.sourceCommandId },
     turn: owner,
   }
+  const preStartHeader = options.initialMeasurement?.requestHeader
+  const preStartSnapshot = options.initialMeasurement !== undefined
+    && (preStartHeader === undefined || preStartHeader === session.requestHeader())
+    && isSnapshotFresh(session, options.initialMeasurement, preStartHeader)
+    ? options.initialMeasurement
+    : undefined
+  const preStartSeq = session.seq
+  const preStartReplaceGen = session.surface.replaceGeneration
+  const preStartContentGen = session.surface.contentGeneration
   const startEvent = session.append('compaction/start', lifecycle)
+  const initialMeasurement = preStartSnapshot !== undefined
+    && session.seq === preStartSeq + 1
+    && session.surface.replaceGeneration === preStartReplaceGen
+    && session.surface.contentGeneration === preStartContentGen
+    ? preStartSnapshot
+    : undefined
   const assertStable: StabilityCheck = options.stability === 'whole-surface'
     ? assertWholeSurfaceUnchanged
     : assertSelectedSpanStable
@@ -335,10 +485,16 @@ export async function compactSurfaceRegion(
   let stage: TransactionFailure['stage'] = 'summary'
 
   try {
-    const prepared = prepareCompaction(dependencies, session, selection, {
-      ...(options.foldMode === undefined ? {} : { foldMode: options.foldMode }),
-      ...(options.focusInstruction === undefined ? {} : { focusInstruction: options.focusInstruction }),
-    })
+    const prepared = prepareCompaction(
+      dependencies,
+      session,
+      selection,
+      {
+        ...(options.foldMode === undefined ? {} : { foldMode: options.foldMode }),
+        ...(options.focusInstruction === undefined ? {} : { focusInstruction: options.focusInstruction }),
+      },
+      initialMeasurement,
+    )
     const summarized = await summarizeCompaction(
       dependencies,
       prepared,
@@ -464,17 +620,16 @@ function validateSurfaceRegion(session: Session, start: SessionSeq, end: Session
       `compactRegion: start seq ${start} (position ${startIdx}) is after end seq ${end} (position ${endIdx}) on the surface`,
     )
   }
-  // The validated start and end guarantee a nonempty surface.
-  // oxlint-disable-next-line typescript/no-non-null-assertion
-  if (startIdx === 0 && systemHead(session, nodes[0]!) !== undefined) {
+  const headNodeSeq = nodes[0]
+  const startNodeSeq = nodes[startIdx]
+  const endNodeSeq = nodes[endIdx]
+  if (startIdx === 0 && headNodeSeq !== undefined && systemHead(session, headNodeSeq) !== undefined) {
     throw new Error('compactRegion: the selected range includes the protected initial system message')
   }
-  // oxlint-disable-next-line typescript/no-non-null-assertion
-  if (!toolPairingBalancedBefore(session, nodes[startIdx]!)) {
+  if (startNodeSeq === undefined || !toolPairingBalancedBefore(session, startNodeSeq)) {
     throw new Error(`compactRegion: start seq ${start} is not a balanced boundary (would split a step's tool-call/result pair)`)
   }
-  // oxlint-disable-next-line typescript/no-non-null-assertion
-  if (!toolPairingBalancedAfter(session, nodes[endIdx]!)) {
+  if (endNodeSeq === undefined || !toolPairingBalancedAfter(session, endNodeSeq)) {
     throw new Error(`compactRegion: end seq ${end} is not a balanced boundary (would split a step, or the step is still open)`)
   }
 
@@ -487,36 +642,53 @@ function prepareCompaction(
   session: Session,
   selection: SurfaceSelection,
   previous: Partial<Pick<PreparedCompaction, 'omittedSeqs' | 'toolResultLimits' | 'inputScale' | 'foldMode' | 'focusInstruction'>> = {},
+  initialMeasurement?: MeasuredSurfaceSnapshot,
 ): PreparedCompaction {
-  const measurement = dependencies.meter.measure(session)
+  const measurement = initialMeasurement !== undefined
+    && (initialMeasurement.requestHeader === undefined
+      || initialMeasurement.requestHeader === session.requestHeader())
+    ? initialMeasurement.measurement
+    : dependencies.meter.measure(session)
   const selectedNodes = measurement.nodes.slice(selection.startIdx, selection.endIdx + 1)
   if (selectedNodes.length !== selection.shadowedSeqs.length
     || selectedNodes.some((node, index) => node.seq !== selection.shadowedSeqs[index])) {
     throw new SurfaceChangedError('compaction: selected surface changed before summarization began')
   }
   const omittedSeqs = previous.omittedSeqs ?? []
-  const omitted = new Set(omittedSeqs)
-  const inputSeqs = selection.shadowedSeqs.filter(seq => !omitted.has(seq))
+  const hasOmissions = omittedSeqs.length > 0
+  const omitted = hasOmissions ? new Set(omittedSeqs) : undefined
+  const inputSeqs = omitted === undefined
+    ? selection.shadowedSeqs
+    : selection.shadowedSeqs.filter(seq => !omitted.has(seq))
   const shortened = new Map<SessionSeq, ToolResultMessage>()
-  const nodeTokens = selectedNodes.map((node) => {
-    const cut = previous.toolResultLimits === undefined || omitted.has(node.seq)
+  const nodeTokens: number[] = []
+  let shadowedTokenCount = 0
+  let shadowedRouteTokenCount = 0
+  let inputNodeTokens = 0
+  for (const node of selectedNodes) {
+    shadowedTokenCount += node.heuristicTokens
+    shadowedRouteTokenCount += node.tokens
+    const isOmitted = omitted?.has(node.seq) === true
+    const cut = previous.toolResultLimits === undefined || isOmitted
       ? undefined
       : shortenedResult(dependencies, session, node.seq, previous.toolResultLimits)
-    if (cut === undefined) return node.tokens
-    shortened.set(node.seq, cut)
-    return node.tokens - node.heuristicTokens + dependencies.meter.estimateMessage(cut)
-  })
+    const tokenCost = cut === undefined
+      ? node.tokens
+      : node.tokens - node.heuristicTokens + dependencies.meter.estimateMessage(cut)
+    if (cut !== undefined) shortened.set(node.seq, cut)
+    nodeTokens.push(tokenCost)
+    if (!isOmitted) inputNodeTokens += tokenCost
+  }
   const toolsTokens = estimateToolsTokens(session.requestHeader())
-  // oxlint-disable-next-line typescript/no-non-null-assertion
-  const head = measurement.nodes[0]!
-  const fixedTokens = toolsTokens + (systemHead(session, head.seq) === undefined ? 0 : head.tokens)
+  const head = measurement.nodes[0]
+  const fixedTokens = toolsTokens + (head === undefined || systemHead(session, head.seq) === undefined ? 0 : head.tokens)
   const inputScale = previous.inputScale
     ?? Math.max(1, measurement.totalTokens / (toolsTokens + measurement.surfaceTokens))
   const trimmedFocus = previous.focusInstruction?.trim()
   const focusInstruction = trimmedFocus !== undefined && trimmedFocus.length > 0 ? trimmedFocus : undefined
   const replay = buildSummarizationInput(session, inputSeqs, shortened, previous.foldMode, focusInstruction)
   const regionAt = replay.messages[0]?.role === 'system' ? 1 : 0
-  const noted = omittedSeqs.length > 0 && replay.messages[regionAt]?.role !== 'user'
+  const noted = hasOmissions && replay.messages[regionAt]?.role !== 'user'
   return {
     ...selection,
     measurement,
@@ -525,14 +697,18 @@ function prepareCompaction(
     // so the O(1) projection fold stays in agreement with its own appends;
     // retention, range selection, and the shrink comparison read the
     // route-priced `tokens` instead.
-    shadowedTokenCount: selectedNodes.reduce((total, node) => total + node.heuristicTokens, 0),
-    shadowedRouteTokenCount: selectedNodes.reduce((total, node) => total + node.tokens, 0),
+    shadowedTokenCount,
+    shadowedRouteTokenCount,
     omittedSeqs,
     ...shortened.size === 0 ? {} : { toolResultLimits: previous.toolResultLimits },
     inputSeqs,
     nodeTokens,
     fixedTokens,
     inputScale,
+    preparedSeq: session.seq,
+    preparedReplaceGeneration: session.surface.replaceGeneration,
+    preparedContentGeneration: session.surface.contentGeneration,
+    ...(hasOmissions || shortened.size > 0 ? {} : { replayMessages: replay.messages }),
     ...(previous.foldMode === undefined ? {} : { foldMode: previous.foldMode }),
     ...(focusInstruction === undefined ? {} : { focusInstruction }),
     input: {
@@ -540,10 +716,7 @@ function prepareCompaction(
       ...noted
         ? { messages: [...replay.messages.slice(0, regionAt), OMISSION_NOTE, ...replay.messages.slice(regionAt)] }
         : {},
-      inputTokens: inputTokens({ fixedTokens, inputScale }, selectedNodes.reduce(
-        (total, node, index) => total + (omitted.has(node.seq) ? 0 : nodeTokens[index] as number),
-        noted ? OMISSION_NOTE_TOKENS : 0,
-      )),
+      inputTokens: inputTokens({ fixedTokens, inputScale }, inputNodeTokens + (noted ? OMISSION_NOTE_TOKENS : 0)),
     },
   }
 }
@@ -594,16 +767,18 @@ function oldestToOmit(
   limitTokens: number,
 ): SessionSeq[] | undefined {
   const nodes = prepared.selectedNodes
-  // oxlint-disable-next-line typescript/no-non-null-assertion
-  const first = nodes[0]!
+  const first = nodes[0]
+  if (first === undefined) return undefined
   const lead = isCheckpoint(session, first.seq) ? 1 : 0
-  let keptTokens = lead === 0 ? OMISSION_NOTE_TOKENS : prepared.nodeTokens[0] as number
+  let keptTokens = lead === 0 ? OMISSION_NOTE_TOKENS : (prepared.nodeTokens[0] ?? 0)
   let keepFrom: number | undefined
   for (let index = nodes.length - 1; index >= lead; index -= 1) {
-    keptTokens += prepared.nodeTokens[index] as number
+    keptTokens += prepared.nodeTokens[index] ?? 0
     if (inputTokens(prepared, keptTokens) > limitTokens) break
-    // oxlint-disable-next-line typescript/no-non-null-assertion
-    if (index === lead || toolPairingBalancedAfter(session, nodes[index - 1]!.seq)) keepFrom = index
+    const prevNode = nodes[index - 1]
+    if (index === lead || (prevNode !== undefined && toolPairingBalancedAfter(session, prevNode.seq))) {
+      keepFrom = index
+    }
   }
   if (keepFrom === undefined || keepFrom === lead) return undefined
   return nodes.slice(lead, keepFrom).map(node => node.seq)
@@ -623,11 +798,18 @@ function withOldestOmitted(
   session: Session,
   prepared: PreparedCompaction,
   limitTokens: number,
+  verified?: VerifiedSurfaceState,
 ): PreparedCompaction | undefined {
   const omittedSeqs = oldestToOmit(session, prepared, limitTokens)
   if (omittedSeqs === undefined || omittedSeqs.length <= prepared.omittedSeqs.length) return undefined
+  const fresh = verified !== undefined && isSnapshotFresh(session, verified.snapshot)
+  const selection = fresh ? verified.selection : validateSurfaceRegion(session, prepared.start, prepared.end)
   return prepareCompaction(
-    dependencies, session, validateSurfaceRegion(session, prepared.start, prepared.end), { ...prepared, omittedSeqs },
+    dependencies,
+    session,
+    selection,
+    { ...prepared, omittedSeqs },
+    fresh ? verified.snapshot : undefined,
   )
 }
 
@@ -683,7 +865,7 @@ async function summarizeCompaction(
         break
       } catch (error: unknown) {
         if (signal?.aborted === true) throw error
-        assertStable(dependencies, agent.session, prepared)
+        const verified = assertStable(dependencies, agent.session, prepared)
         if (dependencies.recover(error, agent, prepared.inputSeqs, signal)) {
           prepared = prepareCompaction(dependencies, agent.session,
             validateSurfaceRegion(agent.session, prepared.start, prepared.end), prepared)
@@ -693,14 +875,23 @@ async function summarizeCompaction(
         if (limitTokens === undefined) throw error
         let smaller: PreparedCompaction | undefined
         if (toolResultLimits !== undefined) {
-          const shortened = prepareCompaction(dependencies, agent.session,
-            validateSurfaceRegion(agent.session, prepared.start, prepared.end), { ...prepared, toolResultLimits })
+          const fresh = isSnapshotFresh(agent.session, verified.snapshot)
+          const selection = fresh
+            ? verified.selection
+            : validateSurfaceRegion(agent.session, prepared.start, prepared.end)
+          const shortened = prepareCompaction(
+            dependencies,
+            agent.session,
+            selection,
+            { ...prepared, toolResultLimits },
+            fresh ? verified.snapshot : undefined,
+          )
           toolResultLimits = undefined
           if (shortened.input.inputTokens < prepared.input.inputTokens) smaller = shortened
         }
         if (smaller === undefined && omissionsLeft > 0) {
           omissionsLeft -= 1
-          smaller = withOldestOmitted(dependencies, agent.session, prepared, limitTokens)
+          smaller = withOldestOmitted(dependencies, agent.session, prepared, limitTokens, verified)
         }
         if (smaller === undefined) throw error
         prepared = smaller
@@ -735,7 +926,12 @@ async function summarizeCompaction(
   let framedSummaryTokenCount = summaryOnlyTokenCount
 
   if (effectiveQuoteTokens > 0) {
-    const replaced = buildSummarizationInput(agent.session, prepared.shadowedSeqs).messages
+    const replaced = prepared.replayMessages !== undefined
+      && agent.session.seq === prepared.preparedSeq
+      && agent.session.surface.replaceGeneration === prepared.preparedReplaceGeneration
+      && agent.session.surface.contentGeneration === prepared.preparedContentGeneration
+      ? prepared.replayMessages
+      : buildSummarizationInput(agent.session, prepared.shadowedSeqs).messages
     const quote = (budgetTokens: number): string | undefined => {
       if (budgetTokens <= 0) return undefined
       return recentMessages(
@@ -786,10 +982,14 @@ function assertWholeSurfaceUnchanged(
   dependencies: RegionDependencies,
   session: Session,
   prepared: PreparedCompaction,
-): void {
+): VerifiedSurfaceState {
   const current = dependencies.meter.measure(session)
-  if (!isDeepStrictEqual(current.nodes, prepared.measurement.nodes)) {
+  if (!samePricedNodes(current.nodes, prepared.measurement.nodes)) {
     throw new SurfaceChangedError('compaction: session surface changed during summarization')
+  }
+  return {
+    selection: prepared,
+    snapshot: captureSurfaceMeasurement(session, current),
   }
 }
 
@@ -802,7 +1002,7 @@ function assertSelectedSpanStable(
   dependencies: RegionDependencies,
   session: Session,
   prepared: PreparedCompaction,
-): void {
+): VerifiedSurfaceState {
   let current: SurfaceSelection
   try {
     current = validateSurfaceRegion(session, prepared.start, prepared.end)
@@ -812,12 +1012,17 @@ function assertSelectedSpanStable(
       { cause: error },
     )
   }
-  if (!isDeepStrictEqual([...current.shadowedSeqs], [...prepared.shadowedSeqs])) {
+  if (!sameSeqs(current.shadowedSeqs, prepared.shadowedSeqs)) {
     throw new SurfaceChangedError('compaction: the selected span changed during summarization')
   }
-  const measured = dependencies.meter.measure(session).nodes.slice(current.startIdx, current.endIdx + 1)
-  if (!isDeepStrictEqual(measured, prepared.selectedNodes)) {
+  const currentMeasurement = dependencies.meter.measure(session)
+  if (current.endIdx - current.startIdx + 1 !== prepared.selectedNodes.length
+    || !samePricedNodeSlice(currentMeasurement.nodes, current.startIdx, prepared.selectedNodes)) {
     throw new SurfaceChangedError('compaction: the selected span was rewritten during summarization')
+  }
+  return {
+    selection: current,
+    snapshot: captureSurfaceMeasurement(session, currentMeasurement),
   }
 }
 
@@ -921,15 +1126,11 @@ export function buildSummarizationInput(
   focusInstruction?: string,
 ): Pick<SummarizationInput, 'tools' | 'foldMode' | 'focusInstruction'> & { readonly messages: readonly Message[] } {
   const header = session.requestHeader()
-  // shadowedSeqs are current surface seqs, so the surface has a node 0.
-  // oxlint-disable-next-line typescript/no-non-null-assertion
-  const head = systemHead(session, session.surface.nodes[0]!)
+  const firstNode = session.surface.nodes[0]
+  const head = firstNode === undefined ? undefined : systemHead(session, firstNode)
   const system = head === undefined ? null : session.deriveEventMessage(head)
   const regionMessages = shadowedSeqs
-    // shadowedSeqs are current surface seqs, so each is a valid log index.
-    // Existing Session history read; migration deferred.
-    // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
-    .map(seq => shortened?.get(seq) ?? session.deriveEventMessage(session.eventAt(seq)!))
+    .map(seq => shortened?.get(seq) ?? session.deriveEventMessage(surfaceEvent(session, seq)))
     .filter((message): message is Message => message !== null)
   const trimmedFocus = focusInstruction?.trim()
   return {
@@ -948,9 +1149,7 @@ function inspectCompactionEntryState(session: Session): CompactionEntryState {
   let compactionEntryStateKnown = false
   let latestEndSeedSeq: SessionSeq | undefined
   for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
-    // Existing Session history read; migration deferred.
-    // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
-    const event = session.eventAt(SessionSeq(seq))!
+    const event = surfaceEvent(session, SessionSeq(seq))
     if (latestEndSeedSeq === undefined && event.type === 'session/end-seed') {
       latestEndSeedSeq = event.seq
     }

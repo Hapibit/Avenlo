@@ -13,6 +13,7 @@ import {
   resolveFoldSupersededSearchesOptions,
   resolveStaleReadPruneOptions,
 } from './config.ts'
+import { SingleWitnessIntervalSkyline } from './interval-skyline.ts'
 import { pruneContentWithBudget, type BlockStatsTracker, type CachedBlockStats } from './json-prune.ts'
 import {
   formatDuplicateNotice,
@@ -180,10 +181,13 @@ interface StaleReadEntry {
   readonly isPaginated: boolean
 }
 
-interface MutationSurfaceEntry {
-  readonly surfaceIdx: number
-  readonly normalizedPath: string
+interface StaleReadBucket {
+  readonly entries: StaleReadEntry[]
+  hasKbRead: boolean
+  hasNonKbRead: boolean
 }
+
+export { SingleWitnessIntervalSkyline } from './interval-skyline.ts'
 
 const DEFAULT_RETAIN_RECENT_OBSERVATIONS = 2
 
@@ -560,6 +564,26 @@ export function planDuplicateReplacements(
   return replacements
 }
 
+function appendStaleReadReplacement(
+  replacements: PlannedTextReplacement[],
+  read: StaleReadEntry,
+  reason: 'superseded' | 'modified',
+): void {
+  const noticeText = formatStaleReadNotice(read.displayPath, read.charsBefore, reason, read.range)
+  const charsAfter = codePointLength(noticeText)
+  if (charsAfter < read.charsBefore) {
+    replacements.push({
+      surfaceIdx: read.surfaceIdx,
+      seq: read.seq,
+      event: read.event,
+      original: read.original,
+      charsBefore: read.charsBefore,
+      noticeText,
+      charsAfter,
+    })
+  }
+}
+
 /**
  * Plan folding replacements for file and KB reads superseded by newer covering reads or file mutations.
  * @param snapshot - current Layer-1 surface snapshot.
@@ -573,8 +597,14 @@ export function planStaleReadReplacements(
   excludedSeqs?: ReadonlySet<SessionSeq>,
 ): PlannedTextReplacement[] {
   const resolved = resolveStaleReadPruneOptions(options)
-  const readsByBucket = new Map<string, StaleReadEntry[]>()
-  const rawMutations: MutationSurfaceEntry[] = []
+  const protectedFromIdx = resolveProtectedTurnBoundaryFromIndices(
+    snapshot.surfaceNodes.length,
+    resolved.protectRecentUserTurns,
+    snapshot.userTurnStartIndices,
+    snapshot.fallbackTurnStartIndices,
+  )
+  const readsByBucket = new Map<string, StaleReadBucket>()
+  const latestProtectedMutationIdxByPath = new Map<string, number>()
 
   for (const rec of snapshot.toolResults) {
     if (rec.isError || rec.derived?.role !== 'tool') continue
@@ -584,12 +614,20 @@ export function planStaleReadReplacements(
 
     const fileKind = classifyFileTool(toolCall.name, toolCall.args)
     if (fileKind === 'other') continue
-    const isRead = fileKind === 'read'
-    const concatenated = rec.stats.concatenated
-    if (isRead && (rec.stats.isOmission || excludedSeqs?.has(rec.seq) === true)) {
+    if (fileKind === 'mutation') {
+      if (rec.surfaceIdx >= protectedFromIdx) continue
+      const pathInfo = extractFilePath(rec.event.data.meta, rec.stats.concatenated, toolCall.args)
+      if (pathInfo !== undefined) {
+        latestProtectedMutationIdxByPath.set(pathInfo.normalizedPath, rec.surfaceIdx)
+      }
       continue
     }
 
+    if (rec.stats.isOmission || excludedSeqs?.has(rec.seq) === true) {
+      continue
+    }
+
+    const concatenated = rec.stats.concatenated
     const isKbRead = toolCall.name === 'avenlo_kb_read'
     const parsedJson = isKbRead ? tryParsePlainRecord(concatenated) : undefined
     const pathInfo = extractFilePath(rec.event.data.meta, concatenated, toolCall.args, parsedJson)
@@ -599,11 +637,7 @@ export function planStaleReadReplacements(
     const displayPath = pathInfo?.displayPath ?? kbDocFallback ?? ''
     const normalizedPath = pathInfo?.normalizedPath ?? kbDocFallback ?? ''
 
-    if (fileKind === 'mutation') {
-      rawMutations.push({ surfaceIdx: rec.surfaceIdx, normalizedPath })
-      continue
-    }
-
+    const hasPruneMarker = concatenated.includes(PRUNE_MARKER)
     let bucketKey = normalizedPath
     let kbLibraryId: string | undefined
     let contentOffset = 0
@@ -618,13 +652,13 @@ export function planStaleReadReplacements(
       contentOffset = kbMeta.contentOffset
       isPaginated = kbMeta.isPaginated
       isPartialOrStaleKbRead = kbMeta.isStaleOrTruncated
-      range = extractKbReadLineRange(toolCall.args, parsedJson, concatenated)
+      range = extractKbReadLineRange(toolCall.args, parsedJson, concatenated, hasPruneMarker)
     } else {
-      range = extractReadLineRange(rec.event.data.meta, concatenated, toolCall.args)
+      range = extractReadLineRange(rec.event.data.meta, concatenated, toolCall.args, hasPruneMarker)
     }
 
     const isPartialGraphSummary = toolCall.name === 'avenlo_graph_read' && PARTIAL_GRAPH_READ_RE.test(concatenated)
-    const isIntactWitness = !concatenated.includes(PRUNE_MARKER) && !isPartialGraphSummary && !isPartialOrStaleKbRead
+    const isIntactWitness = !hasPruneMarker && !isPartialGraphSummary && !isPartialOrStaleKbRead
     const charsBefore = rec.stats.chars
     const entry: StaleReadEntry = {
       surfaceIdx: rec.surfaceIdx,
@@ -644,90 +678,120 @@ export function planStaleReadReplacements(
     }
     const bucket = readsByBucket.get(bucketKey)
     if (bucket === undefined) {
-      readsByBucket.set(bucketKey, [entry])
+      readsByBucket.set(bucketKey, {
+        entries: [entry],
+        hasKbRead: isKbRead,
+        hasNonKbRead: !isKbRead,
+      })
     } else {
-      bucket.push(entry)
-    }
-  }
-
-  const protectedFromIdx = resolveProtectedTurnBoundaryFromIndices(
-    snapshot.surfaceNodes.length,
-    resolved.protectRecentUserTurns,
-    snapshot.userTurnStartIndices,
-    snapshot.fallbackTurnStartIndices,
-  )
-  const latestProtectedMutationIdxByPath = new Map<string, number>()
-  for (const mut of rawMutations) {
-    if (mut.surfaceIdx < protectedFromIdx) {
-      latestProtectedMutationIdxByPath.set(mut.normalizedPath, mut.surfaceIdx)
+      bucket.entries.push(entry)
+      if (isKbRead) bucket.hasKbRead = true
+      else bucket.hasNonKbRead = true
     }
   }
 
   const replacements: PlannedTextReplacement[] = []
-  for (const reads of readsByBucket.values()) {
-    for (let i = 0; i < reads.length; i += 1) {
-      const read = reads[i]
-      /* v8 ignore next -- index bounded by reads.length. */
-      if (read === undefined) continue
-      if (read.charsBefore < resolved.minStaleReadChars) continue
+  const reusableSkyline = new SingleWitnessIntervalSkyline()
 
-      let supersededByCoveringRead = false
-      if (read.range !== undefined) {
-        for (let j = i + 1; j < reads.length; j += 1) {
-          const later = reads[j]
-          /* v8 ignore next -- index bounded by reads.length. */
-          if (later === undefined) continue
-          if (
-            later.isIntactWitness
-            && later.range !== undefined
-            && later.range.start <= read.range.start
-            && later.range.end >= read.range.end
-            && (
-              !read.isKbRead
-              || later.contentOffset === read.contentOffset
-              || (later.contentOffset === 0 && !later.isPaginated)
-            )
-          ) {
-            supersededByCoveringRead = true
-            break
-          }
-        }
-      }
-
-      if (supersededByCoveringRead) {
-        const noticeText = formatStaleReadNotice(read.displayPath, read.charsBefore, 'superseded', read.range)
-        const charsAfter = codePointLength(noticeText)
-        if (charsAfter < read.charsBefore) {
-          replacements.push({
-            surfaceIdx: read.surfaceIdx,
-            seq: read.seq,
-            event: read.event,
-            original: read.original,
-            charsBefore: read.charsBefore,
-            noticeText,
-            charsAfter,
-          })
-        }
-        continue
-      }
-
+  for (const [bucketKey, bucket] of readsByBucket) {
+    const reads = bucket.entries
+    if (reads.length === 1) {
+      const read = reads[0]
+      if (read === undefined || read.charsBefore < resolved.minStaleReadChars) continue
       const canMatchWorkspaceMutation = !read.isKbRead || read.kbLibraryId === undefined
       const latestEligibleMutationIdx = canMatchWorkspaceMutation
         ? latestProtectedMutationIdxByPath.get(read.normalizedPath)
         : undefined
       if (latestEligibleMutationIdx !== undefined && latestEligibleMutationIdx > read.surfaceIdx) {
-        const noticeText = formatStaleReadNotice(read.displayPath, read.charsBefore, 'modified', read.range)
-        const charsAfter = codePointLength(noticeText)
-        if (charsAfter < read.charsBefore) {
-          replacements.push({
-            surfaceIdx: read.surfaceIdx,
-            seq: read.seq,
-            event: read.event,
-            original: read.original,
-            charsBefore: read.charsBefore,
-            noticeText,
-            charsAfter,
-          })
+        appendStaleReadReplacement(replacements, read, 'modified')
+      }
+      continue
+    }
+
+    if (!bucket.hasKbRead) {
+      reusableSkyline.reset()
+      const latestMutationIdx = latestProtectedMutationIdxByPath.get(bucketKey)
+      for (let i = reads.length - 1; i >= 0; i -= 1) {
+        const read = reads[i]
+        /* v8 ignore next -- index bounded by reads.length. */
+        if (read === undefined) continue
+        const range = read.range
+        const meetsMinChars = read.charsBefore >= resolved.minStaleReadChars
+        if (meetsMinChars && range !== undefined && reusableSkyline.covers(range.start, range.end)) {
+          appendStaleReadReplacement(replacements, read, 'superseded')
+          // Covered by a strictly later intact witness, so this read is dominated and cannot expand the skyline.
+          continue
+        }
+
+        if (meetsMinChars && latestMutationIdx !== undefined && latestMutationIdx > read.surfaceIdx) {
+          appendStaleReadReplacement(replacements, read, 'modified')
+        }
+
+        if (read.isIntactWitness && range !== undefined) {
+          reusableSkyline.insert(range.start, range.end)
+        }
+      }
+      continue
+    }
+
+    // KB-read bucket: isolate universal (`contentOffset === 0 && !isPaginated`) and per-offset skylines.
+    reusableSkyline.reset()
+    const kbOffsetSkylines = new Map<number, SingleWitnessIntervalSkyline>()
+    const allWitnessSkyline = bucket.hasNonKbRead ? new SingleWitnessIntervalSkyline() : undefined
+
+    for (let i = reads.length - 1; i >= 0; i -= 1) {
+      const read = reads[i]
+      /* v8 ignore next -- index bounded by reads.length. */
+      if (read === undefined) continue
+      const range = read.range
+      const meetsMinChars = read.charsBefore >= resolved.minStaleReadChars
+      let coveredByUniversal = false
+      let supersededByCoveringRead = false
+
+      if (meetsMinChars && range !== undefined) {
+        if (!read.isKbRead) {
+          supersededByCoveringRead = allWitnessSkyline !== undefined
+            && allWitnessSkyline.covers(range.start, range.end)
+        } else {
+          coveredByUniversal = reusableSkyline.covers(range.start, range.end)
+          if (coveredByUniversal) {
+            supersededByCoveringRead = true
+          } else {
+            const offsetSkyline = kbOffsetSkylines.get(read.contentOffset)
+            if (offsetSkyline !== undefined && offsetSkyline.covers(range.start, range.end)) {
+              supersededByCoveringRead = true
+            }
+          }
+        }
+      }
+
+      if (supersededByCoveringRead) {
+        appendStaleReadReplacement(replacements, read, 'superseded')
+      } else if (meetsMinChars) {
+        const canMatchWorkspaceMutation = !read.isKbRead || read.kbLibraryId === undefined
+        const latestEligibleMutationIdx = canMatchWorkspaceMutation
+          ? latestProtectedMutationIdxByPath.get(read.normalizedPath)
+          : undefined
+        if (latestEligibleMutationIdx !== undefined && latestEligibleMutationIdx > read.surfaceIdx) {
+          appendStaleReadReplacement(replacements, read, 'modified')
+        }
+      }
+
+      if (read.isIntactWitness && range !== undefined) {
+        if (allWitnessSkyline !== undefined) {
+          allWitnessSkyline.insert(range.start, range.end)
+        }
+        if (read.contentOffset === 0 && !read.isPaginated) {
+          if (!coveredByUniversal) {
+            reusableSkyline.insert(range.start, range.end)
+          }
+        } else if (!supersededByCoveringRead) {
+          let offsetSkyline = kbOffsetSkylines.get(read.contentOffset)
+          if (offsetSkyline === undefined) {
+            offsetSkyline = new SingleWitnessIntervalSkyline()
+            kbOffsetSkylines.set(read.contentOffset, offsetSkyline)
+          }
+          offsetSkyline.insert(range.start, range.end)
         }
       }
     }
@@ -751,6 +815,13 @@ export function planSupersededSearchReplacements(
   excludedSeqs?: ReadonlySet<SessionSeq>,
 ): PlannedTextReplacement[] {
   const resolved = resolveFoldSupersededSearchesOptions(options)
+  const protectedFromIdx = resolveProtectedTurnBoundaryFromIndices(
+    snapshot.surfaceNodes.length,
+    resolved.protectRecentUserTurns,
+    snapshot.userTurnStartIndices,
+    snapshot.fallbackTurnStartIndices,
+  )
+  if (protectedFromIdx === 0) return []
 
   const rawCandidates: {
     readonly surfaceIdx: number
@@ -768,7 +839,9 @@ export function planSupersededSearchReplacements(
   const latestOutlineIdxByKey = new Map<string, number>()
   const latestMutationIdxByPath = new Map<string, number>()
   const latestMutationIdxByAncestorDir = new Map<string, number>()
-  const mutationsByBasename = new Map<string, MutationSurfaceEntry[]>()
+  const latestMutationIdxByBasename = new Map<string, number>()
+  const distinctMutationPathsByBasename = new Map<string, string[]>()
+  let maxMutationSurfaceIdx = -1
 
   for (const rec of snapshot.toolResults) {
     if (rec.isError || rec.derived?.role !== 'tool') continue
@@ -779,26 +852,37 @@ export function planSupersededSearchReplacements(
       const mutPath = extractFilePath(rec.event.data.meta, rec.stats.concatenated, toolCall.args)
       if (mutPath !== undefined) {
         const norm = mutPath.normalizedPath
+        const isNewPath = !latestMutationIdxByPath.has(norm)
         latestMutationIdxByPath.set(norm, rec.surfaceIdx)
+        if (rec.surfaceIdx > maxMutationSurfaceIdx) {
+          maxMutationSurfaceIdx = rec.surfaceIdx
+        }
         let searchFrom = 0
         for (;;) {
           const slashIdx = norm.indexOf('/', searchFrom)
           if (slashIdx === -1) break
           if (slashIdx > 0) {
-            const dir = norm.slice(0, slashIdx)
-            if (!/^[a-z]:$/i.test(dir)) {
-              latestMutationIdxByAncestorDir.set(dir, rec.surfaceIdx)
+            const isDrivePrefix = slashIdx === 2
+              && norm.charCodeAt(1) === 58
+              && (
+                (norm.charCodeAt(0) >= 97 && norm.charCodeAt(0) <= 122)
+                || (norm.charCodeAt(0) >= 65 && norm.charCodeAt(0) <= 90)
+              )
+            if (!isDrivePrefix) {
+              latestMutationIdxByAncestorDir.set(norm.slice(0, slashIdx), rec.surfaceIdx)
             }
           }
           searchFrom = slashIdx + 1
         }
         const base = pathBasename(norm)
-        const bucket = mutationsByBasename.get(base)
-        const mutEntry: MutationSurfaceEntry = { surfaceIdx: rec.surfaceIdx, normalizedPath: norm }
-        if (bucket === undefined) {
-          mutationsByBasename.set(base, [mutEntry])
-        } else {
-          bucket.push(mutEntry)
+        latestMutationIdxByBasename.set(base, rec.surfaceIdx)
+        if (isNewPath) {
+          const paths = distinctMutationPathsByBasename.get(base)
+          if (paths === undefined) {
+            distinctMutationPathsByBasename.set(base, [norm])
+          } else {
+            paths.push(norm)
+          }
         }
       }
       continue
@@ -831,7 +915,13 @@ export function planSupersededSearchReplacements(
       }
     }
 
-    if (excludedSeqs?.has(rec.seq) === true) continue
+    if (
+      rec.surfaceIdx >= protectedFromIdx
+      || rec.stats.chars < resolved.minSearchChars
+      || excludedSeqs?.has(rec.seq) === true
+    ) {
+      continue
+    }
     rawCandidates.push({
       surfaceIdx: rec.surfaceIdx,
       seq: rec.seq,
@@ -846,24 +936,23 @@ export function planSupersededSearchReplacements(
     })
   }
 
-  const protectedFromIdx = resolveProtectedTurnBoundaryFromIndices(
-    snapshot.surfaceNodes.length,
-    resolved.protectRecentUserTurns,
-    snapshot.userTurnStartIndices,
-    snapshot.fallbackTurnStartIndices,
-  )
-  if (protectedFromIdx === 0 || rawCandidates.length === 0) return []
+  if (rawCandidates.length === 0) return []
 
   const hasLaterMatchingTarget = (targetPath: string, minIdx: number): boolean => {
     const exactIdx = latestMutationIdxByPath.get(targetPath)
     if (exactIdx !== undefined && exactIdx > minIdx) return true
-    const bucket = mutationsByBasename.get(pathBasename(targetPath))
-    if (bucket === undefined) return false
-    for (let i = bucket.length - 1; i >= 0; i -= 1) {
-      const mutation = bucket[i]
-      if (mutation === undefined) continue
-      if (mutation.surfaceIdx <= minIdx) break
-      if (pathMatchesTarget(targetPath, mutation.normalizedPath)) return true
+    const base = pathBasename(targetPath)
+    const maxBaseIdx = latestMutationIdxByBasename.get(base)
+    if (maxBaseIdx === undefined || maxBaseIdx <= minIdx) return false
+    const paths = distinctMutationPathsByBasename.get(base)
+    if (paths === undefined) return false
+    for (let i = paths.length - 1; i >= 0; i -= 1) {
+      const mutPath = paths[i]
+      if (mutPath === undefined) continue
+      const mutIdx = latestMutationIdxByPath.get(mutPath)
+      if (mutIdx !== undefined && mutIdx > minIdx && pathMatchesTarget(targetPath, mutPath)) {
+        return true
+      }
     }
     return false
   }
@@ -878,9 +967,7 @@ export function planSupersededSearchReplacements(
 
   const replacements: PlannedTextReplacement[] = []
   for (const raw of rawCandidates) {
-    if (raw.surfaceIdx >= protectedFromIdx) break
     const charsBefore = raw.charsBefore
-    if (charsBefore < resolved.minSearchChars) continue
 
     let reason: 'duplicate' | 'outline' | 'mutated' | undefined
     const latestQueryIdx = latestQueryIdxByKey.get(raw.canonicalQueryKey)
@@ -893,7 +980,11 @@ export function planSupersededSearchReplacements(
       }
     }
 
-    if (reason === undefined && (raw.toolName === 'grep' || raw.toolName === 'glob')) {
+    if (
+      reason === undefined
+      && maxMutationSurfaceIdx > raw.surfaceIdx
+      && (raw.toolName === 'grep' || raw.toolName === 'glob')
+    ) {
       const rawScopedPath = trimNonEmptyString(raw.args['path'])
       const scopedNorm = rawScopedPath === undefined ? undefined : normalizeFilePath(rawScopedPath)
       const scopedPath = scopedNorm !== undefined && scopedNorm.length > 0 ? scopedNorm : undefined

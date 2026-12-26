@@ -223,6 +223,13 @@ Deterministic head/middle/tail and 5-tier Layer-1 pruning for current tool-resul
 dispose(): void
 
 /**
+ * Wait until all queued asynchronous spill writes (and deferred cleanups) settle.
+ * @param sessionId - optional session identifier to narrow the barrier; omit to flush all sessions.
+ * @returns promise resolving once matching spill operations have settled.
+ */
+async flushPendingSpills(sessionId?: string): Promise<void>
+
+/**
  * Measure text content in Unicode code points; non-text blocks cost zero.
  * @param blocks - tool-result content to measure.
  * @returns total Unicode code points across text blocks.

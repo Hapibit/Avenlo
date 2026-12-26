@@ -114,7 +114,7 @@ export class ToolResultPruner extends Service {
   private readonly toolCallIndex = new WeakMap<Session, SessionToolCallIndex>()
   private readonly surfaceSnapshotCache = new WeakMap<Session, CachedSurfaceLayer1Snapshot>()
   private readonly statsTracker = new BlockStatsTracker()
-  private readonly spillManager = new AutoSpillManager()
+  private readonly spillManager = new AutoSpillManager({ writeMode: 'sync' })
 
   constructor(ctx: Context, config: ToolResultPruneConfig = {}) {
     super(ctx, 'toolResultPruner')
@@ -130,6 +130,15 @@ export class ToolResultPruner extends Service {
   /** Release any lazily-created ephemeral auto-spill directory owned by this pruner instance. */
   dispose(): void {
     this.spillManager.dispose()
+  }
+
+  /**
+   * Wait until all queued asynchronous spill writes (and deferred cleanups) settle.
+   * @param sessionId - optional session identifier to narrow the barrier; omit to flush all sessions.
+   * @returns promise resolving once matching spill operations have settled.
+   */
+  async flushPendingSpills(sessionId?: string): Promise<void> {
+    await this.spillManager.flush(sessionId)
   }
 
   /**

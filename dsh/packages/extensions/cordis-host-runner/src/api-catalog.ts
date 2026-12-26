@@ -8100,6 +8100,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         parameters: [],
       },
       {
+        signature: 'async flushPendingSpills(sessionId?: string): Promise<void>',
+        description: 'Wait until all queued asynchronous spill writes (and deferred cleanups) settle.',
+        parameters: [{ name: 'sessionId', description: 'optional session identifier to narrow the barrier; omit to flush all sessions.' }],
+        returns: 'promise resolving once matching spill operations have settled.',
+      },
+      {
         signature: 'measureContent(blocks: readonly ContentBlock[]): number',
         description: 'Measure text content in Unicode code points; non-text blocks cost zero.',
         parameters: [{ name: 'blocks', description: 'tool-result content to measure.' }],

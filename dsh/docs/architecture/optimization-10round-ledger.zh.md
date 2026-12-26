@@ -16,7 +16,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | Opt R1 | 冷启动、CLI 懒启动与 `app-boot` 预检/元数据/解析热路径 | 已完成（`opt/r1-green`，6–0 PASS，均分 9.80/10） | `release/dsh-0.4-avenlo` | CLI 128.07 ms；预检 31.48 ms；元数据 40.77 ms；解析器 74.20 ms | CLI 75.87 ms；预检 2.74 ms；`PluginPackages.metaOf` 0.76 ms；解析器（热态复装）2.36 ms | CLI **1.69x**、预检 **11.48x**、`PluginPackages.metaOf` **53.71x**、复装解析器 **31.43x** |
 | Opt R2 | LLM 请求热路径、序列化、SSE 快路径与 KV-Cache 零开销 | 已完成（`opt/r2-green`，6–0 PASS，均分 9.72/10） | `opt/r1-green` | 估算 1.737 ms；SSE 8.109 ms；预压缩 4.136 ms；header 15.600 ms；系统提示 5.689 ms；pi 前缀 5.577 ms | 估算 0.408 ms；SSE 2.102 ms；预压缩 0.256 ms；header 1.069 ms；系统提示 0.764 ms；pi 前缀 2.263 ms | 估算 **4.26x**、SSE **3.86x**、预压缩 **16.16x**、header **14.59x**、系统提示 **7.45x**、pi 前缀 **2.46x** |
-| Opt R3 | 长上下文压缩、CJK 计价、AgentFold 与 5 级微压缩算法跃迁 | 待开始 | `release/dsh-0.4-avenlo` | 待填充 | 待填充 | 待填充 |
+| Opt R3 | 长上下文压缩、CJK 计价、AgentFold 与 5 级微压缩算法跃迁 | 已完成（`opt/r3-green`，6–0 PASS，均分 9.85/10） | `opt/r2-green` | 折叠 0.721 ms；锚点 12.069 ms；重叠读 13.092 ms；分离读 11.071 ms；落盘 41.641 ms | 折叠 0.579 ms；锚点 7.409 ms；重叠读 5.414 ms；分离读 2.696 ms；落盘 32.616 ms | 折叠 **1.25x**、锚点 **1.63x**（+Tier-1 11/11）、重叠 **2.42x** / 分离 **4.11x** 天际线、异步落盘 **1.28x** |
 | Opt R4 | 记忆 SOTA 质量（双时间/准入/空闲调度/冷热分层）、SQLite 与 100 MB 流式知识库 | 待开始 | `release/dsh-0.4-avenlo` | 待填充 | 待填充 | 待填充 |
 | Opt R5 | Electron 桌面端、桌宠动画、Skydive 视觉/UIA 与语音低延迟 | 待开始 | `release/dsh-0.4-avenlo` | 待填充 | 待填充 | 待填充 |
 | Opt R6 | 工具展示 UI 全面重塑（6 路 UI 资源调研与现成 MIT 组件复用 + `ui-critic` 盲审）、React 19 渲染性能、`@xyflow/react` 图谱与前端瘦身 | 待开始 | `release/dsh-0.4-avenlo` | 待填充 | 待填充 | 待填充 |
@@ -66,3 +66,21 @@ Opt Round 2 基线数据在 `win32`（`x64`）与 Node `v24.24.0` 环境下基�
 | `r2.header_equals_50tools_100x_ms` | 25 | 15.600 ms | 16.072 ms | 1.069 ms | 1.619 ms | **14.593x** (-93.15%) |
 | `r2.system_prompt_assemble_50tools_20x_ms` | 25 | 5.689 ms | 8.500 ms | 0.764 ms | 1.054 ms | **7.446x** (-86.57%) |
 | `r2.prefix_binding_50tools_60msgs_20x_ms` | 25 | 5.577 ms | 8.010 ms | 2.263 ms | 4.626 ms | **2.464x** (-59.42%) |
+
+## Opt Round 3 基线与结果
+
+Opt Round 3 基线数据在 `win32`（`x64`）与 Node `v24.24.0` 空闲 CPU 环境下，基于 `opt/r2-green` 锚点使用完全一致的 `scripts/bench-avenlo-opt.ts --round=3` 负载同口径采集 `before` 与 `after`。全部位于 `packages/compaction/{compaction-basic,compaction-tool-result-pruner}` 的受控上游共享文件修改均已登记于[Avenlo 基础改造台账](avenlo-base-modifications.zh.md)。
+
+**瓶颈根因归因（`Explain the Number`）与质量/安全跃迁（`D5-P2 / D5-P3 / D5-P4`）**：
+- `r3.agent_fold_detect_select_20x_ms`（**1.245x**，`-19.69%`）：`packages/compaction/compaction-basic/src/agent-fold.ts` 清除全部 24 处 `!` 非空断言、将 `detectSubtaskSpans` 从 3 遍折叠为无中间边界数组的单遍线性扫描，并开放可选预计算 `spans` 接入 `packages/compaction/compaction-basic/src/index.ts`（`pickProactiveSelection`），在生产连续主动+长程折叠选择中彻底消除第二次全表扫描。`packages/compaction/compaction-basic/src/{index,region}.ts` 另通过绑定 `requestHeader` 的修订戳校验 `MeasuredSurfaceSnapshot` 合并压力、截断重试、手动与折叠路径的重复 `tokenMeter.measure()`，并配合单遍 `unreadStepIndex` 与 `replayMessages` 复用。
+- `r3.summarizer_extract_format_300msgs_10x_ms`（**1.629x**，`-38.61%`）：拆出 `summarizer-anchors.ts`（824 行）与 `summarizer-anchors-format.ts`（348 行），将 `summarizer.ts` 由 1,602 行精简至 606 行；以单遍惰性工具参数解析、零分配 `forEachTrimmedLine()` 与线性时间抗 ReDoS 定位符/路径/校验解析器（50–100 KB 恶意输入 `< 50 ms`）替换双次 `JSON.parse` 与回溯正则；并落地 Tier-1 溢出优先分配（在 >6k 字符 Tier-2 噪声溢出下 `spillLocators`、`openErrors`、`rejectedApproaches`、`constraintsAndDecisions` 100% 存活，探针 `P7` 从 `0/11` 跃升至 `11/11`）。
+- `r3.pruner_stale_read_400_20x_ms`（**2.418x**，`-58.65%`）与 `r3.pruner_stale_read_disjoint_400_20x_ms`（**4.106x**，`-75.65%`）：`packages/compaction/compaction-tool-result-pruner/src/interval-skyline.ts`（`SingleWitnessIntervalSkyline`，由 `layer1-planners.ts` 重导出）以精确降序并行数组天际线替换原 $O(R^2)$ 嵌套过时读扫描，覆盖查询为 $O(\log K)$、逆序扫描顺序自顶向下读取退化为 $O(1)$ 尾部 `push`（400 次分离读由 `11.071 ms` 降至 `2.696 ms`），任意乱序插入最坏情形为 $O(K)$ 并行数组 `splice` 移位；并配合 `tool-parsers.ts` 提升正则、快路径解析与 `Object.defineProperty` 保留自有 `__proto__` 键。重叠读剩余约 5.4 ms 为线性 $O(R)$ 路径/行号提取与提示格式化开销。
+- `r3.pruner_spill_40x16kb_ms`（**1.277x**，`-21.67%`）：度量 `AutoSpillManager` 默认 `'async'` 模式（`maxConcurrency: 8` + `flush()` 屏障），结合 `spill-locators.ts`（274 行，线性抗 ReDoS 定位符解析）、Windows NT/Win32/UNC/NUL fail-closed 路径护栏（`config.ts`）、无竞态目录清理、`committedFileBytes` 64 MiB 单会话回滚记账及 Windows/自定义/外部目录符号链接重验。**口径透明说明**：`ToolResultPruner.pruneSession()` 刻意固定采用 `new AutoSpillManager({ writeMode: 'sync' })` 以确保同步调用方无需等待屏障即可立即读取落盘路径（`ToolResultPruner.flushPendingSpills()` 提供前向兼容屏障；同步路径获得 POSIX 自动目录校验缓存与全套安全加固，而非异步队列重叠收益）。`eval-compaction-probes.ts` 由 6/6 扩展至 **8/8 全部通过（`P1`–`P8`，`llmCalls = 0`）**，其中 `P8` 同时覆盖异步 `AutoSpillManager`（`12/12` 无损、`0` ENOENT、`0` 残留）与同步 `ToolResultPruner`。
+
+| 指标 | 样本数 | 优化前中位数 | 优化前 p95 | 优化后中位数 | 优化后 p95 | 加速比 / 变化 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `r3.agent_fold_detect_select_20x_ms` | 25 | 0.721 ms | 1.500 ms | 0.579 ms | 1.029 ms | **1.245x** (-19.69%) |
+| `r3.summarizer_extract_format_300msgs_10x_ms` | 20 | 12.069 ms | 14.686 ms | 7.409 ms | 9.100 ms | **1.629x** (-38.61%) |
+| `r3.pruner_stale_read_400_20x_ms` | 25 | 13.092 ms | 16.525 ms | 5.414 ms | 6.420 ms | **2.418x** (-58.65%) |
+| `r3.pruner_stale_read_disjoint_400_20x_ms` | 25 | 11.071 ms | 13.783 ms | 2.696 ms | 3.114 ms | **4.106x** (-75.65%) |
+| `r3.pruner_spill_40x16kb_ms`（`AutoSpillManager` 异步模式） | 10 | 41.641 ms | 44.854 ms | 32.616 ms | 35.160 ms | **1.277x** (-21.67%) |
