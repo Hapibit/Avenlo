@@ -203,38 +203,256 @@ export function deepEqualJson(a: unknown, b: unknown): boolean {
   return keys.every(key => key in right && deepEqualJson(left[key], right[key]))
 }
 
+const deepFrozenObjects = new WeakSet<object>()
+
+function resolveNodeIsProxy(): ((value: unknown) => boolean) | undefined {
+  const proc: unknown = Reflect.get(globalThis, 'process')
+  if (typeof proc !== 'object' || proc === null) return undefined
+  const loader: unknown = Reflect.get(proc, 'getBuiltinModule')
+  if (typeof loader !== 'function') return undefined
+  const utilMod: unknown = Reflect.apply(loader, proc, ['node:util'])
+  if (typeof utilMod !== 'object' || utilMod === null) return undefined
+  const typesObj: unknown = Reflect.get(utilMod, 'types')
+  if (typeof typesObj !== 'object' || typesObj === null) return undefined
+  const isProxyFn: unknown = Reflect.get(typesObj, 'isProxy')
+  if (typeof isProxyFn !== 'function') return undefined
+  const proxyArg: [unknown] = [undefined]
+  return (value: unknown): boolean => {
+    proxyArg[0] = value
+    const result = Boolean(Reflect.apply(isProxyFn, typesObj, proxyArg))
+    proxyArg[0] = undefined
+    return result
+  }
+}
+
+const nodeIsProxy = resolveNodeIsProxy()
+
+/**
+ * Report whether `value` is a JavaScript `Proxy` using Node's `util.types.isProxy` when available.
+ * @param value - candidate value to inspect.
+ * @returns `true` if `value` is a Proxy, `false` if proven non-Proxy, or `undefined` when unavailable.
+ */
+export function isRuntimeProxy(value: unknown): boolean | undefined {
+  return nodeIsProxy === undefined ? undefined : nodeIsProxy(value)
+}
+
+function isHostPlainContainer(node: object): boolean {
+  const proto: unknown = Object.getPrototypeOf(node)
+  return Array.isArray(node)
+    ? proto === Array.prototype
+    : proto === Object.prototype || proto === null
+}
+
+function isFlatVerifiedFrozen(node: object, depth: number): boolean {
+  if (deepFrozenObjects.has(node)) return true
+  if (depth > 2 || nodeIsProxy === undefined || nodeIsProxy(node)) return false
+  if (!Object.isFrozen(node) || !isHostPlainContainer(node) || Array.isArray(node)) return false
+  const keys = Reflect.ownKeys(node)
+  if (keys.length > 5) return false
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i]
+    if (typeof key !== 'string') return false
+    const desc = Object.getOwnPropertyDescriptor(node, key)
+    if (
+      desc === undefined
+      || desc.get !== undefined
+      || desc.set !== undefined
+      || desc.writable !== false
+      || desc.configurable !== false
+      || desc.enumerable !== true
+    ) {
+      return false
+    }
+    const child: unknown = desc.value
+    if (typeof child === 'function') return false
+    if (child !== null && typeof child === 'object' && !isFlatVerifiedFrozen(child, depth + 1)) {
+      return false
+    }
+  }
+  deepFrozenObjects.add(node)
+  return true
+}
+
+function hasOnlyPlainFrozenDataProperties(node: object, keys: readonly string[]): boolean {
+  if (!Object.isFrozen(node)) return false
+  if (Object.getOwnPropertySymbols(node).length > 0) return false
+  if (Array.isArray(node)) {
+    if (keys.length !== node.length) return false
+    if (Object.getOwnPropertyNames(node).length !== node.length + 1) return false
+    for (let i = 0; i < node.length; i += 1) {
+      if (keys[i] !== String(i)) return false
+    }
+  } else if (Object.getOwnPropertyNames(node).length !== keys.length) {
+    return false
+  }
+  for (const key of keys) {
+    const desc = Object.getOwnPropertyDescriptor(node, key)
+    if (
+      desc === undefined
+      || desc.get !== undefined
+      || desc.set !== undefined
+      || desc.writable !== false
+      || desc.configurable !== false
+      || desc.enumerable !== true
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+/**
+ * Report whether an object graph was deeply frozen by {@link deepFreeze} or {@link freezeFlatPlain}
+ * without mutable leaves (such as `AbortSignal`, `Proxy`, cross-realm prototypes, sparse arrays,
+ * `Map`, `Set`, `Date`, `RegExp`, typed arrays, functions, non-enumerable/symbol properties, or
+ * getter accessors), making it safe for reference-identity `WeakMap` memoization.
+ * @param value - value to inspect.
+ * @returns `true` only for non-null host-realm plain objects/arrays whose entire reachable graph is frozen.
+ */
+export function isDeepFrozen(value: unknown): value is object {
+  if (value === null || typeof value !== 'object') return false
+  if (deepFrozenObjects.has(value)) return true
+  return isFlatVerifiedFrozen(value, 0)
+}
+
+/**
+ * Fast-path deep freeze for a flat host-realm plain object whose own values are primitives or
+ * already {@link isDeepFrozen}. Falls back to {@link deepFreeze} for nested or non-plain graphs.
+ * @param value - object to freeze.
+ * @returns the same object, frozen and registered for {@link isDeepFrozen} when provably pure.
+ */
+export function freezeFlatPlain<T extends object>(value: T): T {
+  if (deepFrozenObjects.has(value)) return value
+  if (nodeIsProxy === undefined || nodeIsProxy(value) || !isHostPlainContainer(value)) {
+    return deepFreeze(value)
+  }
+  Object.freeze(value)
+  const keys = Reflect.ownKeys(value)
+  if (Array.isArray(value)) {
+    if (keys.length !== value.length + 1) return deepFreeze(value)
+    for (let i = 0; i < value.length; i += 1) {
+      const desc = Object.getOwnPropertyDescriptor(value, i)
+      if (
+        desc === undefined
+        || desc.get !== undefined
+        || desc.set !== undefined
+        || desc.writable !== false
+        || desc.configurable !== false
+        || desc.enumerable !== true
+      ) {
+        return deepFreeze(value)
+      }
+      const child: unknown = desc.value
+      if (typeof child === 'function') return deepFreeze(value)
+      if (child !== null && typeof child === 'object' && !deepFrozenObjects.has(child)) {
+        return deepFreeze(value)
+      }
+    }
+    deepFrozenObjects.add(value)
+    return value
+  }
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i]
+    if (typeof key !== 'string') return deepFreeze(value)
+    const desc = Object.getOwnPropertyDescriptor(value, key)
+    if (
+      desc === undefined
+      || desc.get !== undefined
+      || desc.set !== undefined
+      || desc.writable !== false
+      || desc.configurable !== false
+      || desc.enumerable !== true
+    ) {
+      return deepFreeze(value)
+    }
+    const child: unknown = desc.value
+    if (typeof child === 'function') return deepFreeze(value)
+    if (child !== null && typeof child === 'object' && !deepFrozenObjects.has(child)) {
+      return deepFreeze(value)
+    }
+  }
+  deepFrozenObjects.add(value)
+  return value
+}
+
 /**
  * Deep-freeze an object graph in place while leaving live AbortSignal objects mutable.
+ * Pure subtrees remain eligible for {@link isDeepFrozen} even when a sibling branch holds a
+ * live `AbortSignal` or other mutable leaf.
  * @param value - value to freeze.
  * @returns the same value after every reachable enumerable child is frozen.
  */
 export function deepFreeze<T>(value: T): T {
-  const seen = new WeakSet<object>()
+  if (value === null || typeof value !== 'object') return value
+  if (deepFrozenObjects.has(value)) return value
+  const seen = new Set<object>()
+  const visited: object[] = []
+  const impure = new Set<object>()
+  const parents = new Map<object, object[]>()
+  const linkParent = (child: object, parent: object | undefined): void => {
+    if (parent === undefined) return
+    const list = parents.get(child)
+    if (list === undefined) parents.set(child, [parent])
+    else list.push(parent)
+  }
   const pending: (
-    | { kind: 'visit'; node: unknown }
+    | { kind: 'visit'; node: unknown; parent: object | undefined }
     | { kind: 'property'; source: Record<string, unknown>; key: string }
-  )[] = [{ kind: 'visit', node: value }]
+  )[] = [{ kind: 'visit', node: value, parent: undefined }]
   while (pending.length > 0) {
     const task = pending.pop()
     /* v8 ignore next -- the loop condition guarantees one pending task. */
     if (task === undefined) continue
     if (task.kind === 'property') {
-      pending.push({ kind: 'visit', node: task.source[task.key] })
+      pending.push({ kind: 'visit', node: task.source[task.key], parent: task.source })
       continue
     }
     const node = task.node
+    if (typeof node === 'function') {
+      if (task.parent !== undefined) impure.add(task.parent)
+      continue
+    }
     if (node === null || typeof node !== 'object') continue
-    if (node instanceof AbortSignal) continue
+    if (deepFrozenObjects.has(node)) continue
+    if (node instanceof AbortSignal) {
+      if (task.parent !== undefined) impure.add(task.parent)
+      continue
+    }
+    linkParent(node, task.parent)
     if (seen.has(node)) continue
     seen.add(node)
     Object.freeze(node)
     const keys = Object.keys(node)
+    if (nodeIsProxy === undefined || nodeIsProxy(node) || !isHostPlainContainer(node) || !hasOnlyPlainFrozenDataProperties(node, keys)) {
+      impure.add(node)
+    } else {
+      visited.push(node)
+    }
     for (let index = keys.length - 1; index >= 0; index--) {
       const key = keys[index]
       /* v8 ignore next -- the loop is bounded by the captured key count. */
       if (key === undefined) continue
       pending.push({ kind: 'property', source: node as Record<string, unknown>, key })
     }
+  }
+  if (impure.size > 0) {
+    const queue = [...impure]
+    for (let index = 0; index < queue.length; index += 1) {
+      const bad = queue[index]
+      /* v8 ignore next -- the loop is bounded by the queue length. */
+      if (bad === undefined) continue
+      const nodeParents = parents.get(bad)
+      if (nodeParents === undefined) continue
+      for (const parent of nodeParents) {
+        if (!impure.has(parent)) {
+          impure.add(parent)
+          queue.push(parent)
+        }
+      }
+    }
+  }
+  for (const node of visited) {
+    if (!impure.has(node)) deepFrozenObjects.add(node)
   }
   return value
 }

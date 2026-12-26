@@ -132,8 +132,10 @@ describe('PluginPackages.metaOf generation-scoped cache', () => {
     ) {
       throw new Error('expected localized title and description maps')
     }
-    first.title.en = 'MUTATED TITLE'
-    first.description.en = 'MUTATED DESCRIPTION'
+    const mutableTitle: Record<string, string> = first.title
+    const mutableDescription: Record<string, string> = first.description
+    mutableTitle.en = 'MUTATED TITLE'
+    mutableDescription.en = 'MUTATED DESCRIPTION'
 
     readSpy.mockClear()
     const second = ctx.pluginPackages.metaOf('cached-plugin', parentURL)

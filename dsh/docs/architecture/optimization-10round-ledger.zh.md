@@ -15,11 +15,11 @@
 | 轮次 | 目标范围 | 状态 | 基线锚点 | 优化前摘要 | 优化后摘要 | 加速比 / 变化 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | Opt R1 | 冷启动、CLI 懒启动与 `app-boot` 预检/元数据/解析热路径 | 已完成（`opt/r1-green`，6–0 PASS，均分 9.80/10） | `release/dsh-0.4-avenlo` | CLI 128.07 ms；预检 31.48 ms；元数据 40.77 ms；解析器 74.20 ms | CLI 75.87 ms；预检 2.74 ms；`PluginPackages.metaOf` 0.76 ms；解析器（热态复装）2.36 ms | CLI **1.69x**、预检 **11.48x**、`PluginPackages.metaOf` **53.71x**、复装解析器 **31.43x** |
-| Opt R2 | LLM 请求热路径、序列化、SSE 快路径与 KV-Cache 零开销 | 待开始 | `release/dsh-0.4-avenlo` | 待填充 | 待填充 | 待填充 |
+| Opt R2 | LLM 请求热路径、序列化、SSE 快路径与 KV-Cache 零开销 | 已完成（`opt/r2-green`，6–0 PASS，均分 9.72/10） | `opt/r1-green` | 估算 1.737 ms；SSE 8.109 ms；预压缩 4.136 ms；header 15.600 ms；系统提示 5.689 ms；pi 前缀 5.577 ms | 估算 0.408 ms；SSE 2.102 ms；预压缩 0.256 ms；header 1.069 ms；系统提示 0.764 ms；pi 前缀 2.263 ms | 估算 **4.26x**、SSE **3.86x**、预压缩 **16.16x**、header **14.59x**、系统提示 **7.45x**、pi 前缀 **2.46x** |
 | Opt R3 | 长上下文压缩、CJK 计价、AgentFold 与 5 级微压缩算法跃迁 | 待开始 | `release/dsh-0.4-avenlo` | 待填充 | 待填充 | 待填充 |
 | Opt R4 | 记忆 SOTA 质量（双时间/准入/空闲调度/冷热分层）、SQLite 与 100 MB 流式知识库 | 待开始 | `release/dsh-0.4-avenlo` | 待填充 | 待填充 | 待填充 |
 | Opt R5 | Electron 桌面端、桌宠动画、Skydive 视觉/UIA 与语音低延迟 | 待开始 | `release/dsh-0.4-avenlo` | 待填充 | 待填充 | 待填充 |
-| Opt R6 | React 19 渲染性能、`@xyflow/react` 图谱、虚拟列表与前端产物瘦身 | 待开始 | `release/dsh-0.4-avenlo` | 待填充 | 待填充 | 待填充 |
+| Opt R6 | 工具展示 UI 全面重塑（6 路 UI 资源调研与现成 MIT 组件复用 + `ui-critic` 盲审）、React 19 渲染性能、`@xyflow/react` 图谱与前端瘦身 | 待开始 | `release/dsh-0.4-avenlo` | 待填充 | 待填充 | 待填充 |
 | Opt R7 | 工具执行层、大仓检索编辑、MCP LRU 与 QQ 并发吞吐 | 待开始 | `release/dsh-0.4-avenlo` | 待填充 | 待填充 | 待填充 |
 | Opt R8 | Poteto 深度代码园艺 `gardener` 大扫除（死代码、`Comment Sicko`、30s 阅读负担） | 待开始 | `release/dsh-0.4-avenlo` | 待填充 | 待填充 | 待填充 |
 | Opt R9 | 类型安全、边界契约与 7 层结构化 AST/Lint/属性测试门禁 | 待开始 | `release/dsh-0.4-avenlo` | 待填充 | 待填充 | 待填充 |
@@ -44,3 +44,25 @@ Opt Round 1 基线数据在 `win32`（`x64`）与 Node `v24.24.0` 环境下基�
 | `r1.app_boot_read_plugin_meta_40x_ms`（`PluginPackages.metaOf`） | 25 | 40.769 ms | 43.016 ms | 0.759 ms | 1.064 ms | **53.714x** (-98.14%) |
 | `r1.app_boot_read_plugin_meta_direct_40x_ms`（无状态直读对照） | 25 | 40.769 ms | 43.016 ms | 40.459 ms | 44.191 ms | 1.008x (-0.76%) |
 | `r1.app_boot_resolver_compile_lookup_ms`（隔离内热态复装） | 20 | 74.201 ms | 74.792 ms | 2.361 ms | 2.702 ms | **31.428x** (-96.82%) |
+
+## Opt Round 2 基线与结果
+
+Opt Round 2 基线数据在 `win32`（`x64`）与 Node `v24.24.0` 环境下基于 `opt/r1-green` 锚点，采用**真实生产调用形态**（真实 `defineTool()` + `projectToolSchema()`、真实 `createDetachedSession()`、非对称 `(frozenBaseline, freshUnfrozenHeader)` 比较、每轮新建 `[...frozenHistory, freshMsg]` 数组以及端到端 `toPiContext()` -> `bindThinkingToPrefix()`）同口径采集。全部受控上游共享文件修改（`packages/core/{tools,session-store,system-prompt}`、`packages/llm/{llm,llm-pi-ai}`、`packages/compaction/compaction-basic`、`packages/mcp/mcp-client`）均已登记于[Avenlo 基础改造台账](avenlo-base-modifications.zh.md)。
+
+**瓶颈根因归因（`Explain the Number`）与健全性底座**：
+- **健全性底座（`packages/util/values/src/index.ts`、`packages/core/tools/src/schema.ts`、`packages/mcp/mcp-client/src/tools.ts`）**：`deepFreeze()` 采用按子树反向传播纯度算法，确保即使同级字段包含 `AbortSignal`，纯子树（如 `projectedOptions.tools`）仍可记入 `isDeepFrozen`，同时严格拒绝 `Proxy`（经浏览器安全 `node:util` `types.isProxy` + 冻结后描述符检查封死 `preventExtensions` TOCTOU）、跨 realm 原型、稀疏数组、内置可变容器、函数、Symbol、非枚举属性与存取器。`defineTool()` 与 `createMcpToolDefinition()` 在注册阶段对编译后的 `parameters` 执行快照分离与 `deepFreeze`，打通下游全部 LLM 热路径的真实生产缓存命中。
+- `r2.estimate_request_50tools_120msgs_10x_ms`（**4.257x**，`-76.51%`）：`packages/llm/llm/src/estimate.ts` 新增三层 `isDeepFrozen` 门控 `WeakMap` 缓存（外层 `ToolSchema[]`、单 `ToolSchema` 与单 `parameters` 配合零分配 ECMA-262 JSON 字符串计价）及单消息缓存，将 10 次真实 `fitOutputCap` 形态调用（`[...119 frozen msgs, 1 fresh msg]` + 50 个新建 `defineTool` 包装）从 `1.737 ms` 压至 `0.408 ms`。
+- `r2.assistant_stream_push_5k_deltas_ms`（**3.858x**，`-74.08%`）：`packages/llm/llm/src/assistant-stream.ts` 为标准 `text-delta`、`reasoning-delta` 与 `tool-call-delta`（含与不含 `name`）新增描述符预检、零 getter 回退与 `Proxy` 安全快路径，全部 `TypeError` 抛错收敛于单一慢路径（`verify-typed-errors` 0 违规），并经由 `util/values` 有界扁平冻结校验保持 `isDeepFrozen` 一致。5,000 片真实增量由 `8.109 ms` 降至 `2.102 ms`（非标准键序第三方输入干净回退慢路径）。
+- `r2.precompact_first_invalidate_20x_ms`（**16.156x**，`-93.81%`）：`packages/compaction/compaction-basic/src/precompact.ts` 将已验证的连续区间绑定至模块私有 `WeakMap` 中的精确 `(PreCompactionKey, Session)` 身份（阻断展开克隆与跨会话伪造）并将 `toolsDigestCache` 门控在 `isDeepFrozen()` 之上，将 20 次真实 `Session` 100 消息的 `start` + `invalidateIfSuperseded` 从 `4.136 ms` 压至 `0.256 ms`。
+- `r2.header_equals_50tools_100x_ms`（**14.593x**，`-93.15%`）：`packages/core/session-store/src/request-header.ts` 先执行 `callConfigEquals` 再判 `a === b`（`NaN` 安全），校验精确标准键序与数据描述符，并新增受 `isDeepFrozen` 门控的 `parameters` 序列化 `WeakMap` 缓存，使 `agent-loop` 真实非对称比较（深冻结基线 vs 新建未冻结 50 工具 `defineTool` 头）从 `15.600 ms` 降至 `1.069 ms`。
+- `r2.system_prompt_assemble_50tools_20x_ms`（**7.446x**，`-86.57%`）：`packages/core/system-prompt/src/deep-frozen-plain.ts` 校验宿主 realm `Object.prototype` / 稠密 `Array.prototype` 深冻结纯对象图（拒绝 `Proxy`、可撤销代理、稀疏数组、`null` 原型与存取器），令 `SystemPrompt.assemble()` 在 50 个真实 `defineTool()` 定义上跳过 `structuredClone(parameters)`，将 20 次装配从 `5.689 ms` 降至 `0.764 ms`。
+- `r2.prefix_binding_50tools_60msgs_20x_ms`（**2.464x**，`-59.42%`）：`packages/llm/llm-pi-ai/src/context.ts` 对深冻结输入记忆化并深冻结转换后的 `PiTool`/`PiTool[]` 与纯文本/助手/开发者 `PiMessage` 投影，向 `packages/llm/llm-pi-ai/src/prefix-binding.ts` 的流式 SHA-256 及 `isDeepFrozen` 门控 JSON/header/chain 摘要缓存（含逐元素工具序列化）提供真实命中，将 20 次端到端 `toPiContext` -> `bindThinkingToPrefix`（`[...59 frozen msgs, 1 fresh msg]` + 50 新建 `defineTool` 包装）由 `5.577 ms` 压至 `2.263 ms`。
+
+| 指标 | 样本数 | 优化前中位数 | 优化前 p95 | 优化后中位数 | 优化后 p95 | 加速比 / 变化 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `r2.estimate_request_50tools_120msgs_10x_ms` | 25 | 1.737 ms | 1.808 ms | 0.408 ms | 0.554 ms | **4.257x** (-76.51%) |
+| `r2.assistant_stream_push_5k_deltas_ms` | 15 | 8.109 ms | 10.156 ms | 2.102 ms | 3.609 ms | **3.858x** (-74.08%) |
+| `r2.precompact_first_invalidate_20x_ms` | 25 | 4.136 ms | 6.741 ms | 0.256 ms | 0.332 ms | **16.156x** (-93.81%) |
+| `r2.header_equals_50tools_100x_ms` | 25 | 15.600 ms | 16.072 ms | 1.069 ms | 1.619 ms | **14.593x** (-93.15%) |
+| `r2.system_prompt_assemble_50tools_20x_ms` | 25 | 5.689 ms | 8.500 ms | 0.764 ms | 1.054 ms | **7.446x** (-86.57%) |
+| `r2.prefix_binding_50tools_60msgs_20x_ms` | 25 | 5.577 ms | 8.010 ms | 2.263 ms | 4.626 ms | **2.464x** (-59.42%) |

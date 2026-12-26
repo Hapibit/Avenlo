@@ -13,6 +13,7 @@
 import { createHash } from 'node:crypto'
 import type { ContentBlock, Message, TokenUsage, ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
+import { isDeepFrozen } from '@deepseek-ai/dsh-util-values'
 import type { CompactionFoldMode } from './agent-fold.ts'
 import type { AnsweredRoute } from './answered-route.ts'
 import type { SummaryResult } from './summarizer.ts'
@@ -109,7 +110,14 @@ interface PreCompactionEntry {
   verifiedContentGeneration?: number | undefined
 }
 
+interface VerifiedSpanStamp {
+  readonly session: Session
+  readonly contentGeneration: number
+  readonly replaceGeneration: number
+}
+
 const toolsDigestCache = new WeakMap<readonly ToolSchema[], string>()
+const verifiedSpanStamps = new WeakMap<PreCompactionKey, VerifiedSpanStamp>()
 
 /**
  * Format an {@link AnsweredRoute} into its canonical cache-key segment.
@@ -293,7 +301,8 @@ function stableJsonStringify(value: unknown): string {
 export function computeToolsDigest(session: Session): string {
   const tools = session.requestHeader()?.tools
   if (tools === undefined || tools.length === 0) return 'no-tools'
-  if (Object.isFrozen(tools)) {
+  const cacheable = isDeepFrozen(tools)
+  if (cacheable) {
     const cached = toolsDigestCache.get(tools)
     if (cached !== undefined) return cached
   }
@@ -309,7 +318,7 @@ export function computeToolsDigest(session: Session): string {
     hash.update('\n')
   }
   const digest = hash.digest('hex')
-  if (Object.isFrozen(tools)) {
+  if (cacheable) {
     toolsDigestCache.set(tools, digest)
   }
   return digest
@@ -360,6 +369,22 @@ export function computeRangeDigest(
   return hash.digest('hex')
 }
 
+function matchesSurfaceSpan(
+  nodes: readonly SessionSeq[],
+  start: SessionSeq,
+  end: SessionSeq,
+  shadowedSeqs: readonly SessionSeq[],
+): boolean {
+  const startIdx = nodes.indexOf(start)
+  const endIdx = nodes.indexOf(end)
+  if (startIdx === -1 || endIdx === -1 || startIdx > endIdx) return false
+  if (shadowedSeqs.length !== endIdx - startIdx + 1) return false
+  for (let i = 0; i < shadowedSeqs.length; i += 1) {
+    if (shadowedSeqs[i] !== nodes[startIdx + i]) return false
+  }
+  return true
+}
+
 /**
  * Build an immutable {@link PreCompactionKey} covering all Contract 3 dimensions:
  * span, generation, routed target, `answeredRoute`, content digest, tool catalog,
@@ -383,10 +408,12 @@ export function buildPreCompactionKey(params: BuildPreCompactionKeyParams): PreC
     foldMode = 'deep',
     focusInstruction = '',
   } = params
-  return Object.freeze({
+  const { nodes, replaceGeneration, contentGeneration } = session.surface
+  const hasVerifiedSurfaceSpan = matchesSurfaceSpan(nodes, start, end, shadowedSeqs)
+  const key: PreCompactionKey = Object.freeze({
     start,
     end,
-    replaceGeneration: session.surface.replaceGeneration,
+    replaceGeneration,
     targetKey,
     answeredRouteKey: formatAnsweredRouteKey(answeredRoute),
     rangeDigest: computeRangeDigest(session, shadowedSeqs),
@@ -398,6 +425,14 @@ export function buildPreCompactionKey(params: BuildPreCompactionKeyParams): PreC
     foldMode,
     focusInstruction: focusInstruction.trim(),
   })
+  if (hasVerifiedSurfaceSpan) {
+    verifiedSpanStamps.set(key, {
+      session,
+      contentGeneration,
+      replaceGeneration,
+    })
+  }
+  return key
 }
 
 /**
@@ -506,11 +541,20 @@ export class PreCompactionCache {
       outcome = Promise.resolve({ ok: false, error: syncError })
     }
 
+    const stamp = verifiedSpanStamps.get(key)
+    const verifiedContentGeneration = stamp !== undefined
+      && stamp.session === session
+      && stamp.contentGeneration === session.surface.contentGeneration
+      && stamp.replaceGeneration === session.surface.replaceGeneration
+      && key.replaceGeneration === session.surface.replaceGeneration
+      ? stamp.contentGeneration
+      : undefined
     const entry: PreCompactionEntry = {
       key,
       controller,
       outcome,
       status: 'pending',
+      verifiedContentGeneration,
     }
     this.entries.set(session, entry)
 
@@ -670,7 +714,10 @@ export class PreCompactionCache {
     }
 
     const currentContentGeneration = session.surface.contentGeneration
-    if (entry.verifiedContentGeneration === currentContentGeneration) {
+    if (
+      entry.verifiedContentGeneration !== undefined
+      && entry.verifiedContentGeneration === currentContentGeneration
+    ) {
       return false
     }
 

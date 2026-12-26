@@ -20,6 +20,27 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { Context } from '@deepseek-ai/cordis'
 import type { EntryOptions } from '@deepseek-ai/cordis-plugin-loader'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import { createDetachedSession, MemorySessionDataService } from '../packages/test-support/agent-loop-testkit/src/index.ts'
+import { deepFreeze } from '../packages/util/values/src/index.ts'
+import { AssistantStreamAccumulator } from '../packages/llm/llm/src/assistant-stream.ts'
+import { MessageId, ToolCallId } from '../packages/llm/llm/src/brand.ts'
+import { createUserMessage, estimateRequestInputTokens } from '../packages/llm/llm/src/message.ts'
+import type { RequestMessage, ToolSchema } from '../packages/llm/llm/src/types.ts'
+import { toPiContext } from '../packages/llm/llm-pi-ai/src/context.ts'
+import { bindThinkingToPrefix, type PrefixDigests } from '../packages/llm/llm-pi-ai/src/prefix-binding.ts'
+import {
+  buildPreCompactionKey,
+  PreCompactionCache,
+} from '../packages/compaction/compaction-basic/src/precompact.ts'
+import type { SessionId } from '../packages/core/session/src/index.ts'
+import SessionStore from '../packages/core/session-store/src/index.ts'
+import { canonicalHeader, headerEquals } from '../packages/core/session-store/src/request-header.ts'
+import type { ToolDefinition } from '../packages/core/tools/src/contracts.ts'
+import { defineTool, projectToolSchema } from '../packages/core/tools/src/schema.ts'
+import PersistedSessionDataService from '../packages/session/session-data-persisted/src/index.ts'
+import SessionProjectionRegistry from '../packages/session/session-projection/src/index.ts'
+import SystemPrompt from '../packages/core/system-prompt/src/index.ts'
 import {
   PluginPackages,
   prepareProfileEntries,
@@ -395,6 +416,309 @@ async function benchRound1(): Promise<MetricSummary[]> {
   return metrics
 }
 
+function makeRealToolDefinitions(count: number): ToolDefinition[] {
+  const defs: ToolDefinition[] = []
+  for (let i = 0; i < count; i += 1) {
+    defs.push(defineTool({
+      name: `avenlo_bench_tool_${String(i)}`,
+      description: `Realistic benchmark tool #${String(i)} with mixed English and 中文描述用于模拟真实工具声明体积与字段结构。`,
+      parameters: {
+        path: { type: 'string', required: true, description: 'Workspace-relative target file path' },
+        mode: { type: 'string', required: true, enum: ['read', 'inspect', 'summarize', 'verify'] },
+        limit: { type: 'integer', description: 'Max item count' },
+        tag: { type: 'string', description: '附加标签用于扩展真实工具 JSON Schema 字节体积' },
+        locale: { type: 'string', enum: ['zh-CN', 'en-US', 'ja-JP'] },
+        notes: { type: 'string', description: '附加说明信息用于扩展每个工具 JSON Schema 字节体积' },
+      },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: value }],
+      },
+      execute: () => Promise.resolve('ok'),
+    }))
+  }
+  return defs
+}
+
+function makeFreshUserMessage(turn: number): RequestMessage {
+  return {
+    role: 'user',
+    content: [{
+      type: 'text',
+      text: `第 ${String(turn)} 轮用户请求：请核查模块 ${String(turn % 12)} 的边界不变量与性能热点，并保留全部已有测试断言。`,
+    }],
+  }
+}
+
+function makeSyntheticMessages(count: number): RequestMessage[] {
+  const messages: RequestMessage[] = []
+  for (let i = 0; i < count; i += 1) {
+    if (i % 3 === 0) {
+      messages.push(deepFreeze(makeFreshUserMessage(i)))
+    } else if (i % 3 === 1) {
+      messages.push(deepFreeze({
+        role: 'assistant',
+        id: MessageId(`msg_${String(i)}`),
+        source: { kind: 'model', provider: 'deepseek-official', model: 'deepseek-chat' },
+        content: [
+          { type: 'reasoning', text: `分析第 ${String(i)} 轮上下文依赖、调用链和性能热点分布，准备调用检查工具。` },
+          {
+            type: 'tool-call',
+            id: ToolCallId(`call_${String(i)}`),
+            name: `avenlo_bench_tool_${String(i % 50)}`,
+            arguments: JSON.stringify({ path: `packages/avenlo/mod-${String(i % 10)}/src/index.ts`, mode: 'inspect', limit: 50 }),
+          },
+        ],
+      }))
+    } else {
+      const callId = ToolCallId(`call_${String(i - 1)}`)
+      messages.push(deepFreeze({
+        role: 'tool',
+        id: MessageId(`msg_${String(i)}`),
+        source: { kind: 'tool', callId },
+        toolCallId: callId,
+        content: [{
+          type: 'text',
+          text: `Tool output for turn ${String(i)}: scanned 24 symbols, 0 violations, latency 1.4ms. 核验通过。`.repeat(4),
+        }],
+      }))
+    }
+  }
+  return messages
+}
+
+async function benchRound2(): Promise<MetricSummary[]> {
+  const metrics: MetricSummary[] = []
+  const toolDefs = makeRealToolDefinitions(50)
+  const projectFreshTools = (): ToolSchema[] => toolDefs.map(def => projectToolSchema(def, false))
+  const frozenHistory119 = makeSyntheticMessages(119)
+  const systemText = 'You are Avenlo, an AI companion and engineering harness. 保持严谨实证、零幻觉与高信噪比。'.repeat(12)
+
+  // 1. `estimateRequestInputTokens` on realistic fitOutputCap shape: fresh [...119 frozen msgs, 1 fresh msg] + fresh ToolSchema wrappers
+  const runEstimateOnce = (turn: number): number => estimateRequestInputTokens({
+    system: systemText,
+    messages: [...frozenHistory119, makeFreshUserMessage(turn)],
+    tools: projectFreshTools(),
+  })
+  for (let w = 0; w < 3; w += 1) runEstimateOnce(w)
+  const estTimes: number[] = []
+  for (let r = 0; r < 25; r += 1) {
+    const t0 = performance.now()
+    for (let rep = 0; rep < 10; rep += 1) runEstimateOnce(120 + rep)
+    estTimes.push(performance.now() - t0)
+  }
+  metrics.push(summarize(
+    'r2.estimate_request_50tools_120msgs_10x_ms',
+    'ms',
+    estTimes,
+    '10x estimateRequestInputTokens on fresh [...119 frozen msgs, 1 fresh msg] + 50 fresh defineTool wrappers',
+  ))
+
+  // 2. `AssistantStreamAccumulator.push` over 5,000 realistic SSE delta chunks (incl. name-bearing tool-call-delta)
+  const deltaChunks = Array.from({ length: 5000 }, (_, idx) => {
+    const mod = idx % 10
+    if (mod < 6) {
+      return { time: 1_700_000_000_000 + idx * 5, chunk: { type: 'text-delta' as const, index: 0, text: `token_${String(idx)} ` } }
+    }
+    if (mod < 8) {
+      return { time: 1_700_000_000_000 + idx * 5, chunk: { type: 'reasoning-delta' as const, index: 1, text: `step_${String(idx)} ` } }
+    }
+    if (mod === 8) {
+      return {
+        time: 1_700_000_000_000 + idx * 5,
+        chunk: {
+          type: 'tool-call-delta' as const,
+          index: 2,
+          id: ToolCallId('tc_stream_1'),
+          name: 'avenlo_bench_tool_0',
+          argumentsDelta: `{"k":${String(idx)}}`,
+        },
+      }
+    }
+    return {
+      time: 1_700_000_000_000 + idx * 5,
+      chunk: {
+        type: 'tool-call-delta' as const,
+        index: 2,
+        id: ToolCallId('tc_stream_1'),
+        argumentsDelta: `{"k":${String(idx)}}`,
+      },
+    }
+  })
+  for (let w = 0; w < 2; w += 1) {
+    const acc = new AssistantStreamAccumulator()
+    for (const item of deltaChunks) acc.push(item)
+  }
+  const streamTimes: number[] = []
+  for (let r = 0; r < 15; r += 1) {
+    const t0 = performance.now()
+    const acc = new AssistantStreamAccumulator()
+    for (const item of deltaChunks) acc.push(item)
+    streamTimes.push(performance.now() - t0)
+  }
+  metrics.push(summarize(
+    'r2.assistant_stream_push_5k_deltas_ms',
+    'ms',
+    streamTimes,
+    'AssistantStreamAccumulator.push over 5,000 realistic SSE text/reasoning/tool-call (with & without name) deltas',
+  ))
+
+  // 3. `PreCompactionCache.start` + `invalidateIfSuperseded` on a real detached Session (100 msgs, unchanged contentGeneration)
+  const sessCtx = new Context()
+  await sessCtx.plugin(SessionStore)
+  await sessCtx.plugin(MemorySessionDataService)
+  try {
+    const session = await createDetachedSession(sessCtx, {
+      id: brandString<SessionId>('bench-r2-precompact'),
+    })
+    session.append('request/header', {
+      reason: 'initial',
+      header: {
+        config: { provider: 'deepseek-official', model: 'deepseek-chat' },
+        tools: projectFreshTools(),
+      },
+    })
+    const seqs = Array.from({ length: 100 }, (_, idx) => session.append('user/message', createUserMessage({
+      source: { kind: 'user' },
+      content: [{
+        type: 'text',
+        text: `第 ${String(idx)} 轮真实会话历史消息：包含上下文检索片段、诊断输出与架构边界约束说明用于预压缩缓存基准。`.repeat(4),
+      }],
+    }), { surfaceOp: 'append' }).seq)
+    const firstSeq = seqs[0]
+    const lastSeq = seqs[seqs.length - 1]
+    if (firstSeq === undefined || lastSeq === undefined) {
+      throw new Error('benchRound2: expected non-empty session seqs')
+    }
+    const key = buildPreCompactionKey({
+      session,
+      start: firstSeq,
+      end: lastSeq,
+      shadowedSeqs: seqs,
+      targetKey: 'deepseek-official/deepseek-chat',
+      answeredRoute: { provider: 'deepseek-official', model: 'deepseek-chat' },
+      quoteTokens: 0,
+    })
+    const runPrecompactOnce = (): void => {
+      const cache = new PreCompactionCache({ ttlMs: 0 })
+      cache.start(session, key, () => Promise.resolve({
+        summary: [{ type: 'text', text: 'Compacted summary anchor text.' }],
+        provider: 'deepseek-official',
+        model: 'deepseek-chat',
+      }))
+      const invalidated = cache.invalidateIfSuperseded(
+        session,
+        'deepseek-official/deepseek-chat',
+        { provider: 'deepseek-official', model: 'deepseek-chat' },
+      )
+      if (invalidated) throw new Error('benchRound2: unexpected PreCompactionCache invalidation on unchanged session')
+      cache.dispose()
+    }
+    for (let w = 0; w < 3; w += 1) runPrecompactOnce()
+    const precompactTimes: number[] = []
+    for (let r = 0; r < 25; r += 1) {
+      const t0 = performance.now()
+      for (let rep = 0; rep < 20; rep += 1) runPrecompactOnce()
+      precompactTimes.push(performance.now() - t0)
+    }
+    metrics.push(summarize(
+      'r2.precompact_first_invalidate_20x_ms',
+      'ms',
+      precompactTimes,
+      '20x PreCompactionCache.start + immediate invalidateIfSuperseded on real detached Session (100 msgs)',
+    ))
+  } finally {
+    await sessCtx.fiber.dispose()
+  }
+
+  // 4. `headerEquals` asymmetric agent-loop shape: detached deep-frozen baseline vs fresh unfrozen defineTool header
+  const baselineHeader = deepFreeze(canonicalHeader({
+    config: { provider: 'deepseek-official', model: 'deepseek-chat', maxTokens: 8192 },
+    tools: structuredClone(projectFreshTools()),
+  }))
+  const runHeaderCompareOnce = (): boolean => headerEquals(baselineHeader, canonicalHeader({
+    config: { provider: 'deepseek-official', model: 'deepseek-chat', maxTokens: 8192 },
+    tools: projectFreshTools(),
+  }))
+  for (let w = 0; w < 3; w += 1) {
+    if (!runHeaderCompareOnce()) {
+      throw new Error('benchRound2: expected asymmetric headerEquals to return true')
+    }
+  }
+  const headerTimes: number[] = []
+  for (let r = 0; r < 25; r += 1) {
+    const t0 = performance.now()
+    for (let rep = 0; rep < 100; rep += 1) runHeaderCompareOnce()
+    headerTimes.push(performance.now() - t0)
+  }
+  metrics.push(summarize(
+    'r2.header_equals_50tools_100x_ms',
+    'ms',
+    headerTimes,
+    '100x asymmetric headerEquals (detached deep-frozen baseline vs fresh unfrozen 50-tool defineTool header)',
+  ))
+
+  // 5. `SystemPrompt.assemble` on 50 real defineTool definitions projected via projectToolSchema(def, false)
+  const spCtx = new Context()
+  await spCtx.plugin(PersistedSessionDataService)
+  await spCtx.plugin(SessionProjectionRegistry)
+  await spCtx.plugin(SystemPrompt)
+  try {
+    spCtx.systemPrompt.section({ name: 'persona', order: 1, text: systemText })
+    spCtx.systemPrompt.tools(() => ({ schemas: projectFreshTools() }))
+    for (let w = 0; w < 3; w += 1) await spCtx.systemPrompt.assemble()
+    const spTimes: number[] = []
+    for (let r = 0; r < 25; r += 1) {
+      const t0 = performance.now()
+      for (let rep = 0; rep < 20; rep += 1) await spCtx.systemPrompt.assemble()
+      spTimes.push(performance.now() - t0)
+    }
+    metrics.push(summarize(
+      'r2.system_prompt_assemble_50tools_20x_ms',
+      'ms',
+      spTimes,
+      '20x SystemPrompt.assemble over 50 real defineTool() definitions via projectToolSchema(def, false)',
+    ))
+  } finally {
+    await spCtx.fiber.dispose()
+  }
+
+  // 6. End-to-end `toPiContext` -> `bindThinkingToPrefix` on fresh [...59 frozen msgs, 1 fresh msg] + 50 fresh defineTool wrappers
+  const frozenHistory59 = frozenHistory119.slice(0, 59)
+  const runPiPrefixOnce = (turn: number): void => {
+    const digests: PrefixDigests = new Map()
+    const piContext = toPiContext(
+      {
+        provider: 'anthropic',
+        model: 'claude-test',
+        system: systemText,
+        tools: projectFreshTools(),
+        messages: [...frozenHistory59, makeFreshUserMessage(turn)],
+      },
+      undefined,
+      () => {},
+      false,
+      digests,
+    )
+    bindThinkingToPrefix(piContext, 'anthropic-messages', digests, false, () => {})
+  }
+  for (let w = 0; w < 3; w += 1) runPiPrefixOnce(w)
+  const prefixTimes: number[] = []
+  for (let r = 0; r < 25; r += 1) {
+    const t0 = performance.now()
+    for (let rep = 0; rep < 20; rep += 1) runPiPrefixOnce(60 + rep)
+    prefixTimes.push(performance.now() - t0)
+  }
+  metrics.push(summarize(
+    'r2.prefix_binding_50tools_60msgs_20x_ms',
+    'ms',
+    prefixTimes,
+    '20x end-to-end toPiContext -> bindThinkingToPrefix on fresh [...59 frozen msgs, 1 fresh msg] + 50 fresh defineTool wrappers',
+  ))
+
+  return metrics
+}
+
 async function main(): Promise<void> {
   const { values } = parseArgs({
     options: {
@@ -410,6 +734,9 @@ async function main(): Promise<void> {
   switch (round) {
     case 1:
       metrics = await benchRound1()
+      break
+    case 2:
+      metrics = await benchRound2()
       break
     default:
       throw new Error(`bench-avenlo-opt: round ${String(round)} is not wired yet`)

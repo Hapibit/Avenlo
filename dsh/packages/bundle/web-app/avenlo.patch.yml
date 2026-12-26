@@ -138,6 +138,12 @@
 - id: client-ui-action-cards
   disabled: true
 
+# ── Default agent preset (Avenlo Super Agent) ───────────────────────────────
+
+- id: agent-preset-registry
+  config:
+    default: super-agent
+
 # ── Wave 0, Wave 2 & Wave 3 Avenlo rows ─────────────────────────────────────
 
 - insert:

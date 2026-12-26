@@ -21,7 +21,8 @@ import type {
   ImageRequestTarget,
   RequestImageAttachment,
 } from '@deepseek-ai/dsh-attachment'
-import type { Context as PiContext, ImageContent, Message as PiMessage, SystemMessage, TextContent, Tool as PiTool } from '@earendil-works/pi-ai'
+import type { AssistantMessage, Context as PiContext, ImageContent, Message as PiMessage, SystemMessage, TextContent, Tool as PiTool } from '@earendil-works/pi-ai'
+import { deepFreeze, freezeFlatPlain, isDeepFrozen } from '@deepseek-ai/dsh-util-values'
 import { toPiAssistant } from './replay.ts'
 import type { PrefixDigests } from './prefix-binding.ts'
 import { requestImageDimensions } from '@deepseek-ai/dsh-attachment'
@@ -32,6 +33,47 @@ import {
   DEFAULT_REQUEST_IMAGE_PIXEL_BUDGET,
 } from './config.ts'
 
+const MAX_TOOLS_PER_SHARED_PARAMS = 64
+const NO_OUTPUT_CONTENT: TextContent[] = deepFreeze([{ type: 'text', text: '(no output)' }])
+
+interface CachedToolResult {
+  toolName: string
+  converted: PiMessage
+}
+
+interface CachedAssistantMessage {
+  assistant: AssistantMessage
+  prefixDigest: string | undefined
+  degradeReason: string | undefined
+  toolCalls: readonly (readonly [ToolCallId, string])[]
+}
+
+interface CachedSystemMessage {
+  native?: PiMessage | null
+  fallback?: PiMessage | null
+}
+
+interface CachedDeveloperMessage {
+  addedToolNames: readonly string[]
+  toolsAdded: readonly PiTool[]
+  converted: PiMessage | null
+}
+
+const validatedMessages = new WeakSet<object>()
+const frozenSystemTextCache = new WeakMap<object, string>()
+const frozenPiToolCache = new WeakMap<object, PiTool>()
+const frozenPiToolByParamsCache = new WeakMap<object, Map<string, PiTool>>()
+const frozenToolsArrayCache = new WeakMap<object, PiTool[]>()
+const frozenUserMessageCache = new WeakMap<object, PiMessage>()
+const frozenToolResultCache = new WeakMap<object, CachedToolResult>()
+const frozenAssistantCache = new WeakMap<object, CachedAssistantMessage>()
+const frozenSystemMessageCache = new WeakMap<object, CachedSystemMessage>()
+const frozenDeveloperCache = new WeakMap<object, CachedDeveloperMessage>()
+
+function isFrozenObject(value: object): boolean {
+  return isDeepFrozen(value)
+}
+
 function textBlocks(content: readonly ContentBlock[]): TextContent[] {
   return content.filter((block): block is TextContent => block.type === 'text' && block.text.length > 0)
 }
@@ -39,6 +81,15 @@ function textBlocks(content: readonly ContentBlock[]): TextContent[] {
 /** Pre-join system text with blank lines because pi-ai joins separate blocks with single newlines. */
 function systemText(content: readonly ContentBlock[]): string {
   return extractTextContent(content, { separator: '\n\n', trim: true })
+}
+
+function systemTextOf(message: RequestMessage): string {
+  if (!isFrozenObject(message)) return systemText(message.content)
+  const cached = frozenSystemTextCache.get(message)
+  if (cached !== undefined) return cached
+  const text = systemText(message.content)
+  frozenSystemTextCache.set(message, text)
+  return text
 }
 
 /** Recover the pi-ai toolResult message for one harness tool-role message. */
@@ -57,9 +108,47 @@ function toolResultOf(
   }
 }
 
+function textToolResultOf(
+  message: Extract<Message, { role: 'tool' }>,
+  toolNames: Map<ToolCallId, string>,
+): PiMessage {
+  const toolName = toolNames.get(message.toolCallId) ?? 'unknown'
+  if (isFrozenObject(message)) {
+    const cached = frozenToolResultCache.get(message)
+    if (cached !== undefined && cached.toolName === toolName) return cached.converted
+    const blocks = textBlocks(message.content)
+    const content = blocks.length > 0 ? freezeFlatPlain(blocks) : NO_OUTPUT_CONTENT
+    const converted = freezeFlatPlain<PiMessage>({
+      role: 'toolResult',
+      toolCallId: message.toolCallId,
+      toolName,
+      content,
+      isError: message.isError ?? false,
+      timestamp: 0,
+    })
+    frozenToolResultCache.set(message, { toolName, converted })
+    return converted
+  }
+  return toolResultOf(message, toolNames, textBlocks(message.content))
+}
+
+function textUserMessageOf(message: RequestMessage): PiMessage {
+  if (isFrozenObject(message)) {
+    const cached = frozenUserMessageCache.get(message)
+    if (cached !== undefined) return cached
+    const content = freezeFlatPlain(textBlocks(message.content))
+    const converted = freezeFlatPlain<PiMessage>({ role: 'user', content, timestamp: 0 })
+    frozenUserMessageCache.set(message, converted)
+    return converted
+  }
+  return { role: 'user', content: textBlocks(message.content), timestamp: 0 }
+}
+
 /** Reject misplaced tool-change blocks and unsupported image roles before replay or image offloading. */
 function assertSupportedHistory(messages: readonly RequestMessage[]): void {
   for (const message of messages) {
+    const frozen = isDeepFrozen(message)
+    if (frozen && validatedMessages.has(message)) continue
     if (message.role !== 'developer' && message.content.some(block => block.type === 'tool-addition' || block.type === 'tool-removal')) {
       throw new LlmError('Tool-change blocks require developer role', 'UNSUPPORTED_CONTENT')
     }
@@ -72,6 +161,7 @@ function assertSupportedHistory(messages: readonly RequestMessage[]): void {
     if (message.role === 'system' && message.content.some(block => block.type !== 'text')) {
       throw new LlmError('pi-ai cannot represent non-text system messages', 'UNSUPPORTED_CONTENT')
     }
+    if (frozen) validatedMessages.add(message)
   }
 }
 
@@ -109,11 +199,51 @@ function userContent(
 
 /** Convert a projected declaration without its harness-owned activation marker. */
 function piTool(tool: NonNullable<GenerateOptions['tools']>[number]): PiTool {
-  return { name: tool.name, description: tool.description, parameters: tool.parameters }
+  const frozenTool = isDeepFrozen(tool)
+  if (frozenTool) {
+    const cached = frozenPiToolCache.get(tool)
+    if (cached !== undefined) return cached
+  }
+  const { name, description, parameters } = tool
+  if (typeof name === 'string' && typeof description === 'string' && isDeepFrozen(parameters)) {
+    const key = `${String(name.length)}:${name}:${description}`
+    let byScalar = frozenPiToolByParamsCache.get(parameters)
+    const hit = byScalar?.get(key)
+    if (hit !== undefined) {
+      if (frozenTool) frozenPiToolCache.set(tool, hit)
+      return hit
+    }
+    const converted = freezeFlatPlain<PiTool>({ name, description, parameters })
+    if (byScalar === undefined) {
+      byScalar = new Map()
+      frozenPiToolByParamsCache.set(parameters, byScalar)
+    }
+    if (byScalar.size < MAX_TOOLS_PER_SHARED_PARAMS) byScalar.set(key, converted)
+    if (frozenTool) frozenPiToolCache.set(tool, converted)
+    return converted
+  }
+  return { name, description, parameters }
 }
 
 function toolsOf(options: GenerateOptions): PiTool[] | undefined {
-  return options.tools?.filter(tool => !tool.deferLoading).map(piTool)
+  const source = options.tools
+  if (source === undefined) return undefined
+  const frozenSource = isDeepFrozen(source)
+  if (frozenSource) {
+    const cached = frozenToolsArrayCache.get(source)
+    if (cached !== undefined) return cached
+  }
+  const converted: PiTool[] = []
+  let allFrozen = true
+  for (const tool of source) {
+    if (tool.deferLoading) continue
+    const next = piTool(tool)
+    if (!isDeepFrozen(next)) allFrozen = false
+    converted.push(next)
+  }
+  if (allFrozen) freezeFlatPlain(converted)
+  if (frozenSource) frozenToolsArrayCache.set(source, converted)
+  return converted
 }
 
 /** The request split into pi-ai's initial `systemPrompt` slot and the history that converts to `messages`. */
@@ -130,7 +260,7 @@ function splitSystemPrompt(options: GenerateOptions): SystemPromptSplit {
   let end = 0
   for (const message of options.messages) {
     if (message.role !== 'system') break
-    text.push(systemText(message.content))
+    text.push(systemTextOf(message))
     end++
   }
   const systemPrompt = text.filter(Boolean).join('\n\n')
@@ -149,17 +279,44 @@ function piContext(systemPrompt: string | undefined, options: GenerateOptions, m
 
 /** Keep one developer event in one system update, resolving its projected tool declarations. */
 function appendDeveloper(message: Extract<Message, { role: 'developer' }>, options: GenerateOptions, messages: PiMessage[]): void {
-  const content = systemText(message.content)
+  const frozenMessage = isDeepFrozen(message)
+  if (frozenMessage) {
+    const cached = frozenDeveloperCache.get(message)
+    if (cached !== undefined) {
+      let matched = true
+      for (let index = 0; index < cached.addedToolNames.length; index++) {
+        const toolName = cached.addedToolNames[index]
+        const tool = options.tools?.find(candidate => candidate.name === toolName)
+        if (tool === undefined) {
+          throw new LlmError(`pi-ai tool update references undeclared tool "${String(toolName)}"`, 'INVALID_REQUEST')
+        }
+        if (piTool(tool) !== cached.toolsAdded[index]) {
+          matched = false
+          break
+        }
+      }
+      if (matched) {
+        if (cached.converted !== null) messages.push(cached.converted)
+        return
+      }
+    }
+  }
+  const content = systemTextOf(message)
+  const addedToolNames: string[] = []
   const toolsAdded: PiTool[] = []
   const toolsRemoved: NonNullable<SystemMessage['toolsRemoved']> = []
+  let allToolsFrozen = true
   for (const block of message.content) {
     switch (block.type) {
       case 'text':
         break
       case 'tool-addition': {
-        const tool = options.tools?.find(tool => tool.name === block.toolName)
+        const tool = options.tools?.find(candidate => candidate.name === block.toolName)
         if (tool === undefined) throw new LlmError(`pi-ai tool update references undeclared tool "${block.toolName}"`, 'INVALID_REQUEST')
-        toolsAdded.push(piTool(tool))
+        const convertedTool = piTool(tool)
+        if (!isDeepFrozen(convertedTool)) allToolsFrozen = false
+        addedToolNames.push(block.toolName)
+        toolsAdded.push(convertedTool)
         break
       }
       case 'tool-removal':
@@ -169,7 +326,24 @@ function appendDeveloper(message: Extract<Message, { role: 'developer' }>, optio
         throw new LlmError(`pi-ai cannot represent developer content ${block.type}`, 'UNSUPPORTED_CONTENT')
     }
   }
-  if (content.length === 0 && toolsAdded.length === 0 && toolsRemoved.length === 0) return
+  if (content.length === 0 && toolsAdded.length === 0 && toolsRemoved.length === 0) {
+    if (frozenMessage) frozenDeveloperCache.set(message, { addedToolNames, toolsAdded, converted: null })
+    return
+  }
+  if (frozenMessage && allToolsFrozen) {
+    const frozenAdded = toolsAdded.length === 0 ? toolsAdded : freezeFlatPlain(toolsAdded)
+    const frozenRemoved = toolsRemoved.length === 0 ? toolsRemoved : deepFreeze(toolsRemoved)
+    const converted = freezeFlatPlain<PiMessage>({
+      role: 'system',
+      content,
+      timestamp: 0,
+      ...frozenAdded.length === 0 ? {} : { toolsAdded: frozenAdded },
+      ...frozenRemoved.length === 0 ? {} : { toolsRemoved: frozenRemoved },
+    })
+    frozenDeveloperCache.set(message, { addedToolNames, toolsAdded: frozenAdded, converted })
+    messages.push(converted)
+    return
+  }
   messages.push({
     role: 'system',
     content,
@@ -186,6 +360,31 @@ function appendAssistant(
   onReplayDegrade?: (reason: string) => void,
   prefixDigests?: PrefixDigests,
 ): void {
+  if (isDeepFrozen(message)) {
+    let cached = frozenAssistantCache.get(message)
+    if (cached === undefined) {
+      let degradeReason: string | undefined
+      const capturedDigests: PrefixDigests = new Map()
+      const assistant = toPiAssistant(
+        message,
+        (reason) => { degradeReason = reason },
+        capturedDigests,
+      )
+      const prefixDigest = capturedDigests.get(assistant)
+      deepFreeze(assistant)
+      const toolCalls: (readonly [ToolCallId, string])[] = []
+      for (const block of assistant.content) {
+        if (block.type === 'toolCall') toolCalls.push([brandString<ToolCallId>(block.id), block.name])
+      }
+      cached = { assistant, prefixDigest, degradeReason, toolCalls }
+      frozenAssistantCache.set(message, cached)
+    }
+    if (cached.degradeReason !== undefined) onReplayDegrade?.(cached.degradeReason)
+    if (cached.prefixDigest !== undefined) prefixDigests?.set(cached.assistant, cached.prefixDigest)
+    for (const [id, name] of cached.toolCalls) toolNames.set(id, name)
+    messages.push(cached.assistant)
+    return
+  }
   const assistant = toPiAssistant(message, onReplayDegrade, prefixDigests)
   for (const block of assistant.content) {
     if (block.type === 'toolCall') toolNames.set(brandString<ToolCallId>(block.id), block.name)
@@ -208,6 +407,33 @@ function appendSharedHistory(
     return true
   }
   if (message.role === 'system') {
+    if (isFrozenObject(message)) {
+      let entry = frozenSystemMessageCache.get(message)
+      const cached = supportsMidConvoSystemMessages ? entry?.native : entry?.fallback
+      if (cached !== undefined) {
+        if (cached !== null) messages.push(cached)
+        return true
+      }
+      const content = systemTextOf(message)
+      let converted: PiMessage | null = null
+      if (content.length > 0) {
+        converted = supportsMidConvoSystemMessages
+          ? freezeFlatPlain<PiMessage>({ role: 'system', content, timestamp: 0 })
+          : freezeFlatPlain<PiMessage>({
+            role: 'user',
+            content: `<system-reminder>\n${content.replaceAll('</system-reminder>', '<\\/system-reminder>')}\n</system-reminder>`,
+            timestamp: 0,
+          })
+      }
+      if (entry === undefined) {
+        entry = {}
+        frozenSystemMessageCache.set(message, entry)
+      }
+      if (supportsMidConvoSystemMessages) entry.native = converted
+      else entry.fallback = converted
+      if (converted !== null) messages.push(converted)
+      return true
+    }
     const content = systemText(message.content)
     if (content.length > 0) {
       if (supportsMidConvoSystemMessages) {
@@ -242,10 +468,10 @@ function textOnlyContext(
     }
     if (appendSharedHistory(message, options, messages, toolNames, supportsMidConvoSystemMessages, onReplayDegrade, prefixDigests)) continue
     if (message.role === 'tool') {
-      messages.push(toolResultOf(message, toolNames, textBlocks(message.content)))
+      messages.push(textToolResultOf(message, toolNames))
       continue
     }
-    messages.push({ role: 'user', content: textBlocks(message.content), timestamp: 0 })
+    messages.push(textUserMessageOf(message))
   }
   return piContext(split.systemPrompt, options, messages)
 }
@@ -382,7 +608,13 @@ async function toPiContextWithImages(
   for (const message of exactMessages) {
     if (appendSharedHistory(message, options, messages, toolNames, supportsMidConvoSystemMessages, onReplayDegrade, prefixDigests)) continue
     if (message.role === 'tool') {
-      messages.push(toolResultOf(message, toolNames, userContent(message.content, requestImages, resolveImageAccess)))
+      messages.push(contentHasImage(message.content)
+        ? toolResultOf(message, toolNames, userContent(message.content, requestImages, resolveImageAccess))
+        : textToolResultOf(message, toolNames))
+      continue
+    }
+    if (!contentHasImage(message.content)) {
+      messages.push(textUserMessageOf(message))
       continue
     }
     const content = userContent(message.content, requestImages, resolveImageAccess)

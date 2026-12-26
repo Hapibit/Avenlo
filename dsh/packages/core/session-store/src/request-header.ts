@@ -12,6 +12,7 @@ import { callConfigEquals } from '@deepseek-ai/dsh-llm'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { EpochHeader, RequestContext, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { SessionStateDefinition } from '@deepseek-ai/dsh-session-data'
+import { isDeepFrozen, isRuntimeProxy } from '@deepseek-ai/dsh-util-values'
 
 /**
  * Normalize a header to canonical form: an empty tool list becomes an absent
@@ -31,9 +32,98 @@ export function canonicalHeader(header: EpochHeader): EpochHeader {
   }
 }
 
+/**
+ * Cached canonical JSON representations for deeply frozen {@link ToolSchema} objects.
+ * Entries are only read and written when {@link isDeepFrozen} holds so mutable or
+ * shallow-frozen schemas never serve stale serializations.
+ */
+const serializedSchemaCache = new WeakMap<ToolSchema, string>()
+
+/**
+ * Cached canonical JSON representations for deeply frozen `ToolSchema.parameters` objects.
+ * Entries are only read and written when {@link isDeepFrozen} holds so mutable or
+ * shallow-frozen parameter schemas never serve stale serializations.
+ */
+const serializedParametersCache = new WeakMap<Record<string, unknown>, string>()
+
+/** Canonical JSON representation of one tool schema, memoized only when deeply frozen. */
+function serializedSchema(schema: ToolSchema): string {
+  if (!isDeepFrozen(schema)) return JSON.stringify(schema)
+  const cached = serializedSchemaCache.get(schema)
+  if (cached !== undefined) return cached
+  const serialized = JSON.stringify(schema)
+  serializedSchemaCache.set(schema, serialized)
+  return serialized
+}
+
+/** Canonical JSON representation of one parameter schema, memoized only when deeply frozen. */
+function serializedParameters(parameters: Record<string, unknown>): string {
+  if (!isDeepFrozen(parameters)) return JSON.stringify(parameters)
+  const cached = serializedParametersCache.get(parameters)
+  if (cached !== undefined) return cached
+  const serialized = JSON.stringify(parameters)
+  serializedParametersCache.set(parameters, serialized)
+  return serialized
+}
+
+function isStandardSchemaKey(key: string): boolean {
+  return key === 'name' || key === 'description' || key === 'parameters' || key === 'deferLoading'
+}
+
+/**
+ * Report whether a schema object has only plain own enumerable data properties
+ * on a plain prototype without a `toJSON` hook or `Proxy` wrapper. Deeply frozen
+ * schemas already satisfy this by construction of {@link isDeepFrozen}.
+ */
+function hasOnlyPlainDataProps(schema: ToolSchema, keys: readonly string[]): boolean {
+  if (isDeepFrozen(schema)) return true
+  if (isRuntimeProxy(schema) !== false) return false
+  const proto: unknown = Object.getPrototypeOf(schema)
+  if (proto !== Object.prototype && proto !== null) return false
+  if ('toJSON' in schema) return false
+  if (Object.getOwnPropertyNames(schema).length !== keys.length) return false
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i]
+    if (key === undefined) return false
+    const desc = Object.getOwnPropertyDescriptor(schema, key)
+    if (desc === undefined || desc.get !== undefined || desc.set !== undefined) return false
+  }
+  return true
+}
+
+/**
+ * Report whether two schemas share the exact same ordered set of standard
+ * {@link ToolSchema} keys (preserving wire JSON key order) with no extra keys.
+ */
+function hasMatchingStandardSchemaKeys(aKeys: readonly string[], bKeys: readonly string[]): boolean {
+  if (aKeys.length !== bKeys.length || aKeys.length > 4) return false
+  for (let i = 0; i < aKeys.length; i += 1) {
+    const key = aKeys[i]
+    if (key === undefined || key !== bKeys[i] || !isStandardSchemaKey(key)) return false
+  }
+  return true
+}
+
 /** Canonical JSON equality for tool schemas assembled through the same path. */
 function sameSchema(a: ToolSchema, b: ToolSchema): boolean {
-  return JSON.stringify(a) === JSON.stringify(b)
+  if (a === b) return true
+  const aKeys = Object.keys(a)
+  const bKeys = Object.keys(b)
+  if (!hasOnlyPlainDataProps(a, aKeys) || !hasOnlyPlainDataProps(b, bKeys)) {
+    return serializedSchema(a) === serializedSchema(b)
+  }
+  if (
+    a.name !== b.name
+    || a.description !== b.description
+    || a.deferLoading !== b.deferLoading
+  ) return false
+  if (hasMatchingStandardSchemaKeys(aKeys, bKeys)) {
+    if (a.parameters === b.parameters) return true
+    if (isDeepFrozen(a.parameters) && isDeepFrozen(b.parameters)) {
+      return serializedParameters(a.parameters) === serializedParameters(b.parameters)
+    }
+  }
+  return serializedSchema(a) === serializedSchema(b)
 }
 
 /**
@@ -43,14 +133,24 @@ function sameSchema(a: ToolSchema, b: ToolSchema): boolean {
  * @returns whether config, adapter defaults, and tools all match.
  */
 export function headerEquals(a: EpochHeader, b: EpochHeader): boolean {
+  if (!callConfigEquals(a.config, b.config)) return false
+  if (a === b) return true
   if (
-    !callConfigEquals(a.config, b.config)
-    || a.adapterDefaults?.reasoningEffort !== b.adapterDefaults?.reasoningEffort
+    a.adapterDefaults?.reasoningEffort !== b.adapterDefaults?.reasoningEffort
     || a.adapterDefaults?.maxTokens !== b.adapterDefaults?.maxTokens
   ) return false
-  const at = a.tools ?? []
-  const bt = b.tools ?? []
-  return at.length === bt.length && at.every((tool, i) => sameSchema(tool, bt[i] as ToolSchema))
+  const at = a.tools
+  const bt = b.tools
+  if (at === bt) return true
+  if (at === undefined || at.length === 0) return bt === undefined || bt.length === 0
+  if (bt === undefined || at.length !== bt.length) return false
+  for (let i = 0; i < at.length; i += 1) {
+    const left = at[i]
+    const right = bt[i]
+    if (left === right) continue
+    if (left === undefined || right === undefined || !sameSchema(left, right)) return false
+  }
+  return true
 }
 
 /** Request-header transition: a `request/header` event yields its canonical header; any other event returns `state` itself. */

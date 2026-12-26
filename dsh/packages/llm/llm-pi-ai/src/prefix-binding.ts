@@ -8,6 +8,7 @@
 
 import { createHash } from 'node:crypto'
 import type { Api, AssistantMessage, Context as PiContext } from '@earendil-works/pi-ai'
+import { isDeepFrozen, isRuntimeProxy } from '@deepseek-ai/dsh-util-values'
 
 /** Recorded request-prefix digests of reconstructed assistant messages, owned by one context conversion. */
 export type PrefixDigests = Map<AssistantMessage, string>
@@ -18,8 +19,113 @@ const PREFIX_BOUND_API = 'anthropic-messages'
 /** Seed of every digest chain; changing the digest input or its serialization requires a new seed. */
 const DIGEST_SEED = 'dsh-llm-pi-ai/prefix-binding/v2'
 
-function chain(previous: string, value: unknown): string {
-  return createHash('sha256').update(previous).update('\0').update(JSON.stringify(value)).digest('hex')
+interface HeaderDigestCacheEntry {
+  systemPrompt: string | null
+  digest: string
+}
+
+interface ChainDigestCacheEntry {
+  previous: string
+  digest: string
+}
+
+const frozenJsonCache = new WeakMap<object, string>()
+const frozenHeaderDigestCache = new WeakMap<object, HeaderDigestCacheEntry>()
+const frozenChainDigestCache = new WeakMap<object, ChainDigestCacheEntry>()
+
+function stringifyDeepFrozen(value: object): string {
+  const cached = frozenJsonCache.get(value)
+  if (cached !== undefined) return cached
+  const serialized = JSON.stringify(value)
+  frozenJsonCache.set(value, serialized)
+  return serialized
+}
+
+function stringifyFrozenOrLive(value: object): string {
+  return isDeepFrozen(value) ? stringifyDeepFrozen(value) : JSON.stringify(value)
+}
+
+function isPlainArray(value: unknown): value is readonly unknown[] {
+  return isRuntimeProxy(value) === false
+    && Array.isArray(value)
+    && Object.getPrototypeOf(value) === Array.prototype
+    && !('toJSON' in value)
+}
+
+function tryStringifyFrozenArray(items: readonly unknown[]): string | undefined {
+  if (items.length === 0) return '[]'
+  const parts: string[] = []
+  for (let index = 0; index < items.length; index++) {
+    const desc = Object.getOwnPropertyDescriptor(items, index)
+    if (
+      desc === undefined
+      || desc.get !== undefined
+      || desc.set !== undefined
+      || desc.enumerable !== true
+    ) {
+      return undefined
+    }
+    const item: unknown = desc.value
+    if (!isDeepFrozen(item)) return undefined
+    parts.push(stringifyDeepFrozen(item))
+  }
+  return `[${parts.join(',')}]`
+}
+
+function stringifyTools(tools: NonNullable<PiContext['tools']>): string {
+  if (isDeepFrozen(tools)) {
+    const cached = frozenJsonCache.get(tools)
+    if (cached !== undefined) return cached
+    const serialized = (isPlainArray(tools) ? tryStringifyFrozenArray(tools) : undefined)
+      ?? JSON.stringify(tools)
+    frozenJsonCache.set(tools, serialized)
+    return serialized
+  }
+  if (isPlainArray(tools)) {
+    const serialized = tryStringifyFrozenArray(tools)
+    if (serialized !== undefined) return serialized
+  }
+  return JSON.stringify(tools)
+}
+
+function chainRaw(previous: string, json: string): string {
+  return createHash('sha256').update(previous).update('\0').update(json).digest('hex')
+}
+
+function hashHeader(context: PiContext): string {
+  const systemPrompt = context.systemPrompt ?? null
+  const tools = context.tools ?? null
+  if (isDeepFrozen(tools)) {
+    const cached = frozenHeaderDigestCache.get(tools)
+    if (cached !== undefined && cached.systemPrompt === systemPrompt) return cached.digest
+  }
+  const systemJson = JSON.stringify(systemPrompt)
+  const toolsJson = tools === null ? 'null' : stringifyTools(tools)
+  const digest = createHash('sha256')
+    .update(DIGEST_SEED)
+    .update('\0{"systemPrompt":')
+    .update(systemJson)
+    .update(',"tools":')
+    .update(toolsJson)
+    .update('}')
+    .digest('hex')
+  if (isDeepFrozen(tools)) {
+    frozenHeaderDigestCache.set(tools, { systemPrompt, digest })
+  }
+  return digest
+}
+
+function chainMessage(previous: string, message: PiContext['messages'][number]): string {
+  if (isDeepFrozen(message)) {
+    const cached = frozenChainDigestCache.get(message)
+    if (cached !== undefined && cached.previous === previous) return cached.digest
+  }
+  const json = stringifyFrozenOrLive(message)
+  const digest = chainRaw(previous, json)
+  if (isDeepFrozen(message)) {
+    frozenChainDigestCache.set(message, { previous, digest })
+  }
+  return digest
 }
 
 /** Index of the assistant message whose tool round the request continues with tool results, or -1. */
@@ -75,10 +181,12 @@ export function bindThinkingToPrefix(
 ): PrefixBoundContext {
   if (api !== PREFIX_BOUND_API) return { context }
   const kept = manualThinking ? openToolRoundAssistant(context.messages) : -1
-  let digest = chain(DIGEST_SEED, { systemPrompt: context.systemPrompt ?? null, tools: context.tools ?? null })
+  let digest = hashHeader(context)
   let messages: PiContext['messages'] | undefined
   let omitted = 0
-  for (const [index, original] of context.messages.entries()) {
+  for (let index = 0; index < context.messages.length; index++) {
+    const original = context.messages[index]
+    if (original === undefined) continue
     let message = original
     if (
       message.role === 'assistant' && message.api === PREFIX_BOUND_API && index !== kept
@@ -89,7 +197,7 @@ export function bindThinkingToPrefix(
       messages[index] = message
       omitted++
     }
-    digest = chain(digest, message)
+    digest = chainMessage(digest, message)
   }
   if (messages === undefined) return { context, digest }
   onOmitted(omitted)

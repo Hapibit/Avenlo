@@ -5,9 +5,10 @@
  * path for records read at a durable boundary.
  */
 
-import { assertNever, deepFreeze, snapshotJsonValue } from '@deepseek-ai/dsh-util-values'
+import { assertNever, deepFreeze, isRuntimeProxy, snapshotJsonValue } from '@deepseek-ai/dsh-util-values'
 import { BlockAssembler } from './assembler.ts'
-import type { ContentBlock, StreamChunk, ToolCallId } from './types.ts'
+import { ToolCallId } from './brand.ts'
+import type { ContentBlock, StreamChunk } from './types.ts'
 
 /** One model chunk paired with its original Session timestamp. */
 export interface TimedStreamChunk {
@@ -72,13 +73,24 @@ type MutableRecord =
   }
   | { type: 'chunk'; time: number; chunk: StreamChunk }
 
+type FastDeltaChunk = Extract<StreamChunk, { type: 'text-delta' | 'reasoning-delta' | 'tool-call-delta' }>
+
+interface FastTimedDelta {
+  readonly time: number
+  readonly chunk: FastDeltaChunk
+}
+
 function safeTime(value: number): number {
   if (!Number.isSafeInteger(value)) throw new TypeError(`Assistant stream time must be a safe integer, got ${String(value)}`)
   return value
 }
 
+function isSafeIndex(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0)
+}
+
 function safeIndex(value: number, label: string): number {
-  if (!Number.isSafeInteger(value) || value < 0 || Object.is(value, -0)) {
+  if (!isSafeIndex(value)) {
     throw new TypeError(`${label} index must be a non-negative safe integer`)
   }
   return value
@@ -90,6 +102,71 @@ function snapshotChunk(chunk: StreamChunk): StreamChunk {
   return snapshot
 }
 
+const NOT_PLAIN_DATA = Symbol('not-plain-data')
+
+function readPlainDataProperty(target: object, key: string): unknown {
+  const desc = Object.getOwnPropertyDescriptor(target, key)
+  if (desc === undefined || desc.get !== undefined || desc.set !== undefined || !desc.enumerable) {
+    return NOT_PLAIN_DATA
+  }
+  return desc.value
+}
+
+function isPlainHostDeltaObject(value: unknown): value is object {
+  if (typeof value !== 'object' || value === null) return false
+  if (isRuntimeProxy(value) !== false) return false
+  if (Array.isArray(value)) return false
+  const proto: unknown = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+function freezeFastTimedDelta(time: number, chunk: FastDeltaChunk): FastTimedDelta {
+  return Object.freeze({ time, chunk: Object.freeze(chunk) })
+}
+
+/**
+ * Sound fast path for canonical flat primitive delta chunks, bypassing generic
+ * recursive JSON snapshotting and deep-freeze worklists while matching their
+ * validation, single-read, detachment, and `isDeepFrozen` invariants.
+ * Any accessor, Proxy, invalid field, extra key, or non-canonical shape falls
+ * back without invoking getters to the single canonical slow path.
+ */
+function tryFastTimedDelta(time: number, raw: StreamChunk): FastTimedDelta | undefined {
+  if (!isPlainHostDeltaObject(raw)) return undefined
+  const keys = Reflect.ownKeys(raw)
+  const len = keys.length
+  if (len < 3 || len > 5 || keys[0] !== 'type' || keys[1] !== 'index') return undefined
+
+  const type = readPlainDataProperty(raw, 'type')
+  const index = readPlainDataProperty(raw, 'index')
+  if (!isSafeIndex(index)) return undefined
+
+  if (len === 3 && keys[2] === 'text' && (type === 'text-delta' || type === 'reasoning-delta')) {
+    const text = readPlainDataProperty(raw, 'text')
+    if (typeof text !== 'string') return undefined
+    return freezeFastTimedDelta(time, { type, index, text })
+  }
+
+  if (type !== 'tool-call-delta' || keys[2] !== 'id') return undefined
+  const id = readPlainDataProperty(raw, 'id')
+  if (typeof id !== 'string') return undefined
+
+  if (len === 4 && keys[3] === 'argumentsDelta') {
+    const argumentsDelta = readPlainDataProperty(raw, 'argumentsDelta')
+    if (typeof argumentsDelta !== 'string') return undefined
+    return freezeFastTimedDelta(time, { type: 'tool-call-delta', index, id: ToolCallId(id), argumentsDelta })
+  }
+
+  if (len === 5 && keys[3] === 'name' && keys[4] === 'argumentsDelta') {
+    const name = readPlainDataProperty(raw, 'name')
+    const argumentsDelta = readPlainDataProperty(raw, 'argumentsDelta')
+    if (typeof name !== 'string' || typeof argumentsDelta !== 'string') return undefined
+    return freezeFastTimedDelta(time, { type: 'tool-call-delta', index, id: ToolCallId(id), name, argumentsDelta })
+  }
+
+  return undefined
+}
+
 function safeGap(previous: number, next: number): number | undefined {
   const gap = next - previous
   return Number.isSafeInteger(gap) && previous + gap === next ? gap : undefined
@@ -99,6 +176,59 @@ function safeGap(previous: number, next: number): number | undefined {
 export class AssistantStreamAccumulator {
   private readonly records: MutableRecord[] = []
 
+  private pushTextLikeDelta(
+    type: 'text-chunks' | 'reasoning-chunks',
+    time: number,
+    index: number,
+    text: string,
+  ): void {
+    const previous = this.records.at(-1)
+    const gap = previous !== undefined && previous.type === type ? safeGap(previous.lastTime, time) : undefined
+    if (previous !== undefined && previous.type === type && previous.index === index && gap !== undefined) {
+      previous.dt.push(gap)
+      previous.texts.push(text)
+      previous.lastTime = time
+    } else {
+      this.records.push({ type, time0: time, index, dt: [], texts: [text], lastTime: time })
+    }
+  }
+
+  private pushToolCallDelta(
+    time: number,
+    chunk: Extract<StreamChunk, { type: 'tool-call-delta' }>,
+  ): void {
+    if (chunk.id.length === 0 || chunk.name === '') {
+      this.records.push({ type: 'chunk', time, chunk })
+      return
+    }
+    const previous = this.records.at(-1)
+    const gap = previous?.type === 'tool-call-chunks' ? safeGap(previous.lastTime, time) : undefined
+    const hasName = Object.hasOwn(chunk, 'name')
+    const sameName = previous?.type === 'tool-call-chunks'
+      && Object.hasOwn(previous, 'name') === hasName
+      && previous.name === chunk.name
+    if (previous?.type === 'tool-call-chunks'
+      && previous.index === chunk.index
+      && previous.id === chunk.id
+      && sameName
+      && gap !== undefined) {
+      previous.dt.push(gap)
+      previous.args.push(chunk.argumentsDelta)
+      previous.lastTime = time
+    } else {
+      this.records.push({
+        type: 'tool-call-chunks',
+        time0: time,
+        index: chunk.index,
+        dt: [],
+        id: chunk.id,
+        ...hasName ? { name: chunk.name } : {},
+        args: [chunk.argumentsDelta],
+        lastTime: time,
+      })
+    }
+  }
+
   /**
    * Add one timed chunk to the compact attempt stream.
    * @param value - model chunk and its original Session timestamp.
@@ -106,23 +236,25 @@ export class AssistantStreamAccumulator {
    */
   push(value: TimedStreamChunk): TimedStreamChunk {
     const time = safeTime(value.time)
-    const chunk = snapshotChunk(value.chunk)
+    const rawChunk = value.chunk
+    const fastTimed = tryFastTimedDelta(time, rawChunk)
+    if (fastTimed !== undefined) {
+      const chunk = fastTimed.chunk
+      if (chunk.type === 'tool-call-delta') {
+        this.pushToolCallDelta(time, chunk)
+      } else {
+        this.pushTextLikeDelta(chunk.type === 'text-delta' ? 'text-chunks' : 'reasoning-chunks', time, chunk.index, chunk.text)
+      }
+      return fastTimed
+    }
+    const chunk = snapshotChunk(rawChunk)
     const timed = deepFreeze({ time, chunk })
-    const previous = this.records.at(-1)
     switch (chunk.type) {
       case 'text-delta':
       case 'reasoning-delta': {
         safeIndex(chunk.index, chunk.type)
         if (typeof chunk.text !== 'string') throw new TypeError(`${chunk.type} text must be a string`)
-        const type = chunk.type === 'text-delta' ? 'text-chunks' : 'reasoning-chunks'
-        const gap = previous !== undefined && previous.type === type ? safeGap(previous.lastTime, time) : undefined
-        if (previous !== undefined && previous.type === type && previous.index === chunk.index && gap !== undefined) {
-          previous.dt.push(gap)
-          previous.texts.push(chunk.text)
-          previous.lastTime = time
-        } else {
-          this.records.push({ type, time0: time, index: chunk.index, dt: [], texts: [chunk.text], lastTime: time })
-        }
+        this.pushTextLikeDelta(chunk.type === 'text-delta' ? 'text-chunks' : 'reasoning-chunks', time, chunk.index, chunk.text)
         return timed
       }
       case 'tool-call-delta': {
@@ -134,34 +266,7 @@ export class AssistantStreamAccumulator {
         if (typeof chunk.argumentsDelta !== 'string') {
           throw new TypeError('tool-call-delta argumentsDelta must be a string')
         }
-        if (chunk.id.length === 0 || chunk.name === '') {
-          this.records.push({ type: 'chunk', time, chunk })
-          return timed
-        }
-        const gap = previous?.type === 'tool-call-chunks' ? safeGap(previous.lastTime, time) : undefined
-        const sameName = previous?.type === 'tool-call-chunks'
-          && Object.hasOwn(previous, 'name') === Object.hasOwn(chunk, 'name')
-          && previous.name === chunk.name
-        if (previous?.type === 'tool-call-chunks'
-          && previous.index === chunk.index
-          && previous.id === chunk.id
-          && sameName
-          && gap !== undefined) {
-          previous.dt.push(gap)
-          previous.args.push(chunk.argumentsDelta)
-          previous.lastTime = time
-        } else {
-          this.records.push({
-            type: 'tool-call-chunks',
-            time0: time,
-            index: chunk.index,
-            dt: [],
-            id: chunk.id,
-            ...Object.hasOwn(chunk, 'name') ? { name: chunk.name } : {},
-            args: [chunk.argumentsDelta],
-            lastTime: time,
-          })
-        }
+        this.pushToolCallDelta(time, chunk)
         return timed
       }
       case 'block-start':

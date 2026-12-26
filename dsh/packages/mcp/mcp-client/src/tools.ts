@@ -7,7 +7,7 @@
 
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { specTypeSchemas, type Client, type ImageContent, type JsonSchemaType, type Tool } from '@modelcontextprotocol/client'
+import { specTypeSchemas, type Client, type JsonSchemaType, type Tool } from '@modelcontextprotocol/client'
 import { AjvJsonSchemaValidator } from '@modelcontextprotocol/client/validators/ajv'
 import type { Context } from '@deepseek-ai/cordis'
 import { isImageAdmissionError } from '@deepseek-ai/dsh-attachment'
@@ -18,6 +18,7 @@ import { assertSupportedJsonSchema } from '@deepseek-ai/dsh-tools'
 import type { JsonSchemaNode } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { describeError, McpLocalError, mcpRequestError, McpToolError } from './diagnostic.ts'
+import { freezeDetachedParameters } from './freeze-parameters.ts'
 import { compactToolInputSchema } from './schema-compact.ts'
 import type { McpToolRegistrar } from './status.ts'
 import type { McpToolLoader } from './tool-loading.ts'
@@ -595,11 +596,12 @@ export function createMcpToolDefinition(
   options: McpToolDefinitionOptions,
 ): ToolDefinition {
   const { name, rawName, description, inputSchema } = options
+  const parameters = freezeDetachedParameters(inputSchema)
   const projections = new WeakMap<ToolExecution, PreparedProjection>()
   return {
     name,
     description,
-    parameters: inputSchema,
+    parameters,
     output: createOutput(rawName, supportedOutputSchema(options.outputSchema)),
     execute: createExecutor(ctx, options, projections),
     projectContent(exec: Readonly<ToolExecution>, result: Readonly<ToolExecutionResult>) {
@@ -657,7 +659,7 @@ function createExecutor(
     }
     const result = parsed.value
 
-    const content = result.content as unknown as JsonValue[]
+    const content = coerceJsonArray(result.content)
     const text = extractText(content, rawName)
 
     // MCP isError → throw so ToolRuntime produces an isError result for the model.
@@ -700,12 +702,44 @@ function isImageMediaType(value: string): value is ImageMediaType {
   return IMAGE_MEDIA_TYPES.includes(value as ImageMediaType)
 }
 
+/** Coerce validated MCP payload values into lossless `JsonValue` without double-casts. */
+function coerceJsonValue(value: unknown): JsonValue {
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') return value
+  if (typeof value === 'number') return Number.isFinite(value) && !Object.is(value, -0) ? value : 0
+  if (Array.isArray(value)) return value.map(item => coerceJsonValue(item))
+  if (typeof value === 'object') {
+    const record: { [key: string]: JsonValue } = {}
+    for (const [key, entry] of Object.entries(value)) {
+      if (entry !== undefined) record[key] = coerceJsonValue(entry)
+    }
+    return record
+  }
+  return null
+}
+
+function coerceJsonArray(items: readonly unknown[]): JsonValue[] {
+  return items.map(item => coerceJsonValue(item))
+}
+
+function readMcpContentBlock(value: { [key: string]: JsonValue }): McpContentBlock {
+  return {
+    type: typeof value.type === 'string'
+      ? value.type
+      : (value.type === undefined ? 'undefined' : JSON.stringify(value.type)),
+    ...typeof value.text === 'string' ? { text: value.text } : {},
+    ...typeof value.mimeType === 'string' ? { mimeType: value.mimeType } : {},
+    ...typeof value.data === 'string' ? { data: value.data } : {},
+    ...typeof value.name === 'string' ? { name: value.name } : {},
+    ...typeof value.uri === 'string' ? { uri: value.uri } : {},
+  }
+}
+
 /** Decode one projected image without accepting base64 aliases. */
-function decodeImage(block: ImageContent): SaveImageAttachment {
-  if (!isImageMediaType(block.mimeType)) {
+function decodeImage(block: McpContentBlock): SaveImageAttachment {
+  if (block.mimeType === undefined || !isImageMediaType(block.mimeType)) {
     throw new Error('the declared media type is not PNG, JPEG, WebP, or GIF')
   }
-  if (!CANONICAL_BASE64.test(block.data)) {
+  if (block.data === undefined || !CANONICAL_BASE64.test(block.data)) {
     throw new Error('the image data is not canonical base64')
   }
   const data = Buffer.from(block.data, 'base64')
@@ -769,7 +803,7 @@ async function prepareImageProjection(
     if (!isRecord(value) || value.type !== 'image') continue
     imageIndexes.push(index)
     try {
-      decoded.push(decodeImage(value as unknown as ImageContent))
+      decoded.push(decodeImage(readMcpContentBlock(value)))
     } catch (error: unknown) {
       // decodeImage owns every throw above and always produces Error.
       validationErrors.set(index, (error as Error).message)
@@ -854,7 +888,7 @@ function projectContent(
       text.push('[unsupported MCP content block: expected an object]')
       continue
     }
-    const block = value as unknown as McpContentBlock
+    const block = readMcpContentBlock(value)
     switch (block.type) {
       case 'text':
         if (block.text !== undefined) text.push(block.text)

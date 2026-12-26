@@ -154,10 +154,16 @@ describe('web-app static preset prompts & tool-table freeze', () => {
     const presetStandard = byId.get('preset-standard')
     const presetChat = byId.get('preset-chat')
     const presetSuperAgent = byId.get('preset-super-agent')
+    const presetRegistry = byId.get('agent-preset-registry')
     expect(presetStandard).toBeDefined()
     expect(presetChat).toBeDefined()
     expect(presetSuperAgent).toBeDefined()
     expect(presetSuperAgent?.['name']).toBe('@deepseek-ai/dsh-agent-preset')
+    const registryConfig = presetRegistry?.['config']
+    expect(isRecord(registryConfig)).toBe(true)
+    if (isRecord(registryConfig)) {
+      expect(registryConfig['default']).toBe('super-agent')
+    }
 
     const superConfig = presetSuperAgent?.['config']
     expect(isRecord(superConfig)).toBe(true)

@@ -14,6 +14,7 @@ import type { ContextSnapshotSection, SystemMessage, ToolSchema } from '@deepsee
 import type { Session, SurfaceIntent } from '@deepseek-ai/dsh-session'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import { assembleSystemAdmission, assertDistinctSections } from './admission.ts'
+import { isDeeplyFrozenPlain } from './deep-frozen-plain.ts'
 import { sectionAdmissionsDefinition } from './projection.ts'
 import type { RenderedSection } from './admission.ts'
 import type { SectionAdmissions } from './projection.ts'
@@ -800,7 +801,7 @@ export class SystemPrompt extends Service {
       const schemas = result.schemas.map(({ name, description, parameters, deferLoading }): ToolSchema => ({
         name,
         description,
-        parameters: structuredClone(parameters),
+        parameters: isDeeplyFrozenPlain(parameters) ? parameters : structuredClone(parameters),
         ...deferLoading === true ? { deferLoading } : {},
       }))
       collected.push(...schemas)
