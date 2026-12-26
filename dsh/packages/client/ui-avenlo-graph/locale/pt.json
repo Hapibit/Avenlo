@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Bancada de Grafos Avenlo",
+    "description": "Bancada interativa de diagramas com React Flow com persistência no espaço de trabalho, subgrafos em camadas, grafos de execução e sincronização de seleção."
+  }
+}

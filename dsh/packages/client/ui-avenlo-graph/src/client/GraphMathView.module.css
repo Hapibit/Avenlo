@@ -1,0 +1,87 @@
+/* Interactive mathematical visualization card inside GraphNodeView. */
+.root {
+  margin-top: 8px;
+  padding: 8px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--tdag-surface);
+  --math-grid: light-dark(
+    color-mix(in srgb, var(--tdag-ink) 9%, transparent),
+    color-mix(in srgb, var(--tdag-ink) 12%, transparent)
+  );
+  --math-axis: light-dark(
+    color-mix(in srgb, var(--tdag-ink) 42%, transparent),
+    color-mix(in srgb, var(--tdag-ink) 48%, transparent)
+  );
+  --math-ghost: light-dark(
+    color-mix(in srgb, var(--tdag-ink) 18%, transparent),
+    color-mix(in srgb, var(--tdag-ink) 22%, transparent)
+  );
+  --math-curve-a: var(--dsw-alias-state-business-primary);
+  --math-curve-b: var(--avenlo-hue-coral);
+  --math-curve-c: var(--avenlo-hue-jade);
+  --math-curve-d: var(--avenlo-hue-amber);
+  --math-area: light-dark(
+    color-mix(in srgb, var(--dsw-alias-state-business-primary) 16%, transparent),
+    color-mix(in srgb, var(--dsw-alias-state-business-primary) 22%, transparent)
+  );
+}
+
+.svgWrap,
+.canvas3d { border-radius: var(--dsw-radius-xs); }
+
+.svgCanvas,
+.canvas3d { display: block; width: 100%; touch-action: none; }
+
+.svgWrap {
+  position: relative;
+  width: 100%;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--tdag-card) 78%, transparent);
+}
+
+.svgCanvas { height: auto; user-select: none; }
+
+.canvas3d {
+  height: 186px;
+  cursor: grab;
+  background: color-mix(in srgb, var(--tdag-card) 82%, transparent);
+}
+
+.canvas3d:active { cursor: grabbing; }
+.formulaRow { margin-bottom: 6px; font-size: 12.5px; color: var(--tdag-ink); overflow-x: auto; }
+
+.metaRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--tdag-ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  corner-shape: round;
+  background: color-mix(in srgb, var(--tdag-ink) 7%, transparent);
+  color: var(--tdag-ink);
+}
+
+.sliders {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 7px;
+  padding-top: 6px;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+}
+
+.sliderRow { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--tdag-ink-muted); }
+.sliderLabel { flex: none; min-width: 48px; color: var(--tdag-ink); font-weight: 500; }
+.sliderInput { flex: 1 1 auto; min-width: 0; accent-color: var(--tdag-accent); cursor: pointer; }
+.sliderVal { flex: none; min-width: 36px; text-align: right; font-variant-numeric: tabular-nums; }

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Graphe Avenlo",
+    "description": "Plugin hôte fournissant les outils de lecture, d'écriture, de correctif et de ressources .graph.json avec mise en page isomorphe et projection de sélection de session racine."
+  }
+}

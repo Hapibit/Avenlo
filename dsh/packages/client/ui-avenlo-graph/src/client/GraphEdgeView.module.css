@@ -1,0 +1,147 @@
+/* Edge path, marker, and midpoint label styles. */
+.edge,
+.edgeSelected {
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.edge { --xy-edge-stroke: var(--tdag-accent); --xy-edge-stroke-width: 1.75; }
+
+.edgeSelected {
+  --xy-edge-stroke: var(--tdag-accent-strong);
+  --xy-edge-stroke-selected: var(--tdag-accent-strong);
+  --xy-edge-stroke-width: 2.75;
+}
+
+.edgeDashed { stroke-dasharray: 6 4; stroke-linecap: butt; }
+
+@keyframes avenloEdgeFlowDash {
+  from { stroke-dashoffset: 28; }
+  to { stroke-dashoffset: 0; }
+}
+
+.edgeFlow {
+  --xy-edge-stroke: var(--tdag-accent-strong);
+  --xy-edge-stroke-width: 2.5;
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--tdag-accent) 42%, transparent));
+  transition: stroke 0.18s ease, stroke-width 0.18s ease, opacity 0.18s ease;
+}
+
+.edgeFlowDim { opacity: 0.24; transition: opacity 0.18s ease; }
+.marker { color: var(--tdag-accent); }
+.markerSelected { color: var(--tdag-accent-strong); }
+
+.arrow,
+.solidDiamond {
+  fill: currentColor;
+  stroke: currentColor;
+  stroke-width: 1;
+  stroke-linejoin: round;
+}
+
+.arrow { stroke-linecap: round; }
+
+.hollowArrow,
+.hollowDiamond {
+  fill: var(--tdag-card);
+  stroke: currentColor;
+  stroke-linejoin: round;
+}
+
+.hollowArrow { stroke-width: 1.5; }
+.hollowDiamond { stroke-width: 1.4; }
+
+.openArrow {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.label {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  pointer-events: none;
+}
+
+.labelPill,
+.labelInput,
+.deleteButton {
+  box-sizing: border-box;
+  border-radius: 999px;
+  corner-shape: round;
+  pointer-events: auto;
+}
+
+.labelPill,
+.labelInput {
+  height: 24px;
+  font-family: var(--dsw-font-family, inherit);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.labelPill {
+  display: inline-block;
+  max-width: 196px;
+  padding: 0 8px;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  background: color-mix(in oklab, var(--tdag-card) 96%, transparent);
+  color: var(--dsw-alias-label-secondary);
+  line-height: 22px;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  box-shadow: var(--tdag-shadow);
+  cursor: text;
+}
+
+.labelInput {
+  min-width: 88px;
+  max-width: 210px;
+  padding: 0 9px;
+  border: 1.5px solid var(--tdag-accent);
+  background: var(--tdag-card);
+  color: var(--tdag-ink);
+  outline: none;
+  box-shadow: var(--dsw-elevation-panel);
+}
+
+.deleteButton {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  background: var(--tdag-card);
+  color: var(--tdag-ink-faint);
+  box-shadow: var(--tdag-shadow);
+  cursor: pointer;
+  transition: color 0.16s ease, border-color 0.16s ease, background-color 0.16s ease;
+}
+
+.deleteButton:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 1px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .labelPill:hover { border-color: var(--tdag-accent); color: var(--tdag-ink); }
+  .deleteButton:hover {
+    border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, transparent);
+    background: var(--dsw-alias-interactive-bg-hover-danger);
+    color: var(--dsw-alias-state-error-primary);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .deleteButton,
+  .edgeFlowDim { transition: none; }
+  .edgeFlow { animation: none; stroke-dasharray: none; }
+}

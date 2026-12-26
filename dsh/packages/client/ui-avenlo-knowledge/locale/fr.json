@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Interface de base de connaissances Avenlo",
+    "description": "Contrôles de base de connaissances de l'espace de travail dans l'en-tête de session, les citations de discussion et les paramètres système pour les bibliothèques RAGLite, l'OCR, le reclassement, les embeddings et RAGFlow en option."
+  }
+}

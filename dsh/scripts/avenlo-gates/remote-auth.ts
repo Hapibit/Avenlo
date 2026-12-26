@@ -32,9 +32,9 @@ import {
   isPrincipalKindRef,
   isPrincipalObjectExpr,
   isSafeRejectionLiteral,
-  isSideEffectFreeLocalExpr,
   isStaticMember,
   isSymbolPropertyAccess,
+  isVarDeclPure,
   KNOWN_GUARD_NAMES,
   REMOTE_AUTH_EXEMPT_MARKER,
   unwrapExpr,
@@ -294,9 +294,10 @@ function hasEnforcedPrincipalKindGuard(
   method: ts.MethodDeclaration,
   baseCtx: GuardCtx,
   mode: GuardMode,
+  allowGeneratorEntrypoint = false,
 ): boolean {
   const body = method.body
-  if (body === undefined || isGeneratorFn(method)) return false
+  if (body === undefined || (!allowGeneratorEntrypoint && isGeneratorFn(method))) return false
   const ctxBindings = new Set<string>()
   const invocationBindings = new Set<string>()
   const peerObjBindings = new Set<string>()
@@ -316,9 +317,15 @@ function hasEnforcedPrincipalKindGuard(
     if (stmt === undefined || ts.isEmptyStatement(stmt)) continue
     if (ts.isVariableStatement(stmt)) {
       const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0
+      if (isConst && stmt.declarationList.declarations.length === 1) {
+        const onlyDecl = stmt.declarationList.declarations[0]
+        if (onlyDecl?.initializer !== undefined && isStandAloneGuardExpr(onlyDecl.initializer, ctx)) {
+          return true
+        }
+      }
       for (const decl of stmt.declarationList.declarations) {
+        if (!isVarDeclPure(decl, ctx.classGetters)) return false
         if (decl.initializer === undefined) continue
-        if (!isSideEffectFreeLocalExpr(decl.initializer, ctx.classGetters)) return false
         if (isConst && ts.isIdentifier(decl.name)) {
           const name = decl.name.text
           if (isCtxRef(decl.initializer, ctx)) ctxBindings.add(name)
@@ -365,41 +372,58 @@ interface LeadingCallEdge {
   readonly isDirectReturn: boolean
 }
 
+function extractLeadingThisCall(
+  expr: ts.Expression,
+  classGetters: ReadonlySet<string>,
+  fnAsync: boolean,
+  isDirectReturn: boolean,
+): LeadingCallEdge | undefined {
+  let inner = unwrapExpr(expr)
+  let isAwaited = false
+  if (ts.isAwaitExpression(inner)) {
+    isAwaited = true
+    inner = unwrapExpr(inner.expression)
+  }
+  if (
+    ts.isCallExpression(inner)
+    && areCallArgsPure(inner.arguments, classGetters)
+    && ts.isPropertyAccessExpression(inner.expression)
+    && unwrapExpr(inner.expression.expression).kind === ts.SyntaxKind.ThisKeyword
+  ) {
+    return {
+      callee: inner.expression.name.text,
+      awaitedOrReturnedInAsync: isAwaited || (isDirectReturn && fnAsync),
+      isDirectReturn,
+    }
+  }
+  return undefined
+}
+
 function getLeadingThisMethodCall(
   method: ts.MethodDeclaration,
   classGetters: ReadonlySet<string>,
+  allowGeneratorEntrypoint = false,
 ): LeadingCallEdge | undefined {
   const body = method.body
-  if (body === undefined || isGeneratorFn(method)) return undefined
+  if (body === undefined || (!allowGeneratorEntrypoint && isGeneratorFn(method))) return undefined
   const fnAsync = isAsyncFn(method)
   for (const stmt of body.statements) {
     if (ts.isEmptyStatement(stmt)) continue
     if (ts.isVariableStatement(stmt)) {
-      if (!areVarDeclsPure(stmt, classGetters)) return undefined
-      continue
+      if (areVarDeclsPure(stmt, classGetters)) continue
+      const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0
+      if (isConst && stmt.declarationList.declarations.length === 1) {
+        const onlyDecl = stmt.declarationList.declarations[0]
+        if (onlyDecl?.initializer !== undefined) {
+          return extractLeadingThisCall(onlyDecl.initializer, classGetters, fnAsync, false)
+        }
+      }
+      return undefined
     }
     const isDirectReturn = ts.isReturnStatement(stmt)
     const expr = ts.isExpressionStatement(stmt) || isDirectReturn ? stmt.expression : undefined
     if (expr === undefined) return undefined
-    let inner = unwrapExpr(expr)
-    let isAwaited = false
-    if (ts.isAwaitExpression(inner)) {
-      isAwaited = true
-      inner = unwrapExpr(inner.expression)
-    }
-    if (
-      ts.isCallExpression(inner)
-      && areCallArgsPure(inner.arguments, classGetters)
-      && ts.isPropertyAccessExpression(inner.expression)
-      && unwrapExpr(inner.expression.expression).kind === ts.SyntaxKind.ThisKeyword
-    ) {
-      return {
-        callee: inner.expression.name.text,
-        awaitedOrReturnedInAsync: isAwaited || (isDirectReturn && fnAsync),
-        isDirectReturn,
-      }
-    }
-    return undefined
+    return extractLeadingThisCall(expr, classGetters, fnAsync, isDirectReturn)
   }
   return undefined
 }
@@ -455,7 +479,8 @@ export function findRemoteAuthViolationsFromAst(
           if (member.name !== undefined && ts.isComputedPropertyName(member.name)) {
             const staticName = getStaticMemberName(member.name)
             if (staticName !== undefined) shadowedThisMembers.add(staticName)
-            else if (!isSymbolPropertyAccess(member.name.expression)) hasDynamicComputedMemberName = true
+            else if (isSymbolPropertyAccess(member.name.expression)) classGetters.add('__symbol_member__')
+            else hasDynamicComputedMemberName = true
           }
           if (ts.isGetAccessorDeclaration(member)) {
             const name = getStaticMemberName(member.name)
@@ -514,12 +539,31 @@ export function findRemoteAuthViolationsFromAst(
         for (const method of remotes) {
           const name = getStaticMemberName(method.name) ?? method.name.getText(sf)
           if (hasAuthExemptComment(source, method) || hasDecoratorNamed(method, 'PublicRemote')) continue
-          const ok = !isStaticMember(method) && (
-            throwing.has(name)
-            || safeReturn.has(name)
-            || (!isGeneratorFn(method) && method.body !== undefined
-              && hasEnforcedPrincipalKindGuard(method, baseCtx, 'allow-safe-return'))
-          )
+          let ok = false
+          if (!isStaticMember(method)) {
+            if (isGeneratorFn(method)) {
+              if (method.body !== undefined) {
+                if (hasEnforcedPrincipalKindGuard(method, baseCtx, 'throw-only', true)) {
+                  ok = true
+                } else if (!hasDynamicComputedMemberName) {
+                  const edge = getLeadingThisMethodCall(method, classGetters, true)
+                  if (
+                    edge !== undefined
+                    && !shadowedThisMembers.has(edge.callee)
+                    && throwing.has(edge.callee)
+                    && (!asyncMethods.has(edge.callee) || edge.awaitedOrReturnedInAsync)
+                  ) {
+                    ok = true
+                  }
+                }
+              }
+            } else {
+              ok = throwing.has(name)
+                || safeReturn.has(name)
+                || (method.body !== undefined
+                  && hasEnforcedPrincipalKindGuard(method, baseCtx, 'allow-safe-return'))
+            }
+          }
           if (!ok) {
             violations.push({
               file: norm,

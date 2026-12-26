@@ -177,6 +177,7 @@ export function isAvenloGovernedScript(relPosix: string): boolean {
     || norm === 'scripts/control-avenlo.ts'
     || norm === 'scripts/eval-avenlo-harness.ts'
     || norm === 'scripts/eval-memory-sota.ts'
+    || norm === 'scripts/eval-memory-sota-helpers.ts'
     || norm === 'scripts/eval-compaction-probes.ts'
     || norm === 'scripts/sync-preset-prompts.ts'
     || /^scripts\/avenlo-gates\/.+\.ts$/.test(norm)
@@ -208,7 +209,7 @@ export function collectRepositoryCorpus(dshRoot: string): RepositoryCorpus {
   const controllerFiles = clean('packages/api/session-controller/src/**/*.{ts,tsx}')
   const avenloScriptFiles = [
     ...clean('scripts/avenlo-gates/**/*.ts'),
-    ...clean('scripts/{verify-avenlo-invariants,control-avenlo,eval-avenlo-harness,eval-memory-sota,eval-compaction-probes,sync-preset-prompts}.ts'),
+    ...clean('scripts/{verify-avenlo-invariants,control-avenlo,eval-avenlo-harness,eval-memory-sota,eval-memory-sota-helpers,eval-compaction-probes,sync-preset-prompts}.ts'),
   ].filter(isAvenloGovernedScript).sort()
 
   return { hostFiles, uiFiles, desktopFiles, controllerFiles, avenloScriptFiles }

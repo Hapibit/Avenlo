@@ -34,6 +34,8 @@ export {
   useTexRendererReady,
 } from './katex.tsx'
 export type { TexMathProps } from './katex.tsx'
+export { MathInlineText, splitMathSegments } from './MathInlineText.tsx'
+export type { MathInlineTextProps, MathSegment } from './MathInlineText.tsx'
 export { AvenloButton } from './AvenloButton.tsx'
 export type { AvenloButtonProps, AvenloButtonVariant } from './AvenloButton.tsx'
 export { AvenloSwitch } from './AvenloSwitch.tsx'

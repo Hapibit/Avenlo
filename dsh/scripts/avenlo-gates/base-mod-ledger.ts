@@ -42,6 +42,7 @@ export const GOVERNED_BASE_MOD_PREFIXES = [
 /** Exact upstream shared files governed by the base-modification ledger. */
 export const GOVERNED_BASE_MOD_EXACT_PATHS: ReadonlySet<string> = new Set([
   'packages/client/tsdown.client.ts',
+  'packages/client/web/src/platform.ts',
   'scripts/check-workspace-constraints.ts',
 ])
 

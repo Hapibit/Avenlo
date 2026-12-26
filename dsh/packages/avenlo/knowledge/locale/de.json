@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Avenlo Arbeitsbereichs-Wissensdatenbank",
+    "description": "Indiziert hochgeladene Originale pro Arbeitsbereich mit nativem SQLite FTS5 und Vektoren, physischen Seitenzitaten sowie optionalem externem RAGFlow-Backend."
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Avenlo Wissensdatenbank-UI",
+    "description": "Steuerelemente für die Arbeitsbereichs-Wissensdatenbank in der Sitzungskopfzeile, Chat-Zitaten und Systemeinstellungen für RAGLite-Bibliotheken, OCR, Rerank, Embeddings und optionales RAGFlow."
+  }
+}

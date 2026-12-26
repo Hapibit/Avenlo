@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Base de connaissances de l'espace de travail Avenlo",
+    "description": "Indexe les originaux téléversés par espace de travail avec SQLite FTS5 et vecteurs natifs, citations de pages physiques et backend RAGFlow distant en option."
+  }
+}

@@ -1,0 +1,80 @@
+.card {
+  display: grid;
+  gap: 12px;
+  padding: 12px 0 4px;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+.header, .actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+.heading { margin: 0; color: var(--dsw-alias-label-primary); font-size: 17px; font-weight: 500; line-height: 1.5; }
+.date, .countMeta { font-size: 13px; color: var(--dsw-alias-label-secondary); }
+.countMeta { margin-inline-start: auto; }
+.actions button { min-height: 34px; font-size: 13px; }
+.snippet, .emptyHint {
+  margin: 0;
+  max-width: 46em;
+  line-height: 1.8;
+  font-size: 15px;
+  color: var(--dsw-alias-label-primary);
+  overflow-wrap: anywhere;
+  user-select: text;
+  white-space: pre-line;
+}
+.emptyHint { color: var(--dsw-alias-label-secondary); font-size: 14px; }
+
+/* Honest nightly scheduler telemetry readout (calm semantic text, no decorative dots). */
+.schedulerLine {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin: 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+
+.schedulerLine[data-compact="true"] {
+  padding-top: 2px;
+}
+
+.schedulerStatus {
+  display: inline-flex;
+  align-items: center;
+  font-weight: 500;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.schedulerStatus[data-tone="success"] {
+  color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 54%, var(--dsw-alias-label-primary));
+}
+
+.schedulerStatus[data-tone="warn"] {
+  color: color-mix(in srgb, var(--avenlo-hue-amber) 50%, var(--dsw-alias-label-primary));
+}
+
+.schedulerStatus[data-tone="error"] {
+  color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 78%, var(--dsw-alias-label-primary));
+}
+
+.schedulerMeta {
+  color: var(--dsw-alias-label-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.schedulerError {
+  color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 78%, var(--dsw-alias-label-primary));
+  overflow-wrap: anywhere;
+}
+
+@container (max-width: 440px) {
+  .actions { gap: 6px; }
+  .actions button { min-height: 40px; padding-inline: 8px; }
+}

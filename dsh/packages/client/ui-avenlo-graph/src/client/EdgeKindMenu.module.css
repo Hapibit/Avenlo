@@ -1,0 +1,85 @@
+/* UML relationship menu. MenuSurface owns the menu material, backdrop filter, and compact radius. */
+.menu {
+  position: fixed;
+  z-index: 1100;
+  box-sizing: border-box;
+  width: 200px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  padding: 4px;
+  overflow-y: auto;
+  border: 0;
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
+  box-shadow: var(--dsw-elevation-prominent);
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+  line-height: 20px;
+  outline: none;
+}
+
+.heading,
+.itemLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.heading { padding: 6px 12px 4px; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
+.separator { height: 0.5px; margin: 3px 2px; background: var(--dsw-alias-border-l2); }
+
+.item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: var(--dsw-radius-md);
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-primary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.item:focus-visible { background: var(--dsw-alias-interactive-bg-hover); outline: none; }
+
+.itemIcon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  color: var(--dsw-alias-menu-icon);
+}
+
+.itemIcon svg { width: 14px; height: 14px; }
+.accent { color: var(--tdag-accent, var(--dsw-alias-state-business-primary)); }
+.itemLabel { flex: 1; min-width: 0; }
+.check { flex: none; color: var(--dsw-alias-label-primary); }
+
+.labelInput {
+  width: 100%;
+  box-sizing: border-box;
+  margin: 2px 0 4px;
+  padding: 5px 8px;
+  border: 0.5px solid var(--dsw-alias-border-l4);
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 13px;
+}
+
+.labelInput:focus-visible {
+  border-color: var(--dsw-alias-state-business-primary);
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -1px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .item:hover { background: var(--dsw-alias-interactive-bg-hover); }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Avenlo 图工作台",
+    "description": "基于 React Flow 的交互式图工作台，支持工作区持久化、分层子图、执行图与选区同步。"
+  }
+}

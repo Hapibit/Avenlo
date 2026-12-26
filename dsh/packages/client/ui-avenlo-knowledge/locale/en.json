@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Avenlo Knowledge UI",
+    "description": "Workspace knowledge base controls in the session header, chat citations, and system settings for RAGLite libraries, OCR, rerank, embeddings, and optional RAGFlow."
+  }
+}

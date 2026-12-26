@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Avenlo Graph Workbench",
+    "description": "Interactive React Flow diagram workbench with workspace persistence, layered subgraphs, execution graphs, and selection sync."
+  }
+}

@@ -138,17 +138,37 @@
 - id: client-ui-action-cards
   disabled: true
 
-# ── Wave 0 Avenlo rows ───────────────────────────────────────────────────────
+# ── Wave 0 & Wave 2 Avenlo rows ──────────────────────────────────────────────
 
 - insert:
     - id: plugin-state
       name: '@deepseek-ai/dsh-plugin-state'
+    - id: avenlo-adaptive-routing
+      name: '@deepseek-ai/dsh-avenlo-companion/adaptive-routing'
+    - id: avenlo-token-usage
+      name: '@deepseek-ai/dsh-avenlo-companion/token-usage'
+    - id: avenlo-memory
+      name: '@deepseek-ai/dsh-avenlo-memory'
+      config:
+        recallStrategy: model-first
+    - id: avenlo-graph
+      name: '@deepseek-ai/dsh-avenlo-graph'
+    - id: avenlo-companion
+      name: '@deepseek-ai/dsh-avenlo-companion'
+    - id: avenlo-explain
+      name: '@deepseek-ai/dsh-avenlo-explain'
     - id: ui-avenlo-kit
       name: '@deepseek-ai/dsh-client-ui-avenlo-kit'
     - id: ui-avenlo-brand
       name: '@deepseek-ai/dsh-client-ui-avenlo-brand'
     - id: ui-avenlo-support
       name: '@deepseek-ai/dsh-client-ui-avenlo-support'
+    - id: ui-avenlo-memory
+      name: '@deepseek-ai/dsh-client-ui-avenlo-memory'
+    - id: ui-avenlo-graph
+      name: '@deepseek-ai/dsh-client-ui-avenlo-graph'
+    - id: ui-avenlo-explain
+      name: '@deepseek-ai/dsh-client-ui-avenlo-explain'
 
 # ── Companion preset override (removes DeepSeek prefix & tool allowlist) ───
 

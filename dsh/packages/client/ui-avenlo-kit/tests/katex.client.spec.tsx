@@ -247,5 +247,27 @@ describe('katex lazy renderer', () => {
     expect(source).not.toMatch(/from\s+['"]katex['"]/)
     expect(source).not.toContain('#cc0000')
     expect(source).toContain('var(--dsw-alias-state-error-primary)')
+
+    const inlineSource = readFileSync(resolve(import.meta.dirname, '../src/client/MathInlineText.tsx'), 'utf8')
+    expect(inlineSource).not.toMatch(/import\s+['"]katex\/dist\//)
+    expect(inlineSource).not.toMatch(/from\s+['"]katex['"]/)
+  })
+
+  it('splits and renders inline/display TeX via MathInlineText without breaking escaped dollars', async () => {
+    vi.resetModules()
+    const { preloadTexRenderer } = await import('../src/client/katex.tsx')
+    const { MathInlineText, splitMathSegments } = await import('../src/client/MathInlineText.tsx')
+    expect(splitMathSegments('plain text')).toEqual([{ kind: 'text', value: 'plain text' }])
+    expect(splitMathSegments('price \\$5 and $x^2$ plus $$\\frac{1}{2}$$')).toEqual([
+      { kind: 'text', value: 'price \\$5 and ' },
+      { kind: 'inline', value: 'x^2' },
+      { kind: 'text', value: ' plus ' },
+      { kind: 'display', value: '\\frac{1}{2}' },
+    ])
+
+    await preloadTexRenderer()
+    const view = render(<div><MathInlineText text="Euler $e^{i\pi}+1=0$ and $$\sum_{k=1}^n k$$" /></div>)
+    expect(view.container.querySelector('.avenlo-math-inline .katex')).not.toBeNull()
+    expect(view.container.querySelector('.avenlo-math-block .katex-display')).not.toBeNull()
   })
 })

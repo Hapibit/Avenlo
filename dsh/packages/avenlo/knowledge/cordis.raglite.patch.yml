@@ -1,0 +1,6 @@
+# Compatibility patch alias for `@deepseek-ai/dsh-avenlo-knowledge/raglite` (now also the default in cordis.patch.yml).
+- insert:
+    - id: avenlo-knowledge
+      name: '@deepseek-ai/dsh-avenlo-knowledge/raglite'
+    - id: ui-avenlo-knowledge
+      name: '@deepseek-ai/dsh-client-ui-avenlo-knowledge'

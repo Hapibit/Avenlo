@@ -519,6 +519,19 @@ describe('client bundle purity gate', () => {
     expect(() => resolveId('@deepseek-ai/dsh-plugin-market-index/source/internal')).toThrow(/purity/)
   })
 
+  it('inlines only the four pinned pure Avenlo dual-side helper subpaths', () => {
+    for (const [pkg, subpath] of [
+      ['@deepseek-ai/dsh-avenlo-pet', 'todo-constraints'],
+      ['@deepseek-ai/dsh-avenlo-memory', 'confirmation-policy'],
+      ['@deepseek-ai/dsh-avenlo-graph', 'compound-layout'],
+      ['@deepseek-ai/dsh-avenlo-graph', 'memory-projection'],
+    ] as const) {
+      expect(resolveId(`${pkg}/${subpath}`)).toBeNull()
+      expect(() => resolveId(pkg)).toThrow(/purity/)
+      expect(() => resolveId(`${pkg}/${subpath}/internal`)).toThrow(/purity/)
+    }
+  })
+
   it.each(['file-drag'])('inlines the stateless %s entry without admitting its subpaths or UI plugin', (name) => {
     expect(resolveId(`@deepseek-ai/dsh-util-${name}`)).toBeNull()
     expect(() => resolveId(`@deepseek-ai/dsh-util-${name}/internal`)).toThrow(/purity/)

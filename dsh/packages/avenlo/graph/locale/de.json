@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Avenlo-Graph",
+    "description": "Host-Plugin für Lese-, Schreib-, Patch- und Material-Werkzeuge für .graph.json mit isomorphem Layout und Root-Session-Auswahlprojektion."
+  }
+}

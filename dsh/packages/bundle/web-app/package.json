@@ -240,9 +240,16 @@
     "@deepseek-ai/dsh-client-ui-dockkit": "workspace:*",
     "@deepseek-ai/dsh-deepseek-chat-import": "workspace:*",
     "@deepseek-ai/dsh-plugin-state": "workspace:*",
+    "@deepseek-ai/dsh-avenlo-explain": "workspace:*",
+    "@deepseek-ai/dsh-avenlo-memory": "workspace:*",
+    "@deepseek-ai/dsh-avenlo-companion": "workspace:*",
+    "@deepseek-ai/dsh-avenlo-graph": "workspace:*",
     "@deepseek-ai/dsh-client-ui-avenlo-kit": "workspace:*",
     "@deepseek-ai/dsh-client-ui-avenlo-brand": "workspace:*",
-    "@deepseek-ai/dsh-client-ui-avenlo-support": "workspace:*"
+    "@deepseek-ai/dsh-client-ui-avenlo-support": "workspace:*",
+    "@deepseek-ai/dsh-client-ui-avenlo-explain": "workspace:*",
+    "@deepseek-ai/dsh-client-ui-avenlo-memory": "workspace:*",
+    "@deepseek-ai/dsh-client-ui-avenlo-graph": "workspace:*"
   },
   "optionalDependencies": {
     "@deepseek-ai/dsh-cua-macos": "workspace:*",

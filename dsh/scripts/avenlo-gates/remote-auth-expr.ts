@@ -103,10 +103,10 @@ export function hasDecoratorNamed(member: ts.MethodDeclaration, name: string): b
 }
 
 export function getStaticMemberName(name: ts.PropertyName): string | undefined {
-  if (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) return name.text
+  if (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name)) return name.text
   if (ts.isComputedPropertyName(name)) {
     const inner = unwrapExpr(name.expression)
-    if (ts.isStringLiteralLike(inner)) return inner.text
+    if (ts.isStringLiteralLike(inner) || ts.isNumericLiteral(inner)) return inner.text
   }
   return undefined
 }
@@ -179,11 +179,13 @@ export function evaluateStaticBool(expr: ts.Expression): boolean | undefined {
 
 export function isSideEffectFreeLocalExpr(expr: ts.Expression, classGetters: ReadonlySet<string>): boolean {
   const inner = unwrapExpr(expr)
+  if (inner.kind === ts.SyntaxKind.ThisKeyword) {
+    return classGetters.size === 0
+  }
   if (
     inner.kind === ts.SyntaxKind.TrueKeyword
     || inner.kind === ts.SyntaxKind.FalseKeyword
     || inner.kind === ts.SyntaxKind.NullKeyword
-    || inner.kind === ts.SyntaxKind.ThisKeyword
     || ts.isIdentifier(inner)
     || ts.isNumericLiteral(inner)
     || ts.isBigIntLiteral(inner)
@@ -194,14 +196,15 @@ export function isSideEffectFreeLocalExpr(expr: ts.Expression, classGetters: Rea
   }
   if (ts.isPropertyAccessExpression(inner)) {
     const target = unwrapExpr(inner.expression)
-    if (target.kind === ts.SyntaxKind.ThisKeyword && classGetters.has(inner.name.text)) return false
+    if (target.kind === ts.SyntaxKind.ThisKeyword) return !classGetters.has(inner.name.text)
     return isSideEffectFreeLocalExpr(inner.expression, classGetters)
   }
   if (ts.isElementAccessExpression(inner)) {
     const target = unwrapExpr(inner.expression)
-    if (target.kind === ts.SyntaxKind.ThisKeyword && classGetters.size > 0) {
+    if (target.kind === ts.SyntaxKind.ThisKeyword) {
+      if (classGetters.size === 0) return isSideEffectFreeLocalExpr(inner.argumentExpression, classGetters)
       const arg = unwrapExpr(inner.argumentExpression)
-      if (!ts.isStringLiteralLike(arg) || classGetters.has(arg.text)) return false
+      return (ts.isStringLiteralLike(arg) || ts.isNumericLiteral(arg)) && !classGetters.has(arg.text)
     }
     return isSideEffectFreeLocalExpr(inner.expression, classGetters)
       && isSideEffectFreeLocalExpr(inner.argumentExpression, classGetters)
@@ -249,10 +252,90 @@ export function areCallArgsPure(args: ts.NodeArray<ts.Expression>, classGetters:
   return args.every(arg => !ts.isSpreadElement(arg) && isSideEffectFreeLocalExpr(arg, classGetters))
 }
 
+function mayEvaluateToThis(expr: ts.Expression): boolean {
+  const inner = unwrapExpr(expr)
+  if (inner.kind === ts.SyntaxKind.ThisKeyword) return true
+  if (ts.isConditionalExpression(inner)) {
+    return mayEvaluateToThis(inner.whenTrue) || mayEvaluateToThis(inner.whenFalse)
+  }
+  if (ts.isBinaryExpression(inner)) {
+    const op = inner.operatorToken.kind
+    if (
+      op === ts.SyntaxKind.BarBarToken
+      || op === ts.SyntaxKind.QuestionQuestionToken
+      || op === ts.SyntaxKind.AmpersandAmpersandToken
+    ) {
+      return mayEvaluateToThis(inner.left) || mayEvaluateToThis(inner.right)
+    }
+  }
+  return false
+}
+
+export function isBindingNamePure(
+  name: ts.BindingName,
+  sourceExpr: ts.Expression | undefined,
+  classGetters: ReadonlySet<string>,
+): boolean {
+  if (ts.isIdentifier(name)) return true
+  if (ts.isArrayBindingPattern(name)) {
+    if (sourceExpr !== undefined && mayEvaluateToThis(sourceExpr)) return false
+    for (const el of name.elements) {
+      if (ts.isOmittedExpression(el)) continue
+      if (el.initializer !== undefined && !isSideEffectFreeLocalExpr(el.initializer, classGetters)) {
+        return false
+      }
+      if (!isBindingNamePure(el.name, el.initializer, classGetters)) return false
+    }
+    return true
+  }
+  if (ts.isObjectBindingPattern(name)) {
+    const destructuringThis = sourceExpr !== undefined && mayEvaluateToThis(sourceExpr)
+    for (const el of name.elements) {
+      if (el.dotDotDotToken !== undefined && destructuringThis && classGetters.size > 0) {
+        return false
+      }
+      if (el.propertyName !== undefined) {
+        if (ts.isComputedPropertyName(el.propertyName)) {
+          if (!isSideEffectFreeLocalExpr(el.propertyName.expression, classGetters)) return false
+          if (destructuringThis && classGetters.size > 0) {
+            const keyExpr = unwrapExpr(el.propertyName.expression)
+            if (!ts.isStringLiteralLike(keyExpr) || classGetters.has(keyExpr.text)) return false
+          }
+        } else if (
+          ts.isIdentifier(el.propertyName)
+          || ts.isStringLiteralLike(el.propertyName)
+          || ts.isNumericLiteral(el.propertyName)
+        ) {
+          if (destructuringThis && classGetters.has(el.propertyName.text)) return false
+        } else if (destructuringThis && classGetters.size > 0) {
+          return false
+        }
+      } else if (ts.isIdentifier(el.name)) {
+        if (destructuringThis && classGetters.has(el.name.text)) return false
+      }
+      if (el.initializer !== undefined && !isSideEffectFreeLocalExpr(el.initializer, classGetters)) {
+        return false
+      }
+      if (!isBindingNamePure(el.name, el.initializer, classGetters)) return false
+    }
+    return true
+  }
+  return false
+}
+
+export function isVarDeclPure(decl: ts.VariableDeclaration, classGetters: ReadonlySet<string>): boolean {
+  if (decl.initializer !== undefined) {
+    const directThisObjectDestructure = ts.isObjectBindingPattern(decl.name)
+      && unwrapExpr(decl.initializer).kind === ts.SyntaxKind.ThisKeyword
+    if (!directThisObjectDestructure && !isSideEffectFreeLocalExpr(decl.initializer, classGetters)) {
+      return false
+    }
+  }
+  return isBindingNamePure(decl.name, decl.initializer, classGetters)
+}
+
 export function areVarDeclsPure(stmt: ts.VariableStatement, classGetters: ReadonlySet<string>): boolean {
-  return stmt.declarationList.declarations.every(
-    d => d.initializer === undefined || isSideEffectFreeLocalExpr(d.initializer, classGetters),
-  )
+  return stmt.declarationList.declarations.every(d => isVarDeclPure(d, classGetters))
 }
 
 export function isCtxRef(expr: ts.Expression, ctx: GuardCtx): boolean {

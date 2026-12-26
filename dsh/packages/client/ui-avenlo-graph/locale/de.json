@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Avenlo-Graph-Arbeitsbereich",
+    "description": "Interaktiver React-Flow-Diagramm-Arbeitsbereich mit Arbeitsbereich-Persistenz, geschichteten Teilgraphen, Ausführungsgraphen und Auswahlsynchronisierung."
+  }
+}

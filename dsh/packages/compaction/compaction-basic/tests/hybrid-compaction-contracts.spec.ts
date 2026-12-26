@@ -53,7 +53,7 @@ import TokenMeter from '@deepseek-ai/dsh-token-meter'
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     'runtime-context': { kind: 'runtime-context' } & ContextFormed
-    'avenlo-memory': { kind: 'avenlo-memory'; form?: 'recall' | 'notice' } & ContextFormed
+    'avenlo-memory': { kind: 'avenlo-memory' } & ContextFormed
   }
 }
 

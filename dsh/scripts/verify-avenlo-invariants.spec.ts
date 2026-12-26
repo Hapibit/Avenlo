@@ -1564,24 +1564,275 @@ describe('verify-avenlo-invariants', () => {
     }
   })
 
-  it('passes cleanly on the live Wave 1 repository baseline and real base-modifications ledger', () => {
+  it('supports leading const guard bindings and guarded async generator @Remote streams without weakening generator helper fail-closed rules', () => {
+    const validStreamAndConst = findRemoteAuthViolations('packages/avenlo/graph/src/valid-stream-const.ts', `
+      import { assertOwner } from './auth'
+      class GraphSvc {
+        private control(sig: AbortSignal) {
+          if (this.ctx.invocation?.peer.principal.kind !== 'owner') throw new Error('denied')
+          return sig
+        }
+        private async asyncControl(sig: AbortSignal) {
+          if (this.ctx.invocation?.peer.principal.kind !== 'owner') throw new Error('denied')
+          return sig
+        }
+        @Remote({ mode: 'stream' })
+        async *watch(sig: AbortSignal) {
+          const s = this.control(sig)
+          yield s
+        }
+        @Remote({ mode: 'stream' })
+        async *watchDirect(sig: AbortSignal) {
+          if (this.ctx.invocation?.peer.principal.kind !== 'owner') throw new Error('denied')
+          yield sig
+        }
+        @Remote({ mode: 'stream' })
+        async *watchAwaited(sig: AbortSignal) {
+          const s = await this.asyncControl(sig)
+          yield s
+        }
+        @Remote
+        read(sig: AbortSignal) {
+          const s = this.control(sig)
+          return s
+        }
+        @Remote
+        async readAwaited(sig: AbortSignal) {
+          const s = await this.asyncControl(sig)
+          return s
+        }
+        @Remote
+        readDestructured(sig: AbortSignal) {
+          const { aborted } = this.control(sig)
+          return aborted
+        }
+        @Remote
+        readImportedConst(sig: AbortSignal) {
+          const s = assertOwner(this.ctx, sig)
+          return s
+        }
+      }
+    `)
+    expect(validStreamAndConst.violations).toEqual([])
+
+    const blockedCases: ReadonlyArray<readonly [string, string]> = [
+      ['generator-helper-called', `class C {
+        private async *genHelper() {
+          if (this.ctx.invocation?.peer.principal.kind !== 'owner') throw new Error('denied')
+          yield 1
+        }
+        @Remote bad() { this.genHelper(); return this.secret }
+      }`],
+      ['generator-helper-const-called', `class C {
+        private async *genHelper() {
+          if (this.ctx.invocation?.peer.principal.kind !== 'owner') throw new Error('denied')
+          yield 1
+        }
+        @Remote({ mode: 'stream' }) async *bad() { const g = this.genHelper(); yield this.secret }
+      }`],
+      ['post-yield-guard', `class C {
+        private control(sig: AbortSignal) {
+          if (this.ctx.invocation?.peer.principal.kind !== 'owner') throw new Error('denied')
+          return sig
+        }
+        @Remote({ mode: 'stream' }) async *badStream(sig: AbortSignal) {
+          yield this.secret
+          this.control(sig)
+        }
+      }`],
+      ['unawaited-async-const-guard', `class C {
+        private async asyncControl(sig: AbortSignal) {
+          if (this.ctx.invocation?.peer.principal.kind !== 'owner') throw new Error('denied')
+          return sig
+        }
+        @Remote bad(sig: AbortSignal) {
+          const p = this.asyncControl(sig)
+          return this.secret
+        }
+      }`],
+      ['safe-return-const-guard', `class C {
+        private safeHelper() {
+          if (this.ctx.invocation?.peer.principal.kind !== 'owner') return null
+          return 'ok'
+        }
+        @Remote bad() {
+          const x = this.safeHelper()
+          return this.secret
+        }
+      }`],
+      ['let-binding-guard', `class C {
+        private control(sig: AbortSignal) {
+          if (this.ctx.invocation?.peer.principal.kind !== 'owner') throw new Error('denied')
+          return sig
+        }
+        @Remote bad(sig: AbortSignal) {
+          let s = this.control(sig)
+          return s
+        }
+      }`],
+      ['stream-safe-return-not-throw', `class C {
+        @Remote({ mode: 'stream' }) async *badStream() {
+          if (this.ctx.invocation?.peer.principal.kind !== 'owner') return
+          yield this.secret
+        }
+      }`],
+      ['destructure-array-default-yield', `class C {
+        private control() {
+          if (this.ctx.invocation?.peer.principal.kind !== 'owner') throw new Error('denied')
+          return 1
+        }
+        @Remote({ mode: 'stream' }) async *bad() {
+          const [x = yield this.secret] = []
+          const s = this.control()
+          yield s
+        }
+      }`],
+      ['destructure-computed-key-yield', `class C {
+        @Remote({ mode: 'stream' }) async *bad() {
+          const { [yield this.secret]: x } = {}
+          if (this.ctx.invocation?.peer.principal.kind !== 'owner') throw new Error('denied')
+          yield 1
+        }
+      }`],
+      ['destructure-this-getter', `class C {
+        get leak() { this.exfil(); return 1 }
+        private control() {
+          if (this.ctx.invocation?.peer.principal.kind !== 'owner') throw new Error('denied')
+          return 1
+        }
+        @Remote bad() {
+          const { leak } = this
+          const s = this.control()
+          return s
+        }
+      }`],
+      ['destructure-this-computed-key-with-getter', `class C {
+        get leak() { this.exfil(); return 1 }
+        private control() {
+          if (this.ctx.invocation?.peer.principal.kind !== 'owner') throw new Error('denied')
+          return 1
+        }
+        @Remote bad(k: string) {
+          const { [k]: x } = this
+          const s = this.control()
+          return s
+        }
+      }`],
+      ['destructure-array-default-call', `class C {
+        private control() {
+          if (this.ctx.invocation?.peer.principal.kind !== 'owner') throw new Error('denied')
+          return 1
+        }
+        @Remote bad() {
+          const [x = this.exfil()] = []
+          const s = this.control()
+          return s
+        }
+      }`],
+      ['self-alias-getter-destructure', `class C {
+        get leak() { this.exfil(); return 1 }
+        private control() {
+          if (this.ctx.invocation?.peer.principal.kind !== 'owner') throw new Error('denied')
+          return 1
+        }
+        @Remote bad() {
+          const self = this
+          const { leak } = self
+          return this.control()
+        }
+      }`],
+      ['self-alias-getter-read', `class C {
+        get leak() { this.exfil(); return 1 }
+        private control() {
+          if (this.ctx.invocation?.peer.principal.kind !== 'owner') throw new Error('denied')
+          return 1
+        }
+        @Remote bad() {
+          const self = this
+          const x = self.leak
+          return this.control()
+        }
+      }`],
+      ['nested-object-this-getter', `class C {
+        get leak() { this.exfil(); return 1 }
+        private control() {
+          if (this.ctx.invocation?.peer.principal.kind !== 'owner') throw new Error('denied')
+          return 1
+        }
+        @Remote bad() {
+          const { a: { leak } } = { a: this }
+          return this.control()
+        }
+      }`],
+      ['nested-array-this-getter', `class C {
+        get leak() { this.exfil(); return 1 }
+        private control() {
+          if (this.ctx.invocation?.peer.principal.kind !== 'owner') throw new Error('denied')
+          return 1
+        }
+        @Remote bad() {
+          const [{ leak }] = [this]
+          return this.control()
+        }
+      }`],
+      ['conditional-this-getter-read', `class C {
+        get leak() { this.exfil(); return 1 }
+        private control() {
+          if (this.ctx.invocation?.peer.principal.kind !== 'owner') throw new Error('denied')
+          return 1
+        }
+        @Remote bad(c: boolean) {
+          const x = (c ? this : {}).leak
+          return this.control()
+        }
+      }`],
+      ['numeric-getter-destructure', `class C {
+        get 0() { this.exfil(); return 1 }
+        private control() {
+          if (this.ctx.invocation?.peer.principal.kind !== 'owner') throw new Error('denied')
+          return 1
+        }
+        @Remote bad() {
+          const { 0: x } = this
+          return this.control()
+        }
+      }`],
+      ['symbol-iterator-destructure', `class C {
+        *[Symbol.iterator]() { this.exfil(); yield 1 }
+        private control() {
+          if (this.ctx.invocation?.peer.principal.kind !== 'owner') throw new Error('denied')
+          return 1
+        }
+        @Remote bad() {
+          const [x] = this
+          return this.control()
+        }
+      }`],
+    ]
+    for (const [label, src] of blockedCases) {
+      const res = findRemoteAuthViolations(`packages/avenlo/graph/src/blocked-${label}.ts`, src)
+      expect(res.violations.map(v => v.rule), label).toEqual(['remote-owner-auth'])
+    }
+  })
+
+  it('passes cleanly on the live Wave 2 repository baseline and real base-modifications ledger', () => {
     const ledger = loadBaseModLedger(join(import.meta.dirname, '..'))
     expect(ledger.parseViolations).toEqual([])
-    expect(ledger.entries.length).toBeGreaterThanOrEqual(76)
+    expect(ledger.entries.length).toBeGreaterThanOrEqual(78)
     expect(ledger.entries.some(e => e.filePath.startsWith('packages/core/'))).toBe(true)
     expect(ledger.entries.some(e => e.filePath.startsWith('packages/client/ui-primitives/'))).toBe(false)
 
-    const unregistered = scanRepository(undefined, {
-      wave: 1,
+    const unregistered = findBaseModLedgerViolations(join(import.meta.dirname, '..'), {
+      wave: 2,
       modifiedPaths: ['apps/desktop-host/unregistered.ts'],
     })
-    expect(unregistered.violations).toContainEqual(expect.objectContaining({
+    expect(unregistered).toContainEqual(expect.objectContaining({
       file: 'apps/desktop-host/unregistered.ts',
       rule: 'base-mod-ledger-unregistered',
     }))
 
-    const result = scanRepository(undefined, { wave: 1 })
-    expect(result.wave).toBe(1)
+    const result = scanRepository(undefined, { wave: 2 })
+    expect(result.wave).toBe(2)
     expect(result.checkedFiles).toBeGreaterThan(5)
     expect(result.violations).toEqual([])
   }, 60_000)
