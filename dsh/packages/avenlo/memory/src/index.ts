@@ -107,7 +107,7 @@ declare module '@deepseek-ai/cordis' {
      */
     'avenlo/memory-changed'(detail: {
       readonly kind: 'forget' | 'correct' | 'undo' | 'revert'
-      readonly affectedIds?: readonly MemoryId[]
+      readonly affectedIds?: readonly string[]
     }): void
     /**
      * A memory write, approval or preference change was committed.

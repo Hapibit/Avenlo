@@ -55,10 +55,11 @@ describe('desktop welcome Web operations', () => {
   it('authenticates with the explicit Host cookie and stores only through the configured credential reference', async () => {
     const host = transport()
     const backend = connectDesktopWelcome(url, cookie, host.send)
-    expect(await backend.analyticsEnabled()).toBe(true)
+    expect(await backend.analyticsEnabled()).toBe(false)
     expect(await backend.save('sk-example')).toEqual({ ok: true })
     expect(host.keys.get('CUSTOM_DEEPSEEK_KEY')).toBe('sk-example')
     expect(await backend.read()).toEqual({ loggedIn: false, hasApiKey: true, writable: true, localePreference: null, themePreference: 'system' })
+    expect(host.send.mock.calls.some(([input]) => input.includes('/api/account/') || input.includes('/api/productAnalytics/'))).toBe(false)
     for (const [input, init] of host.send.mock.calls) {
       expect(input).toMatch(/^http:\/\/127\.0\.0\.1:19387\/api\//u)
       expect(init).toMatchObject({ redirect: 'error', headers: { cookie } })
@@ -113,15 +114,11 @@ describe('desktop welcome Web operations', () => {
     await expect(backend.read()).rejects.toThrow('Web RPC failed')
   })
 
-  it('submits native analytics through authenticated RPC with a bounded request', async () => {
+  it('treats native analytics reporting as a privacy hard-lock no-op', async () => {
     const host = transport()
     const backend = connectDesktopWelcome(url, cookie, host.send)
     const event = { eventName: 'desktop_app_launch' as const, timestamp: 100, attributes: {} }
     await backend.report(event)
-    const [input, init] = host.send.mock.calls.at(-1)!
-    expect(input).toBe('http://127.0.0.1:19387/api/productAnalytics/report')
-    expect(init?.headers).toMatchObject({ cookie })
-    expect(init?.signal).toBeInstanceOf(AbortSignal)
-    expect(JSON.parse(init!.body as string)).toMatchObject({ payload: { args: { event } } })
+    expect(host.send).not.toHaveBeenCalled()
   })
 })

@@ -16,7 +16,7 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-function fixture(jitter = 0, random = () => 0.5) {
+function fixture(jitter = 0, random = () => 0.5, enabled: () => boolean = () => true) {
   const checkForUpdates = vi.fn(async () => ({ isUpdateAvailable: false, updateInfo: { version: '1.0.0' } }))
   const events = new EventEmitter()
   const downloadUpdate = vi.fn(async () => {
@@ -26,8 +26,14 @@ function fixture(jitter = 0, random = () => 0.5) {
   const updater = Object.assign(events, { checkForUpdates, downloadUpdate, quitAndInstall: vi.fn() }) as unknown as AppUpdater
   const states: DesktopUpdateState[] = []
   const coordinator = new DesktopUpdateCoordinator((state) => { states.push(state); return state }, async () => true,
-    updater, () => true, () => '1.0.0')
-  const schedule = new DesktopUpdateSchedule(coordinator, { intervalMs: 10_000, maxBackoffMs: 40_000, jitter }, random)
+    updater, enabled, () => '1.0.0')
+  const schedule = new DesktopUpdateSchedule(
+    coordinator,
+    { intervalMs: 10_000, maxBackoffMs: 40_000, jitter },
+    random,
+    undefined,
+    enabled,
+  )
   cleanup.push(() => { schedule.dispose(); coordinator.dispose() })
   return { schedule, coordinator, states, checkForUpdates, downloadUpdate }
 }
@@ -164,6 +170,17 @@ describe('ordinary update polling disposal', () => {
     const pending = f.schedule.check()
     f.schedule.dispose()
     await expect(pending).rejects.toThrow('disposed')
+    expect(f.checkForUpdates).not.toHaveBeenCalled()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('does not run automatic checks or arm polling timers after manual checks when disabled', async () => {
+    const f = fixture(0, () => 0.5, () => false)
+    await f.schedule.check()
+    await f.schedule.check(false, true)
+    expect(f.checkForUpdates).not.toHaveBeenCalled()
+    expect(vi.getTimerCount()).toBe(0)
+    expect(await f.schedule.check(true)).toMatchObject({ phase: 'error', failedOperation: 'check' })
     expect(f.checkForUpdates).not.toHaveBeenCalled()
     expect(vi.getTimerCount()).toBe(0)
   })

@@ -7,9 +7,9 @@ import {
   MAX_USER_ADDRESS_BYTES as MODEL_MAX_USER_ADDRESS_BYTES,
   USER_ADDRESS_SCENES as MODEL_USER_ADDRESS_SCENES,
   isUserAddressScene as isModelUserAddressScene,
+  parseStyle,
   styleOf,
 } from '@deepseek-ai/dsh-avenlo-companion/src/model.ts'
-import { parseStyle } from '@deepseek-ai/dsh-avenlo-companion/src/store-persistence.ts'
 import type { MemoryId, MemoryPreference, MemoryRecord } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'

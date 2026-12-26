@@ -51,7 +51,9 @@ function extractUsagePayload(event: SessionEvent): TokenUsage | undefined {
 
 /**
  * Extract one normalized `chat` token usage sample from a `SessionEvent`.
- * Returns `null` for non-assistant events or events without token usage data.
+ * @param event - Session event to inspect for assistant token usage.
+ * @param timezoneOffsetMinutes - Optional caller `Date.getTimezoneOffset()` in minutes for day bucketing.
+ * @returns Sequenced usage sample, or `null` for non-assistant events or events without usage data.
  */
 export function extractSessionEventTokenSample(
   event: SessionEvent,
@@ -99,6 +101,10 @@ export interface BackfillPassResult {
  * Skips sessions whose `revision` already matches the cursor, skips fork-inherited prefixes
  * (`handle.inheritedEventCount`) to avoid double-counting branched sessions, and stops cleanly
  * when `maxDurationMs` expires so UI reads never stall.
+ * @param ctx - Cordis context providing the optional `sessionPersistence` service and logger.
+ * @param store - Target token usage store to receive ingested session samples.
+ * @param options - Optional abort signal and per-pass wall-clock duration budget.
+ * @returns Counts of scanned sessions, ingested events, and whether more sessions remain.
  */
 export async function backfillPersistedSessions(
   ctx: Context,

@@ -109,6 +109,15 @@ kind: "package-group"
 | [`ui-context-menu/`](ui-context-menu/README.zh.md) | 带捕获目标的类型化、可由插件扩展的右键上下文菜单 | `ctx.contextMenus` |
 | [`ui-file-actions/`](ui-file-actions/README.zh.md) | Web 与 Desktop 的原始文件下载/另存及图片剪贴板操作 | `ctx.fileActions` |
 | [`ui-file-drag/`](ui-file-drag/README.zh.md) | 应用作用域内的文件拖放传递与本地化失败反馈 | `ctx.fileDrag` |
+| [`ui-avenlo-brand/`](ui-avenlo-brand/README.zh.md) | 为侧栏与空白对话首屏提供自绘 Avenlo 几何星标与文字品牌 SVG | — |
+| [`ui-avenlo-kit/`](ui-avenlo-kit/README.zh.md) | 共享 Avenlo 浏览器 UI 工具包（Mermaid 预览、SelectMenu、ActionMenu、RangeField、KaTeX 辅助、Avenlo 控件与客户端钩子） | — |
+| [`ui-avenlo-memory/`](ui-avenlo-memory/README.zh.md) | 呈现搭子生活仪表盘、人设/成长编辑器、记忆簿、健康巡检、FSRS-6 复习、个人待办与静默开关 | — |
+| [`ui-avenlo-observation/`](ui-avenlo-observation/README.zh.md) | 挂载电脑观察隐私胶囊、Skydive 语音与操控界面及观察/环境设置页 | — |
+| [`ui-avenlo-knowledge/`](ui-avenlo-knowledge/README.zh.md) | 提供会话顶栏知识库浮层、轮次 PDF 引用与 RAGLite/Codfish/RAGFlow 设置 | — |
+| [`ui-avenlo-pet/`](ui-avenlo-pet/README.zh.md) | 管理桌面宠物设置、主动/整理控件、浏览器悬浮载体与原生 Electron 桥接 | — |
+| [`ui-avenlo-graph/`](ui-avenlo-graph/README.zh.md) | 嵌入右侧栏与主工作区 React Flow `.graph.json` 共编工作台及会话选区同步 | — |
+| [`ui-avenlo-explain/`](ui-avenlo-explain/README.zh.md) | 渲染沙箱化交互式讲解微件卡片（`avenlo-explain`）与工具行（`avenlo_explain_widget`） | — |
+| [`ui-avenlo-support/`](ui-avenlo-support/README.zh.md) | 在 `settings.launcher` 上以本地设置、API Key、帮助、剪贴板反馈与关于菜单替代账号启动器 | — |
 
 -----
 

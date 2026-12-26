@@ -78,5 +78,6 @@
 | [otel.md](otel.zh.md) | 共享普通事件与 Session 日志 OTLP 通道 |
 | [product-telemetry.md](product-telemetry.zh.md) | 显式产品分析事件提交与 OTLP/HTTP 传输 |
 | [shared-texture.md](shared-texture.zh.md) | 抽象的 Host 共享纹理服务、Client 桥接插件及渲染器桥接类型 |
+| [avenlo-services.md](avenlo-services.zh.md) | Avenlo 搭子、知识库、记忆、电脑观察、桌面宠物、QQ、语音与插件状态的 Host 服务、Remote 及 `avenlo/*` 事件 |
 
 > 这些页面上的类型声明及其 JSDoc 与源码等价，并由 `pnpm run verify-type-equiv` 检查漂移（见 [development.md](../development.zh.md#documenting-types-verbatim-ts-type-equiv)）。普通块保留完整声明；`public-api` 块保留去除实现体的公开 class 声明。Cordis 服务与事件使用每页生成的 **Cordis API** 小节。

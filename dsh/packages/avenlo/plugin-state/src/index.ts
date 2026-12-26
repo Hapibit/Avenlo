@@ -8,6 +8,16 @@ import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { DomainHandle, DomainOptions, DomainScope, PluginStateApi } from './types.ts'
 import { MODEL_CONTEXT } from './model.ts'
 export type { DomainHandle, DomainOptions, DomainScope, PluginStateApi } from './types.ts'
+export {
+  subscribeAvenloMemoryChanged,
+  subscribeAvenloMemoryUpdated,
+  type AvenloMemoryChangedEvent,
+  type AvenloMemoryUpdatedEvent,
+  type AvenloSkydiveDispatchTimings,
+  type AvenloSkydiveInputAckEvent,
+  type AvenloSkydiveTraceEvent,
+  type AvenloSkydiveTraceStage,
+} from './avenlo-events.ts'
 declare module '@deepseek-ai/cordis' { interface Context { pluginState: PluginStateApi } }
 
 /** `plugin-state:current` 在 `systemPrompt.context()` 中的统一排序权重。 */

@@ -38,6 +38,20 @@ Every package below exports a Cordis plugin that a bundle patch can name in a Lo
 |---|---|---|
 | `@deepseek-ai/dsh-attachment-local` | yes | Private content-addressed DSH_HOME attachment storage |
 
+## avenlo
+
+| Package | Config | Description |
+|---|---|---|
+| `@deepseek-ai/dsh-avenlo-companion` | yes | Avenlo global persona, mood and canonical physiology with private life/body storage and owner UI Remotes |
+| `@deepseek-ai/dsh-avenlo-explain` | yes | Avenlo interactive explanation widget and on-demand read-only PTC Host tools for root Agents |
+| `@deepseek-ai/dsh-avenlo-graph` | no | Avenlo graph file Host plugin providing .graph.json read/write/patch/material tools, isomorphic compound layout, and root-Session selection projection |
+| `@deepseek-ai/dsh-avenlo-memory` | yes | Avenlo scoped local memory, in-turn evolution and bounded recent notes |
+| `@deepseek-ai/dsh-avenlo-observation` | yes | Avenlo computer observation plugin with split observe/control consent, L0 ambient pulse, UI Automation snapshots, @trycua/cua-driver integration, and settings/revocation Remote |
+| `@deepseek-ai/dsh-avenlo-pet` | yes | Avenlo session-bound desktop pet with reversible file organizer, desktop watcher, proactive/flow-break/inner-state schedulers, personal todos, whispers, and appearance growth |
+| `@deepseek-ai/dsh-avenlo-qq` | yes | Avenlo QQ companion channel with 3-tier MemoryLens isolation, cloud/WASM SILK voice PTT, borderless sticker vault, DeepSeek-V4.1-Flash vision router, and Bilibili/Douyin surfing |
+| `@deepseek-ai/dsh-avenlo-voice` | yes | Avenlo realtime voice: Aliyun DashScope realtime provider and DSH session delegation. |
+| `@deepseek-ai/dsh-plugin-state` | no | Fiber-owned current domain state projected through logical-model context |
+
 ## boot
 
 | Package | Config | Description |
@@ -85,6 +99,15 @@ Every package below exports a Cordis plugin that a bundle patch can name in a Lo
 | `@deepseek-ai/dsh-client-ui-agent-team` | no | Web shared task board for a subagent tree |
 | `@deepseek-ai/dsh-client-ui-approval` | no | Approval composer takeover over the scoped Remote Event waterfall |
 | `@deepseek-ai/dsh-client-ui-attachment` | no | Dynamic attachment presentation plugin for conversation input, message-image, and trajectory image slots |
+| `@deepseek-ai/dsh-client-ui-avenlo-brand` | no | Avenlo sidebar and conversation hero geometric star-mark and wordmark artwork |
+| `@deepseek-ai/dsh-client-ui-avenlo-explain` | no | Avenlo sandboxed interactive explanation widget tool card with offline CSP, theme bridge, and composer draft relay |
+| `@deepseek-ai/dsh-client-ui-avenlo-graph` | no | Avenlo right-side graph workbench with React Flow, file open/save, selection and undo |
+| `@deepseek-ai/dsh-client-ui-avenlo-kit` | no | Avenlo shared browser UI kit: Mermaid preview, menus, range slider, KaTeX helper, Avenlo controls, and client hooks |
+| `@deepseek-ai/dsh-client-ui-avenlo-knowledge` | no | Avenlo workspace knowledge controls in the session header, chat citations, and system settings for default RAGLite multi-library, OCR/rerank/embedding, and optional Codfish/RAGFlow |
+| `@deepseek-ai/dsh-client-ui-avenlo-memory` | no | Avenlo memory book and companion workbench with health audit, FSRS study review, personal todos, backup portability, living dashboard, panic switch, and retrieval settings |
+| `@deepseek-ai/dsh-client-ui-avenlo-observation` | no | Avenlo computer observation header capsule and unified observation/ambient settings page |
+| `@deepseek-ai/dsh-client-ui-avenlo-pet` | no | Avenlo desktop pet settings page, proactive/organizer controls, browser floating carrier, todo reminder scheduler, and native Electron bridge |
+| `@deepseek-ai/dsh-client-ui-avenlo-support` | no | Avenlo local sidebar launcher with settings, API key setup, help, feedback diagnostics, and about dialog |
 | `@deepseek-ai/dsh-client-ui-brand-official` | no | Official DeepSeek Harness brand artwork and click-triggered home background |
 | `@deepseek-ai/dsh-client-ui-chat` | no | Chat Conversation target, node definitions, renderers, and details surface |
 | `@deepseek-ai/dsh-client-ui-code-viewer` | no | Read-only CodeMirror code viewer: provider of the `code.viewer` Component Factory with syntax highlighting, search, and copy |

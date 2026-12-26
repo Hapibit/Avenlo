@@ -3,8 +3,30 @@ import type { Branded } from '@deepseek-ai/dsh-brand'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 export type { LifeSettings, DiaryEntry, Review, LifeHistoryTarget, PromiseItem, HomeSchedule, DayPlanItem, DayPlan, LifeCommand, LifeOverview } from './life.ts'
 export type { HomeBodyConfig, BodyUpdate, BodyAction, BodyMetric, BodyOverview } from './body-state.ts'
-export type { PersonalTodoCreateInput, PersonalTodoPatch, PersonalTodoRecord } from './personal-todo-service.ts'
 export type { PersonaTreeNode, PersonaTreeView, PersonaTreeQueryResult } from './persona-tree.ts'
+
+/** 跨桌宠与搭子页面共享的规范个人待办记录。 */
+export interface PersonalTodoRecord {
+  readonly id: string
+  readonly text: string
+  readonly dueAt: number | null
+  readonly done: boolean
+  readonly createdAt: number
+  readonly updatedAt: number
+}
+
+/** 个人待办局部更新载荷。 */
+export interface PersonalTodoPatch {
+  readonly text?: string
+  readonly dueAt?: number | null
+  readonly done?: boolean
+}
+
+/** 个人待办新建载荷。 */
+export interface PersonalTodoCreateInput {
+  readonly text: string
+  readonly dueAt?: number | null
+}
 export type {
   TokenUsageCostEstimate,
   TokenUsageDayDetail,
@@ -498,7 +520,7 @@ export type {
   AttentionEscalation,
   AttentionEscalationChangedEvent,
   EscalationSeverity,
-} from './attention-arbiter.ts'
+} from './attention-arbiter-types.ts'
 /** 只作用于本包完整结果的部署上限。 */
 export type CompanionLimits = {
   /**

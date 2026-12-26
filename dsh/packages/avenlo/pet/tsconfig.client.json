@@ -1,0 +1,23 @@
+{
+  "extends": "../../../tsconfig.base.client.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "lib/types",
+    "tsBuildInfoFile": "lib/tsconfig.client.tsbuildinfo"
+  },
+  "files": [
+    "src/desktop.ts",
+    "src/types.ts",
+    "src/todo-constraints.ts",
+    "src/todo-types.ts",
+    "src/work.ts",
+    "src/prospective-intents.ts",
+    "src/file-organizer-rules.ts",
+    "src/pure-helpers.ts"
+  ],
+  "references": [
+    { "path": "../../util/brand" },
+    { "path": "../../llm/llm" },
+    { "path": "../../core/session" }
+  ]
+}

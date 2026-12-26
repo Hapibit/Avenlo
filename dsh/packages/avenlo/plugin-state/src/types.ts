@@ -1,5 +1,5 @@
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 
 /** 当前值作用域；会话域使用真实 Session 身份，不用路径代替。 */
 export type DomainScope = { readonly kind: 'global' } | { readonly kind: 'session'; readonly id: SessionId }

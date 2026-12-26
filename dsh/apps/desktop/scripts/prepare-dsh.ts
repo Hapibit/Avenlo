@@ -182,14 +182,23 @@ async function main(): Promise<void> {
     if (!existsSync(join(DSH_OUTPUT_ROOT, 'node_modules', '@deepseek-ai', `libreoffice-kit-${officeEngine}`, 'prebuilds.json'))) {
       throw new Error(`desktop runtime: missing required LibreOffice engine ${officeEngine}`)
     }
+    const skipWindowsCua = target.platform === 'win32' && process.env.DSH_DESKTOP_SKIP_CUA_WINDOWS === '1'
     if (target.platform === 'win32') {
-      verifyWindowsCuaHelper(DSH_OUTPUT_ROOT, target.arch)
+      if (skipWindowsCua) {
+        console.warn('desktop runtime: skipping disabled upstream cua-windows helper verification (DSH_DESKTOP_SKIP_CUA_WINDOWS=1)')
+      } else {
+        verifyWindowsCuaHelper(DSH_OUTPUT_ROOT, target.arch)
+      }
       verifyAppCastHelper(DSH_OUTPUT_ROOT, target.arch,
         manifestVersion(join(DSH_OUTPUT_ROOT, 'node_modules/@deepseek-ai/libreoffice-kit/package.json'), 'LibreOffice Kit'))
     }
     if (target.platform === 'darwin' || target.platform === 'win32') {
-      await packagingStep(process.env.DSH_DESKTOP_PACKAGING_RUN_DIR, 'runtime:cua-animator',
-        async () => { buildCuaAnimator(DSH_OUTPUT_ROOT, target) })
+      if (skipWindowsCua) {
+        console.warn('desktop runtime: skipping disabled upstream cua-animator build (DSH_DESKTOP_SKIP_CUA_WINDOWS=1)')
+      } else {
+        await packagingStep(process.env.DSH_DESKTOP_PACKAGING_RUN_DIR, 'runtime:cua-animator',
+          async () => { buildCuaAnimator(DSH_OUTPUT_ROOT, target) })
+      }
     }
     if (target.platform === 'darwin' && process.env.DSH_DESKTOP_UNSIGNED !== '1') {
       readCuaApplication(join(DSH_OUTPUT_ROOT, 'node_modules/@deepseek-ai/dsh-cua-macos/native/bin', `darwin-${target.arch}`))

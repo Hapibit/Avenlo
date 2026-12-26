@@ -1,5 +1,14 @@
 /** Locale bundles for the agent-preset hero chip, header label, and management section. */
 
+import {
+  isBuiltInPreset as isUpstreamBuiltInPreset,
+  presetDisplayText as upstreamPresetDisplayText,
+} from '@deepseek-ai/dsh-agent-preset-registry/display'
+import type {
+  BuiltInPresetCopyKey,
+  PresetDisplaySource,
+  PresetDisplayText,
+} from '@deepseek-ai/dsh-agent-preset-registry/types'
 import { guideEn, guideJa, guideEs, guideFr, guideDe, guideRu, guidePt, guideZh, type PresetGuideKey } from './guide-locales.ts'
 
 /** Locale keys these surfaces render. */
@@ -21,6 +30,8 @@ export type AgentPresetSettingsKey =
   | 'presetStandardDescription'
   | 'presetChatName'
   | 'presetChatDescription'
+  | 'presetSuperAgentName'
+  | 'presetSuperAgentDescription'
   | 'presetPtcName'
   | 'presetPtcDescription'
   | 'presetMinimalName'
@@ -64,6 +75,9 @@ export const en: Record<AgentPresetSettingsKey, string> = {
   presetChatName: 'Chat mode',
   presetChatDescription:
     'A conversation close to DeepSeek Chat on the web. It searches the web and reads links as needed, and does not read or change files or run commands.',
+  presetSuperAgentName: 'Deep Autonomous mode',
+  presetSuperAgentDescription:
+    'Built on Standard mode for deep autonomous execution. Coordinates parallel subagents, prioritizes batch read-only analysis, minimizes interruptions, and stays strictly within sandbox and permission boundaries.',
   presetPtcName: 'PTC mode',
   presetPtcDescription:
     'Includes all Standard mode capabilities. Better suited to tasks that call tools in batches and then filter, organize, deduplicate, count, or summarize the results.',
@@ -115,6 +129,9 @@ export const zh: Record<AgentPresetSettingsKey, string> = {
   presetChatName: '聊天模式',
   presetChatDescription:
     '接近 DeepSeek 网页端的对话体验：按需联网搜索、阅读链接后作答。不读写文件，也不运行命令。',
+  presetSuperAgentName: '深度自主模式',
+  presetSuperAgentDescription:
+    '基于标准模式强化深度自主执行：优先通过多子智能体并行分工协作，并用批量只读分析提升信息处理效率，减少中途打扰，同时严守现有沙箱与权限边界。',
   presetPtcName: 'PTC 模式',
   presetPtcDescription: '包含标准模式的所有能力，更适合批量调用工具，并对结果进行筛选、整理、去重、统计或汇总的任务。',
   presetMinimalName: '极简模式',
@@ -141,10 +158,48 @@ export const zh: Record<AgentPresetSettingsKey, string> = {
 
 }
 
-// The resolution itself is the shared fold in `dsh-agent-preset-registry/display`,
-// re-exported here so every surface in this plugin reads one path; the
-// Settings plugin list inlines the same fold over this plugin's dictionaries.
-export { isBuiltInPreset, presetDisplayText } from '@deepseek-ai/dsh-agent-preset-registry/display'
+/** Locale keys resolved for built-in presets rendered by this plugin. */
+export type AgentPresetDisplayCopyKey =
+  | BuiltInPresetCopyKey
+  | 'presetSuperAgentName'
+  | 'presetSuperAgentDescription'
+
+const AVENLO_BUILT_IN_PRESET_KEYS: Readonly<Partial<Record<string, {
+  readonly name: AgentPresetDisplayCopyKey
+  readonly description: AgentPresetDisplayCopyKey
+}>>> = {
+  'super-agent': {
+    name: 'presetSuperAgentName',
+    description: 'presetSuperAgentDescription',
+  },
+}
+
+/**
+ * Whether a roster row is a built-in preset (upstream or Avenlo-shipped) without custom metadata.
+ * @param preset - roster row.
+ * @returns true when the preset uses localized built-in copy.
+ */
+export function isBuiltInPreset(preset: PresetDisplaySource): boolean {
+  if (isUpstreamBuiltInPreset(preset)) return true
+  return preset.name === undefined && AVENLO_BUILT_IN_PRESET_KEYS[preset.id] !== undefined
+}
+
+/**
+ * Resolve localized display copy for upstream and Avenlo-shipped built-in presets,
+ * keeping user-authored metadata untranslated.
+ * @param preset - roster row whose copy is being rendered.
+ * @param t - active locale lookup covering built-in preset copy keys.
+ * @returns localized copy for a known built-in preset, otherwise declared metadata.
+ */
+export function presetDisplayText(
+  preset: PresetDisplaySource,
+  t: (key: AgentPresetDisplayCopyKey) => string,
+): PresetDisplayText {
+  const keys = preset.name === undefined ? AVENLO_BUILT_IN_PRESET_KEYS[preset.id] : undefined
+  if (keys !== undefined) return { name: t(keys.name), description: t(keys.description) }
+  return upstreamPresetDisplayText(preset, t)
+}
+
 export type { PresetDisplaySource, PresetDisplayText } from '@deepseek-ai/dsh-agent-preset-registry/types'
 
 /** Japanese copy, checked against the English keys. */
@@ -168,6 +223,9 @@ export const ja = {
   'presetChatName': 'チャットモード',
   'presetChatDescription':
     'DeepSeek ウェブ版に近い会話体験です。必要に応じてウェブ検索やリンクの読み取りを行って回答します。ファイルの読み書きやコマンドの実行は行いません。',
+  'presetSuperAgentName': 'ディープ自律モード',
+  'presetSuperAgentDescription':
+    '標準モードを基盤に深い自律実行を強化します。並列サブエージェントで作業を分担し、一括の読み取り専用分析を優先して中断を最小限に抑えながら、サンドボックスと権限の境界を厳守します。',
   'presetPtcName': 'PTC モード',
   'presetPtcDescription': '標準モードのすべての機能を含みます。ツールを一括で呼び出し、その結果を絞り込み、整理、重複排除、集計、要約するタスクに適しています。',
   'presetMinimalName': '最小モード',
@@ -212,6 +270,9 @@ export const es = {
   presetChatName: 'Modo chat',
   presetChatDescription:
     'Una conversación parecida a la de DeepSeek en la web. El agente busca en la web y lee enlaces cuando hace falta; no lee ni modifica archivos ni ejecuta comandos.',
+  presetSuperAgentName: 'Modo autónomo profundo',
+  presetSuperAgentDescription:
+    'Basado en el modo Estándar para una ejecución autónoma profunda. Coordina subagentes en paralelo, prioriza el análisis por lotes de solo lectura, minimiza interrupciones y respeta estrictamente los límites de permisos y sandbox.',
   presetPtcName: 'Modo PTC',
   presetPtcDescription:
     'Incluye todas las capacidades del modo Estándar. Más adecuado para tareas que llaman a herramientas en lotes y luego filtran, organizan, deduplican, cuentan o resumen los resultados.',
@@ -265,6 +326,9 @@ export const fr = {
   presetChatName: 'Mode discussion',
   presetChatDescription:
     "Une conversation proche de celle de DeepSeek sur le web. L'agent recherche sur le web et lit des liens au besoin ; il ne lit ni ne modifie de fichiers et n'exécute aucune commande.",
+  presetSuperAgentName: 'Mode autonome approfondi',
+  presetSuperAgentDescription:
+    "Construit sur le mode Standard pour une exécution autonome approfondie. Coordonne des sous-agents en parallèle, privilégie l'analyse par lots en lecture seule, limite les interruptions et respecte strictement les limites du bac à sable et des autorisations.",
   presetPtcName: 'Mode PTC',
   presetPtcDescription:
     'Inclut toutes les fonctionnalités du mode Standard. Mieux adapté aux tâches qui appellent des outils par lots, puis filtrent, organisent, dédupliquent, comptent ou résument les résultats.',
@@ -318,6 +382,9 @@ export const de = {
   presetChatName: 'Chatmodus',
   presetChatDescription:
     'Eine Unterhaltung ähnlich wie mit DeepSeek im Web. Der Agent sucht bei Bedarf im Web und liest Links; er liest und ändert keine Dateien und führt keine Befehle aus.',
+  presetSuperAgentName: 'Tiefer autonomer Modus',
+  presetSuperAgentDescription:
+    'Baut auf dem Standardmodus für tiefe autonome Ausführung auf. Koordiniert parallele Subagenten, priorisiert schreibgeschützte Stapelanalysen, minimiert Unterbrechungen und hält Sandbox- sowie Berechtigungsgrenzen strikt ein.',
   presetPtcName: 'PTC-Modus',
   presetPtcDescription:
     'Beinhaltet alle Funktionen des Standardmodus. Besser geeignet für Aufgaben, bei denen Tools stapelweise aufgerufen und die Ergebnisse dann gefiltert, organisiert, dedupliziert, gezählt oder zusammengefasst werden.',
@@ -371,6 +438,9 @@ export const ru = {
   presetChatName: 'Режим чата',
   presetChatDescription:
     'Диалог, близкий к веб-версии DeepSeek. Агент при необходимости ищет в интернете и читает ссылки; он не читает и не изменяет файлы и не выполняет команды.',
+  presetSuperAgentName: 'Глубокий автономный режим',
+  presetSuperAgentDescription:
+    'Построен на базе стандартного режима для глубокого автономного выполнения. Координирует параллельных субагентов, отдает приоритет пакетному анализу только для чтения, сводит прерывания к минимуму и строго соблюдает границы песочницы и разрешений.',
   presetPtcName: 'Режим PTC',
   presetPtcDescription:
     'Включает все возможности стандартного режима. Лучше подходит для задач, которые вызывают инструменты в пакетном режиме, а затем фильтруют, упорядочивают, очищают от дубликатов, подсчитывают или обобщают результаты.',
@@ -424,6 +494,9 @@ export const pt = {
   presetChatName: 'Modo de conversa',
   presetChatDescription:
     'Uma conversa parecida com a do DeepSeek na web. O agente pesquisa na web e lê links quando necessário; ele não lê nem altera arquivos e não executa comandos.',
+  presetSuperAgentName: 'Modo autônomo profundo',
+  presetSuperAgentDescription:
+    'Baseado no modo Padrão para execução autônoma profunda. Coordena subagentes em paralelo, prioriza análises em lote somente leitura, minimiza interrupções e respeita rigorosamente os limites de sandbox e permissões.',
   presetPtcName: 'modo PTC',
   presetPtcDescription:
     'Inclui todos os recursos do modo Padrão. Mais adequado para tarefas que chamam ferramentas em lotes e depois filtram, organizam, desduplicam, contam ou resumem os resultados.',

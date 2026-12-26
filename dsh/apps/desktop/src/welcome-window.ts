@@ -62,6 +62,7 @@ export async function openWelcomeWindow(locale: DesktopLocale, operations: Welco
   const window = new BrowserWindow(options)
   disposeActiveHandlers?.()
   let active = true
+  const isActive = (): boolean => active
   const disposeHandlers = (): void => {
     if (!active) return
     active = false
@@ -124,8 +125,8 @@ export async function openWelcomeWindow(locale: DesktopLocale, operations: Welco
     if (!window.isDestroyed()) window.destroy()
     throw error
   }
-  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Another window can replace ownership during loadFile.
-  if (active && !window.isDestroyed()) {
+  // Another window can replace ownership during loadFile.
+  if (isActive() && !window.isDestroyed()) {
     window.show()
     void operations.analytics?.('auth_page_view', {})
   }

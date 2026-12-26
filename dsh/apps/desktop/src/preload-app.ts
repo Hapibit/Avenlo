@@ -4,19 +4,30 @@ import type { FileSaveResult } from '@deepseek-ai/dsh-client-ui-file-actions/typ
 import type { DesktopChannelState, DesktopChannelChangeResult } from '@deepseek-ai/dsh-client-ui-settings-general/types'
 import type { DesktopShortcutInput, ShortcutConfigSnapshot, ShortcutSaveResult } from '@deepseek-ai/dsh-client-shortcuts/protocol'
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
-import { DESKTOP_IPC, SCHEME, type DshDesktopProductApi, type DesktopUpdatePresentation } from './ipc.ts'
+import { DESKTOP_IPC, SCHEME, type DshDesktopProductApi, type DesktopUpdatePresentation, type WebRtcStreamViewport } from './ipc.ts'
 import { PLATFORM_IPC } from './platform-ipc.ts'
 import { markDocumentPlatform, syncWindowFullscreen } from './preload-platform.ts'
 import { syncNativeTheme } from './preload-theme.ts'
 import { installWorkspaceCaption } from './preload-caption.ts'
 import { installMandatoryUpdateOverlay } from './preload-mandatory-overlay.ts'
 import { createDesktopBrowserBridge } from './preload-browser.ts'
+import { createDesktopPetApi } from './preload-pet-control.ts'
+import { SKYDIVE_IPC, type SkydiveAction } from './skydive-protocol.ts'
 import type { FileDragHandle } from '@deepseek-ai/dsh-util-file-drag'
 import { createSharedTextureClientExport } from './shared-texture/preload.ts'
 
 function createProductApi(): DshDesktopProductApi {
   return {
     protocolVersion: 1,
+    pet: createDesktopPetApi(),
+    skydive: {
+      sync: state => ipcRenderer.invoke(SKYDIVE_IPC.sync, state) as Promise<{ available: boolean; shortcut: boolean }>,
+      subscribe(listener) {
+        const receive = (_event: Electron.IpcRendererEvent, action: SkydiveAction): void => { listener(action) }
+        ipcRenderer.on(SKYDIVE_IPC.action, receive)
+        return () => { ipcRenderer.off(SKYDIVE_IPC.action, receive) }
+      },
+    },
     fileActions: {
       save: request => ipcRenderer.invoke(DESKTOP_IPC.fileSave, request) as Promise<FileSaveResult>,
       readClipboardImage: url => ipcRenderer.invoke(DESKTOP_IPC.clipboardImageRead, url) as
@@ -26,15 +37,16 @@ function createProductApi(): DshDesktopProductApi {
     fileDrag: {
       prepare: (source, requestId) => ipcRenderer.invoke(DESKTOP_IPC.fileDragPrepare, source, requestId) as
         Promise<FileDragHandle | undefined>,
-      cancel: (requestId) => { void ipcRenderer.invoke(DESKTOP_IPC.fileDragCancel, requestId).catch((_error: unknown) => {
-        // Main-process shutdown cancels any remaining preparations.
+      cancel: (requestId) => { void ipcRenderer.invoke(DESKTOP_IPC.fileDragCancel, requestId).catch((error: unknown) => {
+        console.warn('desktop file-drag: cancel failed', error)
       }) },
       start: handle => ipcRenderer.invoke(DESKTOP_IPC.fileDragStart, handle) as Promise<boolean>,
-      release: (handle) => { void ipcRenderer.invoke(DESKTOP_IPC.fileDragRelease, handle).catch((_error: unknown) => {
-        // Main-process shutdown also releases every prepared file.
+      release: (handle) => { void ipcRenderer.invoke(DESKTOP_IPC.fileDragRelease, handle).catch((error: unknown) => {
+        console.warn('desktop file-drag: release failed', error)
       }) },
     },
     deviceInfo: () => ipcRenderer.invoke(DESKTOP_IPC.deviceInfo) as Promise<string>,
+    displayMediaViewport: () => ipcRenderer.invoke(DESKTOP_IPC.displayMediaViewport) as Promise<WebRtcStreamViewport | null>,
     keyboard: {
       closeWindow: revision => ipcRenderer.invoke(DESKTOP_IPC.shortcutsCloseWindow, revision) as Promise<void>,
       subscribe: (listener) => {
@@ -89,7 +101,7 @@ function createProductApi(): DshDesktopProductApi {
   }
 }
 
-if (location.protocol === `${SCHEME}:` && location.hostname === 'app') {
+if (location.protocol === `${SCHEME}:` && location.hostname === 'app' && process.isMainFrame) {
   // Chromium commits about:blank without Electron's cancellable navigation events.
   navigation.addEventListener('navigate', (event) => {
     if (new URL(event.destination.url).protocol === 'about:') event.preventDefault()
@@ -134,7 +146,7 @@ syncNativeTheme()
 // Main-process IPC also verifies the owning window and top frame.
 contextBridge.exposeInMainWorld('dshDesktop', location.protocol === `${SCHEME}:` && location.hostname === 'app' && process.isMainFrame ? createProductApi() : { protocolVersion: 1 })
 
-if (location.protocol === `${SCHEME}:` && location.hostname === 'app') {
+if (location.protocol === `${SCHEME}:` && location.hostname === 'app' && process.isMainFrame) {
   contextBridge.exposeInMainWorld('__DSH_LOCALE__', {
     read: () => ipcRenderer.invoke(DESKTOP_IPC.localeBootstrap),
     onChange: (locale: string) => { ipcRenderer.send(DESKTOP_IPC.localeChanged, locale) },

@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -13,6 +14,8 @@ import { probeDesktopToolchain } from '../scripts/desktop-toolchain-preflight.ts
 
 const COMMIT = '0123456789abcdef0123456789abcdef01234567'
 const directories: string[] = []
+const hasPwsh = process.platform === 'win32'
+  && spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', '$PSVersionTable.PSVersion.Major'], { windowsHide: true }).status === 0
 
 afterEach(async () => {
   for (const directory of directories.splice(0)) await rm(directory, { recursive: true, force: true })
@@ -80,7 +83,15 @@ describe('desktop toolchain preflight', () => {
     expect(failures.find(failure => failure.tool === 'pwsh')?.detail).toContain('PowerShell 7')
   })
 
-  it.skipIf(process.platform !== 'win32')('accepts the Windows Authenticode toolchain', async () => {
+  it('skips Windows Authenticode PowerShell probe when packaging unsigned', async () => {
+    const empty = await mkdtemp(join(tmpdir(), 'dsh-no-pwsh-unsigned-'))
+    directories.push(empty)
+    const failures = await probeDesktopToolchain('win32', { PATH: empty }, { unsigned: true })
+    expect(failures.filter(failure => failure.tool === 'pwsh')).toEqual([])
+    expect(failures.map(failure => failure.tool)).toContain('vswhere')
+  })
+
+  it.skipIf(process.platform !== 'win32' || !hasPwsh)('accepts the Windows Authenticode toolchain', async () => {
     const failures = await probeDesktopToolchain('win32', process.env)
     expect(failures.filter(failure => failure.tool === 'pwsh')).toEqual([])
   })

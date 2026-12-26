@@ -1540,7 +1540,7 @@ Desktop 标准模式、创造模式和 SDK profile 提供一个只读运行时�
 
 ### `grep`
 
-使用 ripgrep 正则表达式搜索文件内容。返回带行号的匹配行，并按文件分组。最多返回 250 条匹配；更大的结果会报告完整匹配列表的保存位置。
+使用 ripgrep（正则表达式或字面字符串）搜索文件内容。支持匹配行（`content`）、匹配文件路径（`files_with_matches`）或按文件计数（`count`）。最多返回 250 条结果；更大的结果会报告完整列表的保存位置。
 
 ```json
 {
@@ -1548,7 +1548,7 @@ Desktop 标准模式、创造模式和 SDK profile 提供一个只读运行时�
   "properties": {
     "pattern": {
       "type": "string",
-      "description": "Regular expression to search for (ripgrep syntax)."
+      "description": "Regular expression (ripgrep syntax) or literal string when fixed_strings is true."
     },
     "path": {
       "type": "string",
@@ -1557,6 +1557,27 @@ Desktop 标准模式、创造模式和 SDK profile 提供一个只读运行时�
     "include": {
       "type": "string",
       "description": "One glob filter for which files to search (e.g. \"*.ts\", \"*.{js,jsx}\"). Not a list; negation is not supported."
+    },
+    "output_mode": {
+      "type": "string",
+      "description": "Output mode: \"content\" (default, matching lines), \"files_with_matches\" (file paths only), or \"count\" (match count per file).",
+      "enum": [
+        "content",
+        "files_with_matches",
+        "count"
+      ]
+    },
+    "case_insensitive": {
+      "type": "boolean",
+      "description": "Case-insensitive search (-i)."
+    },
+    "fixed_strings": {
+      "type": "boolean",
+      "description": "Treat pattern as a literal string rather than a regular expression (-F)."
+    },
+    "context_lines": {
+      "type": "integer",
+      "description": "Lines of surrounding context (0-20); only supported when output_mode is \"content\"."
     }
   },
   "required": [

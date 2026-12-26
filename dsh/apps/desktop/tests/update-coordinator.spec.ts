@@ -1,4 +1,7 @@
 import { EventEmitter } from 'node:events'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AppUpdater } from 'electron-updater'
 import { DESKTOP_HOST_PROTOCOL_VERSION } from '../src/host-protocol.ts'
@@ -7,7 +10,8 @@ import type { DesktopUpdateState } from '../src/ipc.ts'
 import { DesktopUpdatePreparationError } from '../src/update-error.ts'
 import { zh } from '../src/locale.ts'
 
-vi.mock('electron', () => ({ app: { isPackaged: false } }))
+const electronApp = vi.hoisted(() => ({ isPackaged: false }))
+vi.mock('electron', () => ({ app: electronApp }))
 vi.mock('electron-updater', () => ({
   default: { autoUpdater: { autoDownload: true, autoInstallOnAppQuit: true } },
 }))
@@ -47,7 +51,12 @@ describe('desktop release metadata', () => {
 const coordinators: InstanceType<typeof DesktopUpdateCoordinator>[] = []
 afterEach(() => { for (const item of coordinators.splice(0)) item.dispose() })
 
-function fixture(channel: 'nightly' | 'stable' | 'develop' = 'nightly', version = '1.1.0-alpha.1', discard?: (updater: AppUpdater) => Promise<void>) {
+function fixture(
+  channel: 'nightly' | 'stable' | 'develop' = 'nightly',
+  version = '1.1.0-alpha.1',
+  discard?: (updater: AppUpdater) => Promise<void>,
+  enabled: (() => boolean) | 'default' = () => true,
+) {
   const events = new EventEmitter()
   const checkForUpdates = vi.fn(async () => ({
     isUpdateAvailable: true,
@@ -66,7 +75,7 @@ function fixture(channel: 'nightly' | 'stable' | 'develop' = 'nightly', version 
   const updater = Object.assign(events, { checkForUpdates, downloadUpdate, quitAndInstall }) as unknown as AppUpdater
   const coordinator = new DesktopUpdateCoordinator(
     (state) => { states.push(state); return state },
-    beforeRestart, updater, () => true, () => version, downloadResult, channel, discard,
+    beforeRestart, updater, enabled === 'default' ? undefined : enabled, () => version, downloadResult, channel, discard,
   )
   coordinators.push(coordinator)
   return { coordinator, updater, events, states, checkForUpdates, downloadUpdate, quitAndInstall, beforeRestart, downloadResult }
@@ -448,4 +457,38 @@ it('does not diagnose a filesystem cause from error wording alone', async () => 
   await f.coordinator.check()
   f.downloadUpdate.mockRejectedValueOnce(new Error('ENOSPC or EACCES in a remote response'))
   expect((await f.coordinator.download('1.1.0-rc.2')).downloadFailure).toBeUndefined()
+})
+
+it('gates default enabled predicate on AVENLO_DESKTOP_AUTO_UPDATE even when packaged app-update.yml exists', async () => {
+  const resources = mkdtempSync(join(tmpdir(), 'desktop-update-gate-'))
+  writeFileSync(join(resources, 'app-update.yml'), 'provider: generic\nurl: https://updates.example.com\n')
+  const previousPackaged = electronApp.isPackaged
+  const previousResourcesPath = process.resourcesPath
+  electronApp.isPackaged = true
+  vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', undefined)
+  Object.defineProperty(process, 'resourcesPath', { value: resources, configurable: true })
+  try {
+    const discard = vi.fn(async () => {})
+    const persist = vi.fn(async () => {})
+    const f = fixture('nightly', '1.0.0', discard, 'default')
+    expect(await f.coordinator.check(true)).toMatchObject({ phase: 'error', failedOperation: 'check' })
+    await expect(f.coordinator.switchChannel('stable', persist)).rejects.toThrow('no packaged update source')
+    expect(persist).not.toHaveBeenCalled()
+    expect(discard).not.toHaveBeenCalled()
+    expect(f.coordinator.selectedChannel).toBe('nightly')
+    expect(f.checkForUpdates).not.toHaveBeenCalled()
+
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
+    expect(await f.coordinator.check(true)).toMatchObject({ phase: 'available', version: '1.1.0-rc.2' })
+    expect(f.checkForUpdates).toHaveBeenCalledOnce()
+    expect(await f.coordinator.switchChannel('stable', persist)).toBe('applied')
+    expect(persist).toHaveBeenCalledOnce()
+    expect(discard).toHaveBeenCalledOnce()
+    expect(f.coordinator.selectedChannel).toBe('stable')
+  } finally {
+    electronApp.isPackaged = previousPackaged
+    Object.defineProperty(process, 'resourcesPath', { value: previousResourcesPath, configurable: true })
+    vi.unstubAllEnvs()
+    rmSync(resources, { recursive: true, force: true })
+  }
 })

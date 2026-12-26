@@ -5,7 +5,7 @@
  */
 import { cycleCalendar, cycleDay, cycleForecast, hormoneLevels, phaseOf } from './body.ts'
 import { follow, localDecimalHour, nightLevel, toReferenceCircadianHour } from './model.ts'
-import { pickDefined } from './shared.ts'
+import { pickDefined } from './record-guard.ts'
 import type { CyclePhase } from './body.ts'
 
 /** 身体面板可由用户修改的完整设置与向后兼容的可选互动计数。 */

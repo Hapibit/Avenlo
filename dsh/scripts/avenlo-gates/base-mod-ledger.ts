@@ -43,7 +43,132 @@ export const GOVERNED_BASE_MOD_PREFIXES = [
 export const GOVERNED_BASE_MOD_EXACT_PATHS: ReadonlySet<string> = new Set([
   'packages/client/tsdown.client.ts',
   'packages/client/web/src/platform.ts',
+  'packages/computer-use/app-cast/native/build.mjs',
   'scripts/check-workspace-constraints.ts',
+])
+
+/**
+ * Pure Avenlo-owned subdirectories added under `apps/desktop/` (zero upstream files).
+ * Only these dedicated asset/module subtrees are prefix-exempt from the upstream ledger;
+ * every upstream-derived `apps/desktop/*` file remains fail-closed governed.
+ */
+export const AVENLO_OWNED_DESKTOP_DIR_PREFIXES = [
+  'apps/desktop/src/client/memes/',
+  'apps/desktop/src/client/pet-motion/',
+  'apps/desktop/src/client/voices/',
+] as const
+
+/**
+ * Explicit allowlist of pure Avenlo-added files under `apps/desktop/` (Wave 3 additions that
+ * never existed in upstream DeepSeek Harness). Unlisted paths under `apps/desktop/` remain
+ * strictly governed and fail closed unless registered in `docs/architecture/avenlo-base-modifications.md`.
+ */
+export const AVENLO_OWNED_DESKTOP_EXACT_PATHS: ReadonlySet<string> = new Set([
+  'apps/desktop/THIRD_PARTY_NOTICES.md',
+  'apps/desktop/renderer/skydive.css',
+  'apps/desktop/renderer/skydive.d.ts',
+  'apps/desktop/renderer/skydive.html',
+  'apps/desktop/renderer/skydive.js',
+  'apps/desktop/scripts/prepare-bundled-ocr.ts',
+  'apps/desktop/scripts/render-windows-brand.ts',
+  'apps/desktop/src/capture-exclusion.ts',
+  'apps/desktop/src/client/memes.ts',
+  'apps/desktop/src/client/pet-action-choreography.ts',
+  'apps/desktop/src/client/pet-affect.ts',
+  'apps/desktop/src/client/pet-behavior-brain.ts',
+  'apps/desktop/src/client/pet-bubble-controller.ts',
+  'apps/desktop/src/client/pet-bubble-history.ts',
+  'apps/desktop/src/client/pet-bubble-view.ts',
+  'apps/desktop/src/client/pet-chat-overlay.ts',
+  'apps/desktop/src/client/pet-context-menu.ts',
+  'apps/desktop/src/client/pet-document-dom.ts',
+  'apps/desktop/src/client/pet-document-interactions.ts',
+  'apps/desktop/src/client/pet-document-layout.ts',
+  'apps/desktop/src/client/pet-document-protocol.ts',
+  'apps/desktop/src/client/pet-document-types.ts',
+  'apps/desktop/src/client/pet-document.ts',
+  'apps/desktop/src/client/pet-drop-files.ts',
+  'apps/desktop/src/client/pet-edge-peek.ts',
+  'apps/desktop/src/client/pet-living-rig.ts',
+  'apps/desktop/src/client/pet-motion-runner.ts',
+  'apps/desktop/src/client/pet-speech-sfx.ts',
+  'apps/desktop/src/client/pet-stage-fx.ts',
+  'apps/desktop/src/client/pet-tactile-reactions.ts',
+  'apps/desktop/src/client/pet-todo.ts',
+  'apps/desktop/src/client/pet-voice-pack.ts',
+  'apps/desktop/src/client/pet-work-rail.ts',
+  'apps/desktop/src/client/pet.css',
+  'apps/desktop/src/client/pet.html',
+  'apps/desktop/src/client/pet.ts',
+  'apps/desktop/src/client/spotlight.html',
+  'apps/desktop/src/client/spotlight.ts',
+  'apps/desktop/src/ghost-spotlight-protocol.ts',
+  'apps/desktop/src/ghost-spotlight-win32.ts',
+  'apps/desktop/src/ghost-spotlight-window.ts',
+  'apps/desktop/src/ghost-spotlight.ts',
+  'apps/desktop/src/locale-en-zh.ts',
+  'apps/desktop/src/locale-fr-de.ts',
+  'apps/desktop/src/locale-ja-es.ts',
+  'apps/desktop/src/locale-ru-pt.ts',
+  'apps/desktop/src/login-item.ts',
+  'apps/desktop/src/main-helpers.ts',
+  'apps/desktop/src/main-ipc-handlers.ts',
+  'apps/desktop/src/main-mandatory-policy.ts',
+  'apps/desktop/src/main-menu-and-tray.ts',
+  'apps/desktop/src/main-pet-skydive.ts',
+  'apps/desktop/src/main-recovery.ts',
+  'apps/desktop/src/main-updates.ts',
+  'apps/desktop/src/main-window-factory.ts',
+  'apps/desktop/src/memory-hygiene.ts',
+  'apps/desktop/src/pet-desktop.ts',
+  'apps/desktop/src/pet-ipc-validators.ts',
+  'apps/desktop/src/pet-ipc.ts',
+  'apps/desktop/src/pet-window-win32.ts',
+  'apps/desktop/src/pet-window.ts',
+  'apps/desktop/src/preload-pet-control.ts',
+  'apps/desktop/src/preload-pet.ts',
+  'apps/desktop/src/preload-skydive.ts',
+  'apps/desktop/src/preload-spotlight.ts',
+  'apps/desktop/src/record-guard.ts',
+  'apps/desktop/src/skydive-protocol.ts',
+  'apps/desktop/src/skydive-window.ts',
+  'apps/desktop/src/startup-bootstrap.ts',
+  'apps/desktop/src/voice-cloud.ts',
+  'apps/desktop/src/win32-koffi.ts',
+  'apps/desktop/src/wm-input-lease.ts',
+  'apps/desktop/src/wm-kill-switch.ts',
+  'apps/desktop/tests/bundled-ocr-mode.spec.ts',
+  'apps/desktop/tests/capture-exclusion-and-deadzone.spec.ts',
+  'apps/desktop/tests/ghost-spotlight-skydive.spec.ts',
+  'apps/desktop/tests/login-item.spec.ts',
+  'apps/desktop/tests/memory-hygiene.spec.ts',
+  'apps/desktop/tests/pass3-desktop-renderer.spec.ts',
+  'apps/desktop/tests/pet-affect.client.spec.ts',
+  'apps/desktop/tests/pet-behavior-brain.client.spec.ts',
+  'apps/desktop/tests/pet-bubble-history-and-skydive-passive.client.spec.ts',
+  'apps/desktop/tests/pet-codrive.client.spec.tsx',
+  'apps/desktop/tests/pet-desktop.spec.ts',
+  'apps/desktop/tests/pet-document.client.spec.ts',
+  'apps/desktop/tests/pet-edge-peek.client.spec.ts',
+  'apps/desktop/tests/pet-ipc-validators.spec.ts',
+  'apps/desktop/tests/pet-living-rig.client.spec.ts',
+  'apps/desktop/tests/pet-motion.client.spec.ts',
+  'apps/desktop/tests/pet-preload-race.client.spec.ts',
+  'apps/desktop/tests/pet-speech-sfx.client.spec.ts',
+  'apps/desktop/tests/pet-todo-sync.client.spec.tsx',
+  'apps/desktop/tests/pet-todo.test.mjs',
+  'apps/desktop/tests/pet-window.spec.ts',
+  'apps/desktop/tests/phase-b-desktop-refactor.spec.ts',
+  'apps/desktop/tests/poteto-v2-codrive.spec.ts',
+  'apps/desktop/tests/poteto-v2-pet-desktop.client.spec.ts',
+  'apps/desktop/tests/preload-pet.spec.ts',
+  'apps/desktop/tests/skydive-annotations-and-telemetry.client.spec.ts',
+  'apps/desktop/tests/skydive-renderer.client.spec.ts',
+  'apps/desktop/tests/skydive-window.spec.ts',
+  'apps/desktop/tests/spotlight-renderer.client.spec.tsx',
+  'apps/desktop/tests/sprint-b-poteto-regressions.spec.ts',
+  'apps/desktop/tests/startup-bootstrap.spec.ts',
+  'apps/desktop/tests/wm-input-lease.spec.ts',
 ])
 
 const PLACEHOLDER_CELL_RE = /^(?:-|—|--|tbd|todo|n\/a|none|placeholder)$/iu
@@ -76,10 +201,22 @@ export interface LoadedBaseModLedger {
   readonly parseViolations: readonly AvenloInvariantViolation[]
 }
 
+/**
+ * Return whether a repo-relative path is an explicitly allowlisted pure Avenlo-owned addition
+ * under `apps/desktop/` (zero upstream lineage). Normalizes POSIX segments to reject `..` traversal.
+ */
+export function isAvenloOwnedDesktopPath(relPath: string): boolean {
+  const norm = normalizeIncomingPath(relPath)
+  if (norm.length === 0 || norm.startsWith('/') || norm.startsWith('../')) return false
+  if (AVENLO_OWNED_DESKTOP_EXACT_PATHS.has(norm)) return true
+  return AVENLO_OWNED_DESKTOP_DIR_PREFIXES.some(prefix => norm.startsWith(prefix))
+}
+
 /** Return whether a repo-relative path belongs to an upstream shared tree governed by the ledger. */
 export function isGovernedBaseModPath(relPath: string): boolean {
   const norm = normalizePosix(relPath)
   if (GOVERNED_BASE_MOD_EXACT_PATHS.has(norm)) return true
+  if (isAvenloOwnedDesktopPath(norm)) return false
   return GOVERNED_BASE_MOD_PREFIXES.some(prefix => norm.startsWith(prefix))
 }
 

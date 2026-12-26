@@ -3,22 +3,38 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ConfigureCall, LlmCallControls, LlmResolvedModelInfo, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { checkNoCredentialRetention } from './growth-retention.ts'
 import type { LifeCommand } from './life.ts'
 import {
   readDebugLogger,
   readMemoryContextService,
-  readToolDeferralService,
   type OptionalServiceReader,
 } from './service-contracts.ts'
 
-import { isRecord } from './record-guard.ts'
+import {
+  fnv1aHash,
+  formatHalfHourClock,
+  formatMinutesClock,
+  isRecord,
+  isTimestampMs,
+  localDay,
+  parseClockMinutes,
+  pickDefined,
+} from './record-guard.ts'
 
 /** 可选 Cordis 服务只读查询接口（避免未声明服务类型直接触发 unsafe-assignment）。 */
 export type OptionalServiceLookup = OptionalServiceReader
 
-export { isRecord }
+export {
+  fnv1aHash,
+  formatHalfHourClock,
+  formatMinutesClock,
+  isRecord,
+  isTimestampMs,
+  localDay,
+  parseClockMinutes,
+  pickDefined,
+}
 
 /**
  * 按最大 UTF-16 码元长度安全截断文本，绝不在高代理项（`0xD800`–`0xDBFF`）与低代理项之间劈裂代理对。
@@ -46,65 +62,16 @@ export function isEnoent(error: unknown): boolean {
   return errnoCode(error) === 'ENOENT'
 }
 
-export function pickDefined<T extends Record<string, unknown>>(source: T): { [K in keyof T]?: Exclude<T[K], undefined> } {
-  const result: Record<string, unknown> = {}
-  for (const [key, value] of Object.entries(source)) {
-    if (value !== undefined) result[key] = value
-  }
-  return result as { [K in keyof T]?: Exclude<T[K], undefined> }
-}
-
-export function localDay(epochMs = Date.now()): string {
-  const date = new Date(epochMs)
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${String(date.getFullYear()).padStart(4, '0')}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
-}
-
 /** 将 UTC 毫秒时间戳格式化为 `YYYY-MM-DD`。 */
 export function formatDayUtc(epochMs: number): string {
   const date = new Date(epochMs)
   return `${String(date.getUTCFullYear()).padStart(4, '0')}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${String(date.getUTCDate()).padStart(2, '0')}`
 }
 
-/** 稳定的 FNV-1a 32 位无符号哈希，供日程模板与场景轮换复用。 */
-export function fnv1aHash(text: string): number {
-  let hash = 2166136261
-  for (let i = 0; i < text.length; i += 1) {
-    hash ^= text.charCodeAt(i)
-    hash = Math.imul(hash, 16777619)
-  }
-  return hash >>> 0
-}
-
-/** 解析 `HH:MM` 时钟为距当日零点的分钟数；非法时返回 `null`。 */
-export function parseClockMinutes(clock: string, allow24 = false): number | null {
-  const match = /^(\d{1,2}):(\d{2})$/u.exec(clock.trim())
-  if (match === null) return null
-  const hours = Number(match[1])
-  const minutes = Number(match[2])
-  if (!Number.isInteger(hours) || !Number.isInteger(minutes) || minutes > 59 || hours > 24) return null
-  if (hours === 24 && (!allow24 || minutes !== 0)) return null
-  return hours * 60 + minutes
-}
-
 /** 返回给定本地日历日 `23:59:59.999` 的毫秒时间戳。 */
 export function dayEndMs(epochMs: number): number {
   const date = new Date(epochMs)
   return new Date(date.getFullYear(), date.getMonth(), date.getDate(), 23, 59, 59, 999).getTime()
-}
-
-/** 将距当日零点的分钟数格式化为 `HH:MM`（自动钳制到 `00:00`–`24:00`）。 */
-export function formatMinutesClock(totalMinutes: number): string {
-  const clamped = Math.max(0, Math.min(24 * 60, Math.round(totalMinutes)))
-  const hh = Math.floor(clamped / 60)
-  const mm = clamped % 60
-  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`
-}
-
-/** 将小数小时钳制并按半小时/分钟格式输出为 `HH:MM`（支持 `00:00`–`24:00`）。 */
-export function formatHalfHourClock(hour: number): string {
-  const clamped = Math.max(0, Math.min(24, Math.round(hour * 2) / 2))
-  return formatMinutesClock(clamped * 60)
 }
 
 /** 统一角色文本安全检查：命中凭据或敏感模式时返回 `false`。 */
@@ -414,27 +381,6 @@ export function verifiedVoiceTextForEvent(agent: Agent, event: SessionEvent): st
   if (messageId === undefined) return undefined
   const verified = agent.ctx.get('avenloVoicePresence')?.verifiedAsrTextForMessage?.(agent.session.id, messageId)?.trim()
   return verified !== undefined && verified.length > 0 ? verified : undefined
-}
-
-export function registerAgentToolOrFallback(
-  owner: Context,
-  agent: Agent,
-  definition: ToolDefinition,
-  keywords: readonly string[],
-): () => void {
-  const deferral = readToolDeferralService(owner)
-  if (deferral !== undefined) {
-    const disposer: unknown = deferral.registerAgentTool(agent, definition, { category: 'companion', keywords })
-    if (typeof disposer === 'function') {
-      return () => { (disposer as () => void)() }
-    }
-    return () => {}
-  }
-  return owner.tools.register(definition)
-}
-
-export function isTimestampMs(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && Number.isFinite(new Date(value).getTime())
 }
 
 const TZ_QUALIFIED_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-](\d{2}):?(\d{2}))$/iu

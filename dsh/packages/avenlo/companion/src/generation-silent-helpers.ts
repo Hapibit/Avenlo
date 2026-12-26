@@ -3,9 +3,11 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { AuxiliaryModelError, type AuxiliarySlot } from '@deepseek-ai/dsh-auxiliary-model'
 import { LlmError } from '@deepseek-ai/dsh-llm'
-import { CompanionGenerationFailure, type GenerationExpected } from './generation.ts'
+import { CompanionGenerationFailure } from './generation-failure.ts'
+import type { GenerationExpected } from './generation.ts'
 import { normalizeDayPlanItems, normalizeScheduleBlocks } from './life.ts'
 import type { DayPlanItem, LifeCommand } from './life.ts'
+import { clipBoundedText } from './record-guard.ts'
 import {
   readDefaultModelSelectionService,
   readLlmService,
@@ -141,19 +143,7 @@ export function extractJsonObject(raw: string): Record<string, unknown> {
   return parsed
 }
 
-/**
- * 裁剪未知值为去除首尾空白且按码点限制长度的字符串。
- * @param value - 原始输入值。
- * @param maxChars - 最大 Unicode 码点数。
- * @param fallback - 输入非字符串或为空时的默认值。
- * @returns 安全裁剪后的文本。
- */
-export function clipBoundedText(value: unknown, maxChars: number, fallback = ''): string {
-  if (typeof value !== 'string') return fallback
-  const trimmed = value.trim()
-  if (!trimmed) return fallback
-  return Array.from(trimmed).slice(0, maxChars).join('')
-}
+export { clipBoundedText }
 
 /**
  * 将结构化模型输出验证并规范化为可持久化的 {@link LifeCommand}。

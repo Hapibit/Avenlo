@@ -24,7 +24,6 @@ import {
   parseClockMinutes,
   parseDueAtMs,
   pickDefined,
-  registerAgentToolOrFallback,
   verifiedPetTextForEvent,
   verifiedVoiceTextForEvent,
 } from './shared.ts'
@@ -636,10 +635,8 @@ export function registerLifestyleTools(
       }
     },
   })
-  const keywords = ['搭子', '生活', '日记', '复盘', '承诺', '作息', '日程', '身体', 'companion', 'life', 'body', 'schedule']
-  const registerOne = (definition: typeof life): () => void => registerAgentToolOrFallback(owner, agent, definition, keywords)
-  const removeLife = registerOne(life)
+  const removeLife = owner.tools.register(life)
   let removeBody: () => void
-  try { removeBody = registerOne(body) } catch (error) { removeLife(); throw error }
+  try { removeBody = owner.tools.register(body) } catch (error) { removeLife(); throw error }
   return () => { removeBody(); removeLife() }
 }

@@ -7,7 +7,7 @@ function respond(index) {
   responding = true
   void api.respond(view.revision, index).catch(() => { responding = false })
 }
-document.getElementById('close').addEventListener('click', () => { respond(view.cancelId) })
+document.getElementById('close').addEventListener('click', () => { if (view !== undefined) respond(view.cancelId) })
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape' && view !== undefined) { event.preventDefault(); respond(view.cancelId) }
   if (event.key !== 'Tab') return

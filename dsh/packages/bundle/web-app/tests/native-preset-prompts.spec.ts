@@ -1,0 +1,297 @@
+/**
+ * Static preset prompt & tool-table freeze verification for `packages/bundle/web-app`.
+ *
+ * Ensures:
+ * 1. `packages/bundle/web-app/avenlo.patch.yml` matches single-source `scripts/sync-preset-prompts.ts`.
+ * 2. Shipped 0.4 presets (`standard`, `chat`, `ptc`, `minimal`, `cordis`) carry zero retired
+ *    pedagogy modules or dynamic tool-loader rows and prompts.
+ * 3. `preset-standard` vs `preset-chat` static separation holds cleanly after applying
+ *    `./avenlo.patch.yml` as the final `dsh.bundle.patch` overlay.
+ */
+
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { describe, expect, it } from 'vitest'
+import { applyEntryPatches, parseEntryYaml, type PatchOptions } from '@deepseek-ai/cordis-plugin-include'
+import BasicCompactionEngine from '@deepseek-ai/dsh-compaction-basic'
+import {
+  resolveCompactSpec,
+  resolveConfig as resolveCompactionBasicConfig,
+  resolveTargetPolicy,
+} from '../../../compaction/compaction-basic/src/config.ts'
+import {
+  resolveConfig as resolveToolResultPrunerConfig,
+  ToolResultPruner,
+} from '@deepseek-ai/dsh-compaction-tool-result-pruner'
+import { Config as SubagentToolConfig } from '@deepseek-ai/dsh-tool-subagent'
+import { Config as SubagentControlConfig } from '@deepseek-ai/dsh-tool-subagent-control'
+import {
+  EXPECTED_DEPLOYMENT_PERSONA_PREFIX,
+  EXPECTED_PRESET_PERSONA_PREFIXES,
+  findPresetPromptSyncViolations,
+} from '../../../../scripts/sync-preset-prompts.ts'
+
+const webAppRoot = fileURLToPath(new URL('..', import.meta.url))
+const baseRoot = resolve(webAppRoot, '../base')
+const dshRoot = resolve(webAppRoot, '../../..')
+
+const RETIRED_SLUGS = [
+  ['avenlo', 'practice'].join('-'),
+  ['teaching', 'policy'].join('-'),
+  ['pedagogy', 'bridge'].join('-'),
+  ['avenlo', 'practice', 'boundary'].join('_'),
+  ['avenlo', 'tool', 'deferral'].join('-'),
+  ['tool', 'deferral'].join('-'),
+] as const
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function getRecordList(value: unknown): ReadonlyArray<Record<string, unknown>> {
+  return Array.isArray(value) ? value.filter(isRecord) : []
+}
+
+function loadMergedWebAppEntries(): {
+  readonly patchFiles: readonly string[]
+  readonly rawYamls: readonly string[]
+  readonly byId: ReadonlyMap<string, Record<string, unknown>>
+} {
+  const manifest = JSON.parse(readFileSync(resolve(webAppRoot, 'package.json'), 'utf8')) as {
+    readonly dsh?: { readonly bundle?: { readonly patch?: readonly string[] } }
+  }
+  const patchFiles = manifest.dsh?.bundle?.patch ?? []
+  const baseRaw = readFileSync(resolve(baseRoot, 'cordis.patch.yml'), 'utf8')
+  const rawYamls: string[] = []
+  const allPatches: PatchOptions[] = [...(parseEntryYaml(baseRaw) as PatchOptions[])]
+  for (const rel of patchFiles) {
+    const raw = readFileSync(resolve(webAppRoot, rel), 'utf8')
+    rawYamls.push(raw)
+    allPatches.push(...(parseEntryYaml(raw) as PatchOptions[]))
+  }
+  const { data } = applyEntryPatches([], allPatches)
+  const byId = new Map<string, Record<string, unknown>>()
+  for (const entry of data) {
+    if (isRecord(entry) && typeof entry['id'] === 'string') {
+      byId.set(entry['id'], entry)
+    }
+  }
+  return { patchFiles, rawYamls, byId }
+}
+
+describe('web-app static preset prompts & tool-table freeze', () => {
+  it('keeps avenlo.patch.yml personaPrefix synchronized with scripts/sync-preset-prompts.ts', () => {
+    expect(findPresetPromptSyncViolations(dshRoot)).toEqual([])
+    expect(EXPECTED_DEPLOYMENT_PERSONA_PREFIX).toContain('operating in Avenlo')
+    expect(EXPECTED_PRESET_PERSONA_PREFIXES.standard).toContain('focused engineering')
+    expect(EXPECTED_PRESET_PERSONA_PREFIXES.chat).toContain('warm companion')
+    for (const slug of RETIRED_SLUGS) {
+      expect(EXPECTED_DEPLOYMENT_PERSONA_PREFIX).not.toContain(slug)
+      for (const prompt of Object.values(EXPECTED_PRESET_PERSONA_PREFIXES)) {
+        expect(prompt).not.toContain(slug)
+      }
+    }
+  })
+
+  it('keeps all web-app patches free of retired practice and dynamic tool-loader entries', () => {
+    const { patchFiles, rawYamls } = loadMergedWebAppEntries()
+    expect(patchFiles.at(-1)).toBe('./avenlo.patch.yml')
+    const mergedRaw = rawYamls.join('\n')
+    for (const slug of RETIRED_SLUGS) {
+      expect(mergedRaw, `unexpected retired slug "${slug}" in web-app patches`).not.toContain(slug)
+    }
+  })
+
+  it('freezes standard vs chat static preset prompts and tool tables cleanly', () => {
+    const asString = (value: unknown): string => (typeof value === 'string' ? value : '')
+    const { byId } = loadMergedWebAppEntries()
+
+    const systemPromptConfig = byId.get('system-prompt')?.['config']
+    expect(isRecord(systemPromptConfig)).toBe(true)
+    if (isRecord(systemPromptConfig)) {
+      expect(systemPromptConfig['includeHarnessIdentity']).toBe(false)
+      expect(asString(systemPromptConfig['personaPrefix'])).toContain('directly available on Turn 1')
+    }
+
+    const presetStandard = byId.get('preset-standard')
+    expect(presetStandard).toBeDefined()
+    const stdConfig = presetStandard?.['config']
+    expect(isRecord(stdConfig)).toBe(true)
+    const stdPlugins = getRecordList(isRecord(stdConfig) ? stdConfig['plugins'] : undefined)
+    const stdPluginIds = new Set(stdPlugins.map(p => asString(p['id'])))
+    expect(stdPluginIds.has('tool-fs')).toBe(true)
+    expect(stdPluginIds.has('tool-fs-search')).toBe(true)
+    expect(stdPluginIds.has('planning')).toBe(true)
+    expect(stdPluginIds.has('compaction')).toBe(true)
+    expect(stdPluginIds.has(['avenlo', 'tool', 'deferral'].join('-'))).toBe(false)
+
+    const presetChat = byId.get('preset-chat')
+    expect(presetChat).toBeDefined()
+    const chatConfig = presetChat?.['config']
+    expect(isRecord(chatConfig)).toBe(true)
+    const chatPlugins = getRecordList(isRecord(chatConfig) ? chatConfig['plugins'] : undefined)
+    const chatPersona = chatPlugins.find(p => p['id'] === 'persona')
+    const chatPersonaConfig = isRecord(chatPersona?.['config']) ? chatPersona['config'] : undefined
+    expect(asString(chatPersonaConfig?.['prefix'])).toContain('Avenlo')
+    expect(asString(chatPersonaConfig?.['prefix'])).not.toContain('DeepSeek')
+    expect(chatPersonaConfig?.['complete']).not.toBe(true)
+    expect(chatPersonaConfig?.['includeRuntimeContext']).toBe(true)
+
+    const chatNativeRegistry = chatPlugins.find(p => p['id'] === 'tool-registry-native')
+    const chatNativeConfig = isRecord(chatNativeRegistry?.['config']) ? chatNativeRegistry['config'] : undefined
+    expect(chatNativeConfig?.['allow']).toBeUndefined()
+
+    const chatCompaction = chatPlugins.find(p => p['id'] === 'compaction')
+    const chatCompactionChildren = getRecordList(chatCompaction?.['config'])
+    expect(chatCompactionChildren.some(p => p['id'] === 'tool-result-pruner')).toBe(true)
+  })
+
+  it('composes preset-super-agent cleanly on 0.4 with validated compaction/subagent schemas and zero retired practice/workflow tokens', () => {
+    const asString = (value: unknown): string => (typeof value === 'string' ? value : '')
+    const { byId } = loadMergedWebAppEntries()
+
+    const presetStandard = byId.get('preset-standard')
+    const presetChat = byId.get('preset-chat')
+    const presetSuperAgent = byId.get('preset-super-agent')
+    expect(presetStandard).toBeDefined()
+    expect(presetChat).toBeDefined()
+    expect(presetSuperAgent).toBeDefined()
+    expect(presetSuperAgent?.['name']).toBe('@deepseek-ai/dsh-agent-preset')
+
+    const superConfig = presetSuperAgent?.['config']
+    expect(isRecord(superConfig)).toBe(true)
+    if (!isRecord(superConfig)) return
+    expect(superConfig['id']).toBe('super-agent')
+    expect(superConfig['order']).toBe(6)
+
+    const superPlugins = getRecordList(superConfig['plugins'])
+    const byPluginId = new Map(superPlugins.map(plugin => [asString(plugin['id']), plugin] as const))
+
+    for (const requiredId of [
+      'persona',
+      'progress-updates',
+      'agent-instructions',
+      'time-context',
+      'tool-bash',
+      'tool-pwsh',
+      'tool-fs',
+      'tool-fs-search',
+      'tool-jobs',
+      'tool-schedule',
+      'skill-filesystem',
+      'tool-skill',
+      'command-goal',
+      'tool-goal',
+      'planning',
+      'compaction',
+      'tool-subagent-control',
+      'tool-subagent',
+      'tool-subagent-fork',
+      'tool-ask-user',
+      'tool-todo',
+      'tool-web',
+      'tool-cordis',
+      'present',
+      'tool-document',
+      'tool-plugin-manager',
+      'tool-plugin-market',
+    ]) {
+      expect(byPluginId.has(requiredId), `preset-super-agent missing plugin "${requiredId}"`).toBe(true)
+    }
+
+    const serializedSuperAgent = JSON.stringify(presetSuperAgent)
+    for (const forbidden of [
+      ...RETIRED_SLUGS,
+      'practice',
+      'workflow-ptc',
+      'tool-workflow',
+      'workflow',
+    ]) {
+      expect(serializedSuperAgent.toLowerCase(), `unexpected retired token "${forbidden}" in preset-super-agent`).not.toContain(forbidden)
+    }
+
+    const personaCfg = byPluginId.get('persona')?.['config']
+    expect(isRecord(personaCfg)).toBe(true)
+    const personaPrefix = isRecord(personaCfg) ? asString(personaCfg['prefix']) : ''
+    expect(personaPrefix).toContain('Super Agent')
+    expect(personaPrefix).toContain('`subagent`')
+    expect(personaPrefix).toContain('`subagent_fork`')
+
+    const planningChildren = getRecordList(byPluginId.get('planning')?.['config'])
+    const planModeCfg = planningChildren.find(child => child['id'] === 'plan-mode')?.['config']
+    const planModeSection = isRecord(planModeCfg) ? asString(planModeCfg['section']) : ''
+    expect(planModeSection).toContain('tool catalog stays the same')
+
+    const skillFsCfg = byPluginId.get('skill-filesystem')?.['config']
+    expect(isRecord(skillFsCfg)).toBe(true)
+    expect(Array.isArray(isRecord(skillFsCfg) ? skillFsCfg['customSkillDirs'] : undefined)).toBe(true)
+
+    const compactionChildren = getRecordList(byPluginId.get('compaction')?.['config'])
+    const compactionBasicCfg = compactionChildren.find(child => child['id'] === 'compaction-basic')?.['config']
+    expect(isRecord(compactionBasicCfg)).toBe(true)
+    const parsedCompaction = BasicCompactionEngine.Config(compactionBasicCfg as never)
+    const resolvedCompaction = resolveCompactionBasicConfig(parsedCompaction)
+    expect(resolvedCompaction.thresholdRatio).toBe(0.9)
+    expect(resolvedCompaction.progressiveMaskRatio).toBe(0.72)
+    expect(resolvedCompaction.headroomTokens).toBe(24576)
+    expect(resolvedCompaction.maxReservedCompletionTokens).toBe(32768)
+    expect(resolvedCompaction.preCompactRatio).toBe(0.85)
+    expect(resolvedCompaction.proactiveFold).toEqual({
+      enabled: true,
+      triggerRatio: 0.9,
+      minSpanTokens: 8192,
+      minToolCalls: 6,
+      retainRecentSubtasks: 2,
+    })
+    expect(resolvedCompaction.modelPolicies.length).toBe(6)
+    for (const [provider, model, contextWindow, reservedMaxTokens] of [
+      ['aliyun-bailian', 'qwen3.8-omni-flash', 1_000_000, 32_768],
+      ['aliyun-bailian', 'qwen-plus', 1_000_000, 32_768],
+      ['aliyun-bailian', 'qwen-flash', 1_000_000, 32_768],
+      ['aliyun-bailian', 'qwen-vl-max', 131_072, 8_192],
+      ['deepseek-official', 'deepseek-flash', 128_000, 32_768],
+      ['deepseek-official', 'deepseek-v4-flash', 128_000, 32_768],
+    ] as const) {
+      const targetPolicy = resolveTargetPolicy(resolvedCompaction, { provider, model })
+      const spec = resolveCompactSpec(targetPolicy, contextWindow, reservedMaxTokens)
+      expect(spec.thresholdTokens).toBeGreaterThan(0)
+      expect(spec.progressiveMaskTokens).toBeGreaterThan(0)
+      expect(spec.progressiveMaskTokens).toBeLessThan(spec.thresholdTokens)
+    }
+
+    const prunerCfg = compactionChildren.find(child => child['id'] === 'tool-result-pruner')?.['config']
+    expect(isRecord(prunerCfg)).toBe(true)
+    const parsedPruner = ToolResultPruner.Config(prunerCfg as never)
+    const resolvedPruner = resolveToolResultPrunerConfig(parsedPruner)
+    expect(resolvedPruner).toMatchObject({
+      thresholdChars: 8192,
+      headChars: 4096,
+      tailChars: 1024,
+      spillDir: 'auto',
+    })
+
+    const subagentControlCfg = byPluginId.get('tool-subagent-control')?.['config']
+    expect(SubagentControlConfig(subagentControlCfg as never)).toEqual({ interrupt: false })
+
+    const subagentCfg = byPluginId.get('tool-subagent')?.['config']
+    expect(isRecord(subagentCfg)).toBe(true)
+    const parsedSubagent = SubagentToolConfig(subagentCfg as never)
+    expect(parsedSubagent).toMatchObject({
+      provider: 'spawn',
+      toolName: 'subagent',
+      modelSelection: true,
+      modelDiscovery: true,
+      maxDepth: 2,
+    })
+
+    const subagentForkCfg = byPluginId.get('tool-subagent-fork')?.['config']
+    expect(isRecord(subagentForkCfg)).toBe(true)
+    const parsedFork = SubagentToolConfig(subagentForkCfg as never)
+    expect(parsedFork).toMatchObject({
+      provider: 'fork',
+      toolName: 'subagent_fork',
+      maxDepth: 2,
+    })
+  })
+})

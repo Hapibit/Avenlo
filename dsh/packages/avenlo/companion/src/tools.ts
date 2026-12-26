@@ -14,7 +14,7 @@ import { emitCompanionUpdated } from './events.ts'
 import { isPersonalHistoryIsolatedLens, readMemorySessionLens } from './index-runtime-helpers.ts'
 import { inspectCompanionSession } from './session-evidence.ts'
 import { renderCompanionGetOutput } from './tool-render.ts'
-import { assertNotInPlanMode, getOptionalService, hasAsciiControlChar, isLiveRootAgent, pickDefined, registerAgentToolOrFallback, verifiedPetTextForEvent, verifiedVoiceTextForEvent } from './shared.ts'
+import { assertNotInPlanMode, getOptionalService, hasAsciiControlChar, isLiveRootAgent, pickDefined, verifiedPetTextForEvent, verifiedVoiceTextForEvent } from './shared.ts'
 import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-user-questions'
 
@@ -632,9 +632,8 @@ export function registerCompanionTools(
       },
     }),
   ]
-  const keywords = ['搭子', '人设', '心情', '生理', '姿态', '成长', 'companion', 'persona', 'mood', 'vitals', 'posture']
   for (const definition of definitions) {
-    owner.effect(() => registerAgentToolOrFallback(owner, agent, definition, keywords))
+    owner.effect(() => owner.tools.register(definition))
   }
   if (isLiveRootAgent(owner, agent)) {
     owner.effect(() => registerLifestyleTools(owner, agent, store, publish, lifetime, generation))

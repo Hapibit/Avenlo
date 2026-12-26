@@ -205,6 +205,7 @@ export class KvCacheTelemetry {
    * @param sessionId - 会话标识。
    * @param usage - provider 汇报的真实 token 统计；缺省或缺少缓存字段时记为 `unknown`。
    * @param seq - 可选会话事件单调序号；传入时重复序号将被幂等忽略。
+   * @param options - 可选路由溯源选项（用于对账 `pi-ai` 省略的 0 命中步骤）。
    * @returns 更新后的只读会话缓存遥测快照。
    */
   recordUsage(
@@ -334,23 +335,38 @@ export class KvCacheTelemetry {
     )
   }
 
-  /** 读取指定会话的 KV-Cache 遥测快照；未记录会话返回 `hitRate: null` 的 `unknown` 空快照。 */
+  /**
+   * 读取指定会话的 KV-Cache 遥测快照；未记录会话返回 `hitRate: null` 的 `unknown` 空快照。
+   * @param sessionId - 会话标识。
+   * @returns 指定会话的只读缓存遥测快照。
+   */
   getSessionCacheStats(sessionId: string): SessionKvCacheStats {
     const record = this.records.get(sessionId)
     return record === undefined ? buildEmptyStats(sessionId) : toStatsSnapshot(sessionId, record)
   }
 
-  /** 判断指定会话当前是否在内存中保留统计条目。 */
+  /**
+   * 判断指定会话当前是否在内存中保留统计条目。
+   * @param sessionId - 会话标识。
+   * @returns 存在该会话的遥测记录时返回 `true`。
+   */
   hasSession(sessionId: string): boolean {
     return this.records.has(sessionId)
   }
 
-  /** 当前内存遥测表保留的会话数量。 */
+  /**
+   * 获取当前内存遥测表保留的会话数量。
+   * @returns 已跟踪的活跃会话数。
+   */
   trackedSessionCount(): number {
     return this.records.size
   }
 
-  /** 清理并释放单个会话的内存遥测条目。 */
+  /**
+   * 清理并释放单个会话的内存遥测条目。
+   * @param sessionId - 会话标识。
+   * @returns 原先存在对应条目并成功删除时返回 `true`。
+   */
   reset(sessionId: string): boolean {
     return this.records.delete(sessionId)
   }

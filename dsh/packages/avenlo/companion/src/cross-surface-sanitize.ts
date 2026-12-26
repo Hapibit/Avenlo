@@ -4,7 +4,7 @@
  * 确保 `life-store.ts -> generation.ts -> daily-cross-surface-digest.ts` 的客户端类型检查边界绝对纯净。
  */
 import type { StatementSync } from 'node:sqlite'
-import { clipBoundedText } from './generation-silent-helpers.ts'
+import { clipBoundedText } from './record-guard.ts'
 import { checkRetentionConsent } from './growth-retention.ts'
 import { looksLikeSecretCredential, SECRET_CREDENTIAL_RE } from './owner-promise-extract.ts'
 import { isRecord, isSafeRoleText } from './shared.ts'

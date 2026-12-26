@@ -26,10 +26,13 @@ import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import ts from 'typescript'
 import {
+  AVENLO_OWNED_DESKTOP_DIR_PREFIXES,
+  AVENLO_OWNED_DESKTOP_EXACT_PATHS,
   BASE_MOD_LEDGER_REL_PATH,
   findBaseModLedgerViolations,
   GOVERNED_BASE_MOD_EXACT_PATHS,
   GOVERNED_BASE_MOD_PREFIXES,
+  isAvenloOwnedDesktopPath,
   isGovernedBaseModPath,
   loadBaseModLedger,
   parseBaseModLedger,
@@ -108,10 +111,16 @@ import {
 import {
   findObservationFrameAtomicityViolations,
   findObservationFrameAtomicityViolationsFromAst,
+  findSkydiveDangerousBrowserUriViolations,
+  findSkydiveDangerousBrowserUriViolationsForSource,
+  findSkydiveDangerousBrowserUriViolationsFromAst,
   findSkydiveFastActionParityViolations,
   findSkydiveFastActionParityViolationsFromSources,
   findSkydiveReflexSafetyViolations,
+  findSkydiveReflexSafetyViolationsForRoot,
   findSkydiveReflexSafetyViolationsFromAst,
+  REQUIRED_SKYDIVE_BROWSER_URI_GUARD_FILES,
+  SKYDIVE_REFLEX_REL_PATH,
 } from './avenlo-gates/skydive-parity.ts'
 import {
   findConsoleStdoutViolations,
@@ -145,6 +154,8 @@ import { findPresetPromptSyncViolations } from './sync-preset-prompts.ts'
 
 export {
   ALLOWED_PLUGIN_STATE_DOMAINS,
+  AVENLO_OWNED_DESKTOP_DIR_PREFIXES,
+  AVENLO_OWNED_DESKTOP_EXACT_PATHS,
   BASE_MOD_LEDGER_REL_PATH,
   classifyAvenloFile,
   findBaseModLedgerViolations,
@@ -174,8 +185,13 @@ export {
   findProtectedContextViolations,
   findReflectAndToolArgViolations,
   findRemoteAuthViolations,
+  findSkydiveDangerousBrowserUriViolations,
+  findSkydiveDangerousBrowserUriViolationsForSource,
+  findSkydiveDangerousBrowserUriViolationsFromAst,
+  findSkydiveFastActionParityViolations,
   findSkydiveFastActionParityViolationsFromSources,
   findSkydiveReflexSafetyViolations,
+  findSkydiveReflexSafetyViolationsForRoot,
   findToolContractViolations,
   findTsdownClientAvenloViolations,
   findUiPrimitivesAvenloCouplingViolations,
@@ -190,6 +206,7 @@ export {
   GOVERNED_BASE_MOD_EXACT_PATHS,
   GOVERNED_BASE_MOD_PREFIXES,
   isAvenloGovernedScript,
+  isAvenloOwnedDesktopPath,
   isAvenloSourceFile,
   isGovernedBaseModPath,
   isProtectedChange,
@@ -215,12 +232,14 @@ export {
   REQUIRED_DISABLED_PACKAGE_NAMES,
   REQUIRED_DISABLED_SDK_MINIMAL_ROWS,
   REQUIRED_DISABLED_WEB_APP_ROWS,
+  REQUIRED_SKYDIVE_BROWSER_URI_GUARD_FILES,
   REQUIRED_WAVE0_HOST_PACKAGES,
   REQUIRED_WAVE0_UI_PACKAGES,
   REQUIRED_WAVE2_HOST_PACKAGES,
   REQUIRED_WAVE2_UI_PACKAGES,
   REQUIRED_WEB_APP_HOST_PACKAGES,
   REQUIRED_WEB_APP_UI_PACKAGES,
+  SKYDIVE_REFLEX_REL_PATH,
 }
 export type {
   AvenloInvariantViolation,
@@ -388,7 +407,9 @@ export function scanRepository(
     violations.push(...findToolContractViolationsFromAst(file, sf, pkgConstants, seenAvenloToolNames))
     violations.push(...findPotetoBoundaryViolationsFromAst(file, sf))
     violations.push(...findObservationFrameAtomicityViolationsFromAst(file, sf))
-    violations.push(...findSkydiveReflexSafetyViolationsFromAst(file, sf))
+    if (wave < 3) {
+      violations.push(...findSkydiveReflexSafetyViolationsFromAst(file, sf))
+    }
     violations.push(...findFileSizeRatchetViolations(file, src, sizeRatchet, sf))
   }
 
@@ -480,10 +501,13 @@ export function scanRepository(
     violations.push(...findPresetPromptSyncViolations(dshRoot))
   }
   if (wave >= 3) {
+    const hostAsts = new Map(hostEntries.map(entry => [entry.file, entry.sf]))
+    violations.push(...findSkydiveReflexSafetyViolationsForRoot(dshRoot, hostAsts))
     violations.push(...findSkydiveFastActionParityViolations(
       dshRoot,
       new Map(hostEntries.map(entry => [entry.file, entry.src])),
     ))
+    violations.push(...findSkydiveDangerousBrowserUriViolations(dshRoot, hostAsts))
   }
 
   const outerRoot = resolve(dshRoot, '..')

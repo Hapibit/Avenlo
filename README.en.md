@@ -67,7 +67,7 @@ Chat, co-edited graphs, interactive explainers, a private knowledge base, and re
 
 - **Single-Model Skydive Screen Assistance & Live Voice**: Connects text chat and live voice via single-model `qwen3.8-omni-flash` with streaming ASR/TTS; on Windows, supports UI Automation semantic control invocation with post-action visual/focus verification, automatic password-control skipping, secret redaction, and instant mute/stop or hangup.
 
-- **Eager Tool Routing, Lossless Compaction, QQ Channel & Desktop Companion**: Ships tools eager by default with static `<tool_routing>` disambiguation for maximum KV-Cache reuse (`avenlo-tool-deferral` defaults to `enabled: false`). Pairs reversible spill-to-disk offloading with zero-KV-cache-miss tail task anchors for long multi-turn work, adds a cross-surface QQ companion channel (OneBot v11 + 3-tier `MemoryLens` isolation), and includes a customizable 2D desktop companion with one-click desk tidy—moving only, never deleting, with instant restore.
+- **Eager Tool Routing, Lossless Compaction, QQ Channel & Desktop Companion**: Freezes all tools statically per preset with zero runtime dynamic tool loading and static `<tool_routing>` disambiguation for maximum KV-Cache reuse. Pairs reversible spill-to-disk offloading with zero-KV-cache-miss tail task anchors for long multi-turn work, adds a cross-surface QQ companion channel (OneBot v11 + 3-tier `MemoryLens` isolation), and includes a customizable 2D desktop companion with one-click desk tidy—moving only, never deleting, with instant restore.
 
 ---
 

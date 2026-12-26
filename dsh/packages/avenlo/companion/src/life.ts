@@ -1,5 +1,5 @@
 /** 搭子可编辑的模拟生活设置；自主调度默认开启（显式设为 false 时关闭），未绑定会话时自动选取活跃空闲根会话。 */
-import { fnv1aHash, formatHalfHourClock, formatMinutesClock, isTimestampMs, localDay, parseClockMinutes } from './shared.ts'
+import { fnv1aHash, formatHalfHourClock, formatMinutesClock, isTimestampMs, localDay, parseClockMinutes } from './record-guard.ts'
 
 /** 正交日常活动生活维度（D2A 内驱需求桶）。 */
 export type ActivityDomain =
@@ -12,6 +12,7 @@ export type ActivityDomain =
   | 'relax'
   | 'rest'
 
+/** 搭子可编辑的模拟生活设置与自主调度配置。 */
 export type LifeSettings = {
   moodEnabled: boolean
   diaryEnabled: boolean

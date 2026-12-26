@@ -4,7 +4,7 @@
  * Ensures every raw `planMode` lookup (`ctx.get('planMode')`, `ctx.planMode`,
  * `ctx.get.call`/`apply`, `Reflect.get(ctx, 'planMode')`, destructured/aliased `get`)
  * is strictly dominated by a verified `agentPresets.serviceFor(agent, 'planMode')` lookup
- * with zero inner-block shadowing and exact `agentPresets` receiver provenance.
+ * with zero inner-block shadowing and exact `agentPresets` receiver binding.
  *
  * @module scripts/avenlo-gates/plan-mode-dominance
  */

@@ -6,7 +6,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-plugin-state'
 import type {} from '@deepseek-ai/dsh-tools'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
-import type { DomainHandle } from '@deepseek-ai/dsh-plugin-state'
+import { subscribeAvenloMemoryChanged, type DomainHandle } from '@deepseek-ai/dsh-plugin-state'
 import { CompanionStore } from './store.ts'
 import type { CompanionExtendedPetAction, CompanionVibePreset } from './store.ts'
 import { PET_INTERACTION_SPECS } from './body-action-transition.ts'
@@ -100,30 +100,6 @@ declare module '@deepseek-ai/cordis' {
   }
   interface Events {
     /**
-     * Broadcast global panic silence so active voice calls and computer observation revoke immediately.
-     * @param silent - Effective global panic silence flag (`true` when panic mute engages).
-     * @mode emit
-     */
-    'avenlo/panic-silent'(silent: boolean): void
-    /**
-     * Broadcast explicit companion silence toggle changes committed by the owner.
-     * @param silent - Effective explicit silence flag (`true` when muted, `false` when unmuted).
-     * @mode emit
-     */
-    'avenlo/silent-changed'(silent: boolean): void
-    /**
-     * Broadcast when an opt-in scheduled companion diary or dayplan commits cleanly.
-     * @param info - Committed root Session identity and generated artifact kind.
-     * @mode emit
-     */
-    'avenlo/companion-life-generated'(info: { sessionId: string; kind: 'diary' | 'dayplan' }): void
-    /**
-     * Broadcast after committed companion persona, mood, growth, vibe, vitals, or learning updates.
-     * @param detail - Updated domain kind (`persona` | `mood` | `growth` | `vibe` | `vitals` | `learning`).
-     * @mode emit
-     */
-    'avenlo/companion-updated'(detail: { readonly kind: string }): void
-    /**
      * Read-only broadcast when structured attention escalations are raised, updated, acknowledged, cleared, or suspended.
      * @param event - Escalation state change summary.
      * @mode emit
@@ -145,16 +121,6 @@ declare module '@deepseek-ai/cordis' {
       readonly source: string
       readonly text: string
       readonly settledAt: number
-    }): void
-    /**
-     * Listen for committed objective memory invalidations/replacements from `avenlo-memory`
-     * to automatically demote or flag dependent DualMem subjective insights & PersonaTree nodes.
-     * @param detail - Memory invalidation kind and optional affected memory IDs.
-     * @mode emit
-     */
-    'avenlo/memory-changed'(detail: {
-      readonly kind: 'forget' | 'correct' | 'undo' | 'revert'
-      readonly affectedIds?: readonly string[]
     }): void
   }
 }
@@ -457,7 +423,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         }
       }
     })
-    const offMemoryChanged = ctx.on('avenlo/memory-changed', (detail) => {
+    const offMemoryChanged = subscribeAvenloMemoryChanged(ctx, (detail) => {
       sharedMemoryReader.invalidate()
       if (lifetime.signal.aborted) return
       const refreshed = store.refreshFromCoreDb('memory')

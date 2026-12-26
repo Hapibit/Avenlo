@@ -1,0 +1,25 @@
+{
+  "extends": "../../../tsconfig.base.client.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "lib/types",
+    "tsBuildInfoFile": "lib/tsconfig.client.tsbuildinfo"
+  },
+  "files": [
+    "src/types.ts",
+    "src/record-guard.ts",
+    "src/life.ts",
+    "src/body.ts",
+    "src/body-state.ts",
+    "src/model.ts",
+    "src/persona-tree.ts",
+    "src/growth-retention.ts",
+    "src/token-usage-types.ts",
+    "src/attention-arbiter-types.ts",
+    "src/attention-gate-replanner.ts"
+  ],
+  "references": [
+    { "path": "../../util/brand" },
+    { "path": "../../core/session" }
+  ]
+}

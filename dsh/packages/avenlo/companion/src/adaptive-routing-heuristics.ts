@@ -87,7 +87,7 @@ export interface EffortResolutionConfig {
 
 const LIGHTWEIGHT_TOOLS: ReadonlySet<string> = new Set([
   'read', 'glob', 'grep', 'ls', 'list_dir', 'read_image',
-  'avenlo_tools_search', 'avenlo_memory_search', 'avenlo_memory_index', 'avenlo_recent_note',
+  'avenlo_memory_search', 'avenlo_memory_index', 'avenlo_recent_note',
   'avenlo_kb_search', 'avenlo_kb_outline', 'avenlo_kb_read', 'avenlo_graph_read',
   'todo_write', 'avenlo_pet_action', 'avenlo_pet_get', 'avenlo_pet_catalog',
   'avenlo_companion_get', 'avenlo_explain_widget', 'list_agents', 'job_list', 'job_output', 'web_search',
@@ -279,11 +279,7 @@ export function classifyStepComplexity(input: StepComplexityInput): StepComplexi
   const rawHealthyGuiSteps = input.healthyGuiStepCount
     ?? (!input.lastStepHadError && input.turnErrorCount === 0 ? Math.min(Math.max(0, input.step - 1), guiCallsInTurn) : 0)
   const healthyGuiSteps = guiEscalationTriggered ? 0 : Math.min(Math.max(0, input.step - 1), Math.max(0, rawHealthyGuiSteps))
-  const isGuiTurn = guiCallsInTurn > 0 || input.lastStepToolNames.some(isGuiAutomationToolName)
-  const searchSetupSteps = isGuiTurn && !guiEscalationTriggered && !input.lastStepHadError && input.turnErrorCount === 0
-    ? input.turnToolNames.filter(toolName => toolName === 'avenlo_tools_search').length
-    : 0
-  const effectiveStep = Math.max(1, input.step - healthyGuiSteps - searchSetupSteps)
+  const effectiveStep = Math.max(1, input.step - healthyGuiSteps)
 
   const escalateToMax = input.turnErrorCount >= 2
     || failureStreak >= 3

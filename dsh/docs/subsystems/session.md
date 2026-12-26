@@ -146,6 +146,17 @@ interface SessionEventMap {
    */
   'request/context': RequestContext
   /**
+   * Per-step ephemeral reasoning-effort override applied to one model call
+   * without rewriting `request/header` or mutating durable model selection.
+   * Log-only: it never enters derived model history.
+   */
+  'request/effort-override': {
+    turn: number
+    step: number
+    effort: ReasoningEffortId
+    reason: string
+  }
+  /**
    * Separates inherited or restored history from later lifecycle-owned work.
    * This log-only marker need not be at {@link Session.firstLiveSeq}: a fork
    * seed can already contain its tagged marker and child-owned synthetic

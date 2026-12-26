@@ -393,32 +393,6 @@ function readActiveGoal(ctx: Context, agent: Agent, fallbackGoalActive: boolean)
   return fallbackGoalActive
 }
 
-interface ToolDeferralStatsLookup { getToolCallStats?(agent: Agent): unknown }
-
-function readNonNegativeInt(value: unknown): number {
-  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0
-}
-
-function readToolCallFailureStreak(ctx: Context, agent: Agent): number {
-  const candidate = getOptionalService(agent.ctx, 'avenloToolDeferral') ?? getOptionalService(ctx, 'avenloToolDeferral')
-  if (!isRecord(candidate)) return 0
-  const lookup: ToolDeferralStatsLookup = candidate
-  if (typeof lookup.getToolCallStats !== 'function') return 0
-  const raw = lookup.getToolCallStats(agent)
-  if (!isRecord(raw)) return 0
-  if (typeof raw['consecutiveSchemaOrUnknownErrors'] === 'number') {
-    return readNonNegativeInt(raw['consecutiveSchemaOrUnknownErrors'])
-  }
-  const byKind = raw['byErrorKind']
-  if (!isRecord(byKind)) return 0
-  const protocolErrors = readNonNegativeInt(byKind['invalid_args'])
-    + readNonNegativeInt(byKind['malformed_json'])
-    + readNonNegativeInt(byKind['unknown_tool'])
-  if (protocolErrors === 0) return 0
-  const unresolved = Math.max(0, readNonNegativeInt(raw['recoveryOpportunities']) - readNonNegativeInt(raw['selfHealedRecoveries']))
-  return unresolved > 0 ? Math.min(protocolErrors, unresolved) : 0
-}
-
 interface SessionRuntimeState {
   route?: RouteKey | undefined
   baselineCaptured: boolean
@@ -664,7 +638,6 @@ export function apply(ctx: Context, rawConfig: Config = {}): void {
     const planModeActive = readPlanModeActive(ctx, agent, runtime.fallbackPlanActive)
     const activeGoal = readActiveGoal(ctx, agent, runtime.fallbackGoalActive)
     const agentPreset = resolveAgentPreset(ctx, agent, runtime.fallbackAgentPreset)
-    const toolCallFailureStreak = readToolCallFailureStreak(ctx, agent)
 
     const classification = classifyStepComplexity({
       userText,
@@ -679,7 +652,6 @@ export function apply(ctx: Context, rawConfig: Config = {}): void {
       agentPreset,
       healthyGuiStepCount: inActiveProjectedTurn ? projected.healthyGuiStepCount : 0,
       consecutiveGuiErrors: inActiveProjectedTurn ? projected.consecutiveGuiErrors : 0,
-      toolCallFailureStreak,
     })
 
     const chosenEffort = resolveEffortForTier(

@@ -1217,6 +1217,144 @@ const SERVICE_ROLES: ServiceRole[] = [
     mode: 'service',
     note: 'Publishes the owner share-management operations as one Typert Remote namespace that the owner client face calls; every method delegates to the same operations the same-origin routes used.',
   },
+  {
+    key: 'avenloPetUi',
+    pkg: 'avenlo-pet',
+    title: 'Avenlo pet UI remote',
+    mode: 'core',
+    consumers: [],
+    note: 'Host UI service for pet configuration, appearance, playback, personal todos, and original-Session actions; the package README owns the contract.',
+  },
+  {
+    key: 'avenloAttentionGate',
+    pkg: 'avenlo-companion',
+    title: 'Avenlo dual-channel attention gate',
+    mode: 'core',
+    consumers: ['avenlo-pet'],
+    note: 'Dual-channel attention gate isolating low-priority ambient companionship notices from structured escalation alerts under global silence and cooldown budgets.',
+  },
+  {
+    key: 'avenloCompanionUi',
+    pkg: 'avenlo-companion',
+    title: 'Avenlo companion UI remote',
+    mode: 'core',
+    consumers: [],
+    note: 'Host UI service for persona, simulated mood and body, growth, lifestyle, and original-Session generation; the package README owns the contract.',
+  },
+  {
+    key: 'avenloTokenUsage',
+    pkg: 'avenlo-companion',
+    title: 'Avenlo local token usage ledger',
+    mode: 'core',
+    consumers: ['avenlo-companion'],
+    note: 'Aggregates local-first LLM token usage across desktop chat, QQ, voice, surf, and background companion runs into avenlo-core.sqlite.',
+  },
+  {
+    key: 'avenloTokenUsageUi',
+    pkg: 'avenlo-companion',
+    title: 'Avenlo token usage UI remote',
+    mode: 'core',
+    consumers: [],
+    note: 'Owner-only Host UI Remote serving 90/180/365-day token heatmaps, day drill-downs, and coalesced revision updates; the package README owns the contract.',
+  },
+  {
+    key: 'avenloKnowledgeUi',
+    pkg: 'avenlo-knowledge',
+    title: 'Avenlo knowledge UI remote',
+    mode: 'core',
+    consumers: [],
+    note: 'Host UI service for workspace-folder knowledge base status and manual incremental synchronization; the package README owns the contract.',
+  },
+  {
+    key: 'avenloMemoryConsolidate',
+    pkg: 'avenlo-memory',
+    title: 'Avenlo memory consolidation service',
+    mode: 'core',
+    consumers: ['avenlo-companion', 'avenlo-pet', 'avenlo-voice'],
+    note: 'Host memory consolidation and ephemeral cue recording service supporting post-turn cue precipitation and Dream consolidation.',
+  },
+  {
+    key: 'avenloMemoryDigest',
+    pkg: 'avenlo-memory',
+    title: 'Avenlo memory digest service',
+    mode: 'core',
+    consumers: ['avenlo-companion', 'avenlo-pet', 'client-ui-avenlo-memory'],
+    note: 'Read-only Host memory digest and topic summary service consumed by companion generation, pet proactive briefings, and memory UI.',
+  },
+  {
+    key: 'avenloMemoryUi',
+    pkg: 'avenlo-memory',
+    title: 'Avenlo memory UI remote',
+    mode: 'core',
+    consumers: [],
+    note: 'Host UI service for the human memory book, review, scope filters, ledger verification, and corrections; the package README owns the contract.',
+  },
+  {
+    key: 'avenloDesktopPulse',
+    pkg: 'avenlo-observation',
+    title: 'Avenlo ambient desktop pulse',
+    mode: 'core',
+    consumers: ['avenlo-companion', 'avenlo-pet', 'avenlo-voice'],
+    note: 'Privacy-filtered L0 foreground rhythm sensor providing sanitized activity category and focus duration without retaining raw private window titles.',
+  },
+  {
+    key: 'avenloObservationBackend',
+    pkg: 'avenlo-observation',
+    title: 'Avenlo desktop observation backend',
+    mode: 'seam',
+    implementations: [],
+    consumers: ['avenlo-observation'],
+    note: 'Optional Host capability seam for read-only desktop window/screen inspection and Tier 2 input execution; defaults to the built-in local inspector when unmounted.',
+  },
+  {
+    key: 'avenloObservationExtensions',
+    pkg: 'avenlo-observation',
+    title: 'Avenlo observation extension registry',
+    mode: 'seam',
+    implementations: [],
+    consumers: ['avenlo-observation'],
+    note: 'Host capability registry for plugging OCR, browser lane, vision grounder, L1 connector, platform adapter, and desktop skill store providers.',
+  },
+  {
+    key: 'avenloObservationUi',
+    pkg: 'avenlo-observation',
+    title: 'Avenlo observation UI remote',
+    mode: 'core',
+    consumers: [],
+    note: 'Host UI service for per-session computer observation and control privacy indicators and instant revocation; the package README owns the contract.',
+  },
+  {
+    key: 'avenloAttentionArbiter',
+    pkg: 'avenlo-companion',
+    title: 'Avenlo attention arbiter',
+    mode: 'core',
+    consumers: ['avenlo-pet', 'avenlo-qq', 'avenlo-voice'],
+    note: 'Cross-surface focus, ambient budget, proactive delivery routing, and background LLM permit arbiter; the package README owns the contract.',
+  },
+  {
+    key: 'avenloOutputBudget',
+    pkg: 'avenlo-companion',
+    title: 'Avenlo output budget pool',
+    mode: 'core',
+    consumers: ['avenlo-memory', 'avenlo-pet', 'avenlo-qq'],
+    note: 'Shared token-budget pool accounting and subscription surface for background companion generation; the package README owns the contract.',
+  },
+  {
+    key: 'avenloQqUi',
+    pkg: 'avenlo-qq',
+    title: 'Avenlo QQ companion UI remote',
+    mode: 'core',
+    consumers: [],
+    note: 'Owner-only Host UI service managing OneBot v11 login, contacts, scoped memories, voice audition, borderless stickers, idle video surfing, and owner agent work; the package README owns the contract.',
+  },
+  {
+    key: 'pluginState',
+    pkg: 'plugin-state',
+    title: 'Plugin state domains',
+    mode: 'core',
+    consumers: ['avenlo-companion', 'avenlo-graph', 'avenlo-observation', 'avenlo-pet', 'avenlo-voice'],
+    note: 'Fiber-owned domain handles over the shared plugin-state store; consumers receive only their own domain and cannot enumerate or read other domains.',
+  },
 ]
 
 function generatedHeader(title: string, command = 'pnpm run gen-doc-graphs'): string[] {
@@ -1796,8 +1934,9 @@ function assertDeclaredEventsDispatched(
   // aggregate program only (host+client cannot share one program — the cordis
   // Context merges collide), so client dispatch sites are structurally
   // invisible here; their rows stay in the table for the declarations' sake.
+  // `loader/volatile-update` is dispatched by `vendor/loader/` outside `packages/`.
   const undispatched = [...events]
-    .filter(event => !event.source.startsWith('packages/client/'))
+    .filter(event => !event.source.startsWith('packages/client/') && event.name !== 'loader/volatile-update')
     .filter(event => (relations.get(event.name)?.dispatchers.size ?? 0) === 0)
     .map(event => event.name)
     .sort()

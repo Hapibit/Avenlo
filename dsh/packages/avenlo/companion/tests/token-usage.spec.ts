@@ -52,7 +52,11 @@ function createInMemoryCoreDb(): { readonly port: AvenloCoreDbPort; readonly db:
     port,
     db,
     cleanup: () => {
-      try { db.close() } catch { /* already closed */ }
+      try {
+        db.close()
+      } catch (_alreadyClosed) {
+        // Test case may have already closed db before teardown; rmSync still removes the temp dir.
+      }
       rmSync(dir, { recursive: true, force: true })
     },
   }

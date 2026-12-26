@@ -744,6 +744,27 @@ Module replacements have finished loading.
 
 Source: [`packages/boot/hmr/src/index.ts`](../../packages/boot/hmr/src/index.ts)
 
+<a id="loader-events"></a>
+
+### `loader/*` events
+
+<a id="loadervolatile-update--emit"></a>
+
+#### `loader/volatile-update` — emit
+
+The loader updated volatile configuration. Listeners can refresh dependent settings.
+
+```ts cordis-catalog
+/**
+ * The loader updated volatile configuration. Listeners can refresh dependent settings.
+ * @mode emit
+ * @param paths - Paths of changed configuration entries.
+ */
+'loader/volatile-update'(paths: readonly (readonly string[])[]): void
+```
+
+Source: [`packages/avenlo/memory/src/index.ts`](../../packages/avenlo/memory/src/index.ts)
+
 <a id="plugin-manager-events"></a>
 
 ### `plugin-manager/*` events

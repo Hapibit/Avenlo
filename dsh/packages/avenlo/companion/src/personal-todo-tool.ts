@@ -5,7 +5,7 @@ import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
 import type { CompanionCoreDb } from './core-db-client.ts'
 import { resolvePersonalTodoService } from './personal-todo-service.ts'
 import { isPetTodoServicePort, type AvenloCoreDbPort } from './service-contracts.ts'
-import { assertNotInPlanMode, DUE_AT_FORMAT_EXAMPLE, getOptionalService, isLiveRootAgent, parseDueAtMs, registerAgentToolOrFallback } from './shared.ts'
+import { assertNotInPlanMode, DUE_AT_FORMAT_EXAMPLE, getOptionalService, isLiveRootAgent, parseDueAtMs } from './shared.ts'
 import { renderCompanionTodoOutput } from './tool-render.ts'
 
 const output = {
@@ -144,5 +144,5 @@ export function registerPersonalTodoTool(
       return { result: JSON.stringify({ removed: await todos.remove(args.id, version, signal) }) }
     },
   })
-  return registerAgentToolOrFallback(owner, agent, tool, ['待办', '任务', '清单', 'todo', 'task', 'reminder'])
+  return owner.tools.register(tool)
 }

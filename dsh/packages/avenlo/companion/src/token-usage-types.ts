@@ -244,7 +244,11 @@ const REFERENCE_MODEL_RATES: readonly ModelPricePerMillionUsd[] = [
   { pattern: /gemini-2\.5-flash/iu, input: 0.15, cacheRead: 0.0375, cacheWrite: 0.15, output: 0.60 },
 ]
 
-/** Check whether a string is a strictly valid `YYYY-MM-DD` calendar date. */
+/**
+ * Check whether a string is a strictly valid `YYYY-MM-DD` calendar date.
+ * @param day - Candidate calendar day string.
+ * @returns `true` if `day` matches `YYYY-MM-DD` and represents a real Gregorian date.
+ */
 export function isValidCalendarDay(day: string): boolean {
   if (!CALENDAR_DAY_RE.test(day)) return false
   const year = Number(day.slice(0, 4))
@@ -262,7 +266,12 @@ export function clampTimezoneOffsetMinutes(offsetMinutes?: number): number | und
   return Math.max(-840, Math.min(840, Math.trunc(offsetMinutes)))
 }
 
-/** Format a Unix millisecond timestamp as a local calendar day (`YYYY-MM-DD`). */
+/**
+ * Format a Unix millisecond timestamp as a local calendar day (`YYYY-MM-DD`).
+ * @param timeMs - Unix epoch timestamp in milliseconds.
+ * @param timezoneOffsetMinutes - Optional `Date.getTimezoneOffset()` value in minutes.
+ * @returns Formatted `YYYY-MM-DD` calendar day string.
+ */
 export function formatLocalCalendarDay(timeMs: number, timezoneOffsetMinutes?: number): string {
   const safeMs = Number.isFinite(timeMs) ? timeMs : Date.now()
   const clampedOffset = clampTimezoneOffsetMinutes(timezoneOffsetMinutes)
@@ -281,7 +290,12 @@ export function formatLocalCalendarDay(timeMs: number, timezoneOffsetMinutes?: n
   return `${y}-${m}-${d}`
 }
 
-/** Add a signed integer number of days to a valid `YYYY-MM-DD` calendar day. */
+/**
+ * Add a signed integer number of days to a valid `YYYY-MM-DD` calendar day.
+ * @param day - Base `YYYY-MM-DD` calendar day string.
+ * @param deltaDays - Signed number of days to shift.
+ * @returns Shifted `YYYY-MM-DD` calendar day string.
+ */
 export function shiftCalendarDay(day: string, deltaDays: number): string {
   const year = Number(day.slice(0, 4))
   const month = Number(day.slice(5, 7))
@@ -293,7 +307,11 @@ export function shiftCalendarDay(day: string, deltaDays: number): string {
   return `${y}-${m}-${d}`
 }
 
-/** Type guard confirming a runtime value belongs to the closed 5-surface set. */
+/**
+ * Type guard confirming a runtime value belongs to the closed 5-surface set.
+ * @param value - Unknown runtime value to test.
+ * @returns `true` if `value` is a valid {@link TokenUsageSource}.
+ */
 export function isTokenUsageSource(value: unknown): value is TokenUsageSource {
   return typeof value === 'string' && SOURCE_SET.has(value)
 }
@@ -311,7 +329,9 @@ function normalizeIdentifier(value: unknown, fallback: string): string {
 
 /**
  * Normalize and validate an incoming token usage sample.
- * Returns `null` when the sample contains zero tokens and zero calls.
+ * @param input - Raw token usage record input.
+ * @param timezoneOffsetMinutes - Optional caller `Date.getTimezoneOffset()` in minutes for day bucketing.
+ * @returns Normalized sample ready for SQLite upsert, or `null` when invalid or zero-usage.
  */
 export function normalizeTokenUsageSample(
   input: TokenUsageRecordInput,
@@ -355,7 +375,10 @@ export function normalizeTokenUsageSample(
 
 /**
  * Estimate USD / CNY reference spend and KV-cache savings for a single model bucket.
- * Returns `null` when the model does not match the curated reference rate table.
+ * @param provider - Provider identifier used alongside `model` for rate matching.
+ * @param model - Model identifier matched against the curated reference rate table.
+ * @param counts - Token count breakdown for input, cache read/write, and output tokens.
+ * @returns Rounded USD/CNY cost and cache-savings estimates, or `null` if the model has no reference rate.
  */
 export function estimateModelReferenceCost(
   provider: string,

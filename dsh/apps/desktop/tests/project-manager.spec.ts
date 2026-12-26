@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { resolveDesktopPaths } from '../src/paths.ts'
-import { createPluginProfile, DesktopProjectManager } from '../src/project-manager.ts'
+import { createDevelopmentProjectMetadata, createPluginProfile, DesktopProjectManager } from '../src/project-manager.ts'
 import { readProfileManifest, writeProfileManifest, readProfilePlugins } from '@deepseek-ai/dsh-app-boot'
 import { runtimeFixture } from './runtime-fixture.ts'
 
@@ -150,7 +150,7 @@ describe('desktop external plugin profile', () => {
       .toBe('packages:\n  - .\n\nnodeLinker: hoisted\nautoInstallPeers: false\n')
   })
 
-  it('opens a linked profile and migrates only the generated pnpm defaults', async () => {
+  it('opens a linked profile and migrates legacy pnpm defaults while preserving koffi: true', async () => {
     const { root, manager } = setup()
     const target = join(root, 'linked-profile')
     mkdirSync(target)
@@ -159,13 +159,29 @@ describe('desktop external plugin profile', () => {
     await manager.applyRelease()
     const path = join(target, 'pnpm-workspace.yaml')
     const defaults = readFileSync(path, 'utf8')
+    const expectedMigrated = `${defaults}allowBuilds:\n  koffi: true\n`
     writeFileSync(path, `${defaults}strictDepBuilds: true\nallowBuilds:\n  node-pty: true\n  koffi: true\n  fs-ext: true\n  "@deepseek-ai/dsh-subprocess-local": true\n  '@google/genai': false\n  protobufjs: false\n  node-addon-require-builtin: false\n`)
     await manager.applyRelease()
-    expect(readFileSync(path, 'utf8')).toBe(defaults)
+    expect(readFileSync(path, 'utf8')).toBe(expectedMigrated)
     const custom = `${defaults}allowBuilds:\n  my-plugin: true\n`
     writeFileSync(path, custom)
     await manager.applyRelease()
     expect(readFileSync(path, 'utf8')).toBe(custom)
+  })
+
+  it('writes allowBuilds.koffi: true without @dataiku/uv even when overrides are absent', () => {
+    const root = temporaryRoot()
+    createDevelopmentProjectMetadata(root, {
+      schemaVersion: 1,
+      version: '0.4.0-alpha.1',
+      nodeVersion: '24.24.0',
+      pnpmVersion: '11.28.5',
+      hostProtocolVersion: 5,
+    })
+    const workspace = readFileSync(join(root, 'pnpm-workspace.yaml'), 'utf8')
+    expect(workspace).toContain('allowBuilds:\n  koffi: true\n')
+    expect(workspace).not.toContain('@dataiku/uv')
+    expect(workspace).not.toContain('koffi: false')
   })
 
   it('reports damaged application metadata as a reinstall failure', async () => {

@@ -13,6 +13,7 @@
   "native/system/AGENTS.md": { "target": 500, "ceiling": 500 },
   "packages/AGENTS.md": { "target": 750, "ceiling": 750 },
   "packages/README.md": { "target": 1100, "ceiling": 1100 },
+  "packages/avenlo/observation/AGENTS.md": { "target": 400, "ceiling": 400 },
   "packages/client/AGENTS.md": { "target": 1800, "ceiling": 2150 },
   "packages/experimental/AGENTS.md": { "target": 350, "ceiling": 350 },
   "packages/schedule/AGENTS.md": { "target": 400, "ceiling": 400 },

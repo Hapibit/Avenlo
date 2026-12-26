@@ -8,7 +8,7 @@
  */
 import type { CompanionStyle, GrowthTrait, MoodChange, MoodDimension, MoodState, UserAddressEntry, UserAddressScene, VitalsDimension, VitalsEvent, VitalsSnapshot, VitalsState } from './types.ts'
 import { detachDanglingParents } from './persona-tree.ts'
-import { isRecord, pickDefined } from './shared.ts'
+import { isRecord, pickDefined } from './record-guard.ts'
 
 /** 用户自定义称呼池最大条数。 */
 export const MAX_USER_ADDRESSES = 8
@@ -493,4 +493,45 @@ export function applyVitalsEvent(state: VitalsState, event: VitalsEvent, delta?:
   const current = { ...state.current }
   for (const key of ['hunger', 'thirst', 'sleepiness'] as const) current[key] = clamp01(current[key] + (events[event][key] ?? 0) + (delta?.[key] ?? 0))
   return { current, updatedAt: state.updatedAt, lastSource: structuredClone(state.lastSource) }
+}
+
+/**
+ * 严格校验并反序列化持久化的搭子说话风格配置。
+ * @param value - 待解析的未知风格对象。
+ * @returns 校验通过的 {@link CompanionStyle} 对象。
+ */
+export function parseStyle(value: unknown): CompanionStyle {
+  if (!isRecord(value)) throw new Error('companion: invalid JSON object')
+  const asString = (v: unknown): string => { if (typeof v !== 'string') throw new Error('companion: invalid string'); return v }
+  const asBoolean = (v: unknown): boolean => { if (typeof v !== 'boolean') throw new Error('companion: invalid boolean'); return v }
+  const asNumber = (v: unknown): number => { if (typeof v !== 'number' || !Number.isFinite(v)) throw new Error('companion: invalid number'); return v }
+  const length = value.length, swearLevel = value.swearLevel
+  if (length !== 'short' && length !== 'normal' && length !== 'long') throw new Error('companion: invalid style length')
+  if (swearLevel !== 'off' && swearLevel !== 'light' && swearLevel !== 'mid' && swearLevel !== 'custom') throw new Error('companion: invalid swear policy')
+  if (!Array.isArray(value.swearWords)) throw new Error('companion: invalid arrays')
+  const rawSass = value.sass === undefined && value.playfulness !== undefined
+    ? sassFromPlayfulness(asNumber(value.playfulness))
+    : asNumber(value.sass)
+  if (!Number.isInteger(rawSass) || rawSass < 0 || rawSass > 2) throw new Error('companion: invalid durable style level')
+  const playfulness = value.playfulness === undefined ? playfulnessFromSass(rawSass) : asNumber(value.playfulness)
+  const proactivity = value.proactivity === undefined ? 50 : asNumber(value.proactivity)
+  let userAddresses: CompanionStyle['userAddresses']
+  if (value.userAddresses !== undefined) {
+    if (!Array.isArray(value.userAddresses)) throw new Error('companion: invalid userAddresses')
+    if (value.userAddresses.length > MAX_USER_ADDRESSES) throw new Error('companion: too many user addresses')
+    const rawEntries = value.userAddresses.map((entry) => {
+      if (!isRecord(entry)) throw new Error('companion: invalid JSON object')
+      const name = asString(entry.name)
+      const scene = entry.scene
+      if (scene !== undefined && !isUserAddressScene(scene)) throw new Error('companion: invalid user address scene')
+      return { name, ...pickDefined({ scene }) }
+    })
+    userAddresses = sanitizeUserAddresses(rawEntries)
+  }
+  return {
+    length, sass: rawSass, playfulness, proactivity, cute: asNumber(value.cute), action: asNumber(value.action), swearLevel,
+    swearWords: value.swearWords.map(asString), filler: asBoolean(value.filler),
+    selfMock: asBoolean(value.selfMock), custom: asString(value.custom),
+    ...pickDefined({ userAddresses }),
+  }
 }

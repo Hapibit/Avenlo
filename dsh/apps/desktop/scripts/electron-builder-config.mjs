@@ -78,6 +78,11 @@ export function createElectronBuilderConfig(
   let windowsCode = []
   const receiverBase = `lib/native/${resolvedPlatform}-${resolvedArch}/frame-forwarding`
   const unpack = [`${receiverBase}.json`, '**/*.{node,dylib,dll,so,exe}', '**/*.so.*', '**/spawn-helper', '**/@deepseek-ai/node-addon-system-linux-x64/bin/landlock-run', '**/@vscode/ripgrep-*/bin/rg',
+    '**/node_modules/@deepseek-ai/dsh-avenlo-knowledge/lib/index-worker.js',
+    '**/node_modules/@deepseek-ai/dsh-avenlo-knowledge/assets/local-pdf-ocr.mjs',
+    '**/node_modules/@trycua/cua-driver/**/*',
+    '**/node_modules/@trycua/cua-driver-*/**/*',
+    '**/node_modules/@ubjs/**/*',
     `**/node_modules/@deepseek-ai/libreoffice-kit-${resolvedPlatform}-${resolvedArch}/**/*`,
     // LaunchServices needs the complete Computer Use application on disk for the selected architecture.
     '**/node_modules/@deepseek-ai/dsh-cua-macos/native/bin/**/*',
@@ -150,8 +155,12 @@ export function createElectronBuilderConfig(
       'lib/main.js',
       'lib/operation-report-worker.js',
       'lib/welcome/**/*',
+      'lib/pet/**/*',
       'lib/preload-app.cjs',
       'lib/preload-mandatory.cjs',
+      'lib/preload-pet.cjs',
+      'lib/preload-skydive.cjs',
+      'lib/preload-spotlight.cjs',
       'lib/preload-platform-account.cjs',
       'lib/preload-update-dialog.cjs',
       'lib/preload-welcome.cjs',
@@ -159,6 +168,7 @@ export function createElectronBuilderConfig(
       ...(sharedTextureAddonNames(resolvedPlatform).includes('frame-forwarding') ? [`${receiverBase}.json`, `${receiverBase}.LICENSE`] : []),
       'native/shared-texture/win-delay-load.LICENSE',
       'renderer/**/*',
+      'THIRD_PARTY_NOTICES.md',
       'package.json',
       '!node_modules/**/*.{js,cjs,mjs,ts,cts,mts,css}.map',
       '!node_modules/**/*.tsbuildinfo',

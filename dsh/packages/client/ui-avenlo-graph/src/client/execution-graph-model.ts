@@ -102,11 +102,13 @@ export interface ExecutionToolNode {
   readonly errorReason: string | null
 }
 
+/** Union of turn, assistant, and tool nodes rendered in the execution graph. */
 export type ExecutionGraphNode =
   | ExecutionTurnNode
   | ExecutionAssistantNode
   | ExecutionToolNode
 
+/** Directed causal edge connecting two execution graph nodes or fold capsules. */
 export interface ExecutionGraphEdge {
   readonly id: string
   readonly kind: 'sequence' | 'triggers' | 'fan_in' | 'capsule'
@@ -114,6 +116,7 @@ export interface ExecutionGraphEdge {
   readonly target: string
 }
 
+/** Aggregate execution metrics (KV-cache hit rate, step/tool counts, duration, and subagents). */
 export interface ExecutionGraphKpi {
   readonly kvCache: KvCacheMetrics
   readonly totalSteps: number
@@ -126,6 +129,7 @@ export interface ExecutionGraphKpi {
   readonly totalSubagentCalls: number
 }
 
+/** Complete execution graph snapshot containing nodes, directed edges, and summary KPIs. */
 export interface ExecutionGraphModel {
   readonly nodes: readonly ExecutionGraphNode[]
   readonly edges: readonly ExecutionGraphEdge[]
@@ -175,7 +179,11 @@ export function classifyExecutionTool(name: string): ExecutionToolCategory {
   return 'standard'
 }
 
-/** Narrow an untyped `tokenUsage` projection value into {@link ExecutionTokenUsage}. */
+/**
+ * Narrow an untyped `tokenUsage` projection value into {@link ExecutionTokenUsage}.
+ * @param raw - Untrusted projection value from the session store.
+ * @returns Validated token usage buckets, or `null` when malformed.
+ */
 export function parseTokenUsageProjection(raw: unknown): ExecutionTokenUsage | null {
   if (!isPlainRecord(raw)) return null
   const uncachedInputTokens = nonNegativeFinite(raw.uncachedInputTokens)
@@ -211,6 +219,8 @@ function formatHonestCachePercent(cacheReadTokens: number, billedInputTokens: nu
  * Compute real KV-Cache hit rate from the host `tokenUsage` projection:
  * `cacheReadTokens / (uncachedInputTokens + cacheReadTokens + cacheWriteTokens)`.
  * Returns `hitRate: null` and `hitPercentText: null` when billed input is 0.
+ * @param usage - Disjoint token usage buckets from the session projection.
+ * @returns Computed KV-cache hit rate, display percentage, and normalized token totals.
  */
 export function computeKvCacheMetrics(usage: ExecutionTokenUsage | null | undefined): KvCacheMetrics {
   if (usage === null || usage === undefined) {
@@ -291,6 +301,9 @@ interface MutableLiveAssistant {
 /**
  * Fold a Session's contiguous event stream into a directed execution graph and honest KPIs.
  * Pure function — never mutates inputs.
+ * @param input - Ordered session event entries or raw session events.
+ * @param options - Optional host token usage projection and active subagent count.
+ * @returns Folded execution graph nodes, causal edges, and KPI summary.
  */
 export function foldExecutionGraph(
   input: readonly (SessionEventLikeEntry | SessionEventLike)[],

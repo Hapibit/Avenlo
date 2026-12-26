@@ -31,8 +31,7 @@
       "default": "./lib/types/memory-projection.js"
     },
     "./package.json": "./package.json",
-    "./locale/*.json": "./locale/*.json",
-    "./src/*": "./src/*"
+    "./locale/*.json": "./locale/*.json"
   },
   "files": [
     "locale/*.json",

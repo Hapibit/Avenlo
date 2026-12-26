@@ -57,6 +57,7 @@ const harness = await vi.hoisted(async () => {
   let pluginsEnabled = false
   let prepareUpdate: (() => Promise<boolean>) | undefined
   let publishUpdate: ((state: DesktopUpdateState) => DesktopUpdateState) | undefined
+  let updateEnabled: (() => boolean) | undefined
   let feedStateOnSwitch: {
     readonly configVersion: string
     readonly unlocked: boolean
@@ -204,7 +205,9 @@ const harness = await vi.hoisted(async () => {
     setAboutPanelOptions: vi.fn<(options: Electron.AboutPanelOptionsOptions) => void>(),
     requestSingleInstanceLock: () => true,
     setAsDefaultProtocolClient: vi.fn(),
-    commandLine: { getSwitchValue: vi.fn((_name: string) => '') },
+    commandLine: { getSwitchValue: vi.fn((_name: string) => ''), appendSwitch: vi.fn() },
+    getLoginItemSettings: vi.fn(() => ({ openAtLogin: false })),
+    setLoginItemSettings: vi.fn(),
     exit: vi.fn(),
     relaunch: vi.fn(),
     focus: vi.fn(),
@@ -218,6 +221,7 @@ const harness = await vi.hoisted(async () => {
     }),
   })
   let accountListener: ((state: AccountView) => void) | undefined
+  let accountExpiredListener: (() => void) | undefined
   let analyticsEnabled = true
   let analyticsEnabledListener: ((enabled: boolean) => void) | undefined
   const analytics = vi.fn(async (_event: unknown) => {})
@@ -248,14 +252,16 @@ const harness = await vi.hoisted(async () => {
     get analyticsEnabled() { return analyticsEnabled },
     set analyticsEnabled(value: boolean) { analyticsEnabled = value; analyticsEnabledListener?.(value) },
     watchAccount: (
-      listener: (state: AccountView) => void, _failed: () => void, _expired: () => void,
+      listener: (state: AccountView) => void, _failed: () => void, expired: () => void,
       onAnalyticsEnabledChanged?: (enabled: boolean) => void,
     ) => {
       analyticsEnabledListener = onAnalyticsEnabledChanged
       accountListener = listener
-      return () => { accountListener = undefined; analyticsEnabledListener = undefined }
+      accountExpiredListener = expired
+      return () => { accountListener = undefined; accountExpiredListener = undefined; analyticsEnabledListener = undefined }
     },
     publishAccount(state: AccountView) { accountListener?.(state) },
+    expireAccount() { accountExpiredListener?.() },
     ipcOn: vi.fn<(channel: string, listener: (event: { sender: unknown; senderFrame: unknown }, ...args: unknown[]) => void) => void>(),
     get updateState() { return updateState },
     set updateState(value: DesktopUpdateState) { updateState = value },
@@ -263,6 +269,8 @@ const harness = await vi.hoisted(async () => {
     set prepareUpdate(value: () => Promise<boolean>) { prepareUpdate = value },
     get publishUpdate() { return publishUpdate! },
     set publishUpdate(value: (state: DesktopUpdateState) => DesktopUpdateState) { publishUpdate = value },
+    get updateEnabled() { return updateEnabled },
+    set updateEnabled(value: (() => boolean) | undefined) { updateEnabled = value },
     get feedStateOnSwitch() { return feedStateOnSwitch },
     set feedStateOnSwitch(value: {
       readonly configVersion: string
@@ -294,6 +302,7 @@ const harness = await vi.hoisted(async () => {
     set closeWindowsOnQuit(value: boolean) { closeWindowsOnQuit = value },
     reset() {
       accountListener = undefined
+      accountExpiredListener = undefined
       windows.length = 0
       views.length = 0; hosts.length = 0; handlers.clear(); app.removeAllListeners()
       trays.length = 0
@@ -306,6 +315,7 @@ const harness = await vi.hoisted(async () => {
       closeWindowsOnQuit = false
       prepareUpdate = undefined
       publishUpdate = undefined
+      updateEnabled = undefined
       feedStateOnSwitch = undefined
       updateState = { phase: 'idle' }
       updateCheck.mockReset().mockImplementation(async () => updateState)
@@ -327,9 +337,14 @@ const harness = await vi.hoisted(async () => {
   }
 })
 
-const testAuth = vi.hoisted(() => ({ login: vi.fn<() => Promise<'returned' | 'cancelled' | 'failed'>>(),
-  focus: vi.fn(), dispose: vi.fn(async () => {}) }))
+const testAuth = vi.hoisted(() => ({
+  constructed: vi.fn(),
+  login: vi.fn<() => Promise<'returned' | 'cancelled' | 'failed'>>(),
+  focus: vi.fn(),
+  dispose: vi.fn(async () => {}),
+}))
 vi.mock('../src/policy-test-auth.ts', () => ({ DesktopPolicyTestAuth: class {
+  constructor() { testAuth.constructed() }
   readonly login = testAuth.login
   readonly focus = testAuth.focus
   readonly dispose = testAuth.dispose
@@ -343,8 +358,24 @@ vi.mock('electron', () => ({
   dialog: harness.dialog,
   shell: { openExternal: harness.openExternal, showItemInFolder: harness.showItemInFolder },
   nativeTheme: harness.nativeTheme,
+  clipboard: { writeText: vi.fn(), readText: vi.fn(() => '') },
+  globalShortcut: { register: vi.fn(() => true), unregister: vi.fn(), isRegistered: vi.fn(() => false) },
+  net: { fetch: vi.fn((...args: Parameters<typeof fetch>) => fetch(...args)) },
+  Notification: Object.assign(class { show = vi.fn(); close = vi.fn(); on = vi.fn() }, { isSupported: () => false }),
+  desktopCapturer: { getSources: vi.fn(async () => []) },
+  systemPreferences: { getMediaAccessStatus: vi.fn(() => 'granted'), askForMediaAccess: vi.fn(async () => true) },
+  screen: {
+    on: vi.fn(),
+    off: vi.fn(),
+    removeListener: vi.fn(),
+    getAllDisplays: () => [{ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1080 } }],
+    getPrimaryDisplay: () => ({ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1080 } }),
+    getDisplayMatching: () => ({ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1080 } }),
+    getCursorScreenPoint: () => ({ x: 0, y: 0 }),
+  },
   ipcMain: {
     on: harness.ipcOn,
+    off: vi.fn(),
     removeListener: vi.fn(),
     handle: (channel: string, handler: InvokeHandler) => {
       if (harness.handlers.has(channel)) throw new Error(`duplicate IPC handler ${channel}`)
@@ -355,7 +386,9 @@ vi.mock('electron', () => ({
   Menu: { setApplicationMenu: harness.menu.setApplicationMenu, buildFromTemplate: harness.menu },
   session: { defaultSession: {
     on: vi.fn(), cookies: harness.hostCookies,
-    setPermissionCheckHandler: vi.fn(), setPermissionRequestHandler: vi.fn(), webRequest: { onBeforeSendHeaders: harness.socketHeaders },
+    setPermissionCheckHandler: vi.fn(), setPermissionRequestHandler: vi.fn(),
+    setDisplayMediaRequestHandler: vi.fn(),
+    webRequest: { onBeforeSendHeaders: harness.socketHeaders },
   } },
   protocol: { registerSchemesAsPrivileged: vi.fn(), handle: harness.protocolHandle },
   powerMonitor: harness.powerMonitor,
@@ -414,7 +447,7 @@ vi.mock('../src/update-coordinator.ts', () => ({ DesktopUpdateCoordinator: class
     readonly bundledDshVersion?: string
   }) | undefined
   constructor(publish: (state: DesktopUpdateState) => DesktopUpdateState, beforeRestart: () => Promise<boolean>,
-    _updater: unknown, _enabled: unknown, _version: unknown, _downloadResult: unknown, channel: 'nightly' | 'stable' | 'develop',
+    _updater: unknown, enabled: (() => boolean) | undefined, _version: unknown, _downloadResult: unknown, channel: 'nightly' | 'stable' | 'develop',
     _discard?: unknown, feedState?: () => {
       readonly configVersion: string
       readonly unlocked: boolean
@@ -422,6 +455,7 @@ vi.mock('../src/update-coordinator.ts', () => ({ DesktopUpdateCoordinator: class
     }) {
     this.selectedChannel = channel
     this.feedState = feedState
+    harness.updateEnabled = enabled
     harness.prepareUpdate = beforeRestart
     harness.publishUpdate = publish
   }
@@ -524,6 +558,7 @@ beforeEach(() => {
   vi.stubEnv('DSH_DESKTOP_DEV_PROJECT_DIR', undefined)
   vi.stubEnv('DSH_DESKTOP_MANDATORY_UPDATE_CONFIG', undefined)
   vi.stubEnv('DSH_DESKTOP_UPDATE_JOURNAL_DIR', undefined)
+  vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', undefined)
   vi.stubEnv('DSH_CLIENT_VERSION', '1.2.3')
   harness.analyticsEnabled = true
 })
@@ -726,6 +761,7 @@ describe('desktop main startup', () => {
   })
 
   it('recovers invalid settings from the mandatory block without bypassing that block', async () => {
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
     configureTestAuthPopup(false)
     const path = join(harness.app.getPath('userData'), 'desktop', 'settings.json')
     writeFileSync(path, '{broken')
@@ -757,6 +793,7 @@ describe('desktop main startup', () => {
   })
 
   it('checks mandatory policy immediately after a successful channel switch', async () => {
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
     harness.embeddedPolicy = { origin: 'https://policy.example.com', allowedPageOrigins: ['https://downloads.example.com'] }
     const checked = Promise.withResolvers<undefined>()
     const request = vi.fn<typeof fetch>().mockImplementation(async (url, options) => {
@@ -999,6 +1036,7 @@ describe('desktop main startup', () => {
   })
 
   it.each(['missing-file', 'missing-field', 'disabled'] as const)('suppresses every test auth dialog for %s while continuing update checks', async (configuration) => {
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
     if (configuration === 'disabled') configureTestAuthPopup(false)
     if (configuration === 'missing-field') {
       configureTestAuthPopup(true)
@@ -1029,6 +1067,7 @@ describe('desktop main startup', () => {
   })
 
   it('checks updates from the application menu without offering disabled test authentication', async () => {
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
     configureTestAuthPopup(false)
     harness.embeddedPolicy = { origin: 'https://policy.example.com', authentication: 'feishu-test',
       allowedAuthOrigins: ['https://login.example.com'], allowedPageOrigins: ['https://downloads.example.com'] }
@@ -1050,6 +1089,7 @@ describe('desktop main startup', () => {
   })
 
   it.each([false, true])('retains anonymous production checks with popup permission %s', async (allow) => {
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
     configureTestAuthPopup(allow)
     harness.embeddedPolicy = { origin: 'https://policy.example.com', authentication: 'anonymous',
       allowedPageOrigins: ['https://downloads.example.com'] }
@@ -1065,6 +1105,7 @@ describe('desktop main startup', () => {
   })
 
   it('keeps a received mandatory decision when test cookies expire with popups disabled', async () => {
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
     configureTestAuthPopup(false)
     harness.embeddedPolicy = { origin: 'https://policy.example.com', authentication: 'feishu-test', allowedAuthOrigins: ['https://login.example.com'],
       allowedPageOrigins: ['https://downloads.example.com'], intervalMs: 1000, jitter: 0 }
@@ -1089,6 +1130,7 @@ describe('desktop main startup', () => {
   })
 
   it('shows one explained startup login before Host readiness and joins concurrent checks without reopening it', async () => {
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
     configureTestAuthPopup(true)
     harness.embeddedPolicy = { origin: 'https://policy.example.com', authentication: 'feishu-test', allowedAuthOrigins: ['https://login.example.com'],
       allowedPageOrigins: ['https://downloads.example.com'], intervalMs: 1000, jitter: 0 }
@@ -1133,6 +1175,7 @@ describe('desktop main startup', () => {
   })
 
   it.each(['returned', 'cancelled', 'failed'] as const)('requires explicit test login and handles %s without downloading', async (outcome) => {
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
     configureTestAuthPopup(true)
     harness.embeddedPolicy = { origin: 'https://policy.example.com', authentication: 'feishu-test', allowedAuthOrigins: ['https://login.example.com'],
       allowedPageOrigins: ['https://downloads.example.com'], intervalMs: 10_000, jitter: 0 }
@@ -1161,6 +1204,7 @@ describe('desktop main startup', () => {
   })
 
   it('does not open Feishu when the user declines test login', async () => {
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
     configureTestAuthPopup(true)
     harness.embeddedPolicy = { origin: 'https://policy.example.com', authentication: 'feishu-test', allowedAuthOrigins: ['https://login.example.com'],
       allowedPageOrigins: ['https://downloads.example.com'] }
@@ -1168,10 +1212,12 @@ describe('desktop main startup', () => {
     await readyForUpdate()
     harness.dialog.showMessageBox.mockResolvedValue({ response: 1 })
     await invoke(DESKTOP_IPC.updatesOpen, 'app')
+    expect(testAuth.constructed).toHaveBeenCalledOnce()
     expect(testAuth.login).not.toHaveBeenCalled()
   })
 
   it('does not require gateway login to download an already available ordinary update', async () => {
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
     harness.embeddedPolicy = { origin: 'https://policy.example.com', authentication: 'feishu-test', allowedAuthOrigins: ['https://login.example.com'],
       allowedPageOrigins: ['https://downloads.example.com'] }
     vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(async () =>
@@ -1185,6 +1231,7 @@ describe('desktop main startup', () => {
   })
 
   it('retains the embedded block and running Host after expired test login is cancelled', async () => {
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
     configureTestAuthPopup(true)
     harness.embeddedPolicy = { origin: 'https://policy.example.com', authentication: 'feishu-test', allowedAuthOrigins: ['https://login.example.com'],
       allowedPageOrigins: ['https://downloads.example.com'], intervalMs: 1000, jitter: 0 }
@@ -1594,7 +1641,8 @@ describe('desktop main startup', () => {
   it.each([
     ['darwin', 'Command+,'],
     ['win32', 'Control+,'],
-  ] as const)('gates Settings menu availability across welcome, workspace, window restore, sign-out, and mandatory updates (%s)', async (platform, expectedAccelerator) => {
+  ] as const)('skips the official welcome window and gates Settings menu across startup, workspace, window restore, sign-out, and mandatory updates (%s)', async (platform, expectedAccelerator) => {
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
     vi.spyOn(process, 'platform', 'get').mockReturnValue(platform)
     harness.embeddedPolicy = { origin: 'https://policy.example.com', allowedPageOrigins: ['https://downloads.example.com'] }
     const policyFetch = vi.fn<typeof fetch>()
@@ -1605,16 +1653,12 @@ describe('desktop main startup', () => {
     harness.prepared.resolve()
     await harness.hostStarted.promise
     const host = harness.hosts[0]!
-    host.fetch.mockResolvedValueOnce(Response.json({ loggedIn: false, hasApiKey: false, writable: true, localePreference: null, themePreference: 'system' }))
-    host.ready.resolve()
-    await vi.waitFor(() => { expect(harness.windows).toHaveLength(2) })
     const mainWindow = harness.windows[0]!
-    const welcomeWindow = harness.windows[1]!
+    const settingsItem = () => applicationMenuItems().find(item => item.id === 'dsh-settings-open')!
     const registered = await Promise.resolve(invoke(DESKTOP_IPC.shortcutsGet, 'app', [
       { id: 'settings.open', defaults: { 'desktop:macos': { code: 'Comma', modifiers: ['primary'] }, 'desktop:windows': { code: 'Comma', modifiers: ['primary'] } } },
     ])) as { revision: string }
 
-    const settingsItem = () => applicationMenuItems().find(item => item.id === 'dsh-settings-open')!
     expect(settingsItem()).toMatchObject({ label: en.settingsMenu, enabled: false, accelerator: expectedAccelerator })
     mainWindow.show.mockClear()
     mainWindow.webContents.send.mockClear()
@@ -1622,7 +1666,12 @@ describe('desktop main startup', () => {
     expect(mainWindow.show).not.toHaveBeenCalled()
     expect(mainWindow.webContents.send).not.toHaveBeenCalled()
 
-    await harness.handlers.get(WELCOME_IPC.skip)!({ sender: welcomeWindow.webContents, senderFrame: welcomeWindow.webContents.mainFrame })
+    host.fetch.mockResolvedValueOnce(Response.json({ loggedIn: false, hasApiKey: false, writable: true, localePreference: null, themePreference: 'system' }))
+    host.ready.resolve()
+    await mainWindow.shown.promise
+    await vi.waitFor(() => { expect(settingsItem().enabled).toBe(true) })
+    expect(harness.windows).toHaveLength(1)
+    expect(harness.handlers.has(WELCOME_IPC.skip)).toBe(false)
     expect(settingsItem()).toMatchObject({ label: en.settingsMenu, enabled: true, accelerator: expectedAccelerator })
 
     mainWindow.minimized = true
@@ -1640,15 +1689,12 @@ describe('desktop main startup', () => {
       kind: 'menu', commandId: 'settings.open', revision: registered.revision,
     })
 
-    host.fetch.mockResolvedValueOnce(Response.json({ loggedIn: false, hasApiKey: false }))
     harness.publishAccount({ status: 'credential-stored', attempt: null, links: { usageUrl: '', topUpUrl: '' } })
     harness.publishAccount({ status: 'signed-out', attempt: null, links: { usageUrl: '', topUpUrl: '' } })
-    await vi.waitFor(() => { expect(settingsItem().enabled).toBe(false) })
-    expect(harness.windows.length).toBeGreaterThanOrEqual(3)
-    const reopenedWelcome = harness.windows[2]!
-    await harness.handlers.get(WELCOME_IPC.skip)!({
-      sender: reopenedWelcome.webContents, senderFrame: reopenedWelcome.webContents.mainFrame,
-    })
+    harness.expireAccount()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(harness.windows).toHaveLength(1)
+    expect(harness.handlers.has(WELCOME_IPC.skip)).toBe(false)
     expect(settingsItem().enabled).toBe(true)
 
     policyFetch.mockResolvedValueOnce(Response.json({ code: 40005,
@@ -1669,12 +1715,17 @@ describe('desktop main startup', () => {
     expect(harness.connectWelcome).toHaveBeenCalledWith(`${protocol}//127.0.0.1:3080/`, 'dsh-desktop-session=test-private')
     expect(harness.removeLegacyHostCookies).toHaveBeenCalledWith(harness.hostCookies, `${protocol}//127.0.0.1:3080/`)
     const handler = harness.socketHeaders.mock.calls[0]![1] as (
-      details: { url: string; webContentsId: number; requestHeaders: Record<string, string> },
+      details: { url: string; webContentsId: number; frame?: unknown; requestHeaders: Record<string, string> },
       callback: (result: unknown) => void,
     ) => void
     const callback = vi.fn()
     const socketProtocol = protocol === 'https:' ? 'wss:' : 'ws:'
-    const details = { url: `${socketProtocol}//127.0.0.1:3080/api/remote.mux`, webContentsId: 42, requestHeaders: { Origin: 'dsh-app://app' } }
+    const details = {
+      url: `${socketProtocol}//127.0.0.1:3080/api/remote.mux`,
+      webContentsId: 42,
+      frame: harness.windows[0]!.webContents.mainFrame,
+      requestHeaders: { Origin: 'dsh-app://app' },
+    }
     handler(details, callback)
     expect(callback).toHaveBeenLastCalledWith({ requestHeaders: {
       origin: `${protocol}//127.0.0.1:3080`, cookie: 'dsh-desktop-session=test-private', 'sec-fetch-site': 'same-origin',
@@ -1683,10 +1734,12 @@ describe('desktop main startup', () => {
     expect(callback).toHaveBeenLastCalledWith({ cancel: true })
     handler({ ...details, webContentsId: 43 }, callback)
     expect(callback).toHaveBeenLastCalledWith({})
+    handler({ ...details, frame: { url: 'dsh-app://app/subframe' } }, callback)
+    expect(callback).toHaveBeenLastCalledWith({})
     handler({ ...details, url: `${socketProtocol}//127.0.0.1:9999/api/remote.mux` }, callback)
-    expect(callback).toHaveBeenLastCalledWith({})
+    expect(callback).toHaveBeenLastCalledWith({ cancel: true })
     handler({ ...details, url: `${socketProtocol === 'wss:' ? 'ws:' : 'wss:'}//127.0.0.1:3080/api/remote.mux` }, callback)
-    expect(callback).toHaveBeenLastCalledWith({})
+    expect(callback).toHaveBeenLastCalledWith({ cancel: true })
   })
 
   it('logs a legacy Host cookie cleanup failure without blocking boot', async () => {
@@ -2019,6 +2072,7 @@ describe('desktop main startup', () => {
   })
 
   it('cancels a pending Linux close when a second launch activates the mandatory update', async () => {
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
     vi.stubGlobal('process', { ...process, platform: 'linux' })
     harness.embeddedPolicy = { origin: 'https://policy.example.com', allowedPageOrigins: ['https://downloads.example.com'] }
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ code: 40005, data: {
@@ -2044,6 +2098,7 @@ describe('desktop main startup', () => {
   })
 
   it('hides a macOS owner with a mandatory view without quitting or stopping the Host', async () => {
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
     vi.stubGlobal('process', { ...process, platform: 'darwin' })
     harness.embeddedPolicy = { origin: 'https://policy.example.com', allowedPageOrigins: ['https://downloads.example.com'] }
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ code: 40005, data: {
@@ -2146,7 +2201,7 @@ describe('desktop main startup', () => {
     await harness.quitCompleted.promise
   })
 
-  it.each(['hidden', 'minimized', 'destroyed'])('restores only a destroyed welcome window after cancelling quit (%s)', async (state) => {
+  it.each(['hidden', 'minimized', 'destroyed'])('enters workspace directly without welcome and does not open welcome after cancelling quit (%s)', async (state) => {
     vi.stubGlobal('process', { ...process, platform: 'linux' })
     await import('../src/main.ts')
     await harness.preparing.promise
@@ -2155,23 +2210,28 @@ describe('desktop main startup', () => {
     const host = harness.hosts[0]!
     host.fetch.mockResolvedValueOnce(Response.json({ loggedIn: false, hasApiKey: false, writable: true, localePreference: null, themePreference: 'system' }))
     host.ready.resolve()
-    await vi.waitFor(() => { expect(harness.windows).toHaveLength(2) })
-    const welcome = harness.windows[1]!
-    welcome.visible = state !== 'hidden'
-    welcome.minimized = state === 'minimized'
-    welcome.show.mockClear()
-    welcome.focus.mockClear()
+    const mainWindow = harness.windows[0]!
+    await mainWindow.shown.promise
+    expect(harness.windows).toHaveLength(1)
+    expect(harness.handlers.has(WELCOME_IPC.skip)).toBe(false)
+    mainWindow.visible = state !== 'hidden'
+    mainWindow.minimized = state === 'minimized'
+    mainWindow.show.mockClear()
+    mainWindow.focus.mockClear()
     host.inspectQuit.mockRejectedValueOnce(new Error('inspection timed out'))
     harness.dialog.showMessageBox.mockResolvedValueOnce({ response: 1, checkboxChecked: false })
-    if (state === 'destroyed') welcome.destroy()
-    else harness.app.quit()
+    if (state === 'destroyed') {
+      mainWindow.destroy()
+      harness.app.emit('window-all-closed')
+    } else {
+      harness.app.quit()
+    }
     await vi.advanceTimersByTimeAsync(0)
     expect(harness.dialog.showMessageBox).toHaveBeenCalledOnce()
     expect(host.stop).not.toHaveBeenCalled()
-    expect(welcome.show).not.toHaveBeenCalled()
-    expect(welcome.focus).not.toHaveBeenCalled()
-    expect(harness.windows).toHaveLength(state === 'destroyed' ? 3 : 2)
-    if (state === 'destroyed') expect(harness.windows[2]!.isDestroyed()).toBe(false)
+    expect(mainWindow.show).not.toHaveBeenCalled()
+    expect(mainWindow.focus).not.toHaveBeenCalled()
+    expect(harness.windows).toHaveLength(1)
   })
 
   it.each(['visible', 'hidden', 'minimized'])('parents the Linux quit prompt only to a visible workspace (%s)', async (state) => {
@@ -2363,7 +2423,53 @@ describe('desktop main startup', () => {
     await harness.quitCompleted.promise
   })
 
+  it('skips automatic update and mandatory policy network checks by default when AVENLO_DESKTOP_AUTO_UPDATE is unset', async () => {
+    vi.stubEnv('DSH_DESKTOP_UPDATE_CHECK_INTERVAL_MS', '1000')
+    vi.stubEnv('DSH_DESKTOP_UPDATE_CHECK_MAX_BACKOFF_MS', '4000')
+    vi.stubEnv('DSH_DESKTOP_UPDATE_CHECK_JITTER', '0')
+    harness.embeddedPolicy = { origin: 'https://policy.example.com', authentication: 'feishu-test',
+      allowedAuthOrigins: ['https://login.example.com'], allowedPageOrigins: ['https://downloads.example.com'],
+      intervalMs: 1000, jitter: 0 }
+    const request = vi.fn<typeof fetch>()
+    vi.stubGlobal('fetch', request)
+    await readyForUpdate()
+    await vi.advanceTimersByTimeAsync(0)
+    harness.windows[0]!.emit('focus')
+    harness.powerMonitor.emit('resume')
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(harness.updateCheck).not.toHaveBeenCalled()
+    expect(request).not.toHaveBeenCalled()
+    expect(testAuth.constructed).not.toHaveBeenCalled()
+  })
+
+  it('prevents manual update checks, channel switches, and feishu-test policy requests from bypassing disabled auto-update', async () => {
+    const resources = mkdtempSync(join(tmpdir(), 'dsh-main-update-disabled-'))
+    onTestFinished(() => { rmSync(resources, { recursive: true, force: true }) })
+    writeFileSync(join(resources, 'app-update.yml'), 'provider: generic\nurl: https://updates.example.com\n')
+    vi.stubGlobal('process', { ...process, platform: 'win32', arch: 'x64', resourcesPath: resources })
+    vi.stubEnv('DSH_DESKTOP_UPDATE_CHECK_INTERVAL_MS', '1000')
+    vi.stubEnv('DSH_DESKTOP_UPDATE_CHECK_MAX_BACKOFF_MS', '4000')
+    vi.stubEnv('DSH_DESKTOP_UPDATE_CHECK_JITTER', '0')
+    configureTestAuthPopup(true)
+    harness.embeddedPolicy = { origin: 'https://policy.example.com', authentication: 'feishu-test',
+      allowedAuthOrigins: ['https://login.example.com'], allowedPageOrigins: ['https://downloads.example.com'],
+      intervalMs: 1000, jitter: 0 }
+    const request = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ error: { code: 'UNAUTHENTICATED' } }, { status: 401 }))
+    vi.stubGlobal('fetch', request)
+    await readyForUpdate()
+    expect(harness.updateEnabled?.()).toBe(false)
+    expect(testAuth.constructed).not.toHaveBeenCalled()
+    await invoke(DESKTOP_IPC.updatesOpen, 'app')
+    await invoke(DESKTOP_IPC.updatesChannelUnlock, 'app')
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(request).not.toHaveBeenCalled()
+    expect(testAuth.login).not.toHaveBeenCalled()
+    expect(testAuth.constructed).not.toHaveBeenCalled()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
   it('shares the failed-check deadline across focus and resume, while explicit checks reset polling', async () => {
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
     vi.stubEnv('DSH_DESKTOP_UPDATE_CHECK_INTERVAL_MS', '1000')
     vi.stubEnv('DSH_DESKTOP_UPDATE_CHECK_MAX_BACKOFF_MS', '4000')
     vi.stubEnv('DSH_DESKTOP_UPDATE_CHECK_JITTER', '0')
@@ -2393,6 +2499,7 @@ describe('desktop main startup', () => {
   })
 
   it('blocks subsequent product operations without stopping the Host and clears only on a fresh no-force policy', async () => {
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
     harness.embeddedPolicy = { origin: 'https://policy.example.com',
       allowedPageOrigins: ['https://downloads.example.com'], intervalMs: 10_000, jitter: 0 }
     vi.stubEnv('DSH_DESKTOP_MANDATORY_UPDATE_CONFIG', '{invalid environment override}')
@@ -2519,6 +2626,7 @@ describe('desktop main startup', () => {
   })
 
   it('keeps policy failures silent while an ordinary update proceeds', async () => {
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
     harness.embeddedPolicy = { origin: 'https://policy.example.com',
       allowedPageOrigins: ['https://downloads.example.com'] }
     vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(async () =>
@@ -2534,6 +2642,7 @@ describe('desktop main startup', () => {
   })
 
   it('does not wait for a pending policy request before proceeding with an ordinary update', async () => {
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
     harness.embeddedPolicy = { origin: 'https://policy.example.com',
       allowedPageOrigins: ['https://downloads.example.com'] }
     const policy = Promise.withResolvers<Response>()
@@ -2552,6 +2661,7 @@ describe('desktop main startup', () => {
   })
 
   it('lets a confirmed mandatory policy preempt an ordinary result dialog', async () => {
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
     harness.embeddedPolicy = { origin: 'https://policy.example.com',
       allowedPageOrigins: ['https://downloads.example.com'] }
     const policy = Promise.withResolvers<Response>()
@@ -2584,6 +2694,7 @@ describe('desktop main startup', () => {
   })
 
   it.each([false, true])('handles a deferred authentication failure with popup permission %s', async (allow) => {
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
     configureTestAuthPopup(allow)
     harness.embeddedPolicy = { origin: 'https://policy.example.com', authentication: 'feishu-test', allowedAuthOrigins: ['https://login.example.com'],
       allowedPageOrigins: ['https://downloads.example.com'], intervalMs: 10_000, jitter: 0 }
@@ -2787,6 +2898,7 @@ describe('desktop main startup', () => {
   it.each([false, true])('waits for macOS to leave fullscreen before installation confirmation, mandatory: %s', async (mandatory) => {
     vi.stubGlobal('process', { ...process, platform: 'darwin' })
     if (mandatory) {
+      vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
       harness.embeddedPolicy = { origin: 'https://policy.example.com', allowedPageOrigins: ['https://downloads.example.com'] }
       vi.stubGlobal('fetch', vi.fn(async () => Response.json({ code: 40005, data: {
         show_content: { title: 'Update required', detail: 'Please update' }, desktop_app_link: 'https://downloads.example.com/',
@@ -2842,6 +2954,7 @@ describe('desktop main startup', () => {
   it.each([false, true])('cancels installation when the fullscreen product window closes, mandatory: %s', async (mandatory) => {
     vi.stubGlobal('process', { ...process, platform: 'darwin' })
     if (mandatory) {
+      vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
       harness.embeddedPolicy = { origin: 'https://policy.example.com', allowedPageOrigins: ['https://downloads.example.com'] }
       vi.stubGlobal('fetch', vi.fn(async () => Response.json({ code: 40005, data: {
         show_content: { title: 'Update required', detail: 'Please update' }, desktop_app_link: 'https://downloads.example.com/',
@@ -2916,6 +3029,7 @@ describe('desktop main startup', () => {
   }
 
   it.each(['inspection', 'dialog'] as const)('closes the main window and cancels the pending quit %s when the installer quits Electron', async (pendingPhase) => {
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
     harness.embeddedPolicy = { origin: 'https://policy.example.com', allowedPageOrigins: ['https://downloads.example.com'] }
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ code: 40005, data: {
       show_content: { title: 'Update required', detail: 'Please update' }, desktop_app_link: 'https://downloads.example.com/',
@@ -2959,6 +3073,7 @@ describe('desktop main startup', () => {
 
   it.each([false, true])('restores a cleanly stopped Host after installer failure and retains mandatory blocking: %s', async (mandatory) => {
     if (mandatory) {
+      vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
       harness.embeddedPolicy = { origin: 'https://policy.example.com', allowedPageOrigins: ['https://downloads.example.com'] }
       vi.stubGlobal('fetch', vi.fn(async () => Response.json({ code: 40005, data: {
         show_content: { title: 'Update required', detail: 'Please update' }, desktop_app_link: 'https://downloads.example.com/',
@@ -2997,6 +3112,7 @@ describe('desktop main startup', () => {
 
   it.each([false, true])('restores a confirmed non-graceful exit without approving installation, mandatory: %s', async (mandatory) => {
     if (mandatory) {
+      vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
       harness.embeddedPolicy = { origin: 'https://policy.example.com', allowedPageOrigins: ['https://downloads.example.com'] }
       vi.stubGlobal('fetch', vi.fn(async () => Response.json({ code: 40005, data: {
         show_content: { title: 'Update required', detail: 'Please update' }, desktop_app_link: 'https://downloads.example.com/',
@@ -3280,6 +3396,7 @@ describe('desktop main startup', () => {
 
   it.each([{ rejectCleanup: false, stuck: false }, { rejectCleanup: true, stuck: false },
     { rejectCleanup: true, stuck: true }])('waits for the diagnostic Worker (policy rejects=$rejectCleanup, stuck=$stuck)', async ({ rejectCleanup, stuck }) => {
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
     harness.embeddedPolicy = { origin: 'https://policy.example.com', authentication: 'feishu-test',
       allowedAuthOrigins: ['https://login.example.com'], allowedPageOrigins: ['https://downloads.example.com'] }
     vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(async () =>

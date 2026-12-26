@@ -149,8 +149,8 @@ export class DesktopMandatoryUpdatePolicy {
     private readonly config: DesktopPolicyConfig,
     private readonly identity: DesktopPolicyIdentity,
     private readonly publish: (state: DesktopPolicyState) => void,
-    private readonly request: typeof fetch = fetch,
-    private readonly client: () => AccountClientMetadata,
+    private readonly request?: typeof fetch,
+    private readonly client: () => AccountClientMetadata = () => ({ version: '0.0.0', locale: 'en', timezoneOffsetSeconds: 0 }),
     private readonly random: () => number = Math.random,
   ) {
     if (valid(this.client().version) === null || valid(identity.bundledDshVersion) === null
@@ -177,6 +177,8 @@ export class DesktopMandatoryUpdatePolicy {
    */
   check(scenario: string, manual = false): Promise<DesktopPolicyState> {
     if (this.disposed) return Promise.reject(new Error('desktop policy: disposed'))
+    if (this.request === undefined) return Promise.resolve(this.current)
+    const transport = this.request
     if (this.pending !== undefined) return this.pendingChannel === this.identity.channel
       ? this.pending : this.pending.then(() => this.check(scenario, true))
     if (!manual && Date.now() < this.nextCheck) return Promise.resolve(this.current)
@@ -192,7 +194,7 @@ export class DesktopMandatoryUpdatePolicy {
       try {
         const url = new URL('/api/v0/check_client_update', this.config.origin)
         url.searchParams.set('scenario', scenario)
-        const response = await this.request(url, { headers: this.requestHeaders(channel), signal: controller.signal,
+        const response = await transport(url, { headers: this.requestHeaders(channel), signal: controller.signal,
           credentials: this.config.authentication === 'feishu-test' ? 'include' : 'omit', cache: 'no-store', redirect: 'error' })
         const body: unknown = await response.json()
         if (this.config.authentication === 'feishu-test' && response.status === 401

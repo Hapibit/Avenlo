@@ -194,6 +194,8 @@ function computeQuantileLevel(value: number, thresholds: readonly [number, numbe
  * Compute discrete P25/P50/P75 thresholds for active calendar days.
  * Falls back to linear quartiles of `max` when fewer than 4 active days exist so small datasets
  * still render clear contrast.
+ * @param activeTotals - Daily total token counts across active days.
+ * @returns Ascending `[p25, p50, p75]` quantile threshold tuple.
  */
 export function computeHeatmapThresholds(activeTotals: readonly number[]): readonly [number, number, number] {
   const positives = activeTotals.filter(n => n > 0).sort((a, b) => a - b)
@@ -430,13 +432,20 @@ export class TokenUsageStore {
 
   constructor(private readonly coreDb: AvenloCoreDbPort) {}
 
-  /** Subscribe to local write notifications (coalescing is handled by the Remote stream layer). */
+  /**
+   * Subscribe to local write notifications (coalescing is handled by the Remote stream layer).
+   * @param listener - Callback invoked after each committed ledger mutation.
+   * @returns Unsubscribe function that removes the listener.
+   */
   subscribe(listener: () => void): () => void {
     this.listeners.add(listener)
     return () => { this.listeners.delete(listener) }
   }
 
-  /** Current monotonic local write revision. */
+  /**
+   * Current monotonic local write revision.
+   * @returns Incrementing integer revision bumped on every committed write.
+   */
   getRevision(): number {
     return this.revision
   }
@@ -446,7 +455,11 @@ export class TokenUsageStore {
     for (const listener of this.listeners) listener()
   }
 
-  /** Record one direct cross-surface sample (QQ, Voice, Surf, Companion). */
+  /**
+   * Record one direct cross-surface sample (QQ, Voice, Surf, Companion).
+   * @param input - Raw token usage sample to normalize and upsert.
+   * @returns `true` if a non-empty sample was committed to SQLite; otherwise `false`.
+   */
   recordSample(input: TokenUsageRecordInput): boolean {
     const sample = normalizeTokenUsageSample(input)
     if (sample === null) return false
@@ -477,6 +490,10 @@ export class TokenUsageStore {
    * Record one live `session/event` sample without advancing the contiguous backfill cursor.
    * Deduplicates against both the backfill watermark (`last_seq`) and `token_usage_live_events`
    * so out-of-order live events never cause earlier un-backfilled events to be skipped.
+   * @param sessionId - Persisted session identifier.
+   * @param seq - Non-negative monotonic event sequence number within the session.
+   * @param sample - Normalized token usage sample extracted from the event.
+   * @returns `true` if the event was newly recorded; `false` if invalid, duplicate, or unavailable.
    */
   recordLiveSessionEvent(
     sessionId: string,
@@ -514,7 +531,11 @@ export class TokenUsageStore {
     return written
   }
 
-  /** Read the last ingested sequence cursor for a persisted session. */
+  /**
+   * Read the last ingested sequence cursor for a persisted session.
+   * @param sessionId - Persisted session identifier.
+   * @returns Stored cursor `{ revision, lastSeq }`, or `null` if unseen or table missing.
+   */
   getSessionCursor(sessionId: string): TokenUsageSessionCursor | null {
     return this.coreDb.withRead((_db, prepare) => {
       const hasTable = prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'token_usage_session_cursor'").get() !== undefined
@@ -531,6 +552,12 @@ export class TokenUsageStore {
   /**
    * Atomically advance a session's ingestion cursor and upsert only events strictly newer than `last_seq`.
    * Prevents live `session/event` listeners and deferred persistence backfills from ever double-counting.
+   * @param sessionId - Persisted session identifier.
+   * @param revision - Latest session persistence revision string.
+   * @param maxSeenSeq - Highest event sequence number observed during this read pass.
+   * @param entries - Sequenced token usage samples extracted from newly read events.
+   * @param nowMs - Optional write timestamp in Unix milliseconds (defaults to `Date.now()`).
+   * @returns Number of newly applied usage samples.
    */
   recordSessionEvents(
     sessionId: string,
@@ -591,6 +618,8 @@ export class TokenUsageStore {
   /**
    * Idempotently fold historical rows from `companion_surf_log` (when present in the same SQLite DB)
    * into `source = 'surf', estimated = 1` using a monotonic cursor on `id`.
+   * @param nowMs - Optional fallback timestamp in Unix milliseconds (defaults to `Date.now()`).
+   * @returns Number of surf log rows folded into `token_usage_daily`.
    */
   syncSurfLogRows(nowMs = Date.now()): number {
     const synced = this.coreDb.withImmediateTx((db, prepare) => {
@@ -628,7 +657,12 @@ export class TokenUsageStore {
     return synced
   }
 
-  /** Query the contiguous 90/180/365-day token overview, quantile heatmap, streaks, and breakdowns. */
+  /**
+   * Query the contiguous 90/180/365-day token overview, quantile heatmap, streaks, and breakdowns.
+   * @param query - Optional range, surface filter, and caller timezone offset.
+   * @param opts - Optional evaluation clock (`nowMs`) and backfill-in-progress indicator.
+   * @returns Aggregated overview payload for the requested window and surface filter.
+   */
   queryOverview(
     query: TokenUsageOverviewQuery = {},
     opts: { readonly nowMs?: number; readonly backfilling?: boolean } = {},
@@ -765,7 +799,11 @@ export class TokenUsageStore {
     }
   }
 
-  /** Query exact per-model and per-surface drill-down for one clicked calendar day (`YYYY-MM-DD`). */
+  /**
+   * Query exact per-model and per-surface drill-down for one clicked calendar day (`YYYY-MM-DD`).
+   * @param day - Valid `YYYY-MM-DD` calendar day string.
+   * @returns Totals plus per-model and per-surface breakdowns for that day.
+   */
   queryDayDetail(day: string): TokenUsageDayDetail {
     if (!isValidCalendarDay(day)) {
       throw new RangeError(`Invalid calendar day: "${day}" (expected YYYY-MM-DD)`)

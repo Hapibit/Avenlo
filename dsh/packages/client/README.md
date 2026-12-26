@@ -109,6 +109,15 @@ The kernel packages boot and serve the page; the UI feature packages present it.
 | [`ui-context-menu/`](ui-context-menu/README.md) | Typed, plugin-extensible right-click context menus with captured targets | `ctx.contextMenus` |
 | [`ui-file-actions/`](ui-file-actions/README.md) | Original-file download/save and image clipboard actions for Web and Desktop | `ctx.fileActions` |
 | [`ui-file-drag/`](ui-file-drag/README.md) | Application-scoped file drag transfers and localized failure feedback | `ctx.fileDrag` |
+| [`ui-avenlo-brand/`](ui-avenlo-brand/README.md) | Supplies self-drawn Avenlo geometric star-mark and wordmark brand SVGs for sidebar and blank conversation hero | — |
+| [`ui-avenlo-kit/`](ui-avenlo-kit/README.md) | Shared Avenlo browser UI kit (Mermaid preview, SelectMenu, ActionMenu, RangeField, KaTeX helper, Avenlo controls, and client hooks) | — |
+| [`ui-avenlo-memory/`](ui-avenlo-memory/README.md) | Presents the Companion living dashboard, persona/traits editor, memory book, health audit, FSRS-6 review, personal todos, and silence switch | — |
+| [`ui-avenlo-observation/`](ui-avenlo-observation/README.md) | Mounts the computer-observation privacy capsule, Skydive voice-and-control surface, and observation/ambient settings page | — |
+| [`ui-avenlo-knowledge/`](ui-avenlo-knowledge/README.md) | Provides the Session-header knowledge popover, turn PDF citations, and RAGLite/Codfish/RAGFlow settings | — |
+| [`ui-avenlo-pet/`](ui-avenlo-pet/README.md) | Manages desktop pet settings, proactive/organizer controls, browser floating carrier, and native Electron bridge | — |
+| [`ui-avenlo-graph/`](ui-avenlo-graph/README.md) | Embeds the right-sidebar and main-pane React Flow `.graph.json` workbench with Session selection sync | — |
+| [`ui-avenlo-explain/`](ui-avenlo-explain/README.md) | Renders sandboxed interactive explanation widget cards (`avenlo-explain`) and tool rows (`avenlo_explain_widget`) | — |
+| [`ui-avenlo-support/`](ui-avenlo-support/README.md) | Replaces the account launcher on `settings.launcher` with a local Settings, API Key, Help, clipboard Feedback, and About menu | — |
 
 -----
 

@@ -92,9 +92,13 @@ export interface OutputBudgetPoolManagerOptions {
 
 /** 输出 Token 预算池耗尽时在 `agent/pre-step` 抛出的规范错误。 */
 export class OutputBudgetExceededError extends LlmError {
+  /** 触发超限的根会话标识。 */
   readonly rootSessionId: string
+  /** 当前被阻断的会话标识（根会话或其子会话）。 */
   readonly sessionId: string
+  /** 预算池配置的输出 token 上限。 */
   readonly limitTokens: number
+  /** 预算池当前累计已消耗的输出 token 数。 */
   readonly usedTokens: number
 
   constructor(params: {
@@ -170,6 +174,8 @@ function extractUserMessageText(message: UserMessage): string {
 
 /**
  * 从一批用户消息中提取最后一条人类消息末尾携带的有效输出预算指令。
+ * @param messages - 待扫描的用户消息列表。
+ * @returns 命中的预算上限与对应消息标识；无有效指令时返回 `undefined`。
  */
 export function extractOutputBudgetDirectiveFromMessages(
   messages: readonly UserMessage[],
@@ -341,7 +347,10 @@ export class OutputBudgetPoolManager implements OutputBudgetService {
     return snap
   }
 
-  /** 记录会话的父子谱系边，供后续多级递归追溯使用。 */
+  /**
+   * 记录会话的父子谱系边，供后续多级递归追溯使用。
+   * @param session - 包含父会话信息的会话视图。
+   */
   recordLineage(session: BudgetSessionLike): void {
     const parentId = readParentSessionId(session.header)
     if (parentId !== undefined && parentId !== session.id) {
@@ -351,6 +360,8 @@ export class OutputBudgetPoolManager implements OutputBudgetService {
 
   /**
    * 尝试将指定会话（含任意深度子代理与 fork 子会话）递归挂载到其所属的祖先预算池。
+   * @param session - 待挂载的会话视图。
+   * @returns 挂载后的预算池只读快照；未命中祖先预算池时返回 `undefined`。
    */
   attachSession(session: BudgetSessionLike): OutputBudgetPoolSnapshot | undefined {
     this.recordLineage(session)
@@ -373,6 +384,9 @@ export class OutputBudgetPoolManager implements OutputBudgetService {
 
   /**
    * 消费 `session/event`：更新根会话预算指令、按单调 `seq` 幂等扣减输出 token，或在 `llm/retry-started` 时回滚暂扣样本。
+   * @param session - 产生事件的会话视图。
+   * @param event - 会话事件。
+   * @returns 更新后的预算池只读快照；未关联池或非目标事件时返回 `undefined`。
    */
   observeSessionEvent(session: BudgetSessionLike, event: SessionEvent): OutputBudgetPoolSnapshot | undefined {
     this.recordLineage(session)
@@ -432,6 +446,8 @@ export class OutputBudgetPoolManager implements OutputBudgetService {
 
   /**
    * `agent/pre-step` 门控入口：根会话先识别新预算指令并创建/重置池；随后若所属池已耗尽则抛出 {@link OutputBudgetExceededError}。
+   * @param agent - 即将执行下一步的 Agent 实例。
+   * @param messages - 本轮输入的用户消息列表。
    */
   checkOrUpdateOnPreStep(agent: Pick<Agent, 'session'>, messages: readonly UserMessage[]): void {
     this.recordLineage(agent.session)
@@ -491,6 +507,7 @@ export class OutputBudgetPoolManager implements OutputBudgetService {
   /**
    * 在会话销毁时立即回收死子会话的挂载与水位线条目（严格保留 `usedTokens` 不回滚）；
    * 若根会话先销毁但仍有存活子代理则保活预算池，待最后一个存活子代理销毁后自动清池。
+   * @param sessionId - 已销毁的会话标识。
    */
   handleSessionDisposed(sessionId: string): void {
     const isDead = this.isSessionLive === undefined || !this.isSessionLive(sessionId)
@@ -532,7 +549,10 @@ export class OutputBudgetPoolManager implements OutputBudgetService {
     }
   }
 
-  /** 当前 `sessionToRoot` 映射表中的活跃条目数（供零泄漏单测校验）。 */
+  /**
+   * 获取当前 `sessionToRoot` 映射表中的活跃条目数（供零泄漏单测校验）。
+   * @returns 已映射的活跃会话数量。
+   */
   trackedSessionMappingCount(): number {
     return this.sessionToRoot.size
   }

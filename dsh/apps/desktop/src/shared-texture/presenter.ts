@@ -385,8 +385,8 @@ export class DesktopSharedTexturePresenter {
       this.adapter = undefined
     }
     const run = (async () => {
-      if (previous !== undefined) await previous.catch((_error: unknown) => {
-        // The previous caller receives its failure; this cleanup must still release its resources.
+      if (previous !== undefined) await previous.catch((error: unknown) => {
+        console.warn('desktop shared-texture: previous cleanup failed before reset', error)
       })
       this.adapterProbe?.controller.abort()
       for (const { sent } of [...this.sent.values()]) sent.abandon()

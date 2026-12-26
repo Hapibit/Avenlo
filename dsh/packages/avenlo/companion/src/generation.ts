@@ -10,6 +10,7 @@ import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { lifeReadAnchor, projectBodyForModel, projectLifeForModel, renderTaskContexts, resolveLifeRange } from './context.ts'
 import type { LifeReadQuery, TaskContextRequest, TaskContextView } from './context.ts'
 import { formatDailyCrossSurfacePromptBlocks, readDailyCrossSurfaceDigest } from './daily-cross-surface-digest.ts'
+import { CompanionGenerationFailure } from './generation-failure.ts'
 import { calendarDate, periodKey } from './life.ts'
 import type { DayPlan, DiaryEntry, HomeSchedule, LifeCommand, Review } from './life.ts'
 import {
@@ -47,16 +48,7 @@ import {
   resolvePositiveTimeoutMs,
 } from './shared.ts'
 
-/** 结构化后端静默生成失败错误，携带可读消息与机器判别错误码。 */
-export class CompanionGenerationFailure extends Error {
-  /** 可选机器判别错误码。 */
-  readonly code?: string
-  constructor(message: string, code?: string) {
-    super(message)
-    this.name = 'CompanionGenerationFailure'
-    if (code !== undefined) this.code = code
-  }
-}
+export { CompanionGenerationFailure }
 
 /**
  * 检查目标根 Agent 当前是否具备可用的模型路由与无受限通道（非计划模式）。

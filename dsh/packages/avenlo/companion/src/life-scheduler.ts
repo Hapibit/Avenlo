@@ -60,18 +60,9 @@ import {
   resolvePositiveTimeoutMs,
 } from './shared.ts'
 
-export { COMPANION_SCHEDULE_PREFIX } from './life-scheduler-probes.ts'
+import type {} from '@deepseek-ai/dsh-plugin-state'
 
-declare module '@deepseek-ai/cordis' {
-  interface Events {
-    /**
-     * Broadcast when an opt-in scheduled companion diary or dayplan commits cleanly.
-     * @param info - Committed root Session identity and generated artifact kind.
-     * @mode emit
-     */
-    'avenlo/companion-life-generated'(info: { sessionId: string; kind: 'diary' | 'dayplan' }): void
-  }
-}
+export { COMPANION_SCHEDULE_PREFIX } from './life-scheduler-probes.ts'
 
 export type {
   CompanionScheduleSkipReason,

@@ -119,6 +119,8 @@ interface PrunedEntry {
   readonly charsBefore: number
   /** Replacement text size in Unicode code points. */
   readonly charsAfter: number
+  /** Absolute path to the spilled full output file when reversible disk offloading occurred. */
+  readonly spillPath?: string
 }
 ```
 
@@ -214,9 +216,12 @@ Source: [`packages/compaction/compaction/src/index.ts`](../../packages/compactio
 
 ### `ctx.toolResultPruner` — `ToolResultPruner`
 
-Deterministic head/middle/tail pruning for current tool-result surface nodes.
+Deterministic head/middle/tail and 5-tier Layer-1 pruning for current tool-result surface nodes.
 
 ```ts cordis-catalog
+/** Release any lazily-created ephemeral auto-spill directory owned by this pruner instance. */
+dispose(): void
+
 /**
  * Measure text content in Unicode code points; non-text blocks cost zero.
  * @param blocks - tool-result content to measure.
@@ -225,7 +230,9 @@ Deterministic head/middle/tail pruning for current tool-result surface nodes.
 measureContent(blocks: readonly ContentBlock[]): number
 
 /**
- * Replace an over-budget text middle while retaining rich-block order.
+ * Pure in-memory, ZERO-spill head/middle/tail replacement dedicated to upstream
+ * `shorten()` calls. Strictly obeys the 39-character {@link PRUNE_MARKER} budget
+ * and never writes to disk or mutates JSON structure.
  * Text slicing is by Unicode code point, not UTF-16 code unit, so a retained
  * boundary cannot split a surrogate pair. Grapheme clusters may still split.
  * @param blocks - original tool-result content.
@@ -236,18 +243,82 @@ measureContent(blocks: readonly ContentBlock[]): number
 pruneContent( blocks: readonly ContentBlock[], limits?: { thresholdChars: number; headChars: number; tailChars: number }, ): ContentBlock[] | null
 
 /**
- * Prune every over-budget tool result from one stable current-surface snapshot.
- * Each replacement preserves the complete event data except for `content`,
- * cites the shadowed node so replay can recover the replacement input, and is
- * immediately preceded by a `compaction/prune` shadow-price event pricing the
- * shadowed node through the injected token meter, so pure consumers can
- * subtract it without per-node state.
+ * Run the full 5-tier 0-LLM micro-compaction pass over one stable current-surface snapshot:
+ * 1. SHA-256 lossless deduplication of identical repeated tool results;
+ * 2. Stale file-read, superseded search/outline, and RAM-only GUI observation folding;
+ * 3. Valid-JSON 6-tier structural sampling for oversized JSON payloads;
+ * 4. Unresolved-error tail preservation (`max(threshold, 3072)` / default tail `1536`);
+ * 5. Atomic `spillDir` disk offloading with `NO_SPILL_TOOL_PREFIXES` privacy protection.
+ *
+ * Each replacement cites the shadowed node and is immediately preceded by a
+ * `compaction/prune` shadow-price event priced through the injected token meter.
  * @param session - session whose current surface is rewritten.
  * @returns landed replacements and aggregate Unicode-code-point savings.
  * @throws when the session rejects a replacement; replacements committed
  * earlier in the pass remain durable.
  */
 pruneSession(session: Session): PruneResult
+
+/**
+ * Fold superseded `avenlo_observe_screen` and `avenlo_observe_windows` payloads strictly in RAM
+ * (zero disk spilling, preserving `NO_SPILL_TOOL_PREFIXES`), retaining only the newest
+ * `retainRecent` (default `2`) verbatim observations per target/`windowId`.
+ * Non-text blocks (e.g., images managed by `compaction-image-offload`) remain intact.
+ * @param session - session whose current surface is inspected and rewritten.
+ * @param options - optional count of newest observations to retain verbatim per target.
+ * @returns landed replacements in surface order and aggregate Unicode-code-point savings.
+ */
+foldSupersededObservationOutputs( session: Session, options: { readonly retainRecent?: number } = {}, ): PruneResult
+
+/**
+ * Progressively mask oversized tool results older than the most recent
+ * `protectRecentUserTurns` user turns using tighter aged character budgets,
+ * while keeping recent working context 100% verbatim. Aged errors whose
+ * canonical `(toolName, target)` or scoped check target is resolved by a later
+ * non-error execution on the surface use the compact `normalBudget`, while
+ * unresolved/open aged errors retain the tail-heavy `errorBudget` (`max(aged, 3072)`
+ * / default tail `1536`).
+ * @param session - session whose aged tool-result surface nodes are rewritten.
+ * @param options - optional overrides for recent-turn protection and aged budgets.
+ * @returns landed replacements and aggregate Unicode-code-point savings.
+ */
+pruneAgedToolResults(session: Session, options: AgedPruneOptions = {}): PruneResult
+
+/**
+ * Losslessly deduplicate identical text-only non-error tool results on the
+ * current surface via SHA-256 content hashing.
+ * @param session - session whose current surface is inspected and rewritten.
+ * @param options - optional overrides for the minimum duplicate code-point threshold.
+ * @returns landed replacements in surface order and aggregate Unicode-code-point savings.
+ */
+deduplicateRepeatedToolResults( session: Session, options: DuplicatePruneOptions = {}, ): PruneResult
+
+/**
+ * Fold obsolete file reads (including `avenlo_kb_read`) superseded by newer covering
+ * reads or earlier file mutations.
+ * @param session - session whose current surface is inspected and rewritten.
+ * @param options - optional overrides for minimum read size and recent-turn protection.
+ * @returns landed replacements in surface order and aggregate Unicode-code-point savings.
+ */
+foldSupersededFileReads( session: Session, options: StaleReadPruneOptions = {}, ): PruneResult
+
+/**
+ * Fold obsolete search and outline tool outputs (`grep`, `glob`,
+ * `avenlo_kb_search`, `avenlo_kb_outline`, `avenlo_memory_search`).
+ * @param session - session whose current surface is inspected and rewritten.
+ * @param options - optional overrides for minimum search size and recent-turn protection.
+ * @returns promise resolving to landed replacements and aggregate Unicode-code-point savings.
+ */
+foldSupersededSearches( session: Session, options: FoldSupersededSearchesOptions = {}, ): Promise<ToolResultPruneOutcome>
+
+/**
+ * Synchronously estimate total and per-pass Layer-1 Unicode-code-point savings
+ * without mutating `session`.
+ * @param session - session whose current surface is inspected read-only.
+ * @param options - optional per-pass overrides matching the mutating passes.
+ * @returns deduplicated total savings, distinct candidate count, and per-pass breakdown.
+ */
+estimateLayer1Savings( session: Session, options: EstimateLayer1SavingsOptions = {}, ): Layer1SavingsEstimate
 ```
 
 Types: [ContentBlock](llm-streaming.md) · [Session](session.md)

@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { forwardWebRequest, removeLegacyHostCookies, serveWebDocument } from '../src/web-document.ts'
@@ -91,4 +91,46 @@ it('removes only legacy Host authentication cookies for the Host hostname', asyn
   await removeLegacyHostCookies(cookies, 'http://127.0.0.1:1234/?token=secret')
   expect(cookies.get).toHaveBeenCalledExactlyOnceWith({ url: 'http://127.0.0.1:1234' })
   expect(removed).toEqual([['http://127.0.0.1:1234', 'dsh-auth-old'], ['http://127.0.0.1:1234', 'dsh-auth-older']])
+})
+
+it('applies CSP, supports injectBootReady: false, Range 206/416, .mp3/.wav MIME, SVG sandbox, and realpath containment', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'desktop-web-harden-'))
+  const outside = await mkdtemp(join(tmpdir(), 'desktop-web-outside-'))
+  roots.push(root, outside)
+  await writeFile(join(root, 'index.html'), '<html><head><title>Pet</title></head><body><script src="pet.js"></script></body></html>')
+  await writeFile(join(root, 'icon.svg'), '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
+  const audioBytes = Uint8Array.from([0x49, 0x44, 0x33, 0x04, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05])
+  await writeFile(join(root, 'tap-1.mp3'), audioBytes)
+  await writeFile(join(root, 'click.wav'), audioBytes)
+  await writeFile(join(outside, 'secret.txt'), 'secret')
+
+  const noBoot = await serveWebDocument(new Request('dsh-app://pet/index.html'), root, { injectBootReady: false })
+  expect(noBoot.headers.get('content-security-policy')).toContain("object-src 'none'")
+  expect(await noBoot.text()).not.toContain('Promise.withResolvers')
+
+  const svg = await serveWebDocument(new Request('dsh-app://app/icon.svg'), root)
+  expect(svg.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox")
+
+  const wav = await serveWebDocument(new Request('dsh-app://pet/click.wav'), root)
+  expect(wav.headers.get('content-type')).toBe('audio/wav')
+
+  const partial = await serveWebDocument(new Request('dsh-app://pet/tap-1.mp3', { headers: { range: 'bytes=2-5' } }), root)
+  expect(partial.status).toBe(206)
+  expect(partial.headers.get('content-type')).toBe('audio/mpeg')
+  expect(partial.headers.get('content-range')).toBe('bytes 2-5/10')
+  expect(new Uint8Array(await partial.arrayBuffer())).toEqual(audioBytes.slice(2, 6))
+
+  const invalid = await serveWebDocument(new Request('dsh-app://pet/tap-1.mp3', { headers: { range: 'bytes=10-12' } }), root)
+  expect(invalid.status).toBe(416)
+  expect(invalid.headers.get('content-range')).toBe('bytes */10')
+
+  let linked = true
+  try {
+    await symlink(outside, join(root, 'escape'), process.platform === 'win32' ? 'junction' : 'dir')
+  } catch {
+    linked = false
+  }
+  if (linked) {
+    expect((await serveWebDocument(new Request('dsh-app://app/escape/secret.txt'), root)).status).toBe(403)
+  }
 })

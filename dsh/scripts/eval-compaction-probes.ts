@@ -4,7 +4,7 @@
  *
  * Proves 6 quantitative compaction & long-horizon invariants:
  * - P1: Reversible spill-to-disk lossless recovery of omitted middle lines
- * - P2: Protected tool immunity (`avenlo_memory_*`, goal, todo, plan, tool search)
+ * - P2: Protected tool immunity (`avenlo_memory_*`, goal, todo, plan)
  * - P3: Error-preserving tail masking (unresolved 3x tail vs resolved compact)
  * - P4: Anchored compaction behavioral extraction (`selectCompactionInstruction`,
  *       `extractStructuredAnchors`, `BasicCompactionEngine`) including spill locator
@@ -146,7 +146,6 @@ async function runP2ProtectedToolImmunity(): Promise<ProbeOutcome> {
       'get_goal',
       'todo_write',
       'exit_plan_mode',
-      'avenlo_tools_search',
     ]
     let turn = 1
     for (const tool of protectedTools) {
@@ -173,7 +172,7 @@ async function runP2ProtectedToolImmunity(): Promise<ProbeOutcome> {
       llmCalls: 0,
       probe: {
         id: 'p2-protected-tool-immunity',
-        label: 'P2: Memory/goal/todo/plan/search aged-masking immunity',
+        label: 'P2: Memory/goal/todo/plan aged-masking immunity',
         passed: failures.length === 0,
         durationMs: Number((performance.now() - t0).toFixed(3)),
         summary: `protectedIntact=${protectedTools.length - protectedTouched.length}/${protectedTools.length}, unprotectedMasked=${prunedIds.includes('p2-bash')}`,

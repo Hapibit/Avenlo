@@ -736,7 +736,7 @@ describe('Knowledge Base 2.0 Wave 2 citations modal and search UI fixes', () => 
       writable: true,
       revision: 1,
     })
-    ctx.provide('fileUpload', { post: vi.fn(), upload: vi.fn(), uploadImage: vi.fn() } as unknown as Context['fileUpload'])
+    ctx.reflect.provide('fileUpload', { post: vi.fn(), upload: vi.fn(), uploadImage: vi.fn() })
     ctx.provide('locale', new LocaleRuntime(ctx))
     ctx.provide('configForms', {
       get: () => ({

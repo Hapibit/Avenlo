@@ -3,9 +3,7 @@
  * 彻底消除跨服务动态反射调用与跨包 Cordis TS2717 声明冲突。
  */
 import type { DatabaseSync, StatementSync } from 'node:sqlite'
-import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ConfigureCall } from '@deepseek-ai/dsh-llm'
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { isRecord } from './record-guard.ts'
 
 /** 可选 Cordis 服务只读查询接口（与 `Context` 结构兼容，零类型强转）。 */
@@ -85,15 +83,6 @@ export interface VoicePresenceProbePort {
   readonly listActiveCalls?: unknown
   readonly status?: unknown
   readonly getState?: unknown
-}
-
-/** `avenloToolDeferral` 可选延迟加载工具注册契约。 */
-export interface ToolDeferralServicePort {
-  registerAgentTool(
-    agent: Agent,
-    definition: ToolDefinition,
-    options: { readonly category: string; readonly keywords: readonly string[] },
-  ): unknown
 }
 
 /** `avenloPetTodos` 共享个人待办存储契约。 */
@@ -192,9 +181,6 @@ function isDesktopPulseServicePort(value: unknown): value is DesktopPulseService
   return isRecord(value) && typeof value['current'] === 'function'
 }
 function isVoicePresenceProbePort(value: unknown): value is VoicePresenceProbePort { return isRecord(value) }
-function isToolDeferralServicePort(value: unknown): value is ToolDeferralServicePort {
-  return isRecord(value) && typeof value['registerAgentTool'] === 'function'
-}
 function isDefaultModelSelectionPort(value: unknown): value is DefaultModelSelectionPort {
   return isRecord(value) && typeof value['currentSelection'] === 'function'
 }
@@ -237,10 +223,6 @@ export function readVoiceProbeService(
 ): VoicePresenceProbePort | undefined {
   const raw = ctx?.get(serviceName)
   return isVoicePresenceProbePort(raw) ? raw : undefined
-}
-export function readToolDeferralService(ctx: OptionalServiceReader | undefined): ToolDeferralServicePort | undefined {
-  const raw = ctx?.get('avenloToolDeferral')
-  return isToolDeferralServicePort(raw) ? raw : undefined
 }
 export function readDefaultModelSelectionService(ctx: OptionalServiceReader | undefined): DefaultModelSelectionPort | undefined {
   const raw = ctx?.get('agentDefaultModel')

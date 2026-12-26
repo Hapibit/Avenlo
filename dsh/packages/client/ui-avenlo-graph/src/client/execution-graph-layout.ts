@@ -15,6 +15,7 @@ import type {
   ExecutionToolNode,
 } from './execution-graph-model.ts'
 
+/** Execution graph node paired with its computed topological rank, column, row, and canvas box. */
 export interface PositionedExecutionNode {
   readonly id: string
   readonly node: ExecutionGraphNode
@@ -27,6 +28,7 @@ export interface PositionedExecutionNode {
   readonly height: number
 }
 
+/** Unfolded execution graph geometry with positioned nodes, valid edges, id lookup map, and canvas bounds. */
 export interface ExecutionGraphLayout {
   readonly nodes: readonly PositionedExecutionNode[]
   readonly edges: readonly ExecutionGraphEdge[]
@@ -35,6 +37,7 @@ export interface ExecutionGraphLayout {
   readonly height: number
 }
 
+/** In-place summary capsule replacing a collapsed row of dense tool calls under one assistant step. */
 export interface ExecutionFoldCapsuleNode {
   readonly id: string
   readonly kind: 'fold_capsule'
@@ -53,6 +56,7 @@ export interface ExecutionFoldCapsuleNode {
   readonly height: number
 }
 
+/** Folded view projection over an {@link ExecutionGraphLayout} with visible nodes, capsules, and remapped edges. */
 export interface FoldedExecutionGraphView {
   readonly visibleNodes: readonly PositionedExecutionNode[]
   readonly capsules: readonly ExecutionFoldCapsuleNode[]
@@ -148,6 +152,8 @@ function computeLongestPathRanks(
  * Lay out the unfolded execution graph:
  * - Parallel sibling tool calls share one horizontal row (`y` equal, spread across `x`).
  * - After every 10 ranks (`EXECUTION_ROWS_PER_COLUMN`), flow wraps into a new column block to the right.
+ * @param graph - Folded execution graph model to position.
+ * @returns Positioned nodes, valid edges, lookup map, and canvas dimensions.
  */
 export function layoutExecutionGraph(graph: ExecutionGraphModel): ExecutionGraphLayout {
   if (graph.nodes.length === 0) {
@@ -242,7 +248,11 @@ export function assistantToolSegments(
   return byAssistant
 }
 
-/** Return assistant ids that own at least {@link FOLD_CAPSULE_MIN_TOOLS} tool calls. */
+/**
+ * Return assistant ids that own at least {@link FOLD_CAPSULE_MIN_TOOLS} tool calls.
+ * @param graph - Execution graph model to inspect.
+ * @returns Ordered assistant node ids eligible for capsule folding.
+ */
 export function listFoldableAssistantIds(graph: ExecutionGraphModel): readonly string[] {
   const segments = assistantToolSegments(graph)
   const ids: string[] = []
@@ -255,6 +265,10 @@ export function listFoldableAssistantIds(graph: ExecutionGraphModel): readonly s
 /**
  * In-place capsule folding transform (never relayouts or shifts any surviving node's
  * coordinates or the canvas viewport size).
+ * @param graph - Source execution graph model.
+ * @param layout - Precomputed unfolded layout to project without shifting coordinates.
+ * @param collapsedAssistantIds - Set of foldable assistant ids currently collapsed.
+ * @returns Folded view containing visible nodes, summary capsules, hidden ids, and remapped edges.
  */
 export function foldExecutionCapsuleView(
   graph: ExecutionGraphModel,

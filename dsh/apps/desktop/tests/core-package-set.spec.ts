@@ -71,13 +71,13 @@ describe('desktop core package set', () => {
     })
   })
 
-  it('disables the Koffi install script when preparing the runtime', () => {
+  it('enables the Koffi install script when preparing the runtime', () => {
     const { root, dsh } = packageSetProject()
     createRuntimeProjectMetadata(root, {
       schemaVersion: 1, version: dsh.version, hostProtocolVersion: DESKTOP_HOST_PROTOCOL_VERSION,
       nodeVersion: '24.22.3', pnpmVersion: '11.28.5',
     })
-    expect(load(readFileSync(join(root, 'pnpm-workspace.yaml'), 'utf8'))).toHaveProperty('allowBuilds.koffi', false)
+    expect(load(readFileSync(join(root, 'pnpm-workspace.yaml'), 'utf8'))).toHaveProperty('allowBuilds.koffi', true)
   })
 
   it('rejects version drift, descriptor disorder, corruption, and extra files', () => {

@@ -1,6 +1,6 @@
 /** Electron Node-mode child lifecycle for the shared Web application. */
 
-import { spawn, type ChildProcess, type Serializable } from 'node:child_process'
+import { execFile, spawn, type ChildProcess, type Serializable } from 'node:child_process'
 import { DesktopParentAuthentication } from './parent-authentication.ts'
 import { join } from 'node:path'
 import { z } from 'zod'
@@ -82,6 +82,51 @@ export interface DesktopQuitInspection {
 
 /** Quit inspection deadline; a slower Host counts as unknown work and the shell asks before quitting. */
 export const QUIT_INSPECTION_DEADLINE_MS = 2_000
+
+/** Optional overrides for forced shutdown timing and Windows process-tree termination. */
+export interface DesktopHostTerminationOptions {
+  readonly platform?: NodeJS.Platform | undefined
+  readonly gracefulDeadlineMs?: number | undefined
+  readonly forceKillDeadlineMs?: number | undefined
+  readonly killProcessTree?: ((pid: number) => Promise<boolean>) | undefined
+}
+
+/** Minimal callback-based `execFile` contract for Windows process-tree termination. */
+export type ProcessTreeExecFile = (
+  file: string,
+  args: readonly string[],
+  options: { readonly windowsHide: boolean; readonly timeout: number },
+  callback: (error: Error | null) => void,
+) => unknown
+
+const defaultProcessTreeExecFile: ProcessTreeExecFile = (file, args, options, callback) => {
+  execFile(file, args, options, (error) => { callback(error) })
+}
+
+/**
+ * Terminate a Windows process tree (`taskkill.exe /PID <pid> /T /F`) without throwing.
+ * @param pid - Direct child process identifier whose entire tree should be terminated.
+ * @param execFileImpl - Optional `execFile` implementation override for tests.
+ * @returns `true` when `taskkill.exe` exited cleanly, otherwise `false`.
+ */
+export async function killWindowsProcessTree(
+  pid: number,
+  execFileImpl: ProcessTreeExecFile = defaultProcessTreeExecFile,
+): Promise<boolean> {
+  const taskkillPath = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe')
+  return await new Promise<boolean>((resolve) => {
+    try {
+      execFileImpl(
+        taskkillPath,
+        ['/PID', String(pid), '/T', '/F'],
+        { windowsHide: true, timeout: 5_000 },
+        (error) => { resolve(error === null) },
+      )
+    } catch {
+      resolve(false)
+    }
+  })
+}
 
 const MAX_HOST_DIAGNOSTIC_CHARS = 64 * 1024
 const runIdSchema = z.uuid()
@@ -213,6 +258,8 @@ export interface DesktopHostProcessOptions {
   readonly onPluginOperation?: (record: PluginOperationRecord) => void
   /** Feature exchanges attached before the spawned Host sends its first message. */
   readonly channels?: readonly DesktopHostChannel[]
+  /** Optional overrides for forced shutdown timing and Windows process-tree termination. */
+  readonly termination?: DesktopHostTerminationOptions
 }
 
 /** One Web backend running under the Electron executable in Node mode. */
@@ -258,6 +305,8 @@ export class DesktopHostProcess {
     if (this.child !== undefined) return this.readyPromise
     const entry = join(this.runtimeDir, 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'index.js')
     const { inspectPort, primaryRuntime, packageManager, frameReceiverPath, environment = process.env, channels = [] } = this.options
+    const resolvedPrimaryRuntime = primaryRuntime ?? join(this.runtimeDir, '..', 'runtime', 'primary-runtime')
+    const bundledOcrDir = environment.AVENLO_BUNDLED_OCR_DIR ?? join(resolvedPrimaryRuntime, '..', 'ocr')
     const child = spawn(this.node, [
       '--expose-internals',
       ...(inspectPort === undefined ? [] : [`--inspect=127.0.0.1:${String(inspectPort)}`]),
@@ -270,7 +319,12 @@ export class DesktopHostProcess {
       ...(frameReceiverPath === undefined ? [] : ['--frame-receiver-path', frameReceiverPath]),
     ], {
       cwd: this.projectDir,
-      env: desktopNodeEnvironment(this.node, undefined, environment),
+      env: desktopNodeEnvironment(this.node, undefined, {
+        ...environment,
+        DSH_BUNDLED_PRIMARY_RUNTIME: resolvedPrimaryRuntime,
+        AVENLO_BUNDLED_OCR_DIR: bundledOcrDir,
+        AVENLO_DESKTOP_PID: String(process.pid),
+      }),
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     })
     this.child = child
@@ -429,12 +483,23 @@ export class DesktopHostProcess {
     this.stopping = true
     this.options.onPlatformSession?.(null)
     if (child.connected) child.send({ type: 'shutdown' }, (error) => { if (error !== null) this.fail(error) })
+    const platform = this.options.termination?.platform ?? process.platform
+    const gracefulDeadlineMs = this.options.termination?.gracefulDeadlineMs ?? 10_000
+    const forceKillDeadlineMs = this.options.termination?.forceKillDeadlineMs ?? 5_000
     const exited = this.exitPromise ?? Promise.resolve()
-    const graceful = await exitsWithin(exited, 10_000)
-    if (!graceful) child.kill('SIGTERM')
-    if (!await exitsWithin(exited, 5_000)) {
+    const graceful = await exitsWithin(exited, gracefulDeadlineMs)
+    if (!graceful) {
+      if (platform === 'win32') {
+        const killTree = this.options.termination?.killProcessTree ?? killWindowsProcessTree
+        const treeKilled = child.pid !== undefined ? await killTree(child.pid) : false
+        if (!treeKilled) child.kill('SIGKILL')
+      } else {
+        child.kill('SIGTERM')
+      }
+    }
+    if (!await exitsWithin(exited, forceKillDeadlineMs)) {
       child.kill('SIGKILL')
-      if (!await exitsWithin(exited, 5_000)) {
+      if (!await exitsWithin(exited, forceKillDeadlineMs)) {
         throw new Error('dsh desktop host did not exit after SIGKILL')
       }
     }

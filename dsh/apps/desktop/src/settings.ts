@@ -7,6 +7,16 @@ export interface DesktopSettings {
   readonly updates: Pick<DesktopUpdatePreferences, 'allowTestAuthPopupWindow'>
 }
 
+function emitSettingsWarning(message: string, detail?: unknown): boolean {
+  try {
+    if (detail === undefined) console.warn(message)
+    else console.warn(message, detail)
+    return true
+  } catch {
+    return false
+  }
+}
+
 /**
  * Initialize the shared document explicitly at startup, then resolve shell preferences independently.
  * @param userData - Electron userData, independent of DSH_HOME.
@@ -19,24 +29,18 @@ export async function readDesktopSettings(userData: string, defaultChannel: 'sta
   const writeError = initialized.kind === 'error' && initialized.error.problem.kind === 'write' ? initialized.error : undefined
   const result = writeError ? await file.read() : initialized
   if (writeError) {
-    try { console.warn(`desktop settings: initialization failed for ${file.path}, will recheck on next startup`, writeError) } catch (_error) {
-      // Logging must not block updates.
-    }
+    emitSettingsWarning(`desktop settings: initialization failed for ${file.path}, will recheck on next startup`, writeError)
   }
   const preference = result.kind === 'ready' ? result.fields.allowTestAuthPopupWindow : undefined
   const tray = result.kind === 'ready' ? result.fields.linuxTrayEnabled : undefined
   if (tray?.kind === 'invalid') {
-    try { console.warn(`desktop settings: ${file.path}: linuxTrayEnabled must be a boolean`) } catch (_logError) {
-      // An unavailable diagnostic stream must not block startup or discard other preferences.
-    }
+    emitSettingsWarning(`desktop settings: ${file.path}: linuxTrayEnabled must be a boolean`)
   }
   const linuxTrayEnabled = tray?.kind === 'valid' ? tray.value : true
   if (preference?.kind === 'valid') return { linuxTrayEnabled, updates: { allowTestAuthPopupWindow: preference.value } }
   const error = result.kind === 'error' ? result.error : preference?.kind === 'invalid' ? preference.error : undefined
   if (error) {
-    try { console.warn(`desktop settings: ${file.path}: using defaults because settings could not be loaded`, error) } catch (_logError) {
-      // Optional popup settings remain disabled even when diagnostic output is unavailable.
-    }
+    emitSettingsWarning(`desktop settings: ${file.path}: using defaults because settings could not be loaded`, error)
   }
   return { linuxTrayEnabled, updates: { allowTestAuthPopupWindow: false } }
 }

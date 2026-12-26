@@ -26,7 +26,7 @@
     "benchmarks/**/*.ts",
     "packages/*/*/tests/**/*.ts",
     // Vendor suites run under vitest, which never type-checks: these type tests
-    // (`@ts-expect-error` on wrong element attributes, capability keys, …) only
+    // (`@ts-expect-error` on wrong element attributes, capability keys, 闂? only
     // mean something inside a compiler program, so the Host aggregate holds them.
     "vendor/*/tests/**/*.ts",
     "vendor/im/*/tests/**/*.ts",
@@ -45,6 +45,10 @@
   // mutually exclusive, so test globs need no per-file entry.
   "exclude": [
     "apps/desktop/tests/keyboard.spec.ts",
+    "apps/desktop/tests/pet-*.client.spec.*",
+    "apps/desktop/tests/poteto-v2-pet-desktop.client.spec.*",
+    "apps/desktop/tests/skydive-*.client.spec.*",
+    "apps/desktop/tests/spotlight-renderer.client.spec.*",
     "apps/web/tests/**/*.client.*",
     "packages/client/*/src/**",
     "benchmarks/**/*.client.ts",
@@ -285,9 +289,13 @@
     { "path": "./packages/avenlo/plugin-state" },
     { "path": "./packages/avenlo/explain" },
     { "path": "./packages/avenlo/knowledge" },
-    { "path": "./packages/avenlo/memory" },
-    { "path": "./packages/avenlo/companion" },
+    { "path": "./packages/avenlo/memory/tsconfig.host.json" },
+    { "path": "./packages/avenlo/companion/tsconfig.host.json" },
     { "path": "./packages/avenlo/graph" },
+    { "path": "./packages/avenlo/voice/tsconfig.host.json" },
+    { "path": "./packages/avenlo/pet/tsconfig.host.json" },
+    { "path": "./packages/avenlo/observation" },
+    { "path": "./packages/avenlo/qq" },
     { "path": "./packages/core/agent" },
     { "path": "./packages/core/agent-default-model" },
     { "path": "./packages/interaction/commands" },

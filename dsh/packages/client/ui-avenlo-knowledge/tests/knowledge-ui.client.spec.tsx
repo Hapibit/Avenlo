@@ -192,7 +192,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
 
     new RemoteService()
     const post = vi.fn<KnowledgeUploadCarrier['post']>()
-    ctx.provide('fileUpload', { post, upload: vi.fn(), uploadImage: vi.fn() } as unknown as Context['fileUpload'])
+    ctx.reflect.provide('fileUpload', { post, upload: vi.fn(), uploadImage: vi.fn() })
     ctx.provide('locale', new LocaleRuntime(ctx))
     ctx.provide('configForms', { get: (namespace: string) => {
       expect(namespace).toBe('avenlo-knowledge')

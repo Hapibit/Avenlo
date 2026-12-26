@@ -54,13 +54,32 @@ vi.mock('../src/crash-report.ts', async importOriginal => ({
   pruneCrashReports: vi.fn(async () => {}),
 }))
 vi.mock('electron', () => ({
-  clipboard: { writeText: state.copy },
+  clipboard: { writeText: state.copy, readText: vi.fn(() => '') },
+  globalShortcut: { register: vi.fn(() => true), unregister: vi.fn(), isRegistered: vi.fn(() => false) },
+  net: { fetch: vi.fn((...args: Parameters<typeof fetch>) => fetch(...args)) },
+  Notification: Object.assign(class { show = vi.fn(); close = vi.fn(); on = vi.fn() }, { isSupported: () => false }),
+  desktopCapturer: { getSources: vi.fn(async () => []) },
+  systemPreferences: { getMediaAccessStatus: vi.fn(() => 'granted'), askForMediaAccess: vi.fn(async () => true) },
+  screen: {
+    on: vi.fn(),
+    off: vi.fn(),
+    removeListener: vi.fn(),
+    getAllDisplays: () => [{ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1080 } }],
+    getPrimaryDisplay: () => ({ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1080 } }),
+    getDisplayMatching: () => ({ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1080 } }),
+    getCursorScreenPoint: () => ({ x: 0, y: 0 }),
+  },
+  shell: { openExternal: vi.fn(async () => {}), showItemInFolder: vi.fn() },
+  WebContentsView: class {
+    webContents = { mainFrame: { url: '' }, setWindowOpenHandler: vi.fn(), on: vi.fn(), once: vi.fn(), send: vi.fn(), loadURL: vi.fn(async () => {}), close: vi.fn() }
+    setBounds = vi.fn()
+  },
   app: {
     isPackaged: false,
     name: 'Harness',
     requestSingleInstanceLock: () => true,
     setAsDefaultProtocolClient: vi.fn(),
-    commandLine: { getSwitchValue: () => '' },
+    commandLine: { getSwitchValue: () => '', appendSwitch: vi.fn() },
     whenReady: () => Promise.resolve(),
     getLocale: () => 'en',
     getVersion: () => '1.0.0',
@@ -99,12 +118,16 @@ vi.mock('electron', () => ({
   nativeTheme: state.nativeTheme,
   session: { defaultSession: {
     on: vi.fn(), cookies: {},
-    setPermissionCheckHandler: vi.fn(), setPermissionRequestHandler: vi.fn(), webRequest: { onBeforeSendHeaders: vi.fn() },
+    setPermissionCheckHandler: vi.fn(), setPermissionRequestHandler: vi.fn(), setDisplayMediaRequestHandler: vi.fn(),
+    webRequest: { onBeforeSendHeaders: vi.fn() },
   } },
   protocol: { registerSchemesAsPrivileged: vi.fn(), handle: vi.fn() },
   ipcMain: {
     handle: (name: string, callback: (...args: unknown[]) => unknown) => { state.handlers.set(name, callback) },
     on: (name: string, callback: (...args: unknown[]) => void) => { state.listeners.set(name, callback) },
+    off: vi.fn(),
+    removeListener: vi.fn(),
+    removeHandler: vi.fn(),
   },
   dialog: { showErrorBox: vi.fn(), showMessageBox: vi.fn() },
   Menu: { buildFromTemplate: state.menu, setApplicationMenu: vi.fn() },
@@ -176,6 +199,7 @@ vi.mock('../src/welcome-window.ts', () => ({
     return { on: (name: string, callback: () => void) => {
       if (name === 'close') state.welcomeClose.mockImplementation(callback)
     }, once: vi.fn(), minimize: state.minimizeWelcome, close: state.closeWelcome, isDestroyed: () => false,
+    isVisible: () => true, isMinimized: () => false, restore: vi.fn(),
     show: vi.fn(), focus: vi.fn(), webContents: state.welcomeContents }
   },
 }))

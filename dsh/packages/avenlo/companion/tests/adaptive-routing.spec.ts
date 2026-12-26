@@ -2310,68 +2310,6 @@ describe('Adaptive reasoning-effort routing', () => {
     await lruDeepseek.whenIdle()
     expect(lruAdapter.requests[3]?.reasoningEffort).toBe('low')
 
-    // 4. Optional ctx.get('avenloToolDeferral')?.getToolCallStats(agent) escalation + healthy recovery!
-    const ctxTel = new Context()
-    cleanups.push(() => ctxTel.fiber.dispose())
-    await mountAgentLoopTestDependencies(ctxTel, {
-      systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false },
-    })
-    installModelSelectionProjection(ctxTel)
-    const telAdapter = new MultiModelRoutingAdapter()
-    ctxTel.llm.registerAdapter(['deepseek'], telAdapter)
-    let fakeStreak = 0
-    let fakeInvalidArgs = 0
-    let fakeUnresolved = 0
-    const telProvider: { provide(name: string, value: unknown): void } = ctxTel
-    telProvider.provide('avenloToolDeferral', {
-      getToolCallStats: () => ({
-        totalCalls: 4,
-        succeededCalls: fakeStreak === 0 ? 4 : 2,
-        failedCalls: fakeStreak === 0 ? 0 : 2,
-        firstTrySuccessRate: fakeStreak === 0 ? 1 : 0.5,
-        selfHealedRecoveries: fakeUnresolved === 0 ? 2 : 0,
-        recoveryOpportunities: 2,
-        selfHealRate: fakeUnresolved === 0 ? 1 : 0,
-        consecutiveSchemaOrUnknownErrors: fakeStreak,
-        unresolvedRecoveryCount: fakeUnresolved,
-        byErrorKind: {
-          malformed_json: 0,
-          unknown_tool: 0,
-          deferred_auto_activated: 0,
-          invalid_args: fakeInvalidArgs,
-          domain_error: 0,
-          aborted: 0,
-        },
-        topFailingTools: [],
-      }),
-    })
-    const telLoop = await mountAgentLoopTestHarness(ctxTel)
-    await ctxTel.plugin(adaptiveRouting)
-
-    const telAgent = await telLoop.create(SessionId('adaptive-telemetry-esc'), {
-      provider: 'deepseek',
-      model: 'deepseek-flash',
-    })
-    // Healthy turn on a pure greeting -> 'low'
-    telAgent.followup(userMessage('早安呀'))
-    await telAgent.whenIdle()
-    expect(telAdapter.requests[0]?.reasoningEffort).toBe('low')
-
-    // Active consecutive invalid_args streak >= 2 -> escalates out of light to 'xhigh'!
-    fakeStreak = 2
-    fakeInvalidArgs = 2
-    fakeUnresolved = 1
-    telAgent.followup(userMessage('早安呀'))
-    await telAgent.whenIdle()
-    expect(telAdapter.requests[1]?.reasoningEffort).toBe('xhigh')
-
-    // After recovery (streak resets to 0) -> returns to 'low'!
-    fakeStreak = 0
-    fakeUnresolved = 0
-    telAgent.followup(userMessage('早安呀'))
-    await telAgent.whenIdle()
-    expect(telAdapter.requests[2]?.reasoningEffort).toBe('low')
-
     // Single unrecovered schema/arg failure (streak = 1) lifts light greeting to medium ('high' baseline).
     expect(classifyStepComplexity({
       userText: '早安呀',

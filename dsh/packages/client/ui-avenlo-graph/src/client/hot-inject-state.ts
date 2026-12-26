@@ -48,6 +48,7 @@ export type HotInjectRevokeEntry =
   | { readonly kind: 'awaiting_projection' }
   | { readonly kind: 'failed'; readonly code: string | undefined; readonly message: string }
 
+/** Readonly map from queued item id to its current revocation state. */
 export type HotInjectRevokeMap = Readonly<Record<string, HotInjectRevokeEntry>>
 
 function parseInboxLane(
@@ -85,6 +86,8 @@ function parseInboxLane(
 /**
  * Parse raw host `inbox` projection (`{ 'next-step': [...], 'next-turn': [...] }`)
  * into ordered steering + pending queue items.
+ * @param raw - Untyped `inbox` projection payload from the session face.
+ * @returns Ordered steering (`next-step`) and pending (`next-turn`) queue items.
  */
 export function parseInboxProjection(raw: unknown): readonly HotInjectQueueItem[] {
   if (!isPlainRecord(raw)) return []
@@ -96,6 +99,9 @@ export function parseInboxProjection(raw: unknown): readonly HotInjectQueueItem[
 /**
  * Zero-silence visibility gate: render only while the Session is actively
  * running OR still owns pending/steering inbox items.
+ * @param running - Whether the target session is currently executing.
+ * @param items - Current host-confirmed inbox items.
+ * @returns `true` when the HotInject dock should be displayed.
  */
 export function shouldShowHotInjectDock(
   running: boolean,
@@ -104,7 +110,14 @@ export function shouldShowHotInjectDock(
   return running || items.length > 0
 }
 
-/** Single shared gate for Enter submission and the Steer button's `disabled` state. */
+/**
+ * Single shared gate for Enter submission and the Steer button's `disabled` state.
+ * @param sendState - Current submission state machine value.
+ * @param sessionId - Target session identifier.
+ * @param draft - Current composer draft text.
+ * @param running - Whether the target session is actively running.
+ * @returns `true` when the draft is non-empty, within limits, and safe to submit.
+ */
 export function canSubmitHotInject(
   sendState: HotInjectSendState,
   sessionId: string,
@@ -118,7 +131,12 @@ export function canSubmitHotInject(
   return trimmed.length > 0 && trimmed.length <= HOT_INJECT_MAX_CHARS
 }
 
-/** Reconcile the revoke map against the latest host `inbox` items, dropping settled entries. */
+/**
+ * Reconcile the revoke map against the latest host `inbox` items, dropping settled entries.
+ * @param current - Existing revocation state map keyed by item id.
+ * @param liveItems - Latest host-confirmed inbox items.
+ * @returns Updated revoke map retaining only entries still present in `liveItems`.
+ */
 export function reconcileRevokeMap(
   current: HotInjectRevokeMap,
   liveItems: readonly HotInjectQueueItem[],

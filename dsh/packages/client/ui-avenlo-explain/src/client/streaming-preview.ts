@@ -304,6 +304,7 @@ const STREAM_PREVIEW_STYLE = [
  * Build the inline frame script reconciling streamed HTML updates into `#avenlo-explain-stream-root`.
  * Unchanged nodes persist across 150ms ticks without flicker, newly arrived elements animate softly
  * (honoring `prefers-reduced-motion`), and each completed `<script>` block executes once on arrival.
+ * @returns Self-executing inline JavaScript source string for the preview iframe.
  */
 export function buildExplainStreamingSyncScript(): string {
   return [

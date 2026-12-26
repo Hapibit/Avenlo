@@ -1,0 +1,20 @@
+{
+  "extends": "../../../tsconfig.base.client.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "lib/types",
+    "tsBuildInfoFile": "lib/tsconfig.client.tsbuildinfo"
+  },
+  "files": [
+    "src/types.ts",
+    "src/confirmation-policy.ts",
+    "src/causal-belief-ripple.ts",
+    "src/emergent-scenes.ts",
+    "src/prospective-memory-types.ts"
+  ],
+  "references": [
+    { "path": "../../util/brand" },
+    { "path": "../../core/session" },
+    { "path": "../../workspace/workspace" }
+  ]
+}

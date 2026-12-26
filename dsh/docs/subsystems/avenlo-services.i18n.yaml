@@ -1,0 +1,10 @@
+# Bilingual-pair consistency record for avenlo-services.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/subsystems/avenlo-services.md
+/avenlo-product-services:
+  en: 9e12c8ad427493ec
+  zh: 1069bb45fa917ab9
+/avenlo-product-services/knowledgefilepage:
+  en: 03e4d53ccf9fadaf
+  zh: 65b1f1d3705e1c87

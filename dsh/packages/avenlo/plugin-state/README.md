@@ -16,6 +16,7 @@ This service owns current domain state outside the Session log. It injects `syst
 - [Domain handles](#domain-handles)
 - [Model Experience](#model-experience)
 - [Known Limitations and Deferred Work](#known-limitations-and-deferred-work)
+- [Dev Note](#dev-note)
 
 -----
 
@@ -31,11 +32,32 @@ The default scope is global. A session scope is `{ kind: 'session', id: SessionI
 
 ### Current state
 
+#### What the model sees
+
 An assembly with a logical Agent receives a standard `runtime-context` user message containing `<current_plugin_state>`, the applicable domain entries as JSON, and `</current_plugin_state>`. Literal braces remain unchanged. Diagnostic assemblies without an Agent and `renderPrompt()` receive no plane text. Empty domains emit no text.
 
-<a id="known-limitations-and-deferred-work"></a>
+#### Token effect
+
+Each registered domain is bounded by its per-domain UTF-8 byte cap (default `16,384` bytes). Actual token count depends on the model tokenizer and scales only with active non-empty domains visible to the current Agent scope.
+
+#### KV Cache effect
+
+This provider emits into the dynamic `runtime-context` user message rather than the static system prompt prefix, so domain updates do not invalidate cached system-prompt prefixes.
+
 ## Known Limitations and Deferred Work
+
+<a id="known-limitations-and-deferred-work"></a>
 
 - State lasts for one Host lifetime; restart restoration and product providers are outside this package.
 - The per-domain limit (16,384 UTF-8 bytes) does not reserve tokens for the aggregate plane.
 - Compaction still processes conversation history under the official summarizer policy.
+
+<a id="dev-note"></a>
+### Dev Note
+
+<details>
+<summary>Working context for maintainers — click to expand</summary>
+
+None.
+
+</details>

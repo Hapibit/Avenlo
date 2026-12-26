@@ -31,7 +31,6 @@
       "types": "./lib/typert.remote-client.d.ts",
       "default": "./lib/typert.remote-client.js"
     },
-    "./src/*": "./src/*",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./cordis.raglite.patch.yml": "./cordis.raglite.patch.yml",
     "./package.json": "./package.json",

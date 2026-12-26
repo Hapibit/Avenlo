@@ -458,6 +458,7 @@ export class LibraryFolderWatcher {
   }
 }
 
+/** Dependencies for {@link createLinkedFolderLibraryHandlers}. */
 export interface LinkedFolderControllerDeps {
   readonly listFolders: (libraryId: string, signal?: AbortSignal) => Promise<readonly string[]>
   readonly updateFolders: (

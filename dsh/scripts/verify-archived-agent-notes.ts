@@ -68,7 +68,7 @@ function runGit(args: string[]): string {
 // Disable rename detection so a move also appears as an addition at its destination.
 function* additionsOutsideArchive(ref: string): Generator<Buffer> {
   const paths = ['--', ':(exclude).agents/notes/archived/**']
-  const tracked = runGit(['diff', '-z', '--no-renames', '--name-only', '--diff-filter=A', ref, ...paths])
+  const tracked = runGit(['diff', '-z', '--relative', '--no-renames', '--name-only', '--diff-filter=A', ref, ...paths])
   const untracked = runGit(['ls-files', '-z', '--others', '--exclude-standard', ...paths])
   for (const name of (tracked + untracked).split('\0')) {
     if (!name) continue
@@ -81,7 +81,7 @@ function readBaselineManifest(ref: string): ArchiveManifest {
   runGit(['cat-file', '-e', `${ref}^{commit}`])
   const manifestEntry = runGit(['ls-tree', '--name-only', ref, '--', manifestRepoPath]).trim()
   if (manifestEntry === '') return { version: 1, files: {} }
-  return parseArchiveManifest(runGit(['show', `${ref}:${manifestRepoPath}`]))
+  return parseArchiveManifest(runGit(['show', `${ref}:./${manifestRepoPath}`]))
 }
 
 let manifest: ArchiveManifest = { version: 1, files: {} }

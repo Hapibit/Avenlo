@@ -150,8 +150,8 @@ export class DesktopPlatformView {
     view.webContents.setWindowOpenHandler(({ url }) => {
       const destination = new URL(url)
       if (destination.protocol === 'https:' && !destination.username && !destination.password) {
-        void shell.openExternal(url).catch(() => {
-          // An OS browser-launch failure leaves the embedded page available for retry.
+        void shell.openExternal(url).catch((error: unknown) => {
+          console.warn('desktop platform: failed to open external link', error)
         })
       }
       return { action: 'deny' }

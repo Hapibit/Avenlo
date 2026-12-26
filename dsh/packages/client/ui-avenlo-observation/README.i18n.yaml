@@ -1,0 +1,46 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/client/ui-avenlo-observation/README.md
+/:
+  en: 68316640aaa9668b
+  zh: 9b3907716ff9e811
+/deepseek-ai-dsh-client-ui-avenlo-observation:
+  en: fea29526231c10a1
+  zh: 632f4d36bc7d6a23
+/deepseek-ai-dsh-client-ui-avenlo-observation/summary:
+  en: 722e18ea2d10962f
+  zh: a323b6658c8eade7
+/deepseek-ai-dsh-client-ui-avenlo-observation/table-of-contents:
+  en: 1f033b735923b4f1
+  zh: d92da32fb9885e3b
+/deepseek-ai-dsh-client-ui-avenlo-observation/live-stream-and-instant-revocation:
+  en: 27563cacf3104210
+  zh: 8cd7dea4afdaa9a1
+/deepseek-ai-dsh-client-ui-avenlo-observation/live-stream-and-instant-revocation/skydive-control-bar-and-controller-session:
+  en: cffcc39fd057edc6
+  zh: 4f7beff70d559ddb
+/deepseek-ai-dsh-client-ui-avenlo-observation/observation-settings-page:
+  en: 6836158da9f37d74
+  zh: 38b8db0e83eefb7d
+/deepseek-ai-dsh-client-ui-avenlo-observation/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-client-ui-avenlo-observation/model-experience/privacy-revocation-effect:
+  en: 4b07564aa618f013
+  zh: a4c7bbd8fee084ef
+/deepseek-ai-dsh-client-ui-avenlo-observation/model-experience/privacy-revocation-effect/what-the-model-sees:
+  en: fd94f4c80c1167af
+  zh: 56c6af4b98c475d6
+/deepseek-ai-dsh-client-ui-avenlo-observation/model-experience/privacy-revocation-effect/token-effect:
+  en: be2e69eccc111b1a
+  zh: 70135b9ccf4ed942
+/deepseek-ai-dsh-client-ui-avenlo-observation/model-experience/privacy-revocation-effect/kv-cache-effect:
+  en: bca387085f400551
+  zh: 6c5b0207449c1206
+/deepseek-ai-dsh-client-ui-avenlo-observation/known-limitations-and-deferred-work:
+  en: 8a430a1e092a095c
+  zh: 43a46af552d7eeca
+/deepseek-ai-dsh-client-ui-avenlo-observation/known-limitations-and-deferred-work/dev-note:
+  en: e67f633dc6fe7773
+  zh: 3bb0c20c93f16f98

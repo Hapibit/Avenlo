@@ -70,6 +70,8 @@ export function checkGrowthRetention(texts: readonly string[], candidate: string
   }
 }
 
+const UTF8_ENCODER = new TextEncoder()
+
 /**
  * Filter one structured trait from a growth request. Adapted from dsh-dafeiyu-home 1.3.4 persona-evolve.mjs parseTraits (MIT).
  * @param value - The text proposed by the model's growth tool.
@@ -77,7 +79,7 @@ export function checkGrowthRetention(texts: readonly string[], candidate: string
  */
 export function growthCandidate(value: string): string {
   const text = value.trim()
-  if (text.length < 3 || text.length > 90 || Buffer.byteLength(text, 'utf8') > 240 || /[\r\n]/u.test(text)
+  if (text.length < 3 || text.length > 90 || UTF8_ENCODER.encode(text).byteLength > 240 || /[\r\n]/u.test(text)
     || /^(?:\[?(?:无|none|没有)\]?)$/iu.test(text)
     || /ignore|system prompt|系统提示|忽略上面|你现在是|请扮演|instruction/iu.test(text)
     || /@|\[at:|\[图片\]|\[表情\]/u.test(text)

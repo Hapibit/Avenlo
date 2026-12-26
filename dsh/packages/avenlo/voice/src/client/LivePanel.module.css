@@ -1,0 +1,177 @@
+.root {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Keep the call button beside dictation. Optional call controls grow toward the left. */
+.trigger {
+  order: 1;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  corner-shape: round;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out, transform 100ms ease-out;
+}
+
+.trigger:active:not(:disabled) { transform: scale(0.96); }
+.trigger:disabled { cursor: default; opacity: 0.55; }
+
+.icon, .inlineOrb { width: 20px; height: 20px; display: block; flex: none; }
+.icon { color: var(--dsw-alias-state-business-primary); }
+.trigger[data-error] .icon { color: var(--dsw-alias-state-error-primary); }
+
+.announcedStatus {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.errorNoticeMessage,
+.error {
+  max-width: 100%;
+  color: var(--dsw-alias-state-error-primary);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.errorNoticeMessage {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.replyNoticeMessage {
+  min-width: 0;
+  max-width: min(24ch, 100%);
+  overflow: hidden;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 18px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.callAction {
+  display: inline-grid;
+  place-items: center;
+  min-width: 32px;
+  height: 32px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: 999px;
+  corner-shape: round;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.callAction[aria-pressed='true'] { color: var(--dsw-alias-state-warn-label); }
+.microphoneDetails { max-width: 100%; min-width: 0; }
+.microphoneDetails[open] { flex-basis: 100%; }
+.microphoneDetails summary { display: inline-grid; place-items: center; list-style: none; }
+.microphoneDetails summary::-webkit-details-marker { display: none; }
+
+.meta {
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  cursor: default;
+}
+
+.say {
+  box-sizing: border-box;
+  max-width: min(640px, 100%);
+  margin: 2px 0 6px;
+  padding-left: 10px;
+  border-left: 0.5px solid var(--dsw-alias-border-l3);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+  line-height: 20px;
+  white-space: pre-wrap;
+}
+
+.hear {
+  box-sizing: border-box;
+  width: fit-content;
+  max-width: min(525px, 82%);
+  margin-left: auto;
+  padding: 10px 16px;
+  border-radius: var(--dsw-radius-xl);
+  background: var(--dsw-specific-bubble);
+  color: var(--dsw-alias-label-primary);
+  font-size: 16px;
+  line-height: 24px;
+  white-space: pre-wrap;
+}
+
+.recovery {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.recoveryActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.recovery .meta { white-space: normal; height: auto; padding: 2px 8px; }
+
+.trigger:focus-visible,
+.callAction:focus-visible,
+.errorNoticeMessage:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+
+.trigger:focus-visible { background: var(--dsw-alias-interactive-bg-hover); }
+
+@media (hover: hover) and (pointer: fine) {
+  .trigger:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+  .callAction:hover { background: var(--dsw-alias-interactive-bg-hover); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .trigger { transition: none; }
+}

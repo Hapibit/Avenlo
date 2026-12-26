@@ -46,15 +46,48 @@ async function probeTar(): Promise<string | undefined> {
   }
 }
 
-async function probeWindowsInstallerToolchain(environment: NodeJS.ProcessEnv): Promise<DesktopToolchainProbeFailure[]> {
-  const failures: DesktopToolchainProbeFailure[] = []
+/** Options controlling which external tools a packaging run requires. */
+export interface DesktopToolchainProbeOptions {
+  /** Skip Windows Authenticode signing (`pwsh`) and optional disabled CUA `.NET SDK` probes for local unsigned builds. */
+  readonly unsigned?: boolean
+}
+
+/**
+ * Return `true` when at least one .NET SDK is installed and visible via `dotnet --list-sdks`.
+ * @param environment - Process environment used to resolve `dotnet`.
+ * @returns Whether a .NET SDK is available to compile `cua-windows`.
+ */
+export async function hasDotnetSdk(environment: NodeJS.ProcessEnv = process.env): Promise<boolean> {
   try {
-    await run('pwsh', ['-NoProfile', '-NonInteractive', '-Command',
-      '$ErrorActionPreference="Stop"; if ($PSVersionTable.PSVersion.Major -lt 7) { throw "PowerShell 7 or newer is required" }; Import-Module "$PSHOME/Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1" -ErrorAction Stop; Get-Command Get-AuthenticodeSignature -ErrorAction Stop | Out-Null'],
-    { env: scrubWindowsSigningEnvironment(environment), windowsHide: true, timeout: 20_000 })
+    const listed = await run('dotnet', ['--list-sdks'], {
+      env: scrubWindowsSigningEnvironment(environment),
+      windowsHide: true,
+      timeout: 20_000,
+    })
+    return listed.stdout.trim().length > 0
   }
-  catch (error) {
-    failures.push({ tool: 'pwsh', detail: `PowerShell 7 with Authenticode support must be available on PATH: ${error instanceof Error ? error.message : String(error)}` })
+  catch {
+    return false
+  }
+}
+
+async function probeWindowsInstallerToolchain(
+  environment: NodeJS.ProcessEnv,
+  options?: DesktopToolchainProbeOptions,
+): Promise<DesktopToolchainProbeFailure[]> {
+  const failures: DesktopToolchainProbeFailure[] = []
+  if (options?.unsigned !== true) {
+    try {
+      await run('pwsh', ['-NoProfile', '-NonInteractive', '-Command',
+        '$ErrorActionPreference="Stop"; if ($PSVersionTable.PSVersion.Major -lt 7) { throw "PowerShell 7 or newer is required" }; Import-Module "$PSHOME/Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1" -ErrorAction Stop; Get-Command Get-AuthenticodeSignature -ErrorAction Stop | Out-Null'],
+      { env: scrubWindowsSigningEnvironment(environment), windowsHide: true, timeout: 20_000 })
+    }
+    catch (error) {
+      failures.push({ tool: 'pwsh', detail: `PowerShell 7 with Authenticode support must be available on PATH: ${error instanceof Error ? error.message : String(error)}` })
+    }
+    if (!await hasDotnetSdk(environment)) {
+      failures.push({ tool: 'dotnet', detail: '.NET SDK must be installed on PATH (`dotnet --list-sdks` returned no SDKs) to build cua-windows' })
+    }
   }
   const programFiles = environment['ProgramFiles(x86)']
   const vswhere = programFiles === undefined
@@ -96,11 +129,12 @@ async function probeWindowsInstallerToolchain(environment: NodeJS.ProcessEnv): P
 export async function probeDesktopToolchain(
   platform: 'darwin' | 'win32' | 'linux',
   environment: NodeJS.ProcessEnv = process.env,
+  options?: DesktopToolchainProbeOptions,
 ): Promise<readonly DesktopToolchainProbeFailure[]> {
   const failures: DesktopToolchainProbeFailure[] = []
   const tar = await probeTar()
   if (tar !== undefined) failures.push({ tool: 'tar', detail: tar })
-  if (platform === 'win32') failures.push(...await probeWindowsInstallerToolchain(environment))
+  if (platform === 'win32') failures.push(...await probeWindowsInstallerToolchain(environment, options))
   return failures
 }
 
@@ -108,13 +142,15 @@ export async function probeDesktopToolchain(
  * Probe the toolchain and fail with every problem the host has.
  * @param platform - Target platform; a Windows target already requires a Windows build host.
  * @param environment - Packaging environment used to locate Windows tooling.
+ * @param options - Optional mode flags (e.g. `unsigned: true` skips signing-only probes).
  * @returns Resolves when every probe passes.
  */
 export async function requireDesktopToolchain(
   platform: 'darwin' | 'win32' | 'linux',
   environment: NodeJS.ProcessEnv = process.env,
+  options?: DesktopToolchainProbeOptions,
 ): Promise<void> {
-  const failures = await probeDesktopToolchain(platform, environment)
+  const failures = await probeDesktopToolchain(platform, environment, options)
   if (failures.length === 0) return
   throw new Error(`desktop package: the build host cannot run this packaging sequence:\n${
     failures.map(failure => `  ${failure.tool}: ${failure.detail}`).join('\n')}`)

@@ -119,7 +119,7 @@ export function sanitizeEvidenceMemoryIds(raw: readonly string[] | undefined): s
     if (typeof entry !== 'string') throw new Error('companion: invalid evidenceMemoryIds entry')
     const trimmed = entry.trim()
     if (trimmed.length === 0) continue
-    if (Buffer.byteLength(trimmed, 'utf8') > 128) throw new Error('companion: evidence memory id exceeds 128 bytes')
+    if (new TextEncoder().encode(trimmed).byteLength > 128) throw new Error('companion: evidence memory id exceeds 128 bytes')
     if (/[\r\n\t\0]/u.test(trimmed)) throw new Error('companion: invalid control characters in evidence memory id')
     if (!seen.has(trimmed)) {
       seen.add(trimmed)

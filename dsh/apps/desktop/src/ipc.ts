@@ -8,6 +8,27 @@ import type { IpcMainInvokeEvent } from 'electron'
 import type { DesktopBrowserBridge } from '@deepseek-ai/dsh-client-ui-sidebar-browser/types'
 import type { DesktopFileDrag } from '@deepseek-ai/dsh-util-file-drag'
 import type { SharedTextureClientExport } from '@deepseek-ai/dsh-shared-texture/types'
+import type { PetDesktopApi } from '@deepseek-ai/dsh-avenlo-pet/desktop'
+import type { SkydiveBridge } from './skydive-protocol.ts'
+
+/** Immutable display geometry bound to a granted `getDisplayMedia()` WebRTC screen video stream. */
+export interface WebRtcStreamViewport {
+  readonly displayId: string
+  readonly physicalBounds: {
+    readonly x: number
+    readonly y: number
+    readonly width: number
+    readonly height: number
+  }
+  readonly logicalBounds: {
+    readonly x: number
+    readonly y: number
+    readonly width: number
+    readonly height: number
+  }
+  readonly dpiScale: number
+  readonly captureEpoch: number
+}
 
 /** IPC channel names kept private to the desktop application bundle. */
 export const DESKTOP_IPC = {
@@ -33,8 +54,10 @@ export const DESKTOP_IPC = {
   fileDragStart: 'dsh-desktop:file-drag-start',
   fileDragRelease: 'dsh-desktop:file-drag-release',
   deviceInfo: 'dsh-desktop:device-info',
+  displayMediaViewport: 'dsh-desktop:display-media-viewport',
   localeBootstrap: 'dsh-desktop:locale-bootstrap',
   localeChanged: 'dsh-desktop:locale-changed',
+  petLocaleSync: 'dsh-desktop:pet-locale-sync',
   updatesChannelGet: 'dsh-desktop:updates-channel-get',
   updatesChannelSet: 'dsh-desktop:updates-channel-set',
   updatesChannelUnlock: 'dsh-desktop:updates-channel-unlock',
@@ -100,6 +123,8 @@ export interface DesktopUpdatePresentation {
 export interface DshDesktopProductApi {
   readonly fileActions: DesktopFileActions
   readonly protocolVersion: 1
+  readonly pet: PetDesktopApi
+  readonly skydive: SkydiveBridge
   readonly browser: DesktopBrowserBridge
   readonly fileDrag: DesktopFileDrag
   readonly keyboard: DesktopKeyboardApi
@@ -109,6 +134,8 @@ export interface DshDesktopProductApi {
    * @returns `name=value` fields separated by `; `, with no hostname, user name, or serial number.
    */
   deviceInfo(): Promise<string>
+  /** Read the immutable display viewport bound to the latest granted `getDisplayMedia()` screen track. */
+  displayMediaViewport?(): Promise<WebRtcStreamViewport | null>
   /**
    * Textures the Desktop Host presents in this window; see {@link SharedTextureClientExport}. Desktop-internal: frame
    * forwarding consumes it for the document's whole life, so plugins use frame forwarding instead.
@@ -125,6 +152,50 @@ export interface DshDesktopProductApi {
 /** Scheme of Desktop-owned application documents. */
 export const SCHEME = 'dsh-app'
 
+/** Trusted Desktop Pet document URL. */
+export const PET_DOCUMENT_URL = `${SCHEME}://pet/index.html`
+
+/** Supported display locale pushed from Electron main to Desktop Pet windows. */
+export type DesktopPetLocaleId = 'zh' | 'en'
+
+/** Locale sync payload routed from Electron main to Desktop Pet windows over `PET_IPC.message`. */
+export interface DesktopPetLocaleMessage {
+  readonly type: 'locale'
+  readonly locale: DesktopPetLocaleId
+}
+
+/** Push the active locale to a WebContents when it hosts the trusted Desktop Pet main frame. */
+export function syncPetWindowLocale(
+  contents: {
+    readonly mainFrame?: { readonly url?: string } | null
+    readonly getURL?: () => string
+    readonly isDestroyed?: () => boolean
+    readonly send: (channel: string, message: DesktopPetLocaleMessage) => void
+  },
+  channel: string,
+  locale: DesktopPetLocaleId,
+): boolean {
+  if (typeof contents.isDestroyed === 'function' && contents.isDestroyed()) return false
+  const url = contents.mainFrame?.url || (typeof contents.getURL === 'function' ? contents.getURL() : '')
+  if (url !== PET_DOCUMENT_URL) return false
+  contents.send(channel, { type: 'locale', locale })
+  return true
+}
+
+/** Broadcast the active locale to every open trusted Desktop Pet window. */
+export function syncPetWindowsLocale(
+  windows: readonly {
+    readonly isDestroyed: () => boolean
+    readonly webContents: Parameters<typeof syncPetWindowLocale>[0]
+  }[],
+  channel: string,
+  locale: DesktopPetLocaleId,
+): void {
+  for (const win of windows) {
+    if (!win.isDestroyed()) syncPetWindowLocale(win.webContents, channel, locale)
+  }
+}
+
 /**
  * Reject IPC outside the allowed Desktop document origins.
  * @param event - IPC caller whose frame URL supplies the origin.
@@ -133,8 +204,34 @@ export const SCHEME = 'dsh-app'
 export function assertDesktopSender(event: IpcMainInvokeEvent, hostnames: readonly string[]): void {
   const senderFrame = event.senderFrame
   if (senderFrame === null) throw new Error('dsh desktop: rejected IPC without a sender frame')
-  const url = new URL(senderFrame.url)
+  let url: URL
+  try {
+    url = new URL(senderFrame.url)
+  } catch {
+    throw new Error('dsh desktop: rejected IPC with an invalid sender frame URL')
+  }
   if (url.protocol !== `${SCHEME}:` || !hostnames.includes(url.hostname)) {
     throw new Error('dsh desktop: rejected IPC from an unowned renderer')
   }
+}
+
+/**
+ * Return the owning window when an IPC event originates from its live main frame.
+ * @param window - Candidate owning BrowserWindow.
+ * @param event - IPC event carrying sender and senderFrame.
+ * @returns The live owning window when matched, otherwise `undefined`.
+ */
+export function isOwnedMainFrame<
+  T extends {
+    readonly isDestroyed: () => boolean
+    readonly webContents: { readonly isDestroyed: () => boolean; readonly mainFrame: unknown }
+  },
+>(
+  window: T | undefined,
+  event: { readonly sender: unknown; readonly senderFrame: Electron.WebFrameMain | null },
+): T | undefined {
+  if (window === undefined || window.isDestroyed() || window.webContents.isDestroyed()
+    || event.senderFrame === null || event.sender !== window.webContents
+    || event.senderFrame !== window.webContents.mainFrame) return undefined
+  return window
 }

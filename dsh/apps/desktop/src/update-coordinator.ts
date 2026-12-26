@@ -64,7 +64,10 @@ export class DesktopUpdateCoordinator {
     private readonly publish: (state: DesktopUpdateState) => DesktopUpdateState,
     private readonly beforeRestart: () => Promise<boolean>,
     private readonly updater: AppUpdater = autoUpdater,
-    private readonly enabled: () => boolean = () => app.isPackaged && existsSync(join(process.resourcesPath, 'app-update.yml')),
+    private readonly enabled: () => boolean = () =>
+      process.env.AVENLO_DESKTOP_AUTO_UPDATE === '1'
+      && app.isPackaged
+      && existsSync(join(process.resourcesPath, 'app-update.yml')),
     private readonly currentVersion: () => string = () => app.getVersion(),
     private readonly downloadResult?: (success: boolean, reason?: string) => void,
     private channel: DesktopUpdateChannel = 'nightly',
@@ -139,12 +142,16 @@ export class DesktopUpdateCoordinator {
     persist: () => Promise<void>,
   ): Promise<'applied' | 'unchanged'> {
     this.assertLive()
+    if (!this.enabled()) {
+      return Promise.reject(new Error('desktop update: this application has no packaged update source'))
+    }
     if (this.installOperation !== undefined || this.current.phase === 'installing' || this.release.kind === 'handed-off') {
       return Promise.reject(new Error('desktop update: installation is in progress'))
     }
     this.switching++
     const operation = this.switchTail.then(async () => {
       this.assertLive()
+      if (!this.enabled()) throw new Error('desktop update: this application has no packaged update source')
       if (channel === this.channel && this.configurationError === undefined) return 'unchanged' as const
       await persist()
       this.generation++
@@ -165,7 +172,9 @@ export class DesktopUpdateCoordinator {
       if (result.phase === 'error') this.setState(result)
       return 'applied' as const
     }).finally(() => { this.switching-- })
-    this.switchTail = operation.then(() => {}).catch(() => { /* The caller reports this selection's failure; later choices may retry. */ })
+    this.switchTail = operation.then(() => {}).catch((error: unknown) => {
+      console.warn('desktop update: channel switch failed', error)
+    })
     return operation
   }
 

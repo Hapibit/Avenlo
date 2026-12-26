@@ -1534,7 +1534,7 @@ Source: [`packages/fs/tool-fs-search/src/index.ts`](../packages/fs/tool-fs-searc
 
 ### `grep`
 
-Search file contents with a ripgrep regular expression. Returns matching lines with line numbers, grouped by file. Returns up to 250 matches; a larger result reports where the complete match list was saved.
+Search file contents with ripgrep (regular expression or literal string). Supports matching lines (`content`), matching file paths (`files_with_matches`), or per-file counts (`count`). Returns up to 250 results; a larger result reports where the complete list was saved.
 
 ```json
 {
@@ -1542,7 +1542,7 @@ Search file contents with a ripgrep regular expression. Returns matching lines w
   "properties": {
     "pattern": {
       "type": "string",
-      "description": "Regular expression to search for (ripgrep syntax)."
+      "description": "Regular expression (ripgrep syntax) or literal string when fixed_strings is true."
     },
     "path": {
       "type": "string",
@@ -1551,6 +1551,27 @@ Search file contents with a ripgrep regular expression. Returns matching lines w
     "include": {
       "type": "string",
       "description": "One glob filter for which files to search (e.g. \"*.ts\", \"*.{js,jsx}\"). Not a list; negation is not supported."
+    },
+    "output_mode": {
+      "type": "string",
+      "description": "Output mode: \"content\" (default, matching lines), \"files_with_matches\" (file paths only), or \"count\" (match count per file).",
+      "enum": [
+        "content",
+        "files_with_matches",
+        "count"
+      ]
+    },
+    "case_insensitive": {
+      "type": "boolean",
+      "description": "Case-insensitive search (-i)."
+    },
+    "fixed_strings": {
+      "type": "boolean",
+      "description": "Treat pattern as a literal string rather than a regular expression (-F)."
+    },
+    "context_lines": {
+      "type": "integer",
+      "description": "Lines of surrounding context (0-20); only supported when output_mode is \"content\"."
     }
   },
   "required": [

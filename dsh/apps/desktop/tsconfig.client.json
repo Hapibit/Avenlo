@@ -6,10 +6,23 @@
   },
   "include": [
     "src/client",
+    "src/ghost-spotlight-protocol.ts",
+    "src/record-guard.ts",
+    "src/skydive-protocol.ts",
     "src/welcome-api.ts",
-    "src/locale.ts"
+    "src/locale.ts",
+    "src/locale-en-zh.ts",
+    "src/locale-ja-es.ts",
+    "src/locale-fr-de.ts",
+    "src/locale-ru-pt.ts"
   ],
   "references": [
+    {
+      "path": "../../packages/avenlo/pet/tsconfig.client.json"
+    },
+    {
+      "path": "../../packages/client/ui-avenlo-pet"
+    },
     {
       "path": "../../vendor/cordis"
     },

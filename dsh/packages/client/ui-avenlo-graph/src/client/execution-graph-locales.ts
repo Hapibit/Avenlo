@@ -7,6 +7,7 @@
 /** Locale namespace owned by the Execution Graph and HotInject surfaces. */
 export const EXEC_GRAPH_NS = 'avenloExecutionGraph'
 
+/** Simplified Chinese locale dictionary for the Execution Graph and HotInject surfaces. */
 export const executionGraphZh = {
   tabTitle: '执行图',
   headerButtonTitle: '打开实时执行图',
@@ -91,6 +92,7 @@ export const executionGraphZh = {
 /** Keys supported by the Execution Graph and HotInject locale dictionary. */
 export type ExecutionGraphKey = keyof typeof executionGraphZh
 
+/** English locale dictionary for the Execution Graph and HotInject surfaces. */
 export const executionGraphEn: Record<ExecutionGraphKey, string> = {
   tabTitle: 'Execution Graph',
   headerButtonTitle: 'Open live execution graph',

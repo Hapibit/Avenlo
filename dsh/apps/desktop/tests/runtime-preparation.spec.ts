@@ -13,6 +13,7 @@ const state = vi.hoisted(() => ({
   pnpm: '11.7.0' as string | undefined,
   failure: undefined as 'electron' | 'primary' | 'cli' | undefined,
   preparePrimary: vi.fn(),
+  prepareBundledOcr: vi.fn(async () => {}),
   extractElectron: vi.fn(),
   commandLink: vi.fn(),
 }))
@@ -42,6 +43,9 @@ vi.mock('node:fs', async (importOriginal) => {
 })
 vi.mock('../scripts/prepare-primary-runtime.ts', () => ({
   preparePrimaryRuntime: state.preparePrimary,
+}))
+vi.mock('../scripts/prepare-bundled-ocr.ts', () => ({
+  prepareBundledOcr: state.prepareBundledOcr,
 }))
 
 const originalArgv = process.argv
@@ -94,6 +98,15 @@ it.each(['mac-arm64', 'mac-x64', 'win-x64', 'win-arm64', 'linux-x64'] as const)(
     schemaVersion: 1, node: '24.18.1', pnpm: '11.7.0',
   })
   expect(state.preparePrimary).toHaveBeenCalledWith({ deferSmoke: windows })
+  if (target === 'win-x64') {
+    expect(state.prepareBundledOcr).toHaveBeenCalledExactlyOnceWith({
+      target: 'win-x64',
+      runtimeRoot: runtime,
+      downloadsRoot: join(state.root, 'downloads'),
+    })
+  } else {
+    expect(state.prepareBundledOcr).not.toHaveBeenCalled()
+  }
   if (!target.startsWith('mac-')) expect(state.commandLink).not.toHaveBeenCalled()
   else expect(state.commandLink).toHaveBeenCalledWith(join(runtime, 'cli'), arch, '12.0')
 })

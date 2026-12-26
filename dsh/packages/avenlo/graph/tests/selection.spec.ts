@@ -72,8 +72,18 @@ describe('graph selection kernel state', () => {
       registry.attach(s1)
       const summary = state()
       registry.set(s1, { ...summary, graph: { ...summary.graph, filePath: 'maps/root.graph.json', workspaceId: 'a'.repeat(64) } })
-      const child = { id: s2, header: buildSessionHeader(s2, { parentSession: s1, origin: 'subagent' }), snapshotEvents: () => [] } as unknown as Session
-      const independent = { id: s2, header: buildSessionHeader(s2, { parentSession: s1 }), snapshotEvents: () => [] } as unknown as Session
+      const childPartial: Pick<Session, 'id' | 'header' | 'snapshotEvents'> = {
+        id: s2,
+        header: buildSessionHeader(s2, { parentSession: s1, origin: 'subagent' }),
+        snapshotEvents: () => [],
+      }
+      const independentPartial: Pick<Session, 'id' | 'header' | 'snapshotEvents'> = {
+        id: s2,
+        header: buildSessionHeader(s2, { parentSession: s1 }),
+        snapshotEvents: () => [],
+      }
+      const child = childPartial as Session
+      const independent = independentPartial as Session
       const project = async (session: Session) => renderContextSnapshot(
         await ctx.systemPrompt.assemble(assembleContextFor({ id: s2, ctx, session } as Agent)),
       )

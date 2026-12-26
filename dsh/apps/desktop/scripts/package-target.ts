@@ -23,7 +23,7 @@ import { resolveMacOSNotarizationEnvironment } from './desktop-release-environme
 import { DESKTOP_BUILD_VERSION_ENV, resolveDesktopBuildVersion, validateDesktopBuildVersion } from './desktop-build-version.mjs'
 import { suggestDesktopBuildVersion } from './desktop-build-version-discovery.ts'
 import { desktopBuildCommitEnvironment, readDesktopBuildCommit, resolveDesktopBuildCommit } from './desktop-build-commit.mjs'
-import { requireDesktopToolchain } from './desktop-toolchain-preflight.ts'
+import { hasDotnetSdk, requireDesktopToolchain } from './desktop-toolchain-preflight.ts'
 import { nativeBuildEnvironment } from './native-package-builds.mjs'
 import { withMacOSNotarizationProxy } from './macos-notarization-proxy.ts'
 
@@ -370,7 +370,7 @@ async function main(): Promise<void> {
   const toolchainEnv = { ...environment, DSH_DESKTOP_TARGET_ARCH: target.arch }
   if (invocation.check) {
     validateDesktopPackageEnvironment(environment, target, invocation)
-    await requireDesktopToolchain(target.platform, toolchainEnv)
+    await requireDesktopToolchain(target.platform, toolchainEnv, { unsigned: invocation.unsigned })
     process.stdout.write(`desktop package: ${target.name} would build ${buildVersion}; local configuration and toolchain valid, signing and notarization were not attempted\n`)
     return
   }
@@ -391,7 +391,7 @@ async function main(): Promise<void> {
   let success = false
   try {
     await packagingStep(run.directory, 'configuration', async () => { validateDesktopPackageEnvironment(environment, target, invocation) }, secrets)
-    await packagingStep(run.directory, 'toolchain', () => requireDesktopToolchain(target.platform, toolchainEnv), secrets)
+    await packagingStep(run.directory, 'toolchain', () => requireDesktopToolchain(target.platform, toolchainEnv, { unsigned: invocation.unsigned }), secrets)
     if (target.platform === 'darwin') {
       const settings = resolveMacOSPackageSettings(environment)
       recordPackagingEvent(run.directory, { type: 'macos-settings', packConcurrency: settings.packConcurrency, zipCompressionLevel: settings.zipCompressionLevel,
@@ -512,6 +512,12 @@ export async function packageTarget(
       const provider = 'packages/computer-use/cua-windows'
       // The package ships every helper under this directory, so a helper left for another CPU goes too.
       clearHelperOutput(join(REPOSITORY_ROOT, provider, 'native/bin'), 'dsh-cua-windows.exe')
+      if (invocation.unsigned && !await hasDotnetSdk(buildEnv)) {
+        process.stdout.write('desktop package: skipping disabled upstream cua-windows helper (no .NET SDK installed; Avenlo uses @deepseek-ai/dsh-avenlo-observation)\n')
+        targetEnv.DSH_DESKTOP_SKIP_CUA_WINDOWS = '1'
+        downloadEnv.DSH_DESKTOP_SKIP_CUA_WINDOWS = '1'
+        return
+      }
       const script = `build:native:${target.arch}`
       await executePreparation(['--dir', provider, 'run', script], buildEnv, REPOSITORY_ROOT)
     })

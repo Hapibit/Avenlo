@@ -56,8 +56,8 @@ export function Welcome({ api }: { api: WelcomeApi }) {
     const takeNotice = (): void => {
       void api.takeNotice().then((notice) => {
         if (mounted.current && notice !== undefined) setNotice(notice)
-      }).catch((_closedChannel: unknown) => {
-        // A closed Welcome IPC channel must not interrupt the sign-in page.
+      }).catch((closedChannel: unknown) => {
+        console.warn('desktop welcome: failed to read notice', closedChannel)
       })
     }
     takeNotice()
@@ -145,8 +145,8 @@ export function Welcome({ api }: { api: WelcomeApi }) {
     let state: AccountView | undefined
     try {
       state = await api.cancelSignIn(attemptRef.current.id)
-    } catch (_cancelFailed) {
-      // The current attempt remains visible so cancellation can be retried.
+    } catch (cancelFailed: unknown) {
+      console.warn('desktop welcome: failed to cancel sign-in attempt', cancelFailed)
     } finally {
       if (mounted.current) setCancelling(false)
     }

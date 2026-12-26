@@ -178,11 +178,19 @@ export function readDesktopRuntime(root: string): DesktopRuntimeDescriptor {
     || !Array.isArray(value.sharedPackages) || !Array.isArray(value.files)) {
     throw new Error('desktop runtime: invalid descriptor')
   }
-  if (!record(value.release) || typeof value.release.version !== 'string'
-    || typeof value.release.nodeVersion !== 'string' || typeof value.release.pnpmVersion !== 'string') {
+  const rawRelease = value.release
+  if (!record(rawRelease) || typeof rawRelease.version !== 'string'
+    || typeof rawRelease.nodeVersion !== 'string' || typeof rawRelease.pnpmVersion !== 'string') {
     throw new Error('desktop runtime: invalid release fields')
   }
-  const release = value.release as unknown as DesktopRelease
+  const release: DesktopRelease = {
+    ...rawRelease,
+    schemaVersion: rawRelease.schemaVersion as DesktopRelease['schemaVersion'],
+    version: rawRelease.version,
+    hostProtocolVersion: rawRelease.hostProtocolVersion as DesktopRelease['hostProtocolVersion'],
+    nodeVersion: rawRelease.nodeVersion,
+    pnpmVersion: rawRelease.pnpmVersion,
+  }
   const sharedPackages = value.sharedPackages.map((entry: unknown): DesktopSharedPackage => {
     if (!record(entry) || typeof entry.name !== 'string' || !PACKAGE_NAME.test(entry.name)
       || typeof entry.version !== 'string' || valid(entry.version) === null || entry.path !== `node_modules/${entry.name}`) {
@@ -215,8 +223,8 @@ export async function verifyDesktopRuntime(
 ): Promise<DesktopRuntimeDescriptor> {
   const descriptor = readDesktopRuntime(root)
   // readDesktopRuntime preserves the disk schema value without validating release compatibility.
-  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-  if (descriptor.schemaVersion !== 1 || descriptor.platform !== target.platform || descriptor.arch !== target.arch) {
+  const schemaVersion: unknown = descriptor.schemaVersion
+  if (schemaVersion !== 1 || descriptor.platform !== target.platform || descriptor.arch !== target.arch) {
     throw new Error('desktop runtime: invalid descriptor or incompatible platform/architecture')
   }
   const release = parseDesktopRelease(descriptor.release)

@@ -10,32 +10,12 @@ import {
   type PetTodoServicePort,
 } from './service-contracts.ts'
 import { isRecord } from './shared.ts'
+import type { PersonalTodoCreateInput, PersonalTodoPatch, PersonalTodoRecord } from './types.ts'
 import { normalizeCommitmentKey } from './voice-commitment.ts'
 
+export type { PersonalTodoCreateInput, PersonalTodoPatch, PersonalTodoRecord }
+
 const MAX_TODO_DUE_AT_MS = 8_640_000_000_000_000
-
-/** 跨桌宠与搭子页面共享的规范个人待办记录。 */
-export interface PersonalTodoRecord {
-  readonly id: string
-  readonly text: string
-  readonly dueAt: number | null
-  readonly done: boolean
-  readonly createdAt: number
-  readonly updatedAt: number
-}
-
-/** 个人待办局部更新载荷。 */
-export interface PersonalTodoPatch {
-  readonly text?: string
-  readonly dueAt?: number | null
-  readonly done?: boolean
-}
-
-/** 个人待办新建载荷。 */
-export interface PersonalTodoCreateInput {
-  readonly text: string
-  readonly dueAt?: number | null
-}
 
 /** 校验并规整待办到期时间戳（`null` 或合法 Unix 毫秒时间戳）。 */
 export function validateTodoDueAt(dueAt: unknown): number | null {

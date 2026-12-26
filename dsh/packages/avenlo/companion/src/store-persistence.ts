@@ -16,8 +16,8 @@ import { writeKvJson } from './life-store-sqlite.ts'
 import type { HomeSchedule, LifeCommand, LifeSettings } from './life.ts'
 import {
   MAX_USER_ADDRESSES, MAX_USER_ADDRESS_BYTES, applyMoodEvent, applyVitalsEvent, createCircadianVitals,
-  createMood, createVitals, decayMood, isUserAddressScene, mergeStyle, playfulnessFromSass,
-  pruneGrowth, sanitizeUserAddresses, sassFromPlayfulness, settleVitals, styleOf, visibleGrowth,
+  createMood, createVitals, decayMood, isUserAddressScene, mergeStyle, parseStyle,
+  pruneGrowth, settleVitals, styleOf, visibleGrowth,
 } from './model.ts'
 import {
   assertPersonaTreeAcyclic, detachDanglingParents, isValidEvidenceStatus, isValidGrowthLayer,
@@ -29,7 +29,6 @@ import type {
   CompanionLearningHighlight,
   CompanionLearningReactionKind,
   CompanionSnapshot,
-  CompanionStyle,
   GrowthId,
   GrowthInput,
   GrowthTrait,
@@ -160,38 +159,7 @@ function string(value: unknown): string { if (typeof value !== 'string') throw n
 export function boolean(value: unknown): boolean { if (typeof value !== 'boolean') throw new Error('companion: invalid boolean'); return value }
 function number(value: unknown): number { if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error('companion: invalid number'); return value }
 
-export function parseStyle(value: unknown): CompanionStyle {
-  const style = object(value)
-  const length = style.length, swearLevel = style.swearLevel
-  if (length !== 'short' && length !== 'normal' && length !== 'long') throw new Error('companion: invalid style length')
-  if (swearLevel !== 'off' && swearLevel !== 'light' && swearLevel !== 'mid' && swearLevel !== 'custom') throw new Error('companion: invalid swear policy')
-  if (!Array.isArray(style.swearWords)) throw new Error('companion: invalid arrays')
-  const rawSass = style.sass === undefined && style.playfulness !== undefined
-    ? sassFromPlayfulness(number(style.playfulness))
-    : number(style.sass)
-  if (!Number.isInteger(rawSass) || rawSass < 0 || rawSass > 2) throw new Error('companion: invalid durable style level')
-  const playfulness = style.playfulness === undefined ? playfulnessFromSass(rawSass) : number(style.playfulness)
-  const proactivity = style.proactivity === undefined ? 50 : number(style.proactivity)
-  let userAddresses: CompanionStyle['userAddresses']
-  if (style.userAddresses !== undefined) {
-    if (!Array.isArray(style.userAddresses)) throw new Error('companion: invalid userAddresses')
-    if (style.userAddresses.length > MAX_USER_ADDRESSES) throw new Error('companion: too many user addresses')
-    const rawEntries = style.userAddresses.map((entry) => {
-      const item = object(entry)
-      const name = string(item.name)
-      const scene = item.scene
-      if (scene !== undefined && !isUserAddressScene(scene)) throw new Error('companion: invalid user address scene')
-      return { name, ...pickDefined({ scene }) }
-    })
-    userAddresses = sanitizeUserAddresses(rawEntries)
-  }
-  return {
-    length, sass: rawSass, playfulness, proactivity, cute: number(style.cute), action: number(style.action), swearLevel,
-    swearWords: style.swearWords.map(string), filler: boolean(style.filler),
-    selfMock: boolean(style.selfMock), custom: string(style.custom),
-    ...pickDefined({ userAddresses }),
-  }
-}
+export { parseStyle }
 
 export function checkBase(record: Pick<PersonaRecord, 'name' | 'description' | 'style'>): void {
   bounded(record.name, 128, 'name')

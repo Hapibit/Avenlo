@@ -1,5 +1,18 @@
 /** Desktop-only omissions from already installed production npm packages. */
 
+function expectedCuaDriverSubpackage(target: { platform: NodeJS.Platform; arch: string }): string {
+  switch (target.platform) {
+    case 'win32':
+      return `@trycua/cua-driver-win32-${target.arch}-msvc`
+    case 'darwin':
+      return `@trycua/cua-driver-darwin-${target.arch}`
+    case 'linux':
+      return `@trycua/cua-driver-linux-${target.arch}-gnu`
+    default:
+      return `@trycua/cua-driver-${target.platform}-${target.arch}`
+  }
+}
+
 /**
  * Identify build, diagnostic and other-platform files omitted from the immutable Desktop runtime.
  * Unrecognized assets and target runtime binaries are retained. Paths name the copied
@@ -31,6 +44,9 @@ export function desktopRuntimeFileExclusion(
     const platform = packageParts[nameParts + 2]
     if (platform !== `${target.platform}-${target.arch}`) return 'Computer Use helper for another target'
   }
+  if (name.startsWith('@trycua/cua-driver-')) {
+    if (name !== expectedCuaDriverSubpackage(target)) return 'cua-driver other platform'
+  }
   if (name.startsWith('@deepseek-ai/libreoffice-kit-')) {
     if (name !== `@deepseek-ai/libreoffice-kit-${officeEngine}`) return 'LibreOffice other platform'
   }
@@ -51,5 +67,8 @@ export function desktopRuntimeFileExclusion(
     if (file.endsWith('.pdb')) return 'node-pty debug symbols'
   }
   if (file === 'koffi.lib') return 'Koffi import library'
+  if (name === '@napi-rs/canvas' || name.startsWith('@napi-rs/canvas-')) {
+    return 'optional PDF canvas renderer (bundled OCR ships isolated runtime)'
+  }
   return undefined
 }

@@ -202,6 +202,49 @@ describe('mandatory update policy', () => {
     await pending
     expect(request).not.toHaveBeenCalled()
   })
+
+  it('skips public-network mandatory update checks when no explicit transport is injected', async () => {
+    const globalFetch = vi.spyOn(globalThis, 'fetch')
+    try {
+      const policy = new DesktopMandatoryUpdatePolicy(
+        resolveDesktopPolicyConfig(deployment)!,
+        identity,
+        () => {},
+        undefined,
+        () => client,
+      )
+      instances.push(policy)
+      await expect(policy.check('launch', true)).resolves.toEqual({ blocking: false, checking: false })
+      expect(globalFetch).not.toHaveBeenCalled()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      globalFetch.mockRestore()
+    }
+  })
+
+  it('skips feishu-test mandatory update checks and arms no timers when transport is omitted', async () => {
+    const globalFetch = vi.spyOn(globalThis, 'fetch')
+    try {
+      const policy = new DesktopMandatoryUpdatePolicy(
+        resolveDesktopPolicyConfig({
+          ...deployment,
+          authentication: 'feishu-test',
+          allowedAuthOrigins: ['https://login.example.com'],
+        })!,
+        identity,
+        () => {},
+        undefined,
+        () => client,
+      )
+      instances.push(policy)
+      await expect(policy.check('manual', true)).resolves.toEqual({ blocking: false, checking: false })
+      await expect(policy.check('channel-change', true)).resolves.toEqual({ blocking: false, checking: false })
+      expect(globalFetch).not.toHaveBeenCalled()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      globalFetch.mockRestore()
+    }
+  })
 })
 
 describe('policy deployment and page validation', () => {

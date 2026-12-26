@@ -43,17 +43,7 @@ import {
 import type { CompanionStore } from './store.ts'
 import type { GrowthEvolutionResult } from './types.ts'
 
-declare module '@deepseek-ai/cordis' {
-  interface Events {
-    /**
-     * Listen for committed objective memory additions/approvals/preferences from `avenlo-memory`
-     * to synchronize cross-surface turn counters (including bridged QQ owner messages).
-     * @param detail - Memory update category.
-     * @mode emit
-     */
-    'avenlo/memory-updated'(detail: { readonly kind: 'remember' | 'approve' | 'preference' }): void
-  }
-}
+import { subscribeAvenloMemoryChanged, subscribeAvenloMemoryUpdated } from '@deepseek-ai/dsh-plugin-state'
 
 const AUTO_FAILURE_COOLDOWN_MS = 5 * 60_000
 
@@ -198,13 +188,13 @@ export class CrossSurfaceGrowthCoordinator {
       }, { global: true }),
     )
     this.listeners.push(
-      ctx.on('avenlo/memory-updated', () => {
+      subscribeAvenloMemoryUpdated(ctx, () => {
         if (this.isInactive()) return
         void this.enqueueTurnSync({ desktopDelta: 0 })
       }, { global: true }),
     )
     this.listeners.push(
-      ctx.on('avenlo/memory-changed', () => {
+      subscribeAvenloMemoryChanged(ctx, () => {
         if (this.isInactive()) return
         this.purgeTombstonedDesktopSnippets()
       }, { global: true }),

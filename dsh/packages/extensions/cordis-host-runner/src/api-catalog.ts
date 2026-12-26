@@ -603,6 +603,2186 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     ],
   },
   {
+    key: 'avenloAttentionArbiter',
+    summary: '宿主通过 `Context[\'avenloAttentionArbiter\']` 暴露的统一事件驱动仲裁器完整接口。',
+    description: '宿主通过 `Context[\'avenloAttentionArbiter\']` 暴露的统一事件驱动仲裁器完整接口。',
+    methods: [
+      {
+        signature: 'getFocusLevel(nowMs?: number): AttentionFocusLevel',
+        description: '基于当前事件驱动信号计算五态专注等级（如 `L0_CODING_FLOW` 或 `DND_OR_CALL`）。',
+        parameters: [{ name: 'nowMs', description: '可选计算时刻（Unix 毫秒），缺省取当前时间。' }],
+        returns: '当前生效的五态专注等级。',
+      },
+      {
+        signature: 'afkDurationMs(nowMs?: number): number',
+        description: '计算当前已知桌面离线或空闲持续时长（活跃对话窗口内归零）。',
+        parameters: [{ name: 'nowMs', description: '可选计算时刻（Unix 毫秒），缺省取当前时间。' }],
+        returns: '当前桌面空闲或离桌持续毫秒数。',
+      },
+      {
+        signature: 'updateFocusSignal(signal: FocusSignalInput): AttentionFocusLevel',
+        description: '写入最新桌面脉冲、对话活跃态、免打扰或通话状态，并按需重算合并唤醒定时器。',
+        parameters: [{ name: 'signal', description: '增量更新的实时专注信号字段集合。' }],
+        returns: '更新信号后立即重算得到的五态专注等级。',
+      },
+      {
+        signature: 'evaluateAmbientGate(category: string, nowMs?: number, options?: AmbientEmitOptions): AmbientGateEvaluation',
+        description: '结构化评估低优环境打扰是否允许在目标时刻展示，并给出明确拒绝原因码。',
+        parameters: [{ name: 'category', description: '环境提醒业务类别标识。' }, { name: 'nowMs', description: '可选评估时间戳（Unix 毫秒），缺省取当前时间。' }, { name: 'options', description: '可选单次门控覆盖参数。' }],
+        returns: '包含允许标记、可选拒绝原因与当前专注等级的结构化判定结果。',
+      },
+      {
+        signature: 'registerProactiveDeliveryChannel(channel: ProactiveDeliveryChannel): () => void',
+        description: '注册外部跨端主动触达投递通道（如 QQ 搭子），支持热重载与插件卸载时安全解绑。',
+        parameters: [{ name: 'channel', description: '实现跨端租约路由与确认回调的远端投递通道。' }],
+        returns: '幂等退订函数，仅移除当前注册的同一通道实例。',
+      },
+      {
+        signature: 'hasRemoteDeliveryChannel(): boolean',
+        description: '查询当前是否已注册至少一个远端跨端主动触达通道。',
+        parameters: [],
+        returns: '存在已注册远端通道时返回 `true`，否则返回 `false`。',
+      },
+      {
+        signature: 'dispatchProactiveDelivery( request: ProactiveDeliveryRequest, desktopDeliver?: (request: ProactiveDeliveryRequest) => boolean | Promise<boolean>, ): Promise<ProactiveDeliveryRouteResult>',
+        description: '统一仲裁跨端主动触达投递目标（`desktop_pet`、`qq_owner_dm` 或 `suppressed`），杜绝同一事件双发。',
+        parameters: [{ name: 'request', description: '包含唯一 `eventKey`、类别与正文的主动触达投递请求。' }, { name: 'desktopDeliver', description: '可选本地桌宠投递执行器；路由至桌面时调用并返回实际送达结果。' }],
+        returns: '最终投递表面、送达状态与可选抑制原因的结构化路由回执。',
+      },
+      {
+        signature: 'acquireBackgroundLlmPermit(request: BackgroundLlmPermitRequest): BackgroundLlmPermitDecision',
+        description: '申请后台静默 LLM 调用许可，强制执行专注态、静默、无痕、推理模型硬锁与当日预算门控并原子预占额度。',
+        parameters: [{ name: 'request', description: '后台任务类别、模型推理能力元数据、会话滤镜与预估 Token 消耗。' }],
+        returns: '包含是否放行、拒绝原因、剩余额度及预占 `reservationId` 的裁决结果。',
+      },
+      {
+        signature: 'recordBackgroundLlmUsage(tokens: number, nowMs?: number, reservationId?: string): void',
+        description: '核销后台静默 LLM 的实际调用次数与 Token 消耗，并释放对应预占记录。',
+        parameters: [{ name: 'tokens', description: '本次调用实际消耗的 Token 数。' }, { name: 'nowMs', description: '可选记账时间戳（Unix 毫秒），缺省取当前时间。' }, { name: 'reservationId', description: '可选此前 `acquireBackgroundLlmPermit` 返回的预占标识。' }],
+      },
+      {
+        signature: 'releaseBackgroundLlmPermit?(reservationId: string, nowMs?: number): boolean',
+        description: '在后台静默 LLM 调用未真正发出或提前中止时释放已预占的预算额度。',
+        parameters: [{ name: 'reservationId', description: '待释放的预占标识。' }, { name: 'nowMs', description: '可选操作时间戳（Unix 毫秒），缺省取当前时间。' }],
+        returns: '找到并释放对应预占记录时返回 `true`，否则返回 `false`。',
+      },
+      {
+        signature: 'getBackgroundLlmBudget(nowMs?: number): BackgroundLlmBudgetSnapshot',
+        description: '读取当日后台静默 LLM 的已用（含活跃预占）与上限预算快照。',
+        parameters: [{ name: 'nowMs', description: '可选用于判定自然日边界的时间戳（Unix 毫秒），缺省取当前时间。' }],
+        returns: '包含日期键、调用次数与 Token 预算使用情况的只读快照。',
+      },
+      {
+        signature: 'registerWakeupTask( id: string, computeNextDueAt: (nowMs: number) => number | null, onDue: (nowMs: number) => void | Promise<void>, ): () => void',
+        description: '向单一共享合并定时器登记一个按需唤醒任务，消除独立盲轮询空转。',
+        parameters: [{ name: 'id', description: '唤醒任务唯一标识（同 ID 重复登记会覆盖旧条目）。' }, { name: 'computeNextDueAt', description: '根据当前毫秒时间返回下次到期时间戳，或返回 `null` 表示暂不唤醒。' }, { name: 'onDue', description: '任务到期时执行的回调。' }],
+        returns: '幂等注销函数，注销后自动重算剩余任务的唤醒时刻。',
+      },
+      {
+        signature: 'rescheduleWakeups(nowMs?: number): void',
+        description: '基于当前专注等级、静默状态与所有已登记唤醒任务立即重算并武装下一次单一合并定时器。',
+        parameters: [{ name: 'nowMs', description: '可选基准时间戳（Unix 毫秒），缺省取当前时间。' }],
+      },
+      {
+        signature: 'hasArmedWakeupTimer(): boolean',
+        description: '查询仲裁器当前是否已武装等待触发的合并唤醒定时器。',
+        parameters: [],
+        returns: '定时器处于已武装状态时返回 `true`，否则返回 `false`。',
+      },
+      {
+        signature: 'nextWakeupAt(): number | null',
+        description: '读取当前已武装合并唤醒定时器的计划触发时间戳。',
+        parameters: [],
+        returns: '下次计划唤醒的 Unix 毫秒时间戳，未武装时返回 `null`。',
+      },
+      {
+        signature: 'dispose(): void',
+        description: '停止合并唤醒定时器、清空所有唤醒任务与投递通道并标记仲裁器已销毁。',
+        parameters: [],
+      },
+    ],
+  },
+  {
+    key: 'avenloAttentionGate',
+    summary: '宿主通过 `Context[\'avenloAttentionGate\']` 暴露的双通道门控兼容接口。',
+    description: '宿主通过 `Context[\'avenloAttentionGate\']` 暴露的双通道门控兼容接口。',
+    methods: [
+      {
+        signature: 'canEmitAmbient(category: string, nowMs?: number, options?: AmbientEmitOptions): boolean',
+        description: '判定指定类别的低优环境主动打扰在给定时刻是否允许展示。',
+        parameters: [{ name: 'category', description: '环境提醒业务类别标识。' }, { name: 'nowMs', description: '可选判定时间戳（Unix 毫秒），缺省取当前时间。' }, { name: 'options', description: '可选单次门控覆盖参数（静默、主动度、间隔、冷却等）。' }],
+        returns: '通过全部门控检查时返回 `true`，否则返回 `false`。',
+      },
+      {
+        signature: 'recordAmbientEmitted(category: string, nowMs?: number): void',
+        description: '记录指定类别的一次环境打扰已成功展示，并推进当日计数与类别冷却时间戳。',
+        parameters: [{ name: 'category', description: '环境提醒业务类别标识。' }, { name: 'nowMs', description: '可选展示时间戳（Unix 毫秒），缺省取当前时间。' }],
+      },
+      {
+        signature: 'enqueueAmbient(candidate: AmbientCandidateInput): AmbientCandidate',
+        description: '将一条环境打扰候选项按 `dedupeKey` 去重写入有界候选池（超容量时淘汰最旧项）。',
+        parameters: [{ name: 'candidate', description: '待入队的环境打扰候选输入。' }],
+        returns: '标准化后的只读候选记录。',
+      },
+      {
+        signature: 'drainAmbient(nowMs?: number): readonly AmbientCandidate[]',
+        description: '清理过期项并一次性排空当前环境打扰候选池，返回浅拷贝后的候选列表。',
+        parameters: [{ name: 'nowMs', description: '可选判定过期的时间戳（Unix 毫秒），缺省取当前时间。' }],
+        returns: '本次取出的全部有效只读候选列表。',
+      },
+      {
+        signature: 'replanAmbient?( liveContext: AmbientLiveContext, filter?: (candidate: AmbientCandidate) => boolean, ): ReplannedAmbientQueueResult<AmbientCandidate>',
+        description: '结合实时上下文与工作流边界对环境打扰候选池执行重规划，保留仍需等待的候选项。',
+        parameters: [{ name: 'liveContext', description: '当前实时窗口、焦点与工作流边界上下文。' }, { name: 'filter', description: '可选候选筛选谓词；未选中的候选项原样留在池中。' }],
+        returns: '包含可立即投递、继续暂存与丢弃分组的重规划结果。',
+      },
+      {
+        signature: 'raiseEscalation(item: AttentionEscalationInput): AttentionEscalation',
+        description: '上报或按 `dedupeKey` 合并一条高优结构化升级项，并触发变更广播。',
+        parameters: [{ name: 'item', description: '待上报的结构化升级输入。' }],
+        returns: '写入或更新后的只读升级记录快照。',
+      },
+      {
+        signature: 'listEscalations(sessionId?: string | null, options?: ListEscalationsOptions): readonly AttentionEscalation[]',
+        description: '查询指定会话或全局作用域内的活动结构化升级项列表。',
+        parameters: [{ name: 'sessionId', description: '目标会话标识；`null` 表示全局桶，`undefined` 表示聚合全部会话与全局桶。' }, { name: 'options', description: '可选过滤选项（如是否包含紧急静默挂起项）。' }],
+        returns: '按更新时间排序的只读升级记录列表。',
+      },
+      {
+        signature: 'acknowledgeEscalation(id: string): boolean',
+        description: '确认并移除指定 ID 的结构化升级项，同时广播变更。',
+        parameters: [{ name: 'id', description: '目标升级项唯一标识。' }],
+        returns: '找到并成功移除时返回 `true`，否则返回 `false`。',
+      },
+      {
+        signature: 'clearSessionEscalations(sessionId: string | null): number',
+        description: '清空指定会话桶（或全局桶）内的全部结构化升级项，并在有删除时广播变更。',
+        parameters: [{ name: 'sessionId', description: '目标会话标识；传 `null` 清空全局桶。' }],
+        returns: '本次实际清除的升级项条数。',
+      },
+      {
+        signature: 'setPanicSilent(silent: boolean): void',
+        description: '切换紧急静默开关；开启时立即清空环境候选池并挂起升级项与唤醒定时器。',
+        parameters: [{ name: 'silent', description: '是否启用紧急静默（`true` 开启，`false` 解除）。' }],
+      },
+      {
+        signature: 'recordAmbientFeedback?(category: string, outcome: ProactiveFeedbackOutcome, nowMs?: number): AmbientCalibrationSnapshot',
+        description: '记录用户对某类主动提醒的反馈结果，并自校准该类别的冷却倍率与连击计数。',
+        parameters: [{ name: 'category', description: '主动提醒业务类别标识。' }, { name: 'outcome', description: '用户反馈结果（回复、关闭、忽略或随后静音）。' }, { name: 'nowMs', description: '可选反馈时间戳（Unix 毫秒），缺省取当前时间。' }],
+        returns: '更新后的该类别反馈自校准只读快照。',
+      },
+      {
+        signature: 'getAmbientCalibration?(category: string): AmbientCalibrationSnapshot',
+        description: '读取指定主动提醒类别当前的反馈自校准状态快照。',
+        parameters: [{ name: 'category', description: '主动提醒业务类别标识。' }],
+        returns: '对应类别的自校准只读快照（未记录过时返回默认初值）。',
+      },
+      {
+        signature: 'supersedeAmbientIgnored?( category: string, outcome: Exclude<ProactiveFeedbackOutcome, \'ignored\'>, nowMs?: number, ): AmbientCalibrationSnapshot',
+        description: '用随后抵达的明确用户反馈覆盖上一次超时判定的 `ignored`，避免重复惩罚冷却倍率。',
+        parameters: [{ name: 'category', description: '主动提醒业务类别标识。' }, { name: 'outcome', description: '替代 `ignored` 的明确反馈结果（`replied` / `dismissed` / `silenced_after`）。' }, { name: 'nowMs', description: '可选反馈时间戳（Unix 毫秒），缺省取当前时间。' }],
+        returns: '校正并更新后的该类别反馈自校准只读快照。',
+      },
+      {
+        signature: 'hydrateAmbientCalibration?(entries: readonly AmbientCalibrationSnapshot[]): void',
+        description: '在启动期从持久化存储水合已保存的各类别主动提醒自校准快照（不覆盖内存中已存在的类别）。',
+        parameters: [{ name: 'entries', description: '待水合的自校准只读快照列表。' }],
+      },
+    ],
+  },
+  {
+    key: 'avenloCompanionUi',
+    summary: '用户读取搭子并管理成长总开关；不读取别的插件状态。',
+    description: '用户读取搭子并管理成长总开关；不读取别的插件状态。',
+    methods: [
+      {
+        signature: 'changed(): void',
+        description: '同一Store提交后唤醒用户资源流；没有资料载荷或跨插件状态读取。',
+        parameters: [],
+      },
+      {
+        signature: '@Remote persona(signal: AbortSignal): PersonaRecord',
+        description: '用户读取当前人设，不唤醒模型或改变配置。',
+        parameters: [{ name: 'signal', description: '当前界面请求取消信号。' }],
+        returns: '仅人设副本；全局心情和会话姿态由current返回。',
+      },
+      {
+        signature: '@Remote globalCurrent(signal: AbortSignal): { persona: PersonaRecord; current: CompanionSnapshot }',
+        description: '未选择会话时读取全局人设、心情和模拟生理，不创建会话或改变事件时间。',
+        parameters: [{ name: 'signal', description: '当前界面请求取消信号；插件卸载后同样拒绝读取。' }],
+        returns: '同一Store的人设副本与全局快照，不包含会话姿态。',
+      },
+      {
+        signature: '@Remote({ mode: \'stream\' }) watchExpression(signal: AbortSignal): AsyncIterable<{ silent: boolean; moodLabel: string }>',
+        description: '订阅桌宠表达需要的全局静默判定和模拟心情标签。',
+        parameters: [{ name: 'signal', description: '拥有者界面取消信号。' }],
+        returns: '仅表达状态，随同一搭子存储提交更新，插件卸载时结束。',
+      },
+      {
+        signature: '@Remote ambientOverview(signal: AbortSignal): CompanionAmbientNow',
+        description: '拥有者读取此刻零 Token 快层模拟日常状态、当前活动时段与临期约定。',
+        parameters: [{ name: 'signal', description: '当前界面请求取消信号。' }],
+        returns: '标明 `simulated: true` 的此刻日常只读视图。',
+      },
+      {
+        signature: '@Remote getLifeHeroSnapshot(sessionId?: string, signal?: AbortSignal): Promise<CompanionLifeHeroSnapshot>',
+        description: '拥有者读取搭子主页首屏生命仪表盘整合快照（含生理、此刻日常、10m 桌宠余韵、关系成长与自主调度状态）。',
+        parameters: [{ name: 'sessionId', description: '可选根会话标识（兼容直接传入 AbortSignal 的本地调用签名）。' }, { name: 'signal', description: '当前界面请求取消信号。' }],
+        returns: '首屏整合只读快照。',
+      },
+      {
+        signature: '@Remote({ mode: \'stream\' }) watchAmbient(signal: AbortSignal): AsyncIterable<CompanionAmbientNow>',
+        description: '订阅搭子快层模拟日常状态（此刻活动、作息安静相位与临期约定），在提交或时段跨界变化时推送。',
+        parameters: [{ name: 'signal', description: '拥有者界面或桌宠流取消信号。' }],
+        returns: '只读模拟此刻日常视图流。',
+      },
+      {
+        signature: '@Remote({ mode: \'stream\' }) watchSettingsChanges(signal: AbortSignal): AsyncIterable<number>',
+        description: 'Follow committed changes to visible companion settings and status.',
+        parameters: [{ name: 'signal', description: 'Ends the active owner view subscription.' }],
+        returns: 'Initial and subsequent revision numbers.',
+      },
+      {
+        signature: '@Remote lifeOverview(day: string, signal: AbortSignal): LifeOverview',
+        description: '用户读取角色日记/复盘/承诺/日程；不唤醒模型或新增资料。',
+        parameters: [{ name: 'day', description: '目标本地日历日，格式 YYYY-MM-DD。' }, { name: 'signal', description: '请求取消信号，与插件卸载共同终止读取。' }],
+        returns: '同一Store的生活概览副本。',
+      },
+      {
+        signature: '@Remote async readDayPlan(date: string, signal: AbortSignal): Promise<DayPlan | null>',
+        description: '拥有者读取指定日完整编辑基线，读取不落盘。',
+        parameters: [{ name: 'date', description: '0001-01-01至9999-12-31的目标日期。' }, { name: 'signal', description: '请求取消信号，与插件卸载共同终止读取。' }],
+        returns: '当日完整计划副本；不存在时返回null。',
+      },
+      {
+        signature: '@Remote bodyOverview(month: string, day: string, signal: AbortSignal): BodyOverview',
+        description: '用户读取原件身体面板，规范饥渴困由同一Store提供。',
+        parameters: [{ name: 'month', description: '日历月份，格式 YYYY-MM。' }, { name: 'day', description: '面板日历日，格式 YYYY-MM-DD。' }, { name: 'signal', description: '请求取消信号，与插件卸载共同终止读取。' }],
+        returns: '只读模拟身体面板投影，不代表真实健康记录。',
+      },
+      {
+        signature: '@Remote({ mode: \'stream\' }) watchLifestyle(day: string, month: string, signal: AbortSignal): AsyncIterable<CompanionLifestyleView>',
+        description: '用户生活页的官方Remote流；只在真实提交后刷新，不轮询或唤醒模型。',
+        parameters: [{ name: 'day', description: '正在查看的日历日。' }, { name: 'month', description: '身体面板月份。' }, { name: 'signal', description: '流取消及所属插件卸载信号。' }],
+        returns: '生活页资源流；每项含当日生活概览与指定月身体面板，直到取消或卸载。',
+      },
+      {
+        signature: '@Remote async applyLife(command: LifeCommand, signal: AbortSignal): Promise<void>',
+        description: '用户直接编辑模拟产物或开关；身份和来源不接受客户端自报。',
+        parameters: [{ name: 'command', description: '用户本次提交的显式生活写入操作。' }, { name: 'signal', description: '排队及原子提交前的请求取消信号，已提交不回滚。' }],
+      },
+      {
+        signature: '@Remote async configureAutoSchedule( enabled: boolean, sessionId: string | null, signal: AbortSignal, ): Promise<{ autoScheduleEnabled: boolean; autoScheduleSessionId: string | null }>',
+        description: '拥有者显式配置模拟生活的自主调度开关与可选目标存活主会话；`sessionId` 传 `null` 时由调度器自动选取活跃空闲主会话。',
+        parameters: [{ name: 'enabled', description: '用户显式选择的自主调度开关值。' }, { name: 'sessionId', description: '目标存活主会话标识；传 `null` 时启用自动空闲根会话选取或关闭解绑。' }, { name: 'signal', description: '排队及同步前的取消信号。' }],
+        returns: '已持久化的自主调度开关与目标主会话标识。',
+      },
+      {
+        signature: '@Remote async removeLifeHistory(target: LifeHistoryTarget, signal: AbortSignal): Promise<void>',
+        description: 'Remove the exact journal version selected by the authenticated owner.',
+        parameters: [{ name: 'target', description: 'Version shown in the confirmation dialog.' }, { name: 'signal', description: 'Request cancellation before the write starts.' }],
+      },
+      {
+        signature: '@Remote async updateBody(update: BodyUpdate, signal: AbortSignal): Promise<void>',
+        description: '用户编辑模拟身体设定，保留现有人格与规范生理真源。',
+        parameters: [{ name: 'update', description: '用户本次提交的身体设定字段，未提供字段保留。' }, { name: 'signal', description: '排队及原子提交前的请求取消信号，已提交不回滚。' }],
+      },
+      {
+        signature: '@Remote async actBody(action: BodyAction, day: string, signal: AbortSignal): Promise<BodyActionOutcome>',
+        description: '用户显式调整模拟状态；不推断用户情绪或健康。',
+        parameters: [{ name: 'action', description: '用户显式选择的模拟动作：安抚、惹怒、平复或重抽。' }, { name: 'day', description: '动作归属的本地日历日，格式 YYYY-MM-DD。' }, { name: 'signal', description: '排队及原子提交前的请求取消信号，已提交不回滚。' }],
+        returns: '动作前后的模拟心情变化、衍生指标差值、亲密增量与拟人反馈短句。',
+      },
+      {
+        signature: '@Remote async savePersona(update: PersonaUpdate, expected: Pick<PersonaRecord, \'name\' | \'description\' | \'style\'>, signal: AbortSignal): Promise<{ persona: PersonaRecord }>',
+        description: '保存用户在界面预览并确认的基础人设，不经过模型工具或创建会话。',
+        parameters: [{ name: 'update', description: '用户本次确认的字段，未提供字段保留。' }, { name: 'expected', description: '确认界面展示的旧基础值，持锁后不一致则拒绝。' }, { name: 'signal', description: '排队及原子提交前的请求取消信号，已提交不回滚。' }],
+        returns: '同一Store中已成功保存的人设副本。',
+      },
+      {
+        signature: '@Remote async savePersonaBaseline(signal: AbortSignal): Promise<void>',
+        description: '拥有者把当前基础人设保存为独立基准；不改变成长、心情或生理。',
+        parameters: [{ name: 'signal', description: '排队及原子提交前的请求取消信号，已提交不回滚。' }],
+      },
+      {
+        signature: '@Remote async personaBaseline(signal: AbortSignal): Promise<PersonaBaseline | null>',
+        description: '拥有者读取已保存的人格基准；缺失返回 null，损坏文件报错。',
+        parameters: [{ name: 'signal', description: '当前界面请求取消信号。' }],
+        returns: '基准快照或尚未保存时的 null。',
+      },
+      {
+        signature: '@Remote async restorePersonaBaseline(signal: AbortSignal): Promise<{ persona: PersonaRecord }>',
+        description: '拥有者恢复人格基准；只回写姓名、描述和风格，保留成长及其他模拟状态。',
+        parameters: [{ name: 'signal', description: '排队及原子提交前的请求取消信号，已提交不回滚。' }],
+        returns: '恢复后的人设副本。',
+      },
+      {
+        signature: '@Remote async clearGrowth(signal: AbortSignal): Promise<{ removed: number }>',
+        description: '拥有者清空全部模拟成长条目；保留基础人设、成长开关、心情、生理与生活状态。',
+        parameters: [{ name: 'signal', description: '排队及原子提交前的请求取消信号，已提交不回滚。' }],
+        returns: '实际删除的条目数量。',
+      },
+      {
+        signature: '@Remote async setSilent(silent: boolean, signal: AbortSignal): Promise<{ silent: boolean }>',
+        description: '用户一键控制全局静默免打扰开关，即时生效并发布到共享状态平面、表达服务与 `\'avenlo/silent-changed\'` 事件。',
+        parameters: [{ name: 'silent', description: '用户明确选择的免打扰开关值。' }, { name: 'signal', description: '排队及原子提交前的请求取消信号，已提交不回滚。' }],
+        returns: '已成功保存的全局静默状态。',
+      },
+      {
+        signature: '@Remote async panicSilence(signal: AbortSignal): Promise<{ silent: boolean }>',
+        description: '拥有者触发全局防社死总闸：原子落盘静默状态、刷新搭子投影并同步广播 `\'avenlo/panic-silent\'`。',
+        parameters: [{ name: 'signal', description: '排队及原子提交前的请求取消信号，已提交不回滚。' }],
+        returns: '已成功落盘并生效的全局静默状态。',
+      },
+      {
+        signature: '@Remote async setGlobalGrowthEnabled(enabled: boolean, signal: AbortSignal): Promise<{ enabled: boolean }>',
+        description: '用户直接控制全局模拟成长开关，无需选择会话。',
+        parameters: [{ name: 'enabled', description: '用户明确选择的开关值。' }, { name: 'signal', description: '排队及原子提交前的请求取消信号，已提交不回滚。' }],
+        returns: '已成功保存的开关值。',
+      },
+      {
+        signature: '@Remote async addGrowth(text: string, signal: AbortSignal): Promise<{ id: GrowthId; retained: boolean; evicted: GrowthId[] }>',
+        description: '用户直接增加模拟特征，复用模型工具的凭据与用户事实保留限制。',
+        parameters: [{ name: 'text', description: '本次输入的模拟特征正文；来源由Host固定标注。' }, { name: 'signal', description: '排队及原子提交前的请求取消信号，已提交不回滚。' }],
+        returns: '新条目身份、是否保留及因预算被逐出的身份。',
+      },
+      {
+        signature: '@Remote async editGrowth(id: GrowthId, update: Omit<GrowthUpdate, \'source\'>, signal: AbortSignal): Promise<{ persona: PersonaRecord }>',
+        description: '用户直接更正模拟特征，不能由界面伪造模型或会话来源。',
+        parameters: [{ name: 'id', description: '当前条目的稳定身份。' }, { name: 'update', description: '本次修改的正文、权重及开关；来源由Host固定标注。' }, { name: 'signal', description: '排队及原子提交前的请求取消信号，已提交不回滚。' }],
+        returns: '成功保存后的人设副本。',
+      },
+      {
+        signature: '@Remote async removeGrowth(id: GrowthId, signal: AbortSignal): Promise<{ persona: PersonaRecord }>',
+        description: '用户直接撤销已有模拟特征，不创建事实记忆。',
+        parameters: [{ name: 'id', description: '当前条目的稳定身份。' }, { name: 'signal', description: '排队及原子提交前的请求取消信号，已提交不回滚。' }],
+        returns: '成功撤销后的人设副本。',
+      },
+      {
+        signature: '@Remote async enqueueGeneration( agent: Agent, kind: CompanionGenerationKind, date: string, signal: AbortSignal, ): Promise<{ queued: true; requestId: string }>',
+        description: '在用户选定的原根会话排队一次角色产物生成。',
+        parameters: [{ name: 'agent', description: '由 Remote 解析的确切 live 根 Agent。' }, { name: 'kind', description: '用户选择的产物类型。' }, { name: 'date', description: '产物实际目标日期。' }, { name: 'signal', description: '入队前取消信号；入队后不取消会话。' }],
+        returns: '仅表示已排队的回执；保存结果由生活资源流展示。',
+      },
+      {
+        signature: '@Remote async generateLifeSilently( kind: CompanionGenerationKind, date: string, signal: AbortSignal, ): Promise<{ ok: true; kind: CompanionGenerationKind; date: string }>',
+        description: '无需选中或新建任何会话，在后台静默生成日常安排、日记、复盘或作息并直接原子写入。',
+        parameters: [{ name: 'kind', description: '目标产物类型。' }, { name: 'date', description: '目标公历日期。' }, { name: 'signal', description: '取消信号。' }],
+        returns: '已落盘的产物类型与日期。',
+      },
+      {
+        signature: '@Remote async enqueueStyleTrial(agent: Agent, signal: AbortSignal): Promise<{ text: string }>',
+        description: '使用用户选定的根会话模型临时试说，返回设置界面的预览正文。',
+        parameters: [{ name: 'agent', description: '由 Remote 解析的确切 live 根 Agent。' }, { name: 'signal', description: '试说取消信号。' }],
+        returns: '临时试说的文本。',
+      },
+      {
+        signature: '@Remote async requestGrowthEvolution(agent: Agent, scope: GrowthEvolutionScope, signal: AbortSignal): Promise<GrowthEvolutionResult>',
+        description: '在所选主会话主回合中演化，通过原成长工具提交模拟条目。',
+        parameters: [{ name: 'agent', description: '由 Remote 解析的确切 live 根 Agent。' }, { name: 'scope', description: 'current 只读所选主会话，all 聚合全部 live 主会话的最近互动。' }, { name: 'signal', description: '演化取消信号。' }],
+        returns: '持久条目、读取范围和经本回合核验的来源回执。',
+      },
+      {
+        signature: '@Remote async setGlobalGrowthAutoEvolution( enabled: boolean, everyTurns: number, signal: AbortSignal, ): Promise<{ readonly growthAutoEvolveEnabled: boolean; readonly growthAutoEvolveEvery: number }>',
+        description: '拥有者配置跨端自动成长演化开关与触发轮数阈值（自动夹紧至 `10..500` 整数）。',
+        parameters: [{ name: 'enabled', description: '是否开启跨端对话累计自动成长演化。' }, { name: 'everyTurns', description: '累计触发轮数阈值（默认 30，夹紧 10..500）。' }, { name: 'signal', description: '请求取消信号。' }],
+        returns: '已持久化的自动演化开关与夹紧后的轮数阈值。',
+      },
+      {
+        signature: '@Remote async requestGlobalGrowthEvolution(signal: AbortSignal): Promise<GrowthEvolutionResult>',
+        description: '无需选中或打开任何桌面会话，跨端整合 QQ 主人私聊、全局活跃主人记忆与活体桌面根会话执行一次真实成长演化。',
+        parameters: [{ name: 'signal', description: '演化取消信号。' }],
+        returns: '本次跨端演化实际落盘的成长特征与统计。',
+      },
+      {
+        signature: '@Remote current(agent: Agent, signal: AbortSignal): { persona: PersonaRecord; current: CompanionSnapshot }',
+        description: '用户读取唯一人设、已回落心情、生理和当前会话姿态，不改变事件时间或配置。',
+        parameters: [{ name: 'agent', description: '官方解析的确切 live 根 Agent，不能使用父会话身份代替。' }, { name: 'signal', description: '等待和原子提交开始前的取消信号；提交后不回滚。' }],
+        returns: '唯一人设、已结算模拟状态及本会话姿态；当前Store始终生成vitals。',
+      },
+      {
+        signature: '@Remote async setGrowthEnabled(agent: Agent, enabled: boolean, signal: AbortSignal): Promise<{ enabled: boolean }>',
+        description: '用户入口开关模拟成长；模型工具没有此操作。',
+        parameters: [{ name: 'agent', description: '官方解析的确切 live 根 Agent，不能使用父会话身份代替。' }, { name: 'enabled', description: '用户入口明确选择的开关值。' }, { name: 'signal', description: '等待和原子提交开始前的取消信号；提交后不回滚。' }],
+        returns: '已成功提交的用户开关值。',
+      },
+      {
+        signature: '@Remote async setVibePreset(preset: \'focus-silent\' | \'quiet-companion\' | \'normal-buddy\' | \'chatty-clingy\', signal?: AbortSignal): Promise<void>',
+        description: '按氛围档位一键调制默认主动度与瞬态会话姿态（posture），绝不修改或落盘污染 persona.json 长期人设与 growth。',
+        parameters: [{ name: 'preset', description: '4 档相处氛围预设。' }, { name: 'signal', description: '可选请求取消信号。' }],
+      },
+      {
+        signature: '@Remote recordLearningSignal( sessionId: string, kind: \'explored\' | \'aha\' | \'confused\', topic: string, title: string | undefined, detail: string | undefined, signal: AbortSignal, ): Promise<{ recorded: boolean }>',
+        description: '同步拥有者在交互式讲解微件中触发的瞬态学习反馈信号（仅存内存并按根会话隔离，不改长期人设或记忆）。',
+        parameters: [{ name: 'sessionId', description: '目标存活根会话标识。' }, { name: 'kind', description: '学习信号类型（`explored` / `aha` / `confused`）。' }, { name: 'topic', description: '探索主题短标签。' }, { name: 'title', description: '可选微件标题。' }, { name: 'detail', description: '可选当前实验现场摘要。' }, { name: 'signal', description: '请求取消信号。' }],
+        returns: '是否成功记录到当前存活根会话。',
+      },
+      {
+        signature: '@Remote async setTeachingStyle(style: \'balanced\' | \'analogy-first\' | \'hands-on-lab\' | \'concise-direct\', signal?: AbortSignal): Promise<void>',
+        description: '持久化用户选择的搭子教学风格偏好（默认 `\'balanced\'`）。',
+        parameters: [{ name: 'style', description: '目标教学风格偏好。' }, { name: 'signal', description: '可选请求取消信号。' }],
+      },
+      {
+        signature: '@Remote listEscalations(sessionId?: string, signal?: AbortSignal): Promise<readonly Omit<AttentionEscalation, \'metadata\'>[]>',
+        description: '只读列出 `AttentionGate` 中当前保留的结构化升级项；未挂载门控服务时安全返回空数组。',
+        parameters: [{ name: 'sessionId', description: '可选根会话标识过滤条件。' }, { name: 'signal', description: '可选请求取消信号。' }],
+        returns: '脱敏后的升级项只读列表（不含内部 `metadata`）。',
+      },
+      {
+        signature: '@Remote acknowledgeEscalation(id: string, signal?: AbortSignal): Promise<boolean>',
+        description: '确认并消解指定的结构化升级项；未挂载门控服务或 ID 不存在时安全返回 `false`。',
+        parameters: [{ name: 'id', description: '待确认的结构化升级项标识。' }, { name: 'signal', description: '可选请求取消信号。' }],
+        returns: '是否成功确认并消解该升级项。',
+      },
+      {
+        signature: '@Remote async listPersonalTodos(signal?: AbortSignal): Promise<PersonalTodoRecord[]>',
+        description: '读取个人待办列表（优先 `avenloPetTodos`，未挂载时回退至 `avenlo-core.sqlite`）。',
+        parameters: [{ name: 'signal', description: '可选请求取消信号。' }],
+        returns: '当前个人待办记录列表。',
+      },
+      {
+        signature: '@Remote async addPersonalTodo(input: PersonalTodoCreateInput, signal?: AbortSignal): Promise<PersonalTodoRecord>',
+        description: '新增一条个人待办并通知搭子界面刷新。',
+        parameters: [{ name: 'input', description: '新建待办正文与可选到期时间。' }, { name: 'signal', description: '可选请求取消信号。' }],
+        returns: '已创建的个人待办记录。',
+      },
+      {
+        signature: '@Remote async updatePersonalTodo( id: string, patch: PersonalTodoPatch, expectedUpdatedAt: number, signal?: AbortSignal, ): Promise<PersonalTodoRecord>',
+        description: '按乐观锁版本更新个人待办正文、期限或完成态。',
+        parameters: [{ name: 'id', description: '目标待办标识。' }, { name: 'patch', description: '待修改的正文、期限或完成状态字段。' }, { name: 'expectedUpdatedAt', description: '界面持有的乐观锁时间戳版本。' }, { name: 'signal', description: '可选请求取消信号。' }],
+        returns: '更新后的个人待办记录。',
+      },
+      {
+        signature: '@Remote async togglePersonalTodo( id: string, done: boolean, expectedUpdatedAt: number, signal?: AbortSignal, ): Promise<PersonalTodoRecord>',
+        description: '按乐观锁版本切换个人待办完成状态。',
+        parameters: [{ name: 'id', description: '目标待办标识。' }, { name: 'done', description: '目标完成状态。' }, { name: 'expectedUpdatedAt', description: '界面持有的乐观锁时间戳版本。' }, { name: 'signal', description: '可选请求取消信号。' }],
+        returns: '更新后的个人待办记录。',
+      },
+      {
+        signature: '@Remote async removePersonalTodo(id: string, expectedUpdatedAt: number, signal?: AbortSignal): Promise<number>',
+        description: '按乐观锁版本删除个人待办并写入墓碑。',
+        parameters: [{ name: 'id', description: '目标待办标识。' }, { name: 'expectedUpdatedAt', description: '界面持有的乐观锁时间戳版本。' }, { name: 'signal', description: '可选请求取消信号。' }],
+        returns: '实际删除的记录数。',
+      },
+      {
+        signature: '@Remote getPersonaTree(signal?: AbortSignal): PersonaTreeView',
+        description: '只读获取 PersonaTree 三层成长树与 DualMem 主观洞察溯源健康视图。',
+        parameters: [{ name: 'signal', description: '可选请求取消信号。' }],
+        returns: '三层成长树与健康摘要视图。',
+      },
+      {
+        signature: '@Remote async resolveGrowthReview( id: GrowthId, action: \'confirm\' | \'remove\', signal?: AbortSignal, ): Promise<{ persona: PersonaRecord; tree: PersonaTreeView }>',
+        description: '拥有者对 `needs_review` / `demoted` 成长条目执行确认（恢复 grounded）或移除。',
+        parameters: [{ name: 'id', description: '目标成长条目稳定标识。' }, { name: 'action', description: '复核动作：`\'confirm\'` 确认保留或 `\'remove\'` 移除。' }, { name: 'signal', description: '可选请求取消信号。' }],
+        returns: '更新后的人设副本与成长树视图。',
+      },
+      {
+        signature: '@Remote getUserRhythmSummary(signal?: AbortSignal): CompanionUserRhythmSummary',
+        description: '只读获取近 7 天本地脱敏桌面活跃节律摘要（零窗口标题与隐私明文）。',
+        parameters: [{ name: 'signal', description: '可选请求取消信号。' }],
+        returns: '脱敏后的 7 天活跃节律摘要。',
+      },
+      {
+        signature: '@Remote async clearUserRhythm(signal?: AbortSignal): Promise<{ cleared: boolean; removedDays: number }>',
+        description: '清空 SQLite `companion_rhythm_days` 与内存中的全部 7 天桌面节律缓存。',
+        parameters: [{ name: 'signal', description: '可选请求取消信号。' }],
+        returns: '清理完成标记与删除的天数记录。',
+      },
+    ],
+  },
+  {
+    key: 'avenloDesktopPulse',
+    summary: 'Read-only Host service `avenloDesktopPulse` consumed by pet proactive engine and voice visual deixis.',
+    description: 'Read-only Host service `avenloDesktopPulse` consumed by pet proactive engine and voice visual deixis.',
+    methods: [
+      {
+        signature: 'peekLiveFrame?(sessionId: string, after?: number, opts?: { readonly allowScreenTarget?: boolean }): WatchBufferedFrame | undefined',
+        description: 'Peek the latest frame from this session\'s authorized screen stream without using ambient samples.',
+        parameters: [{ name: 'sessionId', description: 'Root session identifier requesting the latest live frame.' }, { name: 'after', description: 'Optional epoch millisecond timestamp; frames older than or equal to this value are skipped.' }, { name: 'opts', description: 'Optional scope flags controlling whether full-screen targets are eligible.' }],
+        returns: 'Defensive copy of the latest authorized live frame, or `undefined` when none is newer than `after`.',
+      },
+      {
+        signature: 'isLiveFrameCurrent?(sessionId: string, capturedAt: number, target: string, opts?: { readonly allowScreenTarget?: boolean }): boolean',
+        description: 'Recheck live-sharing authorization and frame identity at socket dispatch without cloning the image a second time.',
+        parameters: [{ name: 'sessionId', description: 'Root session identifier owning the live stream.' }, { name: 'capturedAt', description: 'Epoch millisecond timestamp of the candidate frame.' }, { name: 'target', description: 'Consented window or screen target label recorded on the candidate frame.' }, { name: 'opts', description: 'Optional scope flags controlling whether full-screen targets are eligible.' }],
+        returns: '`true` when the candidate frame still matches the latest authorized live frame for `sessionId`.',
+      },
+      {
+        signature: 'subscribe(listener: (snapshot: DesktopPulseSnapshot) => void): () => void',
+        description: 'Subscribe to L0 desktop pulse transitions.',
+        parameters: [{ name: 'listener', description: 'Callback invoked with each updated pulse snapshot.' }],
+        returns: 'An idempotent disposer that unregisters the listener.',
+      },
+      {
+        signature: 'current(): DesktopPulseSnapshot',
+        description: 'Read the latest privacy-filtered L0 desktop pulse snapshot synchronously.',
+        parameters: [],
+        returns: 'The current {@link DesktopPulseSnapshot}.',
+      },
+      {
+        signature: 'isEnabled(): boolean',
+        description: 'Return whether L0 ambient sensing is currently enabled.',
+        parameters: [],
+        returns: '`true` when ambient foreground sensing is enabled.',
+      },
+      {
+        signature: 'setEnabled(enabled: boolean): DesktopPulseSnapshot',
+        description: 'Enable or disable L0 ambient sensing and return the resulting snapshot.',
+        parameters: [{ name: 'enabled', description: 'Desired ambient sensing toggle state.' }],
+        returns: 'The updated {@link DesktopPulseSnapshot}.',
+      },
+      {
+        signature: 'clearBufferedFrames?(): void',
+        description: 'Immediately zero and drop any buffered watch keyframes held in volatile RAM.',
+        parameters: [],
+      },
+      {
+        signature: 'peekWatchFrames?(sessionId: string, target?: string): readonly WatchBufferedFrame[]',
+        description: 'Synchronously peek up to 2 buffered RAM keyframes if `sessionId` currently holds Tier-1 `observe` consent.',
+        parameters: [{ name: 'sessionId', description: 'Root session identifier requesting buffered keyframes.' }, { name: 'target', description: 'Optional consented window or screen target filter.' }],
+        returns: 'Buffered watch keyframes visible to the consented session.',
+      },
+      {
+        signature: 'isLiveVisionActive?(sessionId: string): boolean',
+        description: 'Return whether continuous active-session live screen streaming is currently running for `sessionId`.',
+        parameters: [{ name: 'sessionId', description: 'Root session identifier.' }],
+        returns: '`true` when the session holds active desktop watch/control consent with live vision active.',
+      },
+      {
+        signature: 'interruptForRedirect?(sessionId: string, reason: ControlRedirectReason): Promise<boolean> | boolean',
+        description: 'Soft-interrupt any in-flight desktop control action for `sessionId` so the user\'s new voice or text direction takes over immediately without revoking desktop control consent.',
+        parameters: [{ name: 'sessionId', description: 'Root session identifier.' }, { name: 'reason', description: 'Channel triggering mid-task redirection (`\'voice_barge_in\'` or `\'user_steer\'`).' }],
+        returns: '`true` if an in-flight control action was interrupted.',
+      },
+      {
+        signature: 'dispatchSkydiveReflexKey?(sessionId: string, request: SkydiveReflexKeyRequest, signal?: AbortSignal): Promise<SkydiveReflexKeyResult>',
+        description: 'Dispatch a Tier-2-gated local reflex keystroke (`< 1 ms` Win32 `SendInput`) with zero LLM round trips.',
+        parameters: [{ name: 'sessionId', description: 'Root session identifier holding active Tier-2 desktop control consent.' }, { name: 'request', description: 'Reflex key, hotkey, scroll, or named-target action descriptor.' }, { name: 'signal', description: 'Optional cancellation signal bounding reflex dispatch.' }],
+        returns: 'Execution result indicating whether the local reflex action was handled and verified.',
+      },
+      {
+        signature: 'handleSkydivePlayControl?(sessionId: string, action: SkydivePlayControlAction): SkydivePlayControlResult',
+        description: 'Handle a Skydive play-control command (`pause | faster | slower | resume | stop`) preserving Tier-2 consent on pause.',
+        parameters: [{ name: 'sessionId', description: 'Root session identifier for the active Skydive session.' }, { name: 'action', description: 'Play-control transition command to apply.' }],
+        returns: 'Updated Skydive play-control phase, speed gear, and optional spoken acknowledgement.',
+      },
+      {
+        signature: 'releaseSkydiveLease?(sessionId: string): void',
+        description: 'Release the Skydive desktop control lease, clear WebRTC viewport state, and revoke session control consent.',
+        parameters: [{ name: 'sessionId', description: 'Root session identifier whose Skydive lease should be released.' }],
+      },
+      {
+        signature: 'setWebRtcViewport?(sessionId: string, viewport: WebRtcStreamViewport | null): void',
+        description: 'Bind or clear the immutable `WebRtcStreamViewport` chosen by `getDisplayMedia` for `[0..1000]` projection.',
+        parameters: [{ name: 'sessionId', description: 'Root session identifier owning the WebRTC screen stream.' }, { name: 'viewport', description: 'Active display viewport bounds and DPI metadata, or `null` to clear.' }],
+      },
+      {
+        signature: 'currentSkydiveControlEpoch?(sessionId: string): number',
+        description: 'Read the monotonic hard-revoke epoch for `sessionId` (advances on session/global hard revoke).',
+        parameters: [{ name: 'sessionId', description: 'Root session identifier to query.' }],
+        returns: 'Current monotonic Skydive control revocation epoch counter.',
+      },
+      {
+        signature: 'beginSkydiveCall?(sessionId: string, startedAtMs?: number): void',
+        description: 'Arm Skydive control kernel (`CALL_START`) and prewarm worker/capabilities when a fresh Skydive call connects.',
+        parameters: [{ name: 'sessionId', description: 'Root session identifier starting a live Skydive call.' }, { name: 'startedAtMs', description: 'Optional call start epoch timestamp in milliseconds used to guard against stale revokes.' }],
+      },
+      {
+        signature: 'prewarmSkydivePerception?(sessionId: string): void',
+        description: 'Prewarm the local observation worker and Skydive perception capabilities for an armed control session.',
+        parameters: [{ name: 'sessionId', description: 'Root session identifier whose perception pipeline should be prewarmed.' }],
+      },
+      {
+        signature: 'isSkydiveTerseSpeechActive?(sessionId: string): boolean',
+        description: 'Return whether concise Skydive terse-speech pacing is currently active for `sessionId`.',
+        parameters: [{ name: 'sessionId', description: 'Root session identifier to inspect.' }],
+        returns: '`true` when the session is in an active executable Skydive turn or control call.',
+      },
+      {
+        signature: 'captureSkydiveInitialFrame?(sessionId: string, signal?: AbortSignal, traceId?: string): Promise<SkydiveInitialFrameResult | undefined>',
+        description: 'Capture or reuse a warm authorized Turn-1 screen frame attachment for a Skydive voice handoff.',
+        parameters: [{ name: 'sessionId', description: 'Root session identifier requesting the initial frame.' }, { name: 'signal', description: 'Optional cancellation signal bounding capture and encoding.' }, { name: 'traceId', description: 'Optional Skydive trace correlation identifier for telemetry attribution.' }],
+        returns: 'Captured initial frame attachment and metadata, or `undefined` when unavailable or suppressed.',
+      },
+      {
+        signature: 'captureWatchFrame(options: { readonly sessionId: string readonly target?: string readonly signal?: AbortSignal }): Promise<readonly WatchBufferedFrame[]>',
+        description: 'Read buffered MAD keyframes (or capture one on-demand frame) strictly gated by active Tier-1 `observe` consent.',
+        parameters: [{ name: 'options', description: 'Session identity, optional target selector, and abort signal.' }],
+        returns: 'Captured or buffered keyframes visible to the consented session.',
+      },
+    ],
+  },
+  {
+    key: 'avenloKnowledgeUi',
+    summary: 'Host Remote endpoints allowing the owner UI to inspect status and sync workspace knowledge bases.',
+    description: 'Host Remote endpoints allowing the owner UI to inspect status and sync workspace knowledge bases.',
+    methods: [
+      {
+        signature: '@Remote async ragflowConnection(signal: AbortSignal): Promise<RagflowConnectionState>',
+        description: 'Inspect whether the external RAGFlow connection is configured, reachable, and authenticated.',
+        parameters: [{ name: 'signal', description: 'Abort signal cancelling the RPC.' }],
+        returns: 'Current RAGFlow connection state snapshot.',
+      },
+      {
+        signature: '@Remote async setRagflowCredential(endpoint: string, key: string, signal: AbortSignal): Promise<boolean>',
+        description: 'Store or update the external RAGFlow endpoint URL and API key.',
+        parameters: [{ name: 'endpoint', description: 'External RAGFlow server base URL.' }, { name: 'key', description: 'RAGFlow API credential key.' }, { name: 'signal', description: 'Abort signal cancelling the RPC.' }],
+        returns: '`true` once the credential is persisted.',
+      },
+      {
+        signature: '@Remote({ resources: { workspace: WorkspaceId } }) async createPrivateDataset(workspaceId: string, signal: AbortSignal): Promise<string>',
+        description: 'Provision a private dataset for the explicitly requested registered workspace.',
+        parameters: [{ name: 'workspaceId', description: 'Registered workspace identifier.' }, { name: 'signal', description: 'Abort signal cancelling the RPC.' }],
+        returns: 'Identifier of the created private dataset.',
+      },
+      {
+        signature: '@Remote async ragflowRuntimeStatus(signal: AbortSignal): Promise<RagflowRuntimeStatus>',
+        description: 'Inspect local RAGFlow runtime availability (remote-only mode returns unavailable).',
+        parameters: [{ name: 'signal', description: 'Abort signal cancelling the RPC.' }],
+        returns: 'Local RAGFlow runtime status descriptor.',
+      },
+      {
+        signature: '@Remote async ragflowRuntimeStart(signal: AbortSignal): Promise<RagflowRuntimeStatus>',
+        description: 'Legacy local RAGFlow runtime start hook (remote-only mode returns unavailable).',
+        parameters: [{ name: 'signal', description: 'Abort signal cancelling the RPC.' }],
+        returns: 'Resulting local RAGFlow runtime status descriptor.',
+      },
+      {
+        signature: '@Remote async ragflowRuntimeStop(signal: AbortSignal): Promise<RagflowRuntimeStatus>',
+        description: 'Legacy local RAGFlow runtime stop hook (remote-only mode returns unavailable).',
+        parameters: [{ name: 'signal', description: 'Abort signal cancelling the RPC.' }],
+        returns: 'Resulting local RAGFlow runtime status descriptor.',
+      },
+      {
+        signature: '@Remote async discoverLocalEmbeddings(signal: AbortSignal): Promise<readonly LocalEmbeddingProbeOutcome[]>',
+        description: 'Probe loopback Ollama and LM Studio endpoints for ready local embedding models.',
+        parameters: [{ name: 'signal', description: 'Abort signal cancelling the discovery probe.' }],
+        returns: 'Probe outcomes for each inspected local embedding endpoint.',
+      },
+      {
+        signature: '@Remote async testEmbeddingConnection(request: EmbeddingProbeRequest, signal: AbortSignal): Promise<EmbeddingProbeResult>',
+        description: 'Test connectivity and vector dimensions for a local loopback or remote HTTPS embedding endpoint.',
+        parameters: [{ name: 'request', description: 'Target embedding endpoint, model, provider, and optional API key.' }, { name: 'signal', description: 'Abort signal cancelling the probe.' }],
+        returns: 'Connectivity result, latency, and detected embedding dimension or error.',
+      },
+      {
+        signature: '@Remote async localPdfOcrStatus(signal: AbortSignal): Promise<KnowledgeLocalPdfOcrStatus>',
+        description: 'Read the effective source (`custom`, `bundled`, or `none`) and availability of local PDF OCR.',
+        parameters: [{ name: 'signal', description: 'Abort signal cancelling the RPC.' }],
+        returns: 'Effective local PDF OCR source and bundled availability flag.',
+      },
+      {
+        signature: '@Remote async inspectLocalPdfOcr( runtimeDirectory: string, modelDirectory: string, signal: AbortSignal, ): Promise<KnowledgeOcrInspectionResult>',
+        description: 'Inspect candidate local OCR runtime and PP-OCRv5 model directories in a disposable subprocess.',
+        parameters: [{ name: 'runtimeDirectory', description: 'Candidate OCR runtime directory path (empty to fall back to bundled).' }, { name: 'modelDirectory', description: 'Candidate PP-OCRv5 model directory path (empty to fall back to bundled).' }, { name: 'signal', description: 'Abort signal cancelling the inspection subprocess.' }],
+        returns: 'OCR runtime and model verification result.',
+      },
+      {
+        signature: '@Remote({ resources: { workspace: WorkspaceId } }) async workspaceStatus(workspaceId: string, signal: AbortSignal): Promise<KnowledgeStatus>',
+        description: 'Read index status for a registered workspace, including those without open Sessions.',
+        parameters: [{ name: 'workspaceId', description: 'Registered workspace identifier.' }, { name: 'signal', description: 'Abort signal cancelling the RPC.' }],
+        returns: 'Current workspace knowledge base index status.',
+      },
+      {
+        signature: '@Remote({ resources: { workspace: WorkspaceId } }) async removeWorkspaceOriginal( workspaceId: string, path: string, expectedSha256: string, expectedRevisionId: string, signal: AbortSignal, ): Promise<void>',
+        description: 'Revoke the owner-selected original and its retained revisions after checking the observed version.',
+        parameters: [{ name: 'workspaceId', description: 'Registered workspace identifier.' }, { name: 'path', description: 'Relative document path inside the workspace store.' }, { name: 'expectedSha256', description: 'Expected lowercase SHA-256 hex digest of the active original.' }, { name: 'expectedRevisionId', description: 'Expected active revision identifier.' }, { name: 'signal', description: 'Abort signal cancelling the RPC.' }],
+      },
+      {
+        signature: '@Remote({ mode: \'stream\', resources: { workspace: WorkspaceId } }) watchWorkspaceStatus(workspaceId: string, signal: AbortSignal): AsyncIterable<KnowledgeStatus>',
+        description: 'Follow committed index updates for a registered workspace.',
+        parameters: [{ name: 'workspaceId', description: 'Registered workspace identifier.' }, { name: 'signal', description: 'Abort signal ending the stream.' }],
+        returns: 'Async stream of committed workspace knowledge status snapshots.',
+      },
+      {
+        signature: '@Remote({ resources: { workspace: WorkspaceId } }) async syncWorkspace(workspaceId: string, paths: readonly string[] | undefined, signal: AbortSignal): Promise<KnowledgeSyncSummary>',
+        description: 'Incrementally synchronize the registered workspace or selected relative paths within it.',
+        parameters: [{ name: 'workspaceId', description: 'Registered workspace identifier.' }, { name: 'paths', description: 'Optional workspace-relative paths to sync selectively.' }, { name: 'signal', description: 'Abort signal cancelling the synchronization.' }],
+        returns: 'Synchronization summary statistics.',
+      },
+      {
+        signature: '@Remote({ resources: { workspace: WorkspaceId } }) async workspaceFiles(workspaceId: string, offset: number, limit: number, signal: AbortSignal): Promise<KnowledgeFilePage>',
+        description: 'Return a page of file diagnostics for the registered workspace\'s existing index.',
+        parameters: [{ name: 'workspaceId', description: 'Registered workspace identifier.' }, { name: 'offset', description: 'Zero-based starting record offset.' }, { name: 'limit', description: 'Maximum number of file entries to return.' }, { name: 'signal', description: 'Abort signal cancelling the RPC.' }],
+        returns: 'Paginated file index diagnostic entries.',
+      },
+      {
+        signature: '@Remote({ resources: { workspace: WorkspaceId } }) async searchWorkspaceIndex( workspaceId: string, query: string, filter: KnowledgeSearchFilter | undefined, signal: AbortSignal, ): Promise<KnowledgeSearchResponse>',
+        description: 'Search the registered workspace index with optional path/format filters.',
+        parameters: [{ name: 'workspaceId', description: 'Registered workspace identifier.' }, { name: 'query', description: 'Non-empty search query (1–256 characters).' }, { name: 'filter', description: 'Optional path prefix, library ID, or format filters.' }, { name: 'signal', description: 'Abort signal cancelling the search.' }],
+        returns: 'Verified search response with matching passages.',
+      },
+      {
+        signature: '@Remote async status(sessionId: string, signal: AbortSignal): Promise<KnowledgeStatus | null>',
+        description: 'Read the workspace knowledge base index status for a live root Session, or `null` when unbound.',
+        parameters: [{ name: 'sessionId', description: 'Target root session identifier.' }, { name: 'signal', description: 'Abort signal cancelling the RPC.' }],
+        returns: 'Current session knowledge base status, or `null` if no store is bound.',
+      },
+      {
+        signature: '@Remote({ mode: \'stream\' }) watchStatus(sessionId: string, signal: AbortSignal): AsyncIterable<KnowledgeStatus | null>',
+        description: 'Follow committed index changes for the owner-selected root Session\'s current workspace.',
+        parameters: [{ name: 'sessionId', description: 'Target root session identifier.' }, { name: 'signal', description: 'Abort signal ending the stream.' }],
+        returns: 'Async stream of committed status snapshots (or `null` when unbound).',
+      },
+      {
+        signature: '@Remote async searchIndex( sessionId: string, query: string, filter: KnowledgeSearchFilter | undefined, signal: AbortSignal, ): Promise<KnowledgeSearchResponse>',
+        description: 'Search and verify retrieval against the selected root Session\'s committed index.',
+        parameters: [{ name: 'sessionId', description: 'Target root session identifier.' }, { name: 'query', description: 'Non-empty search query (1–256 characters).' }, { name: 'filter', description: 'Optional path prefix, library ID, or format filters.' }, { name: 'signal', description: 'Abort signal cancelling the search.' }],
+        returns: 'Verified search response with matching passages.',
+      },
+      {
+        signature: '@Remote async sync(sessionId: string, signal: AbortSignal): Promise<KnowledgeSyncSummary>',
+        description: 'Run an incremental synchronization on the workspace or global store associated with a root Session.',
+        parameters: [{ name: 'sessionId', description: 'Target root session identifier.' }, { name: 'signal', description: 'Abort signal cancelling the synchronization.' }],
+        returns: 'Synchronization summary statistics.',
+      },
+      {
+        signature: 'importLocalFileForSession( sessionId: string, filePath: string, name: string, signal: AbortSignal, ): Promise<KnowledgeUploadResult>',
+        description: 'Import one local file from a Host sibling plugin directly into the Session\'s knowledge store.',
+        parameters: [{ name: 'sessionId', description: 'Target root session identifier.' }, { name: 'filePath', description: 'Local filesystem path to stream from disk.' }, { name: 'name', description: 'Display filename persisted in the knowledge store.' }, { name: 'signal', description: 'Abort signal cancelling the import.' }],
+        returns: 'Typed import outcome with imported file metadata or structured error.',
+      },
+      {
+        signature: 'async readSourceForSession( sessionId: string, request: SessionSourcePassageRequest, signal?: AbortSignal, ): Promise<SessionSourcePassageResult>',
+        description: 'Read a bounded knowledge-base passage for a Host sibling plugin (direct path lookup with search fallback).',
+        parameters: [{ name: 'sessionId', description: 'Target root session identifier.' }, { name: 'request', description: 'Direct path or search query request parameters.' }, { name: 'signal', description: 'Optional abort signal cancelling the read.' }],
+        returns: 'Bounded passage text and citation metadata, or not-found reason.',
+      },
+      {
+        signature: '@Remote async listLibraries(signal: AbortSignal): Promise<readonly KnowledgeLibrarySummary[]>',
+        description: 'List all standalone RAGLite libraries, automatically adopting any legacy workspace directories.',
+        parameters: [{ name: 'signal', description: 'Abort signal cancelling the RPC.' }],
+        returns: 'Summary descriptors for all standalone libraries.',
+      },
+      {
+        signature: '@Remote async createLibrary(name: string, signal: AbortSignal): Promise<KnowledgeLibrarySummary>',
+        description: 'Create a new standalone named RAGLite library.',
+        parameters: [{ name: 'name', description: 'Human-readable library display name.' }, { name: 'signal', description: 'Abort signal cancelling the RPC.' }],
+        returns: 'Summary descriptor of the newly created library.',
+      },
+      {
+        signature: '@Remote async renameLibrary(libraryId: string, name: string, signal: AbortSignal): Promise<KnowledgeLibrarySummary>',
+        description: 'Rename an existing standalone RAGLite library.',
+        parameters: [{ name: 'libraryId', description: 'Standalone library identifier.' }, { name: 'name', description: 'New display name for the library.' }, { name: 'signal', description: 'Abort signal cancelling the RPC.' }],
+        returns: 'Updated library summary descriptor.',
+      },
+      {
+        signature: '@Remote async deleteLibrary(libraryId: string, signal: AbortSignal): Promise<void>',
+        description: 'Delete an independent RAGLite library and revoke all workspace bindings and files owned by it.',
+        parameters: [{ name: 'libraryId', description: 'Standalone library identifier to remove.' }, { name: 'signal', description: 'Abort signal cancelling the RPC.' }],
+      },
+      {
+        signature: '@Remote({ resources: { workspace: WorkspaceId } }) async workspaceLibraries(workspaceId: string, signal: AbortSignal): Promise<WorkspaceLibraryBinding>',
+        description: 'Read the libraries mounted on a registered workspace together with the global library catalog.',
+        parameters: [{ name: 'workspaceId', description: 'Registered workspace identifier.' }, { name: 'signal', description: 'Abort signal cancelling the RPC.' }],
+        returns: 'Workspace library attachment state and default upload target.',
+      },
+      {
+        signature: '@Remote({ resources: { workspace: WorkspaceId } }) async setWorkspaceLibraries( workspaceId: string, attachedLibraryIds: readonly string[], defaultLibraryId: string | null, signal: AbortSignal, ): Promise<WorkspaceLibraryBinding>',
+        description: 'Replace the mounted library list and default upload target for a registered workspace.',
+        parameters: [{ name: 'workspaceId', description: 'Registered workspace identifier.' }, { name: 'attachedLibraryIds', description: 'Ordered list of library IDs to attach to the workspace.' }, { name: 'defaultLibraryId', description: 'Default upload target library ID, or `null` to clear.' }, { name: 'signal', description: 'Abort signal cancelling the RPC.' }],
+        returns: 'Persisted workspace library binding state.',
+      },
+      {
+        signature: '@Remote async libraryStatus(libraryId: string, signal: AbortSignal): Promise<KnowledgeStatus>',
+        description: 'Read index statistics for a specific standalone RAGLite library.',
+        parameters: [{ name: 'libraryId', description: 'Standalone library identifier.' }, { name: 'signal', description: 'Abort signal cancelling the RPC.' }],
+        returns: 'Current library index status snapshot.',
+      },
+      {
+        signature: '@Remote async libraryFiles(libraryId: string, offset: number, limit: number, signal: AbortSignal): Promise<KnowledgeFilePage>',
+        description: 'Read paginated indexed file metadata for a specific standalone RAGLite library.',
+        parameters: [{ name: 'libraryId', description: 'Standalone library identifier.' }, { name: 'offset', description: 'Zero-based starting record offset.' }, { name: 'limit', description: 'Maximum number of file entries to return.' }, { name: 'signal', description: 'Abort signal cancelling the RPC.' }],
+        returns: 'Paginated file index diagnostic entries.',
+      },
+      {
+        signature: '@Remote async syncLibrary(libraryId: string, workspaceId: string | undefined, signal: AbortSignal): Promise<KnowledgeSyncSummary>',
+        description: 'Synchronize a specific standalone RAGLite library (optionally within an attached consented workspace).',
+        parameters: [{ name: 'libraryId', description: 'Standalone library identifier.' }, { name: 'workspaceId', description: 'Optional attached workspace ID granting consent scope.' }, { name: 'signal', description: 'Abort signal cancelling the synchronization.' }],
+        returns: 'Synchronization summary statistics.',
+      },
+      {
+        signature: '@Remote async searchLibrary( libraryId: string, query: string, filter: KnowledgeSearchFilter | undefined, workspaceId: string | undefined, signal: AbortSignal, ): Promise<KnowledgeSearchResponse>',
+        description: 'Search a specific standalone RAGLite library with optional path/format filters.',
+        parameters: [{ name: 'libraryId', description: 'Standalone library identifier.' }, { name: 'query', description: 'Non-empty search query (1–256 characters).' }, { name: 'filter', description: 'Optional path prefix, library ID, or format filters.' }, { name: 'workspaceId', description: 'Optional attached workspace ID granting consent scope.' }, { name: 'signal', description: 'Abort signal cancelling the search.' }],
+        returns: 'Verified search response with matching passages.',
+      },
+      {
+        signature: '@Remote async removeLibraryOriginal( libraryId: string, path: string, expectedSha256: string, expectedRevisionId: string, signal: AbortSignal, ): Promise<void>',
+        description: 'Revoke an original stored inside a specific standalone RAGLite library.',
+        parameters: [{ name: 'libraryId', description: 'Standalone library identifier.' }, { name: 'path', description: 'Relative document path inside the library store.' }, { name: 'expectedSha256', description: 'Expected lowercase SHA-256 hex digest of the active original.' }, { name: 'expectedRevisionId', description: 'Expected active revision identifier.' }, { name: 'signal', description: 'Abort signal cancelling the RPC.' }],
+      },
+      {
+        signature: '@Remote async listLinkedFolders(libraryId: string, signal: AbortSignal): Promise<readonly string[]>',
+        description: 'Return canonical local folders linked to a standalone RAGLite library.',
+        parameters: [{ name: 'libraryId', description: 'Standalone library identifier.' }, { name: 'signal', description: 'Abort signal cancelling the RPC.' }],
+        returns: 'Canonical linked local folder paths.',
+      },
+      {
+        signature: '@Remote async linkLibraryFolder(libraryId: string, folderPath: string, signal: AbortSignal): Promise<readonly string[]>',
+        description: 'Link an arbitrary local folder to a standalone library and perform initial delta indexing.',
+        parameters: [{ name: 'libraryId', description: 'Standalone library identifier.' }, { name: 'folderPath', description: 'Local directory path to link and index.' }, { name: 'signal', description: 'Abort signal cancelling the RPC.' }],
+        returns: 'Updated list of canonical linked folder paths.',
+      },
+      {
+        signature: '@Remote async unlinkLibraryFolder(libraryId: string, folderPath: string, signal: AbortSignal): Promise<readonly string[]>',
+        description: 'Unlink a local folder from a standalone library and purge its indexed documents.',
+        parameters: [{ name: 'libraryId', description: 'Standalone library identifier.' }, { name: 'folderPath', description: 'Local directory path to unlink.' }, { name: 'signal', description: 'Abort signal cancelling the RPC.' }],
+        returns: 'Updated list of canonical linked folder paths.',
+      },
+      {
+        signature: '@Remote async readCitationPreview(request: CitationPreviewRequest, signal: AbortSignal): Promise<CitationPreviewResult>',
+        description: 'Read a verified citation excerpt with exact quote highlight offsets and live SHA-256 staleness state.',
+        parameters: [{ name: 'request', description: 'Citation lookup target, path, revision, and quote excerpt parameters.' }, { name: 'signal', description: 'Abort signal cancelling the preview read.' }],
+        returns: 'Verified citation preview with highlight span and staleness status.',
+      },
+    ],
+  },
+  {
+    key: 'avenloMemoryConsolidate',
+    summary: '面向搭子生活调度器暴露的睡前做梦记忆巩固服务。',
+    description: '面向搭子生活调度器暴露的睡前做梦记忆巩固服务。',
+    methods: [
+      {
+        signature: 'hasUnconsolidatedCues(sessionId?: string): boolean',
+        description: '检查当前是否存在未巩固线索。',
+        parameters: [{ name: 'sessionId', description: '可选目标会话标识。' }],
+        returns: '存在未巩固线索时返回 true。',
+      },
+      {
+        signature: 'needsHygieneConsolidation?(sessionId?: string): boolean',
+        description: '零模型调用检查当前记忆库是否存在可由 Auto-Dream 自动暂存合并草稿的重复聚类。 即使对话期间未产生被动线索（例如全部通过工具显式保存），仍可按需触发睡前整理。',
+        parameters: [{ name: 'sessionId', description: '可选目标会话标识。' }],
+        returns: '存在待整理重复聚类且尚未积满 `dream-hygiene` 草稿时返回 true。',
+      },
+      {
+        signature: 'consolidateDream( sessionId: string, dayOrSignal?: string | AbortSignal, signal?: AbortSignal, ): Promise<MemoryConsolidateResult>',
+        description: '在睡前日记完成后按每日最多一次的门控顺带巩固记忆线索。',
+        parameters: [{ name: 'sessionId', description: '绑定的存活根会话标识。' }, { name: 'dayOrSignal', description: '可选本地日历日 YYYY-MM-DD 或取消信号。' }, { name: 'signal', description: '可选取消信号。' }],
+        returns: '巩固结果或静默跳过原因。',
+      },
+      {
+        signature: 'recordEphemeralCue?(payload: { readonly petId: string readonly userText: string readonly replyText?: string readonly sessionId?: string readonly at?: number }): Promise<MemoryCue | undefined>',
+        description: '0-Token 记录桌宠自由聊等轻量交互中的用户情境线索，并同步刷新桌宠摘要。',
+        parameters: [{ name: 'payload', description: '桌宠身份、用户输入与可选会话上下文。' }],
+        returns: '新增的线索副本；被安全规则拦截、去重或未命中分类时返回 undefined。',
+      },
+      {
+        signature: 'listPendingPetSessionIds?(): string[]',
+        description: '列出当前存在未巩固线索的桌宠虚拟会话标识（`avenlo-pet:<petId>`）。',
+        parameters: [],
+        returns: '待巩固桌宠虚拟会话标识列表。',
+      },
+    ],
+  },
+  {
+    key: 'avenloMemoryDigest',
+    summary: '面向桌宠暴露的只读脱敏记忆摘要服务。',
+    description: '面向桌宠暴露的只读脱敏记忆摘要服务。',
+    methods: [
+      {
+        signature: 'getPetDigest(now?: number, options?: MemoryPetDigestOptions): readonly MemoryPetDigestItem[]',
+        description: '读取近 7 日全局非敏感习惯、待续探索主题与约定（最多 3 条）；传入 `options` 时按实时参数过滤并切片。',
+        parameters: [{ name: 'now', description: '可选计算时刻（Unix 毫秒），用于判定滑窗与过期边界；默认当前系统时间。' }, { name: 'options', description: '可选条数（1–12）与窗口天数（1–30）覆盖配置。' }],
+        returns: '脱敏短摘列表。',
+      },
+      {
+        signature: 'subscribe(listener: (items: readonly MemoryPetDigestItem[]) => void): () => void',
+        description: '订阅记忆变更或失效后的实时摘要刷新。',
+        parameters: [{ name: 'listener', description: '摘要变化回调。' }],
+        returns: '幂等退订函数。',
+      },
+      {
+        signature: 'recallOwnerGlobal?( query: string, limit?: number, options?: { readonly excludeIds?: readonly string[]; readonly excludeQqBridged?: boolean }, ): readonly { readonly id: string; readonly category: string; readonly text: string }[]',
+        description: '按真实 BM25+PPR+优先级召回全局非虚构主人记忆（先同步只读磁盘水位线，严格排除工作区/会话与 `ai_background`）。',
+        parameters: [{ name: 'query', description: '检索查询文本。' }, { name: 'limit', description: '可选最大返回条目数上限。' }, { name: 'options', description: '可选排除过滤项（按记忆 ID 列表排除，或排除 QQ 桥接来源记忆）。' }],
+        returns: '命中的全局主人记忆精简只读条目列表。',
+      },
+    ],
+  },
+  {
+    key: 'avenloMemoryUi',
+    summary: '用户记忆簿；所有查看/更正/忘记均复用原 Host 真源。',
+    description: '用户记忆簿；所有查看/更正/忘记均复用原 Host 真源。',
+    methods: [
+      {
+        signature: '@Remote({ mode: \'stream\' }) watchChanges(signal: AbortSignal): AsyncIterable<number>',
+        description: '订阅本地 Owner 已提交记忆修订序号（不暴露记录内容）。',
+        parameters: [{ name: 'signal', description: '取消订阅的中止信号。' }],
+        returns: '随每次已提交变更递增的修订序号异步流。',
+      },
+      {
+        signature: '@Remote async ownerOverview( filter: MemoryOwnerFilter, pendingPage: number, approvedPage: number, historyPage: number, evolutionPage: number, signal: AbortSignal, ): Promise<MemoryOverview>',
+        description: '全局人类管理只读分页视图。',
+        parameters: [{ name: 'filter', description: '范围与状态筛选条件。' }, { name: 'pendingPage', description: '待审草稿页码。' }, { name: 'approvedPage', description: '已确认记忆页码。' }, { name: 'historyPage', description: '历史归档页码。' }, { name: 'evolutionPage', description: '演化记录页码。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '分页后的记忆簿总览数据。',
+      },
+      {
+        signature: '@Remote async ownerSearch( filter: MemoryOwnerFilter, pendingPage: number, approvedPage: number, historyPage: number, evolutionPage: number, query: MemoryOwnerQuery, signal: AbortSignal, ): Promise<MemoryOverview>',
+        description: '全局人类管理只读搜索视图。',
+        parameters: [{ name: 'filter', description: '范围与状态筛选条件。' }, { name: 'pendingPage', description: '待审草稿页码。' }, { name: 'approvedPage', description: '已确认记忆页码。' }, { name: 'historyPage', description: '历史归档页码。' }, { name: 'evolutionPage', description: '演化记录页码。' }, { name: 'query', description: '关键词及分类筛选查询。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '匹配查询条件并分页后的记忆簿总览。',
+      },
+      {
+        signature: '@Remote async verifyLedger(signal: AbortSignal): Promise<MemoryLedgerReport>',
+        description: '只读核对长期账本 `memories.json` 完整性。',
+        parameters: [{ name: 'signal', description: '取消核对的中止信号。' }],
+        returns: '长期账本完整性核对报告。',
+      },
+      {
+        signature: '@Remote async setOwnerPreference( id: MemoryId, update: MemoryPreferenceUpdate, expected: MemoryPreference | null, signal: AbortSignal, ): Promise<MemoryPreference>',
+        description: '全局用户更新已有事实的置顶/重要度。',
+        parameters: [{ name: 'id', description: '目标记忆 ID。' }, { name: 'update', description: '置顶或重要度增量更新。' }, { name: 'expected', description: '并发校验期望的当前偏好（无偏好传 `null`）。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '持久化后的最新记忆偏好。',
+      },
+      {
+        signature: '@Remote async setSessionPreference( agent: Agent, id: MemoryId, update: MemoryPreferenceUpdate, expected: MemoryPreference | null, signal: AbortSignal, ): Promise<MemoryPreference>',
+        description: '会话用户更新当前可见事实的置顶/重要度。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'id', description: '目标记忆 ID。' }, { name: 'update', description: '置顶或重要度增量更新。' }, { name: 'expected', description: '并发校验期望的当前偏好（无偏好传 `null`）。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '持久化后的最新记忆偏好。',
+      },
+      {
+        signature: '@Remote async prepareOwner(command: MemoryOwnerCommand, signal: AbortSignal): Promise<MemoryOwnerPlan>',
+        description: '保存 Host 一次性精确变更预览（不写入真源）。',
+        parameters: [{ name: 'command', description: 'Owner 待执行的记忆管理命令。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '登记在 Host 的一次性预览计划。',
+      },
+      {
+        signature: '@Remote async commitOwner(planId: string, signal: AbortSignal): Promise<MemoryOwnerResult>',
+        description: '消费并原子提交 Host 登记的一次性预览计划。',
+        parameters: [{ name: 'planId', description: '由 `prepareOwner` 返回的预览计划 ID。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '计划提交后的记忆写入或变更结果。',
+      },
+      {
+        signature: '@Remote async cancelOwner(planId: string, signal: AbortSignal): Promise<void>',
+        description: '丢弃预览计划，不写入真源。',
+        parameters: [{ name: 'planId', description: '待取消的预览计划 ID。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+      },
+      {
+        signature: '@Remote async overview( agent: Agent, pendingPage: number, approvedPage: number, historyPage: number, evolutionPage: number, signal: AbortSignal, ): Promise<MemoryOverview>',
+        description: '当前会话记忆簿只读分页查看。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'pendingPage', description: '待审草稿页码。' }, { name: 'approvedPage', description: '已确认记忆页码。' }, { name: 'historyPage', description: '历史归档页码。' }, { name: 'evolutionPage', description: '演化记录页码。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '当前会话可见的分页记忆簿总览。',
+      },
+      {
+        signature: '@Remote async sessionSearch( agent: Agent, filter: MemoryOwnerFilter, pendingPage: number, approvedPage: number, historyPage: number, evolutionPage: number, query: MemoryOwnerQuery, signal: AbortSignal, ): Promise<MemoryOverview>',
+        description: '当前会话记忆簿按范围/分类/关键词搜索并分页查看。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'filter', description: '范围与状态筛选条件。' }, { name: 'pendingPage', description: '待审草稿页码。' }, { name: 'approvedPage', description: '已确认记忆页码。' }, { name: 'historyPage', description: '历史归档页码。' }, { name: 'evolutionPage', description: '演化记录页码。' }, { name: 'query', description: '关键词及分类筛选查询。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '匹配查询条件的当前会话记忆簿总览。',
+      },
+      {
+        signature: '@Remote async review(agent: Agent, ids: MemoryId[], signal: AbortSignal): Promise<MemoryDecision>',
+        description: '打开官方草稿审阅问答卡，不触发模型请求。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'ids', description: '待审阅的草稿记忆 ID 列表。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '用户对草稿的批准与拒绝结果。',
+      },
+      {
+        signature: '@Remote async requestReview(agent: Agent, signal: AbortSignal): Promise<{ text: string }>',
+        description: '在后台请求一次非持久化记忆整理建议文本。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '后台模型生成的整理建议纯文本。',
+      },
+      {
+        signature: '@Remote remember( agent: Agent, text: string, category: MemoryCategory, scope: MemoryScope[\'kind\'] | undefined, expiresAt: string | undefined, signal: AbortSignal, ): Promise<MemoryWriteResult | { cancelled: true }>',
+        description: '用户手动保存长期记忆（敏感内容或跨范围提升全局先弹窗确认）。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'text', description: '待保存的记忆陈述文本。' }, { name: 'category', description: '记忆分类（用户事实或共同经历）。' }, { name: 'scope', description: '目标作用域类型；省略时按内容自动推断。' }, { name: 'expiresAt', description: '可选 ISO 过期时间字符串。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '记忆写入结果，或用户取消确认时的 `{ cancelled: true }`。',
+      },
+      {
+        signature: '@Remote correct( agent: Agent, id: MemoryId, text: string, expiresAt: string | undefined, signal: AbortSignal, ): Promise<MemoryWriteResult | { cancelled: true }>',
+        description: '用户更正可见条目并保留演化历史（默认沿用状态变迁 `change` 兼容旧调用方）。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'id', description: '待更正的现有记忆 ID。' }, { name: 'text', description: '更正后的记忆正文。' }, { name: 'expiresAt', description: '可选 ISO 过期时间字符串。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '记忆更正结果，或用户取消敏感确认时的 `{ cancelled: true }`。',
+      },
+      {
+        signature: '@Remote correctWithIntent( agent: Agent, id: MemoryId, text: string, expiresAt: string | undefined, evolutionIntent: \'change\' | \'correct\', signal: AbortSignal, ): Promise<MemoryWriteResult | { cancelled: true }>',
+        description: '用户显式指定演化意图（`change` 状态变迁 vs `correct` 纠错失效并清理错误情景线）更正可见条目。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'id', description: '待更正的现有记忆 ID。' }, { name: 'text', description: '更正后的记忆正文。' }, { name: 'expiresAt', description: '可选 ISO 过期时间字符串。' }, { name: 'evolutionIntent', description: '演化意图：`change` 或 `correct`。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '记忆更正结果，或用户取消敏感确认时的 `{ cancelled: true }`。',
+      },
+      {
+        signature: '@Remote changeScope( agent: Agent, id: MemoryId, kind: MemoryScope[\'kind\'], signal: AbortSignal, ): Promise<MemoryWriteResult | { cancelled: true }>',
+        description: '变更记忆作用域（扩为 global 或跨会话收敛至 session 先确认）。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'id', description: '待调整作用域的记忆 ID。' }, { name: 'kind', description: '目标作用域类型。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '作用域变更结果，或用户取消确认时的 `{ cancelled: true }`。',
+      },
+      {
+        signature: '@Remote async forget(agent: Agent, ids: MemoryId[], signal: AbortSignal): Promise<{ forgotten: MemoryId[] }>',
+        description: '忘记当前会话可见的 1–20 条记忆及派生依赖。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'ids', description: '需忘记的去重记忆 ID 列表（1–20 条）。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '已执行忘记处理的记忆 ID 列表。',
+      },
+      {
+        signature: '@Remote undo(agent: Agent, id: string, signal: AbortSignal): Promise<MemoryRecord[]>',
+        description: '撤销指定演化生成恢复版本。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'id', description: '待撤销的演化条目或版本标识。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '撤销后恢复的记忆记录列表。',
+      },
+      {
+        signature: '@Remote async revertWrite(agent: Agent, id: MemoryId, signal: AbortSignal): Promise<MemoryRevertResult>',
+        description: '一键撤销单次工具或会话记忆写入。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'id', description: '待回退的记忆 ID。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '写入回退结果详情。',
+      },
+      {
+        signature: '@Remote async setCautious(agent: Agent, enabled: boolean, signal: AbortSignal): Promise<{ enabled: boolean }>',
+        description: '切换谨慎模式开关。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'enabled', description: '目标谨慎模式开关状态。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '持久化后的实际开关状态。',
+      },
+      {
+        signature: '@Remote async removeRecent(agent: Agent, id: string, signal: AbortSignal): Promise<{ removed: boolean }>',
+        description: '当前会话删除单条可见近期要点。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'id', description: '待删除的近期要点 ID。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '是否成功删除。',
+      },
+      {
+        signature: '@Remote async unshareRecent(agent: Agent, id: string, signal: AbortSignal): Promise<{ id: string; sharing: \'session\' }>',
+        description: '当前会话撤回单条近期要点的跨会话共享。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'id', description: '待撤回共享的近期要点 ID。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '更新后的要点 ID 与 `session` 共享状态。',
+      },
+      {
+        signature: '@Remote async removeOwnerRecent(id: string, signal: AbortSignal): Promise<{ removed: boolean }>',
+        description: '全局管理页删除单条近期要点。',
+        parameters: [{ name: 'id', description: '待删除的近期要点 ID。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '是否成功删除。',
+      },
+      {
+        signature: '@Remote async unshareOwnerRecent(id: string, signal: AbortSignal): Promise<{ id: string; sharing: \'session\' }>',
+        description: '全局管理页撤回单条近期要点的跨会话共享。',
+        parameters: [{ name: 'id', description: '待撤回共享的近期要点 ID。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '更新后的要点 ID 与 `session` 共享状态。',
+      },
+      {
+        signature: '@Remote async getCueStatus(sessionId?: string, signal?: AbortSignal): Promise<{ count: number; shouldPrompt: boolean; lastDreamDay?: string }>',
+        description: '读取未巩固海马体线索计数、轻提示标记与最近做梦日期。',
+        parameters: [{ name: 'sessionId', description: '可选目标会话 ID；省略时查询全局待巩固状态。' }, { name: 'signal', description: '可选取消调用的中止信号。' }],
+        returns: '未巩固线索数量、是否提示整理与最近做梦日期。',
+      },
+      {
+        signature: '@Remote async consolidateNow(sessionId: string, trigger?: \'manual\' | \'compaction\', signal?: AbortSignal): Promise<{ committed: { id: string; text: string; sourceRefs: string[] }[] drafts: { id: string; text: string; reason: string }[] skippedReason?: string }>',
+        description: '在指定主会话（及待巩固桌宠会话）触发海马体记忆巩固提取。',
+        parameters: [{ name: 'sessionId', description: '触发巩固的主会话或桌宠会话 ID。' }, { name: 'trigger', description: '巩固触发类型（`manual` 或 `compaction`）。' }, { name: 'signal', description: '可选取消调用的中止信号。' }],
+        returns: '已提交记忆、待审草稿与可选跳过原因。',
+      },
+      {
+        signature: '@Remote async dismissCuePrompt(sessionId?: string, signal?: AbortSignal): Promise<void>',
+        description: '忽略未巩固线索整理轻提示直到产生新线索。',
+        parameters: [{ name: 'sessionId', description: '可选目标会话 ID。' }, { name: 'signal', description: '可选取消调用的中止信号。' }],
+      },
+      {
+        signature: '@Remote async getPetDigest(_sessionId?: string, signal?: AbortSignal): Promise<readonly MemoryPetDigestItem[]>',
+        description: '读取供桌宠与界面消费的近 7 日全局脱敏非敏感摘要。',
+        parameters: [{ name: '_sessionId', description: '保留兼容参数的会话 ID（当前忽略）。' }, { name: 'signal', description: '可选取消调用的中止信号。' }],
+        returns: '全局脱敏非敏感摘要项列表。',
+      },
+      {
+        signature: '@Remote moveOrPromote( agent: Agent, id: MemoryId, update: { readonly domain?: MemoryDomain readonly kind?: MemoryKind readonly topic?: string readonly mastery?: MemoryMastery readonly scopeKind?: MemoryScope[\'kind\'] readonly text?: string }, signal: AbortSignal, ): Promise<MemoryRecord>',
+        description: '会话侧一等原子挪窝/重新归类/升格全局。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'id', description: '待迁移或更新的记忆 ID。' }, { name: 'update', description: '领域、类别、主题、掌握度、作用域或正文增量字段。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '更新后的记忆记录。',
+      },
+      {
+        signature: '@Remote moveOrPromoteOwner( id: MemoryId, update: { readonly domain?: MemoryDomain readonly kind?: MemoryKind readonly topic?: string readonly mastery?: MemoryMastery readonly scope?: MemoryScope readonly text?: string }, signal: AbortSignal, ): Promise<MemoryRecord>',
+        description: 'Owner 全局视图原子挪窝/重新归类/升格全局。',
+        parameters: [{ name: 'id', description: '待迁移或更新的记忆 ID。' }, { name: 'update', description: '领域、类别、主题、掌握度、作用域或正文增量字段。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '更新后的记忆记录。',
+      },
+      {
+        signature: '@Remote recordStudyReview( agent: Agent, id: MemoryId, rating: 1 | 2 | 3 | 4, signal: AbortSignal, ): Promise<{ readonly record: MemoryRecord; readonly promotedToMastered: boolean }>',
+        description: '会话侧推进学习域 FSRS-6 复测打分。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'id', description: '学习记忆 ID。' }, { name: 'rating', description: 'FSRS-6 复习评分（1–4）。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '更新后的记忆记录及是否晋升为已掌握。',
+      },
+      {
+        signature: '@Remote recordOwnerStudyReview(id: MemoryId, rating: 1 | 2 | 3 | 4, signal: AbortSignal): Promise< { readonly record: MemoryRecord; readonly promotedToMastered: boolean } >',
+        description: 'Owner 全局视图推进学习域 FSRS-6 复测打分。',
+        parameters: [{ name: 'id', description: '学习记忆 ID。' }, { name: 'rating', description: 'FSRS-6 复习评分（1–4）。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '更新后的记忆记录及是否晋升为已掌握。',
+      },
+      {
+        signature: '@Remote async listDueStudyReviews(agent: Agent, limit: number | undefined, signal: AbortSignal): Promise< { readonly record: MemoryRecord; readonly urgency: number }[] >',
+        description: '列出当前视图到期的 FSRS-6 学习复测队列。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'limit', description: '返回条数上限；省略时默认 10。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '按紧迫度排序的待复习记录列表。',
+      },
+      {
+        signature: '@Remote async listOwnerDueStudyReviews(limit: number | undefined, signal: AbortSignal): Promise< { readonly record: MemoryRecord; readonly urgency: number }[] >',
+        description: 'Owner 全局视角列出到期的学习复习条目。',
+        parameters: [{ name: 'limit', description: '返回条数上限；省略时默认 10。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '按紧迫度排序的待复习记录列表。',
+      },
+      {
+        signature: '@Remote rollbackCausalClosure(agent: Agent, targetTxIdOrRecordId: string, signal: AbortSignal): Promise< { readonly restored: MemoryRecord[]; readonly contaminatedIds: readonly MemoryId[]; readonly needsReverifyIds: readonly MemoryId[] } >',
+        description: '按事务/版本 ID 执行前向版本级因果闭包回滚。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'targetTxIdOrRecordId', description: '目标事务 ID 或记忆记录 ID。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '已恢复记录、受污染 ID 与待重验 ID 集合。',
+      },
+      {
+        signature: '@Remote rollbackOwnerCausalClosure(targetTxIdOrRecordId: string, signal: AbortSignal): Promise< { readonly restored: MemoryRecord[]; readonly contaminatedIds: readonly MemoryId[]; readonly needsReverifyIds: readonly MemoryId[] } >',
+        description: 'Owner 全局视图执行因果闭包回滚。',
+        parameters: [{ name: 'targetTxIdOrRecordId', description: '目标事务 ID 或记忆记录 ID。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '已恢复记录、受污染 ID 与待重验 ID 集合。',
+      },
+      {
+        signature: '@Remote scanLocalCardEdits(signal: AbortSignal): Promise<MemoryCardScanReport>',
+        description: '扫描本地 `files/cards/*.md` 的外部编辑器修改。',
+        parameters: [{ name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '本地卡片外部修改扫描报告。',
+      },
+      {
+        signature: '@Remote async commitLocalCardEdits( diffs: MemoryCardEditDiff[], signal: AbortSignal, ): Promise<{ readonly updated: number; readonly deleted: number; readonly skipped: number }>',
+        description: '提交用户确认后的本地 Markdown 卡片修改。',
+        parameters: [{ name: 'diffs', description: '用户审阅确认的卡片差异列表。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '更新、删除与跳过条目计数。',
+      },
+      {
+        signature: '@Remote async listPendingSubagentProposals( agent: Agent, signal: AbortSignal, ): Promise<{ readonly count: number; readonly previews: readonly { readonly id: string; readonly text: string }[] }>',
+        description: '读取当前根会话待确认的子代理建议数量与脱敏预览。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '待处理子代理提案总数与最多 6 条脱敏预览。',
+      },
+      {
+        signature: '@Remote async dismissSubagentProposals(agent: Agent, signal: AbortSignal): Promise<{ readonly dismissed: number }>',
+        description: '忽略当前根会话待处理的子代理建议。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '被忽略的子代理建议数量。',
+      },
+      {
+        signature: '@Remote settleSubagentProposals( agent: Agent, signal: AbortSignal, ): Promise<{ readonly committed: MemoryRecord[]; readonly drafts: MemoryDraft[]; readonly abstained: number }>',
+        description: '手动结算当前根会话待处理的子代理提案箱 Outbox。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '结算提交的记忆、草稿及放弃条目数。',
+      },
+      {
+        signature: '@Remote async recordExplainReaction( agent: Agent, payload: { readonly kind: \'aha\' | \'confused\'; readonly topic?: string; readonly title?: string; readonly detail?: string }, signal: AbortSignal, ): Promise<{ readonly updatedRecordId?: MemoryId; readonly queuedCue: boolean }>',
+        description: '桥接交互实验台 `avenlo/explain-reaction`（顿悟/困惑）进入学习记忆与 FSRS-6。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'payload', description: '反应类型与概念主题/标题/细节载荷。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '已更新记忆 ID（若命中或落盘）及是否进入待审草稿。',
+      },
+      {
+        signature: '@Remote warmVectors(signal: AbortSignal): Promise<{ readonly warmed: number; readonly skipped: boolean }>',
+        description: '手动触发后台向量索引预热。',
+        parameters: [{ name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '预热条数与是否跳过。',
+      },
+      {
+        signature: '@Remote async inspectHealth(agent: Agent, signal: AbortSignal): Promise<MemoryHealthReport>',
+        description: '会话侧只读记忆健康与抗腐化审计。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '当前会话可见记忆健康报告。',
+      },
+      {
+        signature: '@Remote async inspectOwnerHealth(signal: AbortSignal): Promise<MemoryHealthReport>',
+        description: 'Owner 全局视角只读记忆健康与抗腐化审计。',
+        parameters: [{ name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '全局记忆健康报告。',
+      },
+      {
+        signature: '@Remote async runDreamHygiene(agent: Agent, signal: AbortSignal): Promise<MemoryDreamHygieneResult>',
+        description: '会话侧执行 Auto-Dream 2.0 安全维护，幂等暂存可审阅合并草稿。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '维护健康摘要与暂存草稿列表。',
+      },
+      {
+        signature: '@Remote async runOwnerDreamHygiene(signal: AbortSignal): Promise<MemoryDreamHygieneResult>',
+        description: 'Owner 全局视角执行 Auto-Dream 2.0 安全维护。',
+        parameters: [{ name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '维护健康摘要与暂存草稿列表。',
+      },
+      {
+        signature: '@Remote async getSessionPolicy(agent: Agent, signal: AbortSignal): Promise<SessionMemoryPolicy>',
+        description: '读取当前根会话临时记忆策略。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '当前会话临时记忆策略。',
+      },
+      {
+        signature: '@Remote async setSessionLens(agent: Agent, lens: SessionMemoryLens, signal: AbortSignal): Promise<SessionMemoryPolicy>',
+        description: '切换当前根会话临时记忆滤镜模式。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'lens', description: '目标临时记忆滤镜模式。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '更新后的会话临时记忆策略。',
+      },
+      {
+        signature: '@Remote async muteRecordForSession(agent: Agent, id: MemoryId, signal: AbortSignal): Promise<SessionMemoryPolicy>',
+        description: '在当前会话临时忽略指定记忆条目。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'id', description: '需临时屏蔽的记忆 ID。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '更新后的会话临时记忆策略。',
+      },
+      {
+        signature: '@Remote async unmuteRecordForSession(agent: Agent, id: MemoryId, signal: AbortSignal): Promise<SessionMemoryPolicy>',
+        description: '恢复当前会话中被临时忽略的记忆条目。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'id', description: '需解除屏蔽的记忆 ID。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '更新后的会话临时记忆策略。',
+      },
+      {
+        signature: '@Remote async listProspectiveTriggers( workspaceId: string | undefined, signal: AbortSignal, ): Promise<ProspectiveTrigger[]>',
+        description: '列出当前工作区或全局的前瞻性触发提醒。',
+        parameters: [{ name: 'workspaceId', description: '可选工作区 ID；省略时返回全局可见触发器。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '前瞻性触发器列表。',
+      },
+      {
+        signature: '@Remote async addProspectiveTrigger( input: CreateProspectiveTriggerInput, workspaceId: string | undefined, signal: AbortSignal, ): Promise<ProspectiveTrigger>',
+        description: '新增一条前瞻性触发提醒。',
+        parameters: [{ name: 'input', description: '触发器创建载荷。' }, { name: 'workspaceId', description: '可选默认工作区 ID（载荷未显式指定时回填）。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '已创建的前瞻性触发器记录。',
+      },
+      {
+        signature: '@Remote async resolveProspectiveTrigger( id: string, _workspaceId: string | undefined, signal: AbortSignal, ): Promise<ProspectiveTrigger | undefined>',
+        description: '将指定前瞻性触发提醒标记为已完成。',
+        parameters: [{ name: 'id', description: '目标触发器 ID。' }, { name: '_workspaceId', description: '保留兼容参数的工作区 ID（当前忽略）。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '更新后的触发器记录；不存在时返回 `undefined`。',
+      },
+      {
+        signature: '@Remote async snoozeProspectiveTrigger( id: string, snoozeUntil: string, _workspaceId: string | undefined, signal: AbortSignal, ): Promise<ProspectiveTrigger | undefined>',
+        description: '推迟指定前瞻性触发提醒至给定时间。',
+        parameters: [{ name: 'id', description: '目标触发器 ID。' }, { name: 'snoozeUntil', description: '推迟目标 ISO 时间字符串。' }, { name: '_workspaceId', description: '保留兼容参数的工作区 ID（当前忽略）。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '更新后的触发器记录；不存在时返回 `undefined`。',
+      },
+      {
+        signature: '@Remote async removeProspectiveTrigger( id: string, _workspaceId: string | undefined, signal: AbortSignal, ): Promise<boolean>',
+        description: '删除指定前瞻性触发提醒。',
+        parameters: [{ name: 'id', description: '目标触发器 ID。' }, { name: '_workspaceId', description: '保留兼容参数的工作区 ID（当前忽略）。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '删除成功时返回 `true`。',
+      },
+      {
+        signature: '@Remote async dismissRippleAlert( alertId: string, targetRecordId: MemoryId | undefined, signal: AbortSignal, ): Promise<boolean>',
+        description: '忽略指定的信念波及提醒并持久化忽略状态。',
+        parameters: [{ name: 'alertId', description: '波及提醒 ID。' }, { name: 'targetRecordId', description: '可选关联目标记忆 ID。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '是否成功记录忽略状态。',
+      },
+      {
+        signature: '@Remote async resolveConflictPair( olderId: MemoryId, newerId: MemoryId, action: ConflictArbitrationAction, signal: AbortSignal, ): Promise<ResolveConflictResult>',
+        description: '对一对冲突记忆执行 Owner 仲裁处理。',
+        parameters: [{ name: 'olderId', description: '较早记忆 ID。' }, { name: 'newerId', description: '较新记忆 ID。' }, { name: 'action', description: '仲裁动作。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '冲突仲裁执行结果。',
+      },
+    ],
+  },
+  {
+    key: 'avenloObservationBackend',
+    summary: 'Pluggable host capability seam for read-only desktop inspection and optional input execution.',
+    description: 'Pluggable host capability seam for read-only desktop inspection and optional input execution.',
+    methods: [
+      {
+        signature: 'listWindows(signal: AbortSignal): Promise<readonly ObservedWindow[]>',
+        description: 'Enumerate visible top-level windows without mutating focus or input state.',
+        parameters: [{ name: 'signal', description: 'Cancellation signal bounding the inspection subprocess or native call.' }],
+        returns: 'Visible window descriptors.',
+      },
+      {
+        signature: 'inspectScreen(request: ScreenInspectionRequest, signal: AbortSignal): Promise<ScreenInspectionResult>',
+        description: 'Inspect a target window or screen summary and optionally capture a PNG screenshot.',
+        parameters: [{ name: 'request', description: 'Target filter and optional screenshot flag.' }, { name: 'signal', description: 'Cancellation signal bounding the inspection call.' }],
+        returns: 'Window metadata, UI summary, and optional PNG bytes.',
+      },
+      {
+        signature: 'performAction?: | (( action: ObservationAction, signal: AbortSignal, options?: ExtendedActionDispatchOptions, ) => Promise<Readonly<Record<string, ObservationActionScalar>>>) | undefined',
+        description: 'Execute one Tier 2 input action when an input-capable driver is mounted.',
+        parameters: [{ name: 'action', description: 'Validated click, text-entry, or key-press command.' }, { name: 'signal', description: 'Cancellation signal bounding the input operation.' }],
+        returns: 'JSON-serializable receipt describing the completed action.',
+      },
+      {
+        signature: 'senseForeground?(signal: AbortSignal): Promise<RawForegroundSenseSample | null>',
+        description: 'Sample lightweight foreground process/idle/affinity/DND signals without global hooks or screenshots.',
+        parameters: [{ name: 'signal', description: 'Cancellation signal bounding the sense probe.' }],
+        returns: 'Raw foreground sample, or `null` when unsupported on the host platform.',
+      },
+      {
+        signature: 'sampleWatchThumbnail?( request: { readonly target?: string readonly includeFrame?: boolean /** An authorized Skydive verification sample is bound to one window and never returns an image. */ readonly targetWindowHandle?: StableWindowHandle }, signal: AbortSignal, ): Promise<RawWatchThumbnailSample | null>',
+        description: 'Sample a `64x36` luma thumbnail (and optional 720p PNG frame) for Tier-1 consented watch-mode MAD diffing.',
+        parameters: [{ name: 'request', description: 'Target window/screen and whether to also encode a bounded PNG frame.' }, { name: 'signal', description: 'Cancellation signal bounding the thumbnail probe.' }],
+        returns: 'Luma thumbnail sample, or `null` when unsupported.',
+      },
+      {
+        signature: 'probeFocusedElement?( request: { readonly target?: string }, signal: AbortSignal, ): Promise<FocusedElementProbe | null>',
+        description: 'Probe the active window and focused UI Automation element without reading password values (used for lightweight post-action self-verification).',
+        parameters: [{ name: 'request', description: 'Optional consented target filter.' }, { name: 'signal', description: 'Cancellation signal bounding the probe.' }],
+        returns: 'Sanitized active window and focused element descriptor, or `null` when unsupported.',
+      },
+      {
+        signature: 'probePointElement?( request: PointSecurityProbeRequest, signal: AbortSignal, ): Promise<PointSecurityProbeResult | null>',
+        description: 'Millisecond point-level OS element + parent + focus security probe at physical `(x, y)` used to mint `point_verified` fast capabilities during cold-start or full-tree timeout.',
+        parameters: [{ name: 'request', description: 'Target physical screen coordinate and optional target label.' }, { name: 'signal', description: 'Cancellation signal bounding the probe.' }],
+        returns: 'Sanitized point security probe result, or `null` when unsupported.',
+      },
+      {
+        signature: 'sampleRoiGrayscale?( x: number, y: number, radius?: number, signal?: AbortSignal, ): Promise<RoiGrayscaleSample | null>',
+        description: 'Sample a native `128x128` local grayscale ROI around `(x, y)` for localized post-action visual diffing.',
+        parameters: [{ name: 'x', description: 'Physical screen X coordinate.' }, { name: 'y', description: 'Physical screen Y coordinate.' }, { name: 'radius', description: 'Optional ROI half-extent in pixels (defaults to `64`).' }, { name: 'signal', description: 'Cancellation signal bounding the capture.' }],
+        returns: 'Grayscale ROI sample, or `null` when unsupported.',
+      },
+      {
+        signature: 'dispose?(): void',
+        description: 'Release any persistent helper subprocesses or idle timers owned by the backend.',
+        parameters: [],
+      },
+    ],
+  },
+  {
+    key: 'avenloObservationExtensions',
+    summary: 'Disjoint extension registry mounted on Cordis Context (`ctx.avenloObservationExtensions`) by M2a.',
+    description: 'Disjoint extension registry mounted on Cordis Context (`ctx.avenloObservationExtensions`) by M2a.',
+    methods: [
+      {
+        signature: 'registerOcrProvider(provider: OcrProvider): () => void',
+        description: 'Register a Dual-Layer OCR provider for desktop screenshot text extraction.',
+        parameters: [{ name: 'provider', description: 'OCR provider implementation.' }],
+        returns: 'Disposer callback unregistering the provider.',
+      },
+      {
+        signature: 'registerBrowserLane(provider: BrowserLaneProvider): () => void',
+        description: 'Register a browser automation lane provider (CDP / Playwright).',
+        parameters: [{ name: 'provider', description: 'Browser lane provider implementation.' }],
+        returns: 'Disposer callback unregistering the provider.',
+      },
+      {
+        signature: 'registerVisionGrounder(provider: VisionGrounderProvider): () => void',
+        description: 'Register a vision grounding fallback provider for pixel-level UI localization.',
+        parameters: [{ name: 'provider', description: 'Vision grounder provider implementation.' }],
+        returns: 'Disposer callback unregistering the provider.',
+      },
+      {
+        signature: 'registerL1Connector(connector: L1ConnectorProvider): () => void',
+        description: 'Register an L1 native application connector (DOM / IPC / Office COM / CDP).',
+        parameters: [{ name: 'connector', description: 'L1 connector implementation.' }],
+        returns: 'Disposer callback unregistering the connector.',
+      },
+      {
+        signature: 'registerPlatformAdapter(platform: NodeJS.Platform, factory: PlatformBackendFactory): () => void',
+        description: 'Register a platform-specific observation backend factory.',
+        parameters: [{ name: 'platform', description: 'Target Node.js OS platform identifier.' }, { name: 'factory', description: 'Backend factory invoked for the specified platform.' }],
+        returns: 'Disposer callback unregistering the platform adapter.',
+      },
+      {
+        signature: 'registerSkillStore(store: DesktopSkillStoreLike): () => void',
+        description: 'Register an isolated desktop skill store for recipe persistence and replay.',
+        parameters: [{ name: 'store', description: 'Isolated desktop skill store implementation.' }],
+        returns: 'Disposer callback unregistering the skill store.',
+      },
+    ],
+  },
+  {
+    key: 'avenloObservationUi',
+    summary: 'Exposes live session consent status, change stream, global observation/control settings, L0 ambient sense toggle, and immediate revocation to the owner\'s header capsule and settings page.',
+    description: 'Exposes live session consent status, change stream, global observation/control settings, L0 ambient sense toggle, and immediate revocation to the owner\'s header capsule and settings page.',
+    methods: [
+      {
+        signature: 'forgetSession(sessionId: SessionId): void',
+        description: 'Drop session tracking metadata once a root session tears down.',
+        parameters: [{ name: 'sessionId', description: 'Root session identifier to stop tracking.' }],
+      },
+      {
+        signature: 'notifySessionStatus(sessionId: SessionId): void',
+        description: 'Wake active `watch(sessionId)` subscribers after runtime-only status transitions.',
+        parameters: [{ name: 'sessionId', description: 'Root session identifier whose status subscribers should wake.' }],
+      },
+      {
+        signature: 'beginCoDriveSession(sessionId: SessionId): void',
+        description: 'Request a physical takeover listener for the whole task, cleanly superseding any stale/idle takeover slot held by a previous or ended session instead of deadlocking `waitCoDriveReady`.',
+        parameters: [{ name: 'sessionId', description: 'Root session requesting desktop control.' }],
+      },
+      {
+        signature: 'getActiveTakeoverLease(sessionId: SessionId): { readonly leaseId?: string readonly armed: boolean readonly required: boolean readonly listenersConnected: boolean }',
+        description: 'Synchronously read the active CoDrive takeover lease state for `sessionId` (zero I/O, zero wait).',
+        parameters: [{ name: 'sessionId', description: 'Root session identifier whose takeover lease state to inspect.' }],
+        returns: 'Lease readiness state, requirement flag, and listener connectivity.',
+      },
+      {
+        signature: 'subscribeTakeoverChanges(listener: (sessionId: SessionId) => void): () => void',
+        description: 'Subscribe to CoDrive takeover lease state changes.',
+        parameters: [{ name: 'listener', description: 'Callback receiving the affected root session identifier.' }],
+        returns: 'Idempotent unsubscribe callback.',
+      },
+      {
+        signature: 'waitCoDriveReady(sessionId: SessionId, signal: AbortSignal): Promise<void>',
+        description: 'Wait for the desktop to confirm that its input listener is active.',
+        parameters: [{ name: 'sessionId', description: 'Root session that owns the requested lease.' }, { name: 'signal', description: 'Cancels the wait when the pending action is withdrawn.' }],
+        returns: 'Resolves when the lease is ready or the host requires no desktop bridge.',
+      },
+      {
+        signature: '@Remote confirmCoDriveLease(input: { readonly sessionId: string; readonly takeoverId: string }, signal: AbortSignal): { armed: boolean }',
+        description: 'Acknowledge installation of the desktop input listener for the current takeover lease.',
+        parameters: [{ name: 'input', description: 'Root session and takeover identifiers from the desktop bridge.' }, { name: 'signal', description: 'Cancellation signal for the owner\'s acknowledgement.' }],
+        returns: 'Whether the acknowledgement matches the active, connected lease.',
+      },
+      {
+        signature: 'publishCoDriveState(event: CoDriveEvent): void',
+        description: 'Publish a CoDrive overlay phase transition (`background` / `spotlight` / `paused`) to Ghost Spotlight & Pet HUD subscribers.',
+        parameters: [{ name: 'event', description: 'Sanitized CoDrive state frame.' }],
+      },
+      {
+        signature: 'endCoDriveSession(sessionId: SessionId): void',
+        description: 'Release any active or paused CoDrive overlay / `Esc` watch bound to `sessionId` when its turn exits or closes.',
+        parameters: [{ name: 'sessionId', description: 'Root session identifier whose CoDrive session is ending.' }],
+      },
+      {
+        signature: '@Remote status(sessionId: string, signal: AbortSignal): ObservationUiStatus',
+        description: 'Read the current `observe` and `control` privacy status for a Session.',
+        parameters: [{ name: 'sessionId', description: 'Target root session identifier.' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Current {@link ObservationUiStatus} snapshot.',
+      },
+      {
+        signature: '@Remote({ mode: \'stream\' }) watch(sessionId: string, signal: AbortSignal): AsyncIterable<ObservationUiStatus>',
+        description: 'Stream real-time `observe` and `control` privacy status updates for a Session.',
+        parameters: [{ name: 'sessionId', description: 'Target root session identifier.' }, { name: 'signal', description: 'Stream cancellation signal.' }],
+        returns: 'Async iterable of distinct {@link ObservationUiStatus} snapshots.',
+      },
+      {
+        signature: '@Remote async getSettings(signal: AbortSignal): Promise<ObservationSettingsView>',
+        description: 'Read the global computer observation/control settings and active session permission counts.',
+        parameters: [{ name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Current {@link ObservationSettingsView}.',
+      },
+      {
+        signature: '@Remote({ mode: \'stream\' }) watchSettings(signal: AbortSignal): AsyncIterable<ObservationSettingsView>',
+        description: 'Stream real-time global computer observation/control settings and active session counts. Emits the current view immediately, then pushes distinct changes whenever settings, ambient pulse, or any root session\'s permissions change.',
+        parameters: [{ name: 'signal', description: 'Stream cancellation signal.' }],
+        returns: 'Async iterable of {@link ObservationSettingsView} frames.',
+      },
+      {
+        signature: '@Remote async setControlEnabled(enabled: boolean, signal: AbortSignal): Promise<ObservationSettingsView>',
+        description: 'Hot-toggle global Tier-2 desktop mouse/keyboard control (`avenlo_observe_act`) without restarting and persist the choice to `$DSH_HOME/avenlo/observation/settings.json`. Turning `enabled` off (`false`) synchronously and immediately revokes all active Tier-2 `control` grants across every session before awaiting disk persistence.',
+        parameters: [{ name: 'enabled', description: 'Desired global Tier-2 control master switch state.' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Updated {@link ObservationSettingsView}.',
+      },
+      {
+        signature: 'setAmbientEnabledFromPulse(enabled: boolean): DesktopPulseSnapshot | undefined',
+        description: 'Synchronize a local `avenloDesktopPulse.setEnabled` toggle through the same sequence counter and serialized persistence queue used by setAmbientEnabled so disk and memory cannot drift.',
+        parameters: [{ name: 'enabled', description: 'Desired L0 ambient sensing state.' }],
+        returns: 'Updated pulse snapshot from the underlying ambient monitor, or `undefined` when unmounted.',
+      },
+      {
+        signature: '@Remote async setAmbientEnabled(enabled: boolean, signal: AbortSignal): Promise<ObservationUiStatus>',
+        description: 'Enable or disable L0 zero-token ambient foreground rhythm sensing (`avenloDesktopPulse`) and persist `ambientEnabled` to `$DSH_HOME/avenlo/observation/settings.json`.',
+        parameters: [{ name: 'enabled', description: 'Desired L0 ambient sensing state (`false` immediately halts polling and zeroes watch RAM).' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Updated global/ambient privacy status summary.',
+      },
+      {
+        signature: '@Remote async setFeatureSettings( patch: ObservationFeatureSettingsPatch, signal: AbortSignal, ): Promise<ObservationSettingsView>',
+        description: 'Owner-only update for Vision Grounder sidecar (`groundingEndpoint`, `groundingModel`) and Co-Driving / Ghost Spotlight toggles (`coDriveEnabled`, `spotlightEnabled`), persisted atomically to `$DSH_HOME/avenlo/observation/settings.json` before notifying `watchSettings` subscribers.',
+        parameters: [{ name: 'patch', description: 'Partial feature settings patch.' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Updated {@link ObservationSettingsView}.',
+      },
+      {
+        signature: '@Remote async setFastControlSettings( patch: FastControlSettingsPatch, signal: AbortSignal, ): Promise<ObservationSettingsView>',
+        description: 'Owner-only update for Windows fast-mouse speed profile, default dry-run mode, and corner fail-safe kill-switch settings, persisted atomically to `$DSH_HOME/avenlo/observation/settings.json` and broadcast to `watchSettings` subscribers.',
+        parameters: [{ name: 'patch', description: 'Partial fast-control settings patch.' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Updated {@link ObservationSettingsView}.',
+      },
+      {
+        signature: '@Remote async revoke(sessionId: string, signal: AbortSignal): Promise<ObservationUiStatus>',
+        description: 'Immediately revoke all `observe` and `control` grants for a Session and clear its `pluginState`.',
+        parameters: [{ name: 'sessionId', description: 'Target root session identifier.' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Updated {@link ObservationUiStatus} after revocation.',
+      },
+      {
+        signature: '@Remote async revokeAllGlobal(signal: AbortSignal): Promise<ObservationSettingsView>',
+        description: 'Owner-only global panic revocation clearing all permissions and states across every session.',
+        parameters: [{ name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Updated {@link ObservationSettingsView} after global revocation.',
+      },
+      {
+        signature: '@Remote async revokeAll(signal: AbortSignal): Promise<void>',
+        description: 'Owner-only global panic revocation across all tracked sessions.',
+        parameters: [{ name: 'signal', description: 'Request cancellation signal.' }],
+      },
+      {
+        signature: '@Remote({ mode: \'stream\' }) watchR2Prompt(sessionId: string, signal: AbortSignal): AsyncIterable<R2ConfirmationPreview | null>',
+        description: 'Owner-only no-op stream retained for client/desktop RPC compatibility (R2 prompts removed).',
+        parameters: [{ name: 'sessionId', description: 'Target session identifier.' }, { name: 'signal', description: 'Stream cancellation signal.' }],
+        returns: 'Async iterable yielding `null`.',
+      },
+      {
+        signature: '@Remote getR2Preview(_sessionId: string, _token: string, signal: AbortSignal): R2ConfirmationPreview | null',
+        description: 'Owner-only lookup retained for client/desktop RPC compatibility (always returns `null`).',
+        parameters: [{ name: '_sessionId', description: 'Unused session identifier retained for RPC compatibility.' }, { name: '_token', description: 'Unused preview token retained for RPC compatibility.' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Always `null`.',
+      },
+      {
+        signature: '@Remote({ mode: \'stream\' }) watchCoDrive(signal: AbortSignal): AsyncIterable<CoDriveEvent>',
+        description: 'Owner-only stream broadcasting CoDrive Spotlight/Pet state transitions (`background` | `spotlight` | `paused`).',
+        parameters: [{ name: 'signal', description: 'Stream cancellation signal.' }],
+        returns: 'Async iterable of {@link CoDriveEvent} frames.',
+      },
+      {
+        signature: '@Remote async interruptCoDrive(input: CoDriveInterruptInput, signal: AbortSignal): Promise<CoDriveInterruptReceipt>',
+        description: 'Interrupt control and reuse a matching lease-scoped receipt on transport retries.',
+        parameters: [{ name: 'input', description: 'Target session, interruption reason, mode and optional lease and request IDs.' }, { name: 'signal', description: 'Cancellation signal for the owner\'s request.' }],
+        returns: 'Interruption status and the independently reported state of native modifier release.',
+      },
+      {
+        signature: '@Remote({ mode: \'stream\' }) coDriveInterruptStream(input: CoDriveInterruptInput, signal: AbortSignal): AsyncIterable<CoDriveInterruptReceipt>',
+        description: 'Deliver the same interruption receipt over the multiplexed desktop stream.',
+        parameters: [{ name: 'input', description: 'Interruption request with identifiers shared across transport retries.' }, { name: 'signal', description: 'Cancellation signal for the owner\'s stream.' }],
+        returns: 'A single receipt reporting interruption and native modifier release separately.',
+      },
+      {
+        signature: '@Remote async hibernate(signal: AbortSignal): Promise<{ readonly hibernated: true }>',
+        description: 'Owner-only idle worker hibernation hook disposing persistent OCR and CUA worker processes when no requests are active.',
+        parameters: [{ name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Confirmation object `{ hibernated: true }` once idle workers are disposed.',
+      },
+      {
+        signature: '@Remote async listDesktopSkills(signal: AbortSignal): Promise<readonly DesktopSkillRecipeView[]>',
+        description: 'Owner-only listing of user-confirmed desktop automation skill recipes persisted in DesktopSkillStore.',
+        parameters: [{ name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Sanitized saved desktop skill recipes sorted deterministically.',
+      },
+      {
+        signature: '@Remote async getDesktopSkill(skillId: string, signal: AbortSignal): Promise<DesktopSkillRecipeView | null>',
+        description: 'Owner-only inspection of one saved desktop automation skill recipe by identifier.',
+        parameters: [{ name: 'skillId', description: 'Target desktop skill recipe identifier.' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Sanitized recipe when found, or `null` when absent.',
+      },
+      {
+        signature: '@Remote async deleteDesktopSkill(skillId: string, signal: AbortSignal): Promise<{ readonly deleted: boolean; readonly skillId: string }>',
+        description: 'Owner-only deletion of one saved desktop automation skill recipe by identifier.',
+        parameters: [{ name: 'skillId', description: 'Target desktop skill recipe identifier to delete.' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Deletion confirmation `{ deleted, skillId }`.',
+      },
+    ],
+  },
+  {
+    key: 'avenloOutputBudget',
+    summary: '提供给客户端、观测端与测试消费的轻量预算池服务契约。',
+    description: '提供给客户端、观测端与测试消费的轻量预算池服务契约。',
+    methods: [
+      {
+        signature: 'getSnapshot(sessionId: string): OutputBudgetPoolSnapshot | undefined',
+        description: '查询指定根会话或已挂载子会话所属预算池的只读快照。',
+        parameters: [{ name: 'sessionId', description: '根会话或子会话标识。' }],
+        returns: '对应的预算池只读快照；未绑定预算池时返回 `undefined`。',
+      },
+      {
+        signature: 'subscribe(listener: OutputBudgetListener): () => void',
+        description: '订阅预算池状态变更事件。',
+        parameters: [{ name: 'listener', description: '状态变更回调。' }],
+        returns: '幂等退订函数。',
+      },
+      {
+        signature: 'clearPool(rootSessionId: string): boolean',
+        description: '清理指定根会话的预算池及其挂载映射。',
+        parameters: [{ name: 'rootSessionId', description: '根会话标识。' }],
+        returns: '是否确实存在并移除了对应预算池。',
+      },
+    ],
+  },
+  {
+    key: 'avenloPetUi',
+    summary: '原根Session的桌宠owner控制面，非用户输入明确标注avenlo-pet来源。',
+    description: '原根Session的桌宠owner控制面，非用户输入明确标注avenlo-pet来源。',
+    methods: [
+      {
+        signature: '@Remote async listTodos(signal: AbortSignal): Promise<TodoRecord[]>',
+        description: '读取拥有者的个人待办。',
+        parameters: [{ name: 'signal', description: '当前界面请求取消信号。' }],
+        returns: '当前待办快照。',
+      },
+      {
+        signature: '@Remote async getDailyBriefing( request: { readonly sessionId?: string; readonly maxItems?: number } | undefined, signal: AbortSignal, ): Promise<readonly DailyBriefingItem[]>',
+        description: '汇总当前桌宠待办、搭子约定与记忆约定的每日简报条目。',
+        parameters: [{ name: 'request', description: '可选会话过滤标识与最大条目数上限。' }, { name: 'signal', description: '当前界面请求取消信号。' }],
+        returns: '统一排序后的只读每日简报条目列表。',
+      },
+      {
+        signature: '@Remote async addTodo(input: { text: string; dueAt: number | null }, signal: AbortSignal): Promise<TodoRecord>',
+        description: '新建个人待办。',
+        parameters: [{ name: 'input', description: '正文与可选到期时间。' }, { name: 'signal', description: '当前界面请求取消信号。' }],
+        returns: '新建的待办。',
+      },
+      {
+        signature: '@Remote async updateTodo(id: string, patch: TodoPatch, expectedUpdatedAt: number, signal: AbortSignal): Promise<TodoRecord | null>',
+        description: '更新个人待办。',
+        parameters: [{ name: 'id', description: '待办身份。' }, { name: 'patch', description: '正文、期限或完成状态变更。' }, { name: 'expectedUpdatedAt', description: '界面持有的版本。' }, { name: 'signal', description: '当前界面请求取消信号。' }],
+        returns: '更新后的待办；不存在或版本不符时为 null。',
+      },
+      {
+        signature: '@Remote async removeTodo(id: string, expectedUpdatedAt: number, signal: AbortSignal): Promise<number>',
+        description: '删除个人待办。',
+        parameters: [{ name: 'id', description: '待办身份。' }, { name: 'expectedUpdatedAt', description: '界面持有的版本。' }, { name: 'signal', description: '当前界面请求取消信号。' }],
+        returns: '删除数量。',
+      },
+      {
+        signature: '@Remote async acquireTodoReminder(version: ReminderVersion, durationMs: number, signal: AbortSignal): Promise<ReminderLease | null>',
+        description: '争抢当前版本的有限期提醒租约。',
+        parameters: [{ name: 'version', description: '待办身份与版本。' }, { name: 'durationMs', description: '租约时长。' }, { name: 'signal', description: '当前界面请求取消信号。' }],
+        returns: '租约；已有其他租约时为 null。',
+      },
+      {
+        signature: '@Remote async validateTodoReminder(lease: ReminderLease, signal: AbortSignal): Promise<boolean>',
+        description: '展示前复核租约与待办版本。',
+        parameters: [{ name: 'lease', description: '租约。' }, { name: 'signal', description: '当前界面请求取消信号。' }],
+        returns: '租约与待办版本是否仍然有效。',
+      },
+      {
+        signature: '@Remote async confirmTodoReminder(lease: ReminderLease, signal: AbortSignal): Promise<boolean>',
+        description: '仅在实际显示后确认，并持锁重验待办版本。',
+        parameters: [{ name: 'lease', description: '租约。' }, { name: 'signal', description: '当前界面请求取消信号。' }],
+        returns: '是否确认成功。',
+      },
+      {
+        signature: '@Remote async releaseTodoReminder(lease: ReminderLease, signal: AbortSignal): Promise<boolean>',
+        description: '取消或失败后释放租约。',
+        parameters: [{ name: 'lease', description: '租约。' }, { name: 'signal', description: '当前界面请求取消信号。' }],
+        returns: '是否释放成功。',
+      },
+      {
+        signature: '@Remote async synthesizeSpeech(text: string, signal: AbortSignal): Promise<string>',
+        description: '合成任意宠物播报文本，返回 24 kHz 单声道 PCM16 的 base64。',
+        parameters: [{ name: 'text', description: '播报正文。' }, { name: 'signal', description: '当前界面请求取消信号。' }],
+        returns: 'base64 编码的 PCM16。',
+      },
+      {
+        signature: '@Remote({ mode: \'stream\' }) synthesizeSpeechStream(text: string, signal: AbortSignal): AsyncIterable<string>',
+        description: '流式合成宠物播报音频，逐块推送 24 kHz 单声道 PCM16 的 base64 编码分片以降低首音延迟。',
+        parameters: [{ name: 'text', description: '播报正文。' }, { name: 'signal', description: '当前界面请求取消信号。' }],
+        returns: '偶数长度对齐的 base64 编码 PCM16 分片流。',
+      },
+      {
+        signature: '@Remote async synthesizeTodoReminder(text: string, signal: AbortSignal): Promise<string>',
+        description: '使用已配置的语音合成提醒，返回 24 kHz 单声道 PCM16 的 base64。',
+        parameters: [{ name: 'text', description: '提醒正文。' }, { name: 'signal', description: '当前界面请求取消信号。' }],
+        returns: 'base64 编码的 PCM16。',
+      },
+      {
+        signature: '@Remote async transcribeSpeech(pcm16Base64: string, signal: AbortSignal): Promise<string>',
+        description: '单句转写桌宠轻量对讲音频（16 kHz 单声道 PCM16 base64 -> 文本），不开启实时电话或新建会话。',
+        parameters: [{ name: 'pcm16Base64', description: '客户端采样的 16 kHz 单声道 PCM16 base64 字符串。' }, { name: 'signal', description: '请求取消信号。' }],
+        returns: '识别后的纯净文本（未检测到语音时为空串）。',
+      },
+      {
+        signature: '@Remote async queryBalance(signal: AbortSignal): Promise<PetBalanceResult>',
+        description: '查询默认模型服务商的账户余额；仅owner界面可用。',
+        parameters: [{ name: 'signal', description: '查询取消。' }],
+        returns: '默认模型服务商的余额或明确不可用原因。',
+      },
+      {
+        signature: '@Remote({ mode: \'stream\' }) watch(signal: AbortSignal): AsyncIterable<PetView>',
+        description: '订阅Store变更，持续推送当前原始PetView。',
+        parameters: [{ name: 'signal', description: '流与插件卸载取消。' }],
+        returns: '首帧及每次Store变更后的原始PetView，非平面读取。',
+      },
+      {
+        signature: '@Remote({ mode: \'stream\' }) watchPets(signal: AbortSignal): AsyncIterable<PetCollectionView>',
+        description: '订阅Store变更，持续推送拥有者可见的多宠集合视图。',
+        parameters: [{ name: 'signal', description: '流与插件卸载取消。' }],
+        returns: '拥有者可见的多宠摘要及集合修订。',
+      },
+      {
+        signature: '@Remote({ mode: \'stream\' }) watchPet(petId: string, signal: AbortSignal): AsyncIterable<PetView>',
+        description: '订阅指定宠物的独立视图流，删除后保持到客户端关闭。',
+        parameters: [{ name: 'petId', description: '目标宠物。' }, { name: 'signal', description: '流与插件卸载取消。' }],
+        returns: '该宠的独立当前视图。',
+      },
+      {
+        signature: '@Remote({ mode: \'stream\' }) watchWhisper(petId: string, signal: AbortSignal): AsyncIterable<PetWhisperView | null>',
+        description: '持续推送此宠已归因的短句；推送不代表已显示。',
+        parameters: [{ name: 'petId', description: '目标宠物。' }, { name: 'signal', description: '流与插件卸载取消。' }],
+        returns: '此宠已归因的短句；不表示已显示。',
+      },
+      {
+        signature: '@Remote({ mode: \'stream\' }) watchChatReplies(signal: AbortSignal): AsyncIterable<PetChatReplyView>',
+        description: '持续推送桌宠快捷聊天完成后的精简回复摘要（仅限 `source.kind === \'avenlo-pet\'`）。',
+        parameters: [{ name: 'signal', description: '流与插件卸载取消。' }],
+        returns: '每次快捷聊天轮次正常结束后的精简回复视图。',
+      },
+      {
+        signature: '@Remote async requestWhisper( petId: string, sessionId: SessionId, requestId: string, imageName: string | undefined, signal: AbortSignal, ): Promise<{ queued: true; requestId: string }>',
+        description: '解析原根会话后，发起不会写入会话的临时短句生成。',
+        parameters: [{ name: 'petId', description: '目标宠物。' }, { name: 'sessionId', description: '当前原根会话。' }, { name: 'requestId', description: '本次触发身份。' }, { name: 'imageName', description: '可选的内置图片名称。' }, { name: 'signal', description: '入队前取消。' }],
+        returns: '请求受理回执；不代表已生成或已展示。',
+      },
+      {
+        signature: '@Remote async requestAutomaticWhisper( petId: string, sessionId: SessionId, requestId: string, signal: AbortSignal, ): Promise<{ queued: true; requestId: string }>',
+        description: '自动触发要求共享配置允许且取得同机唯一租约，静默状态在生成和发布前复查。',
+        parameters: [{ name: 'petId', description: '目标桌宠身份。' }, { name: 'sessionId', description: '原属主会话。' }, { name: 'requestId', description: '本次触发身份。' }, { name: 'signal', description: '入队前取消。' }],
+        returns: '请求受理回执；不代表已生成或已展示。',
+      },
+      {
+        signature: '@Remote cancelWhisper(petId: string, requestId: string, signal: AbortSignal): boolean',
+        description: '撤销尚未生效的短句请求。',
+        parameters: [{ name: 'petId', description: '目标宠物。' }, { name: 'requestId', description: '待撤销的触发身份。' }, { name: 'signal', description: '请求取消。' }],
+        returns: '是否撤销了尚有效的请求。',
+      },
+      {
+        signature: '@Remote async addPet( templatePetId: string, name: string, expectedRevision: number, signal: AbortSignal, ): Promise<{ petId: PetId; collection: PetCollectionView }>',
+        description: '按模板新建宠物，并校验集合修订。',
+        parameters: [{ name: 'templatePetId', description: '复制偏好的现有宠物。' }, { name: 'name', description: '新宠名称。' }, { name: 'expectedRevision', description: '集合修订。' }, { name: 'signal', description: '请求取消。' }],
+        returns: '新宠身份和最新集合。',
+      },
+      {
+        signature: '@Remote async removePet(petId: string, expectedRevision: number, signal: AbortSignal): Promise<PetCollectionView>',
+        description: '按集合修订删除宠物；共享素材保留。',
+        parameters: [{ name: 'petId', description: '需删除的宠物身份。' }, { name: 'expectedRevision', description: '集合修订。' }, { name: 'signal', description: '请求取消。' }],
+        returns: '最新集合；不删除共享素材。',
+      },
+      {
+        signature: '@Remote async configurePet(petId: string, update: PetUpdate, expectedRevision: number, signal: AbortSignal): Promise<PetView>',
+        description: '按该宠修订提交用户设定。',
+        parameters: [{ name: 'petId', description: '目标宠物。' }, { name: 'update', description: '用户设定。' }, { name: 'expectedRevision', description: '该宠修订。' }, { name: 'signal', description: '请求取消。' }],
+        returns: '该宠最新视图。',
+      },
+      {
+        signature: '@Remote async importPetAppearance( petId: string, manifestJson: string, files: PetImportFile[], expectedRevision: number, signal: AbortSignal, ): Promise<PetView>',
+        description: '为该宠导入素材清单与文件，返回待确认形象。',
+        parameters: [{ name: 'petId', description: '目标宠物。' }, { name: 'manifestJson', description: '素材清单。' }, { name: 'files', description: '素材文件。' }, { name: 'expectedRevision', description: '该宠修订。' }, { name: 'signal', description: '请求取消。' }],
+        returns: '待确认形象。',
+      },
+      {
+        signature: '@Remote async importBuiltinPetAppearance(petId: string, expectedRevision: number, signal: AbortSignal): Promise<PetView>',
+        description: '用户主动选择随包提供的原版形象；需完成桌面准备确认。',
+        parameters: [{ name: 'petId', description: '目标宠物。' }, { name: 'expectedRevision', description: '该宠修订。' }, { name: 'signal', description: '请求取消。' }],
+        returns: '待确认的内置形象视图。',
+      },
+      {
+        signature: '@Remote async listCustomAppearances(signal: AbortSignal): Promise<PetCustomAppearance[]>',
+        description: '读取拥有者已安装的自定义形象库。',
+        parameters: [{ name: 'signal', description: '请求取消。' }],
+        returns: '已安装版本标识、容量及占用状态，不返回磁盘路径。',
+      },
+      {
+        signature: '@Remote async removeCustomAppearance(id: string, version: string, signal: AbortSignal): Promise<void>',
+        description: '用户明确删除一个自定义版本。Host 在集合写锁下核对所有引用。',
+        parameters: [{ name: 'id', description: '安装形象身份。' }, { name: 'version', description: '精确版本。' }, { name: 'signal', description: '文件移出前有效的取消信号。' }],
+      },
+      {
+        signature: '@Remote catalogPet(petId: string, appearanceId: string, version: string, signal: AbortSignal): PetCatalog',
+        description: '读取指定宠已准入形象的动作目录。',
+        parameters: [{ name: 'petId', description: '目标宠物。' }, { name: 'appearanceId', description: '已准入形象。' }, { name: 'version', description: '版本。' }, { name: 'signal', description: '请求取消。' }],
+        returns: '动作目录。',
+      },
+      {
+        signature: '@Remote async assetPet(petId: string, appearanceId: string, version: string, name: string, signal: AbortSignal): Promise<PetAsset>',
+        description: '读取指定宠已准入形象的单个素材。',
+        parameters: [{ name: 'petId', description: '目标宠物。' }, { name: 'appearanceId', description: '已准入形象。' }, { name: 'version', description: '版本。' }, { name: 'name', description: '动作名称。' }, { name: 'signal', description: '请求取消。' }],
+        returns: '素材。',
+      },
+      {
+        signature: '@Remote async confirmPetAppearance(petId: string, requestId: string, success: boolean, reason: string, signal: AbortSignal): Promise<PetView>',
+        description: '提交该宠候选形象的实际解码结论。',
+        parameters: [{ name: 'petId', description: '目标宠物。' }, { name: 'requestId', description: '候选身份。' }, { name: 'success', description: '实际解码结果。' }, { name: 'reason', description: '失败原因。' }, { name: 'signal', description: '请求取消。' }],
+        returns: '最新视图。',
+      },
+      {
+        signature: '@Remote rendererPetReady(petId: string, sessionId: SessionId | null, generation: number, signal: AbortSignal): PetView',
+        description: '登记该宠renderer代次就绪状态。',
+        parameters: [{ name: 'petId', description: '目标宠物。' }, { name: 'sessionId', description: '绑定Session。' }, { name: 'generation', description: '窗口代次。' }, { name: 'signal', description: '请求取消。' }],
+        returns: '就绪状态。',
+      },
+      {
+        signature: '@Remote async rendererPetDetached(petId: string, generation: number, signal: AbortSignal): Promise<PetView | null>',
+        description: '登记该宠renderer代次断开，返回最新视图。',
+        parameters: [{ name: 'petId', description: '目标宠物。' }, { name: 'generation', description: '窗口代次。' }, { name: 'signal', description: '请求取消。' }],
+        returns: '最新视图。',
+      },
+      {
+        signature: '@Remote reportPet(petId: string, receipt: PetPlaybackReceipt, signal: AbortSignal): PlaybackOutcome',
+        description: '核对该宠动作回执身份并返回受理结论。',
+        parameters: [{ name: 'petId', description: '目标宠物。' }, { name: 'receipt', description: '动作回执。' }, { name: 'signal', description: '请求取消。' }],
+        returns: '身份核对结果。',
+      },
+      {
+        signature: '@Remote async recordPetSleep( petId: string, sessionId: SessionId | null, generation: number, interactionId: number, sleeping: boolean, signal: AbortSignal, ): Promise<boolean>',
+        description: 'Forward a performed sleep or wake gesture to the companion\'s own simulated state.',
+        parameters: [{ name: 'petId', description: 'Pet whose renderer performed the explicit user gesture.' }, { name: 'sessionId', description: 'Exact selected live root when the gesture was made, or `null` when no root session is open.' }, { name: 'generation', description: 'Ready renderer generation.' }, { name: 'interactionId', description: 'Positive per-renderer monotonic sequence, retained on retry.' }, { name: 'sleeping', description: 'True for successful sleep, false for successful wake.' }, { name: 'signal', description: 'Cancellation before the companion commits its state.' }],
+        returns: 'Whether the companion accepted the current interaction.',
+      },
+      {
+        signature: '@Remote async recordPetGesture( petId: string, sessionId: SessionId | null, generation: number, gestureId: number, kind: \'petting\' | \'poke\' | \'tickle\' | \'soothe\' | \'tail-slap\' | \'sulking\', signal: AbortSignal, ): Promise<boolean>',
+        description: 'Forward an explicit tactile gesture with monotonic per-renderer deduplication.',
+        parameters: [{ name: 'petId', description: 'Pet whose renderer recognized the tactile gesture.' }, { name: 'sessionId', description: 'Exact selected live root when the gesture was made, or `null` when no root session is open.' }, { name: 'generation', description: 'Ready renderer generation.' }, { name: 'gestureId', description: 'Positive per-renderer monotonic gesture sequence.' }, { name: 'kind', description: 'Tactile gesture kind (`\'petting\' | \'poke\' | \'tickle\' | \'soothe\' | \'tail-slap\' | \'sulking\'`).' }, { name: 'signal', description: 'Cancellation before the companion commits its state.' }],
+        returns: 'Whether the companion accepted this gesture.',
+      },
+      {
+        signature: '@Remote async recordGesture( request: { petId?: string sessionId?: SessionId | null gesture: \'petting\' | \'poke\' | \'tickle\' | \'soothe\' | \'tail-slap\' | \'sulking\' }, signal: AbortSignal, ): Promise<boolean>',
+        description: 'Record a tactile or transient pet gesture (`petting` / `poke` / `tickle` / `soothe` / `tail-slap` / `sulking`) from owner UI surfaces.',
+        parameters: [{ name: 'request', description: 'Optional `petId`/`sessionId` and explicit gesture kind.' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: '`true` when the gesture was recorded locally or accepted by `avenloCompanion`.',
+      },
+      {
+        signature: '@Remote async recordPetFeeding( petId: | string | { petId?: string sessionId?: SessionId | null generation?: number playbackId?: string treat?: \'meal\' | \'drink\' | \'token\' }, sessionId?: SessionId | null, generation?: number, playbackId?: string, signal?: AbortSignal, ): Promise<boolean>',
+        description: 'Forward a completed owner-requested feeding clip OR an immediate `{ petId?, treat? }` meal/drink/token treat.',
+        parameters: [{ name: 'petId', description: 'Target pet identifier string (legacy 5-arg form) or `{ petId?, treat? }` object.' }, { name: 'sessionId', description: 'Optional live root Session (legacy positional form).' }, { name: 'generation', description: 'Optional ready renderer generation (legacy positional form).' }, { name: 'playbackId', description: 'Optional ended playback identifier (legacy positional form).' }, { name: 'signal', description: 'Cancellation signal before the companion commits its state.' }],
+        returns: 'Whether the feeding or hydration treat was accepted.',
+      },
+      {
+        signature: '@Remote getProactiveSettings( request: { petId?: string }, signal: AbortSignal, ): { enabled: boolean vibePreset: PetVibePreset ambientSightEnabled: boolean voiceEnabled: boolean voiceHotkey: string desktopWatchEnabled: boolean warehouseDir: string organizeRules: NormalizedOrganizeUserRules edgePeekEnabled: boolean windowSupervisorEnabled: boolean dailyTurnsUsed: number dailyTokensUsed: number dailyMaxTurns: number dailyMaxTokens: number }',
+        description: 'Read the authoritative persisted proactive chat preset, opt-in state, ambient sight flag, and daily usage.',
+        parameters: [{ name: 'request', description: 'Optional `{ petId }` selector (defaults to legacy or first available pet).' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Persisted proactive settings and usage counters.',
+      },
+      {
+        signature: '@Remote async setProactiveSettings( request: { petId?: string enabled?: boolean vibePreset?: PetVibePreset ambientSightEnabled?: boolean voiceEnabled?: boolean voiceHotkey?: string dailyMaxTurns?: number dailyMaxTokens?: number desktopWatchEnabled?: boolean warehouseDir?: string organizeRules?: PetOrganizeUserRules edgePeekEnabled?: boolean windowSupervisorEnabled?: boolean }, signal: AbortSignal, ): Promise<{ ok: boolean enabled: boolean vibePreset: PetVibePreset ambientSightEnabled: boolean voiceEnabled: boolean voiceHotkey: string desktopWatchEnabled: boolean warehouseDir: string organizeRules: NormalizedOrganizeUserRules edgePeekEnabled: boolean windowSupervisorEnabled: boolean dailyTurnsUsed: number dailyTokensUsed: number dailyMaxTurns: number dailyMaxTokens: number }>',
+        description: 'Update proactive chat vibe preset, opt-in flag, optional ceilings, voice settings, and ambient sight toggle, returning the full committed proactive state.',
+        parameters: [{ name: 'request', description: 'Desired proactive chat settings patch.' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Updated proactive state and daily usage counters.',
+      },
+      {
+        signature: '@Remote recordNoticeFeedback( request: { outcome: \'replied\' | \'dismissed\' | \'ignored\' | \'silenced_after\' noticeId?: string kind?: string }, signal: AbortSignal, ): { ok: boolean kind?: string cooldownMultiplier?: number consecutiveNegative?: number }',
+        description: 'Record user feedback on a desktop proactive bubble (such as explicit `dismissed`) so Pro-Memory cooldown calibration and host `AttentionGate` self-adjust immediately.',
+        parameters: [{ name: 'request', description: 'Observed feedback outcome (`replied` / `dismissed` / `ignored` / `silenced_after`) and optional `noticeId` / `kind`.' }, { name: 'signal', description: 'Owner invocation cancellation signal.' }],
+        returns: 'Updated calibration snapshot, or `{ ok: false }` when the proactive engine is absent.',
+      },
+      {
+        signature: '@Remote async sendRichInput( request: { petId?: string sessionId: string paths?: readonly string[] inlineImages?: readonly { name: string; mime: string; dataBase64: string }[] inlineText?: string mode?: \'ask\' | \'kb\' }, signal: AbortSignal, ): Promise<{ ok: boolean; mode: \'ask\' | \'kb\'; error?: string }>',
+        description: 'Validate and deliver dropped files, inline images, or rich text to a live root Session (`mode: \'ask\'`) or workspace knowledge base (`mode: \'kb\'`).',
+        parameters: [{ name: 'request', description: 'Target `sessionId`, local file `paths`, `inlineImages`, `inlineText`, and delivery `mode`.' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Delivery status receipt `{ ok, mode, error? }`.',
+      },
+      {
+        signature: '@Remote async organizeFiles( request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules }, signal: AbortSignal, ): Promise<PetOrganizeBatchResult>',
+        description: 'Organize dropped or newly discovered local files into semantic folders with reversible `node:sqlite` ledger tracking. Bypasses LLM sessions (`0` tokens) and never deletes original files.',
+        parameters: [{ name: 'request', description: 'Target pet identifier, absolute local file paths, and optional custom warehouse folder or organizer rules override.' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Batch organization result containing moved ledger entries and per-file failure reasons.',
+      },
+      {
+        signature: '@Remote async previewOrganizeFiles( request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules }, signal: AbortSignal, ): Promise<readonly PetOrganizePreviewItem[]>',
+        description: 'Preview planned file organization moves and skips without creating folders, opening SQLite, or mutating disk. Uses the pet\'s saved warehouse folder and custom organizer rules unless overridden in `request`.',
+        parameters: [{ name: 'request', description: 'Target pet identifier, candidate absolute local file paths (max 200), and optional warehouse/rule overrides.' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Read-only list of discriminated dry-run preview outcomes (`move` or `skip`).',
+      },
+      {
+        signature: '@Remote async previewOrganizePlan( request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules }, signal: AbortSignal, ): Promise<FileOrganizePreviewPlan>',
+        description: 'Build a structured R1 exact-undo preview plan without creating folders or moving files on disk.',
+        parameters: [{ name: 'request', description: 'Target pet identifier, candidate absolute paths, and optional warehouse or rule overrides.' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Structured dry-run file organization preview plan.',
+      },
+      {
+        signature: '@Remote async refileOrganizedEntry( request: { petId?: string; entryId: string; category: string; warehouseDir?: string }, signal: AbortSignal, ): Promise<{ ok: boolean; entry?: PetOrganizedEntry; error?: string }>',
+        description: 'Move an organized ledger entry to another category folder without losing the original source path.',
+        parameters: [{ name: 'request', description: 'Ledger entry identifier, target category, and optional pet/warehouse overrides.' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Outcome envelope with updated ledger entry or sanitized error message.',
+      },
+      {
+        signature: '@Remote async undoOrganizedEntry( request: { entryId: string }, signal: AbortSignal, ): Promise<{ ok: boolean; entry?: PetOrganizedEntry; error?: string }>',
+        description: 'Revert an organized file back to its original path (or safe non-overwriting sibling name).',
+        parameters: [{ name: 'request', description: 'Ledger entry identifier to restore.' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Outcome envelope with reverted ledger entry or sanitized error message.',
+      },
+      {
+        signature: '@Remote async openOrganizedEntry( request: { entryId: string }, signal: AbortSignal, ): Promise<{ ok: boolean; entry?: PetOrganizedEntry; error?: string }>',
+        description: 'Open the organized file\'s location in the OS file explorer (Windows `explorer.exe /select`).',
+        parameters: [{ name: 'request', description: 'Ledger entry identifier to reveal.' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Outcome envelope with located ledger entry or sanitized error message.',
+      },
+      {
+        signature: '@Remote listOrganizeCategories(signal: AbortSignal): readonly string[]',
+        description: 'Return all built-in warehouse organization category names.',
+        parameters: [{ name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Read-only list of built-in category labels.',
+      },
+      {
+        signature: '@Remote async listOrganizedEntries( request: { limit?: number; status?: \'moved\' | \'undone\' | \'all\'; category?: string } | undefined, signal: AbortSignal, ): Promise<readonly PetOrganizedEntry[]>',
+        description: 'Query organized file ledger entries newest-first with optional status, category, and limit filters without creating or mutating SQLite or disk state.',
+        parameters: [{ name: 'request', description: 'Optional filter criteria (`limit` clamped to `1..200`, `status`, and `category`).' }, { name: 'signal', description: 'Request cancellation signal.' }],
+        returns: 'Read-only newest-first list of matching organized ledger entries.',
+      },
+      {
+        signature: '@Remote playPet(petId: string, name: string, appearanceRevision: number, signal: AbortSignal): Promise<PlaybackRecord>',
+        description: '以owner会话受理该宠动作请求，返回动作记录。',
+        parameters: [{ name: 'petId', description: '目标宠物。' }, { name: 'name', description: '动作名称。' }, { name: 'appearanceRevision', description: '形象修订。' }, { name: 'signal', description: '请求取消。' }],
+        returns: '动作受理记录。',
+      },
+      {
+        signature: '@Remote stopPet(petId: string, signal: AbortSignal): PlaybackRecord | null',
+        description: '请求停止该宠当前动作，返回停止记录。',
+        parameters: [{ name: 'petId', description: '目标宠物。' }, { name: 'signal', description: '请求取消。' }],
+        returns: '停止请求记录。',
+      },
+      {
+        signature: '@Remote async configure(update: PetUpdate, expectedRevision: number, signal: AbortSignal): Promise<PetView>',
+        description: '按CAS修订提交用户设定，返回提交或待确认状态。',
+        parameters: [{ name: 'update', description: '用户设定。' }, { name: 'expectedRevision', description: 'CAS修订。' }, { name: 'signal', description: '提交前取消。' }],
+        returns: '提交或待确认状态。',
+      },
+      {
+        signature: '@Remote async importAppearance( manifestJson: string, files: PetImportFile[], expectedRevision: number, signal: AbortSignal, ): Promise<PetView>',
+        description: '导入形象声明与素材，返回解码确认前的候选。',
+        parameters: [{ name: 'manifestJson', description: '形象声明JSON。' }, { name: 'files', description: '受控相对路径素材。' }, { name: 'expectedRevision', description: 'CAS修订。' }, { name: 'signal', description: '提交前取消。' }],
+        returns: '解码确认前的候选。',
+      },
+      {
+        signature: '@Remote catalog(appearanceId: string, version: string, signal: AbortSignal): PetCatalog',
+        description: '读取指定形象的完整机械动作目录。',
+        parameters: [{ name: 'appearanceId', description: '当前或候选形象。' }, { name: 'version', description: '版本。' }, { name: 'signal', description: '读取取消。' }],
+        returns: '完整机械动作目录，仅供已认证owner界面调度。',
+      },
+      {
+        signature: '@Remote async asset(appearanceId: string, version: string, name: string, signal: AbortSignal): Promise<PetAsset>',
+        description: '读取指定形象的单个素材。',
+        parameters: [{ name: 'appearanceId', description: '当前或候选形象。' }, { name: 'version', description: '版本。' }, { name: 'name', description: '已准入动作名。' }, { name: 'signal', description: '读取取消。' }],
+        returns: '单素材摘要与内容。',
+      },
+      {
+        signature: '@Remote async confirmAppearance(requestId: string, success: boolean, reason: string, signal: AbortSignal): Promise<PetView>',
+        description: '提交renderer对候选形象的实际解码结论。',
+        parameters: [{ name: 'requestId', description: '精确候选。' }, { name: 'success', description: 'renderer实际解码结论。' }, { name: 'reason', description: '失败原因。' }, { name: 'signal', description: '提交前取消。' }],
+        returns: '有效形态状态。',
+      },
+      {
+        signature: '@Remote rendererReady(sessionId: SessionId | null, generation: number, signal: AbortSignal): PetView',
+        description: '登记renderer对当前绑定会话的代次就绪状态。',
+        parameters: [{ name: 'sessionId', description: '当前绑定身份；未绑定载体为null，不唤醒冷Agent。' }, { name: 'generation', description: 'Host代次。' }, { name: 'signal', description: '请求取消。' }],
+        returns: '载体就绪状态；不授予动作权限。',
+      },
+      {
+        signature: '@Remote rendererDetached(generation: number, signal: AbortSignal): PetView',
+        description: '登记renderer代次断开，旧回调不影响后继。',
+        parameters: [{ name: 'generation', description: '断开的Host代次。' }, { name: 'signal', description: '请求取消。' }],
+        returns: '旧回调不会关闭后继。',
+      },
+      {
+        signature: '@Remote report(receipt: PetPlaybackReceipt, signal: AbortSignal): PlaybackOutcome',
+        description: '核对完整动作回执，返回接受、重复或拒绝结论。',
+        parameters: [{ name: 'receipt', description: '完整身份回执。' }, { name: 'signal', description: '请求取消。' }],
+        returns: '接受、重复或拒绝结论。',
+      },
+      {
+        signature: '@Remote play(name: string, appearanceRevision: number, signal: AbortSignal): Promise<PlaybackRecord>',
+        description: '受理owner界面本地动作请求，不伪造Session。',
+        parameters: [{ name: 'name', description: '当前动作名。' }, { name: 'appearanceRevision', description: '当前形态修订。' }, { name: 'signal', description: '解析及受理前取消。' }],
+        returns: '官方恢复后的确切live根动作受理记录，不表示实际播放。',
+      },
+      {
+        signature: '@Remote stop(signal: AbortSignal): PlaybackRecord | null',
+        description: '请求owner界面停止当前动作，不唤醒冷Agent。',
+        parameters: [{ name: 'signal', description: '请求取消。' }],
+        returns: 'owner仅请求停止，不为停止唤醒冷Agent，实际完成由报告表达。',
+      },
+      {
+        signature: '@Remote async sendInput( sessionId: SessionId, text: string, requestId: string, signal: AbortSignal, ): Promise<{ queued: true; requestId: string }>',
+        description: '校验原根会话与请求身份后，将桌宠输入入队为用户消息。',
+        parameters: [{ name: 'sessionId', description: '当前绑定的原根会话。' }, { name: 'text', description: '桌宠输入。' }, { name: 'requestId', description: '本次输入身份。' }, { name: 'signal', description: '入队前取消。' }],
+        returns: '仅已排队回执，不伪造user来源。',
+      },
+      {
+        signature: '@Remote async sendEphemeralChat( request: { petId?: string text: string requestId: string sessionId?: string synthetic?: boolean displayUserText?: string }, signal: AbortSignal, ): Promise<{ ok: boolean reply?: string error?: string }>',
+        description: '桌边无状态单轮即时反应（仅用于物理触觉/喂食/轻互动反馈，不维持伪历史、不劫持任务意图、不污染主会话）。',
+        parameters: [{ name: 'request', description: '桌宠标识、触发提示、请求幂等身份与可选会话线索。' }, { name: 'signal', description: '请求取消信号。' }],
+        returns: '精简回复文本；失败时返回可展示的错误信息。',
+      },
+    ],
+  },
+  {
+    key: 'avenloQqUi',
+    summary: 'Typert `@Remote` Host service exposing `avenloQq` endpoints exclusively to `owner` principals.',
+    description: 'Typert `@Remote` Host service exposing `avenloQq` endpoints exclusively to `owner` principals.',
+    methods: [
+      {
+        signature: '@Remote async getOverview(): Promise<RpcResult<QqCompanionUiOverview, \'UNAVAILABLE\' | \'UNAUTHORIZED\'>>',
+        description: 'Read the masked QQ companion overview and active budgets.',
+        parameters: [],
+        returns: 'Masked overview RPC result.',
+      },
+      {
+        signature: '@Remote async saveSettings( input: QqSettingsSaveRequest, ): Promise<RpcResult<QqCompanionUiOverview, \'REVISION_CONFLICT\' | \'VALIDATION_ERROR\' | \'UNAVAILABLE\' | \'UNAUTHORIZED\'>>',
+        description: 'Commit CAS-checked QQ gateway, voice, and surf settings.',
+        parameters: [{ name: 'input', description: 'Settings save request.' }],
+        returns: 'Updated overview.',
+      },
+      {
+        signature: '@Remote async auditionVoice( input: QqVoiceAuditionInput, ): Promise<RpcResult<{ durationMs: number; mimeType: \'audio/wav\'; audioBase64: string }, \'VALIDATION_ERROR\' | \'MISSING_API_KEY\' | \'UNAVAILABLE\' | \'UNAUTHORIZED\'>>',
+        description: 'Synthesize a 24 kHz WAV audition clip.',
+        parameters: [{ name: 'input', description: 'Voice audition params.' }],
+        returns: 'Base64 WAV audio result.',
+      },
+      {
+        signature: '@Remote async listStickers(filter?: QqStickerFilter): Promise<RpcResult<QqStickerRecord[], \'UNAVAILABLE\' | \'UNAUTHORIZED\'>>',
+        description: 'List stored stickers.',
+        parameters: [{ name: 'filter', description: 'Optional sticker filter.' }],
+        returns: 'Filtered sticker records.',
+      },
+      {
+        signature: '@Remote async uploadSticker( input: QqStickerUploadInput, ): Promise<RpcResult<QqStickerRecord, \'VALIDATION_ERROR\' | \'UNAVAILABLE\' | \'UNAUTHORIZED\'>>',
+        description: 'Validate and store a manually uploaded sticker image.',
+        parameters: [{ name: 'input', description: 'Uploaded sticker filename, base64 payload, and optional metadata.' }],
+        returns: 'Stored sticker record with optional inline preview data URL.',
+      },
+      {
+        signature: '@Remote async updateSticker(id: string, patch: QqStickerPatchInput): Promise<RpcResult<QqStickerRecord, \'NOT_FOUND\' | \'VALIDATION_ERROR\' | \'UNAUTHORIZED\'>>',
+        description: 'Update one sticker.',
+        parameters: [{ name: 'id', description: 'Sticker id.' }, { name: 'patch', description: 'Fields to update.' }],
+        returns: 'Updated sticker record.',
+      },
+      {
+        signature: '@Remote async deleteSticker(id: string): Promise<RpcResult<{ deletedId: string }, \'NOT_FOUND\' | \'UNAUTHORIZED\'>>',
+        description: 'Delete one sticker.',
+        parameters: [{ name: 'id', description: 'Sticker id.' }],
+        returns: 'Deleted id receipt.',
+      },
+      {
+        signature: '@Remote async listSurfAndSocialLedger(): Promise<RpcResult<{ surfItems: QqSurfItem[]; peerProfiles: QqPeerProfile[] }, \'UNAVAILABLE\' | \'UNAUTHORIZED\'>>',
+        description: 'List recent idle video surfing diary rows and isolated social peer profiles.',
+        parameters: [],
+        returns: 'Surf ledger and peer list.',
+      },
+      {
+        signature: '@Remote async clearSocialScope(scopeKey: string): Promise<RpcResult<{ clearedScopeKey: string; remainingPeers: number }, \'FORBIDDEN_SCOPE\' | \'NOT_FOUND\' | \'UNAUTHORIZED\'>>',
+        description: 'Clear one isolated social scope.',
+        parameters: [{ name: 'scopeKey', description: 'Isolated social scope key.' }],
+        returns: 'Cleared scope receipt.',
+      },
+      {
+        signature: '@Remote async triggerPanicSilent(): Promise<RpcResult<QqPanicSilentReceipt, \'UNAUTHORIZED\'>>',
+        description: 'Engage the `< 10 ms` outbound QQ panic-silent latch.',
+        parameters: [],
+        returns: 'Panic-silent receipt.',
+      },
+      {
+        signature: '@Remote async getLoginState(): Promise<RpcResult<QqLoginStateSnapshot, \'UNAVAILABLE\' | \'UNAUTHORIZED\'>>',
+        description: 'Read the masked QQ NapCat provisioning and Bilibili QR login state.',
+        parameters: [],
+        returns: 'Masked login state RPC result.',
+      },
+      {
+        signature: '@Remote async performLoginAction( input: QqLoginActionInput, ): Promise<RpcResult<QqLoginStateSnapshot, \'SAFETY_REQUIRED\' | \'VALIDATION_ERROR\' | \'UNAVAILABLE\' | \'UNAUTHORIZED\'>>',
+        description: 'Perform an owner-authorized QQ NapCat or Bilibili QR login action.',
+        parameters: [{ name: 'input', description: 'Login action request payload.' }],
+        returns: 'Updated login state RPC result.',
+      },
+      {
+        signature: '@Remote async importLocalNapCat( input: QqLocalNapCatImportInput, ): Promise<RpcResult<QqLoginStateSnapshot, \'VALIDATION_ERROR\' | \'UNAVAILABLE\' | \'UNAUTHORIZED\'>>',
+        description: 'Import a local NapCat `.zip` package or already-extracted NapCat directory into managed storage.',
+        parameters: [{ name: 'input', description: 'Local source path request payload.' }],
+        returns: 'Updated login state RPC result.',
+      },
+      {
+        signature: '@Remote async triggerSurfNow( input?: QqSurfTriggerInput, ): Promise<RpcResult<QqSurfTriggerResult, \'VALIDATION_ERROR\' | \'UNAVAILABLE\' | \'UNAUTHORIZED\'>>',
+        description: 'Trigger one read-only Bilibili or Douyin surf check immediately and return the updated surf status.',
+        parameters: [{ name: 'input', description: 'Optional target platform (`auto`, `bilibili`, or `douyin`).' }],
+        returns: 'Manual surf trigger result.',
+      },
+      {
+        signature: '@Remote async listConversations(): Promise<RpcResult<QqConversationSummary[], \'UNAVAILABLE\' | \'UNAUTHORIZED\'>>',
+        description: 'List synced friends, groups, and recent QQ conversations.',
+        parameters: [],
+        returns: 'Conversation summary list RPC result.',
+      },
+      {
+        signature: '@Remote async listMessages( input: { scopeKey: string; limit?: number }, ): Promise<RpcResult<QqChatMessageItem[], \'VALIDATION_ERROR\' | \'UNAVAILABLE\' | \'UNAUTHORIZED\'>>',
+        description: 'List stored chat messages for a QQ conversation scope.',
+        parameters: [{ name: 'input', description: 'Conversation scope key and optional message limit.' }],
+        returns: 'Stored chat message items RPC result.',
+      },
+      {
+        signature: '@Remote async syncContacts(): Promise<RpcResult<QqContactSyncResult, \'UNAVAILABLE\' | \'UNAUTHORIZED\'>>',
+        description: 'Sync friends and groups from the connected OneBot v11 gateway.',
+        parameters: [],
+        returns: 'Contact sync counts RPC result.',
+      },
+      {
+        signature: '@Remote async sendManualMessage( input: { targetType: \'private\' | \'group\'; targetId: string; text: string }, ): Promise<RpcResult<QqManualSendReceipt, \'VALIDATION_ERROR\' | \'UNAVAILABLE\' | \'UNAUTHORIZED\'>>',
+        description: 'Send a manual QQ message to a friend or group.',
+        parameters: [{ name: 'input', description: 'Target conversation type, recipient id, and message text.' }],
+        returns: 'Manual send receipt RPC result.',
+      },
+      {
+        signature: '@Remote async setContactTrust( input: { scopeKey: string; trustStatus: QqContactTrustStatus }, ): Promise<RpcResult<{ scopeKey: string; trustStatus: QqContactTrustStatus }, \'VALIDATION_ERROR\' | \'UNAVAILABLE\' | \'UNAUTHORIZED\'>>',
+        description: 'Update contact or group trust status (`known`, `allowlisted`, or `blocked`).',
+        parameters: [{ name: 'input', description: 'Target scope key and desired trust status.' }],
+        returns: 'Updated scope key and trust status RPC result.',
+      },
+      {
+        signature: '@Remote async pushTestNudge( input?: { text?: string }, ): Promise<RpcResult<QqTestPushReceipt, \'UNAVAILABLE\' | \'UNAUTHORIZED\'>>',
+        description: 'Push a test nudge message to the verified owner QQ DM.',
+        parameters: [{ name: 'input', description: 'Optional custom nudge text payload.' }],
+        returns: 'Test push receipt RPC result.',
+      },
+      {
+        signature: '@Remote async triggerProactiveReachoutNow(): Promise<RpcResult<QqProactiveReachoutReceipt, \'UNAVAILABLE\' | \'UNAUTHORIZED\'>>',
+        description: 'Trigger a manual proactive reachout message to the verified owner QQ DM.',
+        parameters: [],
+        returns: 'Proactive reachout receipt RPC result.',
+      },
+      {
+        signature: '@Remote async listQqMemories( input?: QqListMemoriesInput, ): Promise<RpcResult<readonly QqLearnedMemoryItem[], \'VALIDATION_ERROR\' | \'UNAVAILABLE\' | \'UNAUTHORIZED\'>>',
+        description: 'List learned QQ memories and social impressions across active scopes.',
+        parameters: [{ name: 'input', description: 'Optional memory query filter payload.' }],
+        returns: 'Learned QQ memory items RPC result.',
+      },
+      {
+        signature: '@Remote async deleteQqMemory( input: QqDeleteMemoryInput, ): Promise<RpcResult<{ readonly deleted: boolean }, \'VALIDATION_ERROR\' | \'UNAVAILABLE\' | \'UNAUTHORIZED\'>>',
+        description: 'Delete one QQ learned memory row and invalidate any linked desktop Memory Book row.',
+        parameters: [{ name: 'input', description: 'Target memory deletion request payload.' }],
+        returns: 'Deletion outcome RPC result.',
+      },
+      {
+        signature: '@Remote async extractQqMemoriesNow( input: QqExtractMemoriesInput, ): Promise<RpcResult<QqExtractMemoriesResult, \'VALIDATION_ERROR\' | \'UNAVAILABLE\' | \'UNAUTHORIZED\'>>',
+        description: 'Distill concise memories or social impressions from recent QQ chat messages in one scope.',
+        parameters: [{ name: 'input', description: 'Scope and extraction options payload.' }],
+        returns: 'Memory extraction result RPC result.',
+      },
+      {
+        signature: '@Remote async cancelOwnerAgentTask(): Promise<RpcResult<QqOwnerAgentCancelReceipt, \'UNAVAILABLE\' | \'UNAUTHORIZED\'>>',
+        description: 'Cancel an in-flight QQ-triggered desktop Agent task initiated by the verified owner.',
+        parameters: [],
+        returns: 'Cancellation receipt RPC result.',
+      },
+    ],
+  },
+  {
+    key: 'avenloTokenUsage',
+    summary: 'Host service facade exposed as `ctx.avenloTokenUsage` for programmatic inspection and recording.',
+    description: 'Host service facade exposed as `ctx.avenloTokenUsage` for programmatic inspection and recording.',
+    methods: [
+      {
+        signature: 'record(sample: TokenUsageRecordInput): boolean',
+        description: 'Record one direct cross-surface token usage sample.',
+        parameters: [{ name: 'sample', description: 'Validated cross-surface token counters and source metadata.' }],
+        returns: '`true` when the sample carried positive usage and was persisted.',
+      },
+      {
+        signature: 'getOverview(query?: TokenUsageOverviewQuery): TokenUsageOverview',
+        description: 'Query aggregated overview and calendar heatmap.',
+        parameters: [{ name: 'query', description: 'Optional range, surface filter, and timezone offset.' }],
+        returns: 'Aggregated local token usage overview snapshot.',
+      },
+      {
+        signature: 'getDayDetail(day: string): TokenUsageDayDetail',
+        description: 'Query detailed per-model and per-surface breakdown for one calendar day.',
+        parameters: [{ name: 'day', description: 'Local calendar date in `YYYY-MM-DD` format.' }],
+        returns: 'Single-day token usage breakdown.',
+      },
+      {
+        signature: 'backfillNow(signal?: AbortSignal): Promise<{ readonly backfilling: boolean }>',
+        description: 'Trigger an incremental historical backfill pass.',
+        parameters: [{ name: 'signal', description: 'Optional cancellation signal.' }],
+        returns: 'Whether additional historical sessions still remain to scan.',
+      },
+    ],
+  },
+  {
+    key: 'avenloTokenUsageUi',
+    summary: 'Owner-authenticated Remote service for Avenlo\'s Token Statistics & Heatmap workspace.',
+    description: 'Owner-authenticated Remote service for Avenlo\'s Token Statistics & Heatmap workspace.',
+    methods: [
+      {
+        signature: 'changed(): void',
+        description: 'Notify subscribed UI clients that local token usage totals changed.',
+        parameters: [],
+      },
+      {
+        signature: '@Remote async getOverview( input?: TokenUsageOverviewQuery, signal?: AbortSignal, ): Promise<TokenUsageOverview>',
+        description: 'Read the contiguous 90/180/365-day token usage overview, heatmap cells, streaks, and breakdowns.',
+        parameters: [{ name: 'input', description: 'Optional range, surface filter, and caller timezone offset.' }, { name: 'signal', description: 'Caller cancellation signal.' }],
+        returns: 'Aggregated local token usage snapshot.',
+      },
+      {
+        signature: '@Remote async getDayDetail(day: string, signal?: AbortSignal): Promise<TokenUsageDayDetail>',
+        description: 'Read exact per-model and per-surface breakdown for a single clicked calendar day (`YYYY-MM-DD`).',
+        parameters: [{ name: 'day', description: 'Calendar date in `YYYY-MM-DD` format.' }, { name: 'signal', description: 'Caller cancellation signal.' }],
+        returns: 'Single-day token usage detail.',
+      },
+      {
+        signature: '@Remote({ mode: \'stream\' }) watchChanges(signal: AbortSignal): AsyncIterable<number>',
+        description: 'Subscribe to coalesced monotonic revision ticks whenever local token usage updates.',
+        parameters: [{ name: 'signal', description: 'Caller cancellation signal.' }],
+        returns: 'Stream of monotonic revision numbers.',
+      },
+    ],
+  },
+  {
     key: 'browserUse',
     summary: 'Owns one optional provider registration in the shared browser-use service.',
     description: 'Owns one optional provider registration in the shared browser-use service.',
@@ -3933,6 +6113,19 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     ],
   },
   {
+    key: 'pluginState',
+    summary: '插件公开服务只允许申请本 fiber 的域句柄。',
+    description: '插件公开服务只允许申请本 fiber 的域句柄。',
+    methods: [
+      {
+        signature: 'register(domain: string, options?: DomainOptions): DomainHandle',
+        description: '将域和作用域绑定到调用方 fiber；重复注册本域返回原句柄。',
+        parameters: [{ name: 'domain', description: '非空域标识，不作为插件名字或权限声明解释。' }, { name: 'options', description: '作用域及整个域条目的字节上限，默认全局、16 KiB。' }],
+        returns: '只能操作本域的冻结句柄；所有者卸载后句柄失效。',
+      },
+    ],
+  },
+  {
     key: 'productAnalytics',
     summary: 'Authenticated event intake; disabled instances do not inspect identity or accept new events.',
     description: 'Authenticated event intake; disabled instances do not inspect identity or accept new events.',
@@ -5893,12 +8086,17 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
   },
   {
     key: 'toolResultPruner',
-    summary: 'Deterministic head/middle/tail pruning for current tool-result surface nodes.',
-    description: 'Deterministic head/middle/tail pruning for current tool-result surface nodes.',
+    summary: 'Deterministic head/middle/tail and 5-tier Layer-1 pruning for current tool-result surface nodes.',
+    description: 'Deterministic head/middle/tail and 5-tier Layer-1 pruning for current tool-result surface nodes.',
     methods: [
       {
         signature: 'readonly config: ResolvedConfig',
         description: 'Resolved and immutable character budgets.',
+        parameters: [],
+      },
+      {
+        signature: 'dispose(): void',
+        description: 'Release any lazily-created ephemeral auto-spill directory owned by this pruner instance.',
         parameters: [],
       },
       {
@@ -5909,17 +8107,53 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       },
       {
         signature: 'pruneContent( blocks: readonly ContentBlock[], limits?: { thresholdChars: number; headChars: number; tailChars: number }, ): ContentBlock[] | null',
-        description: 'Replace an over-budget text middle while retaining rich-block order. Text slicing is by Unicode code point, not UTF-16 code unit, so a retained boundary cannot split a surrogate pair. Grapheme clusters may still split.',
+        description: 'Pure in-memory, ZERO-spill head/middle/tail replacement dedicated to upstream `shorten()` calls. Strictly obeys the 39-character PRUNE_MARKER budget and never writes to disk or mutates JSON structure. Text slicing is by Unicode code point, not UTF-16 code unit, so a retained boundary cannot split a surrogate pair. Grapheme clusters may still split.',
         parameters: [{ name: 'blocks', description: 'original tool-result content.' }, { name: 'limits', description: 'the three budgets for this call in place of the configured ones; validated like the plugin configuration.' }],
         returns: 'pruned content, or `null` when the text is within budget.',
         throws: ['when `limits` is not a valid configuration.'],
       },
       {
         signature: 'pruneSession(session: Session): PruneResult',
-        description: 'Prune every over-budget tool result from one stable current-surface snapshot. Each replacement preserves the complete event data except for `content`, cites the shadowed node so replay can recover the replacement input, and is immediately preceded by a `compaction/prune` shadow-price event pricing the shadowed node through the injected token meter, so pure consumers can subtract it without per-node state.',
+        description: 'Run the full 5-tier 0-LLM micro-compaction pass over one stable current-surface snapshot: 1. SHA-256 lossless deduplication of identical repeated tool results; 2. Stale file-read, superseded search/outline, and RAM-only GUI observation folding; 3. Valid-JSON 6-tier structural sampling for oversized JSON payloads; 4. Unresolved-error tail preservation (`max(threshold, 3072)` / default tail `1536`); 5. Atomic `spillDir` disk offloading with `NO_SPILL_TOOL_PREFIXES` privacy protection.\n\nEach replacement cites the shadowed node and is immediately preceded by a `compaction/prune` shadow-price event priced through the injected token meter.',
         parameters: [{ name: 'session', description: 'session whose current surface is rewritten.' }],
         returns: 'landed replacements and aggregate Unicode-code-point savings.',
         throws: ['when the session rejects a replacement; replacements committed earlier in the pass remain durable.'],
+      },
+      {
+        signature: 'foldSupersededObservationOutputs( session: Session, options: { readonly retainRecent?: number } = {}, ): PruneResult',
+        description: 'Fold superseded `avenlo_observe_screen` and `avenlo_observe_windows` payloads strictly in RAM (zero disk spilling, preserving `NO_SPILL_TOOL_PREFIXES`), retaining only the newest `retainRecent` (default `2`) verbatim observations per target/`windowId`. Non-text blocks (e.g., images managed by `compaction-image-offload`) remain intact.',
+        parameters: [{ name: 'session', description: 'session whose current surface is inspected and rewritten.' }, { name: 'options', description: 'optional count of newest observations to retain verbatim per target.' }],
+        returns: 'landed replacements in surface order and aggregate Unicode-code-point savings.',
+      },
+      {
+        signature: 'pruneAgedToolResults(session: Session, options: AgedPruneOptions = {}): PruneResult',
+        description: 'Progressively mask oversized tool results older than the most recent `protectRecentUserTurns` user turns using tighter aged character budgets, while keeping recent working context 100% verbatim. Aged errors whose canonical `(toolName, target)` or scoped check target is resolved by a later non-error execution on the surface use the compact `normalBudget`, while unresolved/open aged errors retain the tail-heavy `errorBudget` (`max(aged, 3072)` / default tail `1536`).',
+        parameters: [{ name: 'session', description: 'session whose aged tool-result surface nodes are rewritten.' }, { name: 'options', description: 'optional overrides for recent-turn protection and aged budgets.' }],
+        returns: 'landed replacements and aggregate Unicode-code-point savings.',
+      },
+      {
+        signature: 'deduplicateRepeatedToolResults( session: Session, options: DuplicatePruneOptions = {}, ): PruneResult',
+        description: 'Losslessly deduplicate identical text-only non-error tool results on the current surface via SHA-256 content hashing.',
+        parameters: [{ name: 'session', description: 'session whose current surface is inspected and rewritten.' }, { name: 'options', description: 'optional overrides for the minimum duplicate code-point threshold.' }],
+        returns: 'landed replacements in surface order and aggregate Unicode-code-point savings.',
+      },
+      {
+        signature: 'foldSupersededFileReads( session: Session, options: StaleReadPruneOptions = {}, ): PruneResult',
+        description: 'Fold obsolete file reads (including `avenlo_kb_read`) superseded by newer covering reads or earlier file mutations.',
+        parameters: [{ name: 'session', description: 'session whose current surface is inspected and rewritten.' }, { name: 'options', description: 'optional overrides for minimum read size and recent-turn protection.' }],
+        returns: 'landed replacements in surface order and aggregate Unicode-code-point savings.',
+      },
+      {
+        signature: 'foldSupersededSearches( session: Session, options: FoldSupersededSearchesOptions = {}, ): Promise<ToolResultPruneOutcome>',
+        description: 'Fold obsolete search and outline tool outputs (`grep`, `glob`, `avenlo_kb_search`, `avenlo_kb_outline`, `avenlo_memory_search`).',
+        parameters: [{ name: 'session', description: 'session whose current surface is inspected and rewritten.' }, { name: 'options', description: 'optional overrides for minimum search size and recent-turn protection.' }],
+        returns: 'promise resolving to landed replacements and aggregate Unicode-code-point savings.',
+      },
+      {
+        signature: 'estimateLayer1Savings( session: Session, options: EstimateLayer1SavingsOptions = {}, ): Layer1SavingsEstimate',
+        description: 'Synchronously estimate total and per-pass Layer-1 Unicode-code-point savings without mutating `session`.',
+        parameters: [{ name: 'session', description: 'session whose current surface is inspected read-only.' }, { name: 'options', description: 'optional per-pass overrides matching the mutating passes.' }],
+        returns: 'deduplicated total savings, distinct candidate count, and per-pass breakdown.',
       },
     ],
   },
@@ -6992,6 +9226,110 @@ export const EVENT_API: readonly EventApiEntry[] = [
     parameters: [],
   },
   {
+    name: 'avenlo/attention-escalation-changed',
+    mode: 'emit',
+    signature: '\'avenlo/attention-escalation-changed\'(event: { readonly action: \'raised\' | \'updated\' | \'acknowledged\' | \'cleared\' | \'panic-silent-changed\' readonly sessionId: string | null readonly escalationId?: string readonly panicSilent: boolean readonly count: number }): void',
+    summary: 'Read-only broadcast when structured attention escalations are raised, updated, acknowledged, cleared, or suspended.',
+    description: 'Read-only broadcast when structured attention escalations are raised, updated, acknowledged, cleared, or suspended.',
+    parameters: [{ name: 'event', description: 'Escalation state change summary.' }],
+  },
+  {
+    name: 'avenlo/companion-life-generated',
+    mode: 'emit',
+    signature: '\'avenlo/companion-life-generated\'(info: { sessionId: string; kind: \'diary\' | \'dayplan\' }): void',
+    summary: 'Broadcast when an opt-in scheduled companion diary or dayplan commits cleanly.',
+    description: 'Broadcast when an opt-in scheduled companion diary or dayplan commits cleanly.',
+    parameters: [{ name: 'info', description: 'Committed root Session identity and generated artifact kind.' }],
+  },
+  {
+    name: 'avenlo/companion-updated',
+    mode: 'emit',
+    signature: '\'avenlo/companion-updated\'(detail: { readonly kind: string }): void',
+    summary: 'Broadcast after committed companion persona, mood, growth, vibe, vitals, or learning updates.',
+    description: 'Broadcast after committed companion persona, mood, growth, vibe, vitals, or learning updates.',
+    parameters: [{ name: 'detail', description: 'Updated domain kind (`persona` | `mood` | `growth` | `vibe` | `vitals` | `learning`).' }],
+  },
+  {
+    name: 'avenlo/knowledge-revision-changed',
+    mode: 'emit',
+    signature: '\'avenlo/knowledge-revision-changed\'(payload: { readonly workspaceId?: string readonly libraryId?: string readonly reason: string }): void',
+    summary: 'Broadcast after workspace library bindings, document imports/replacements, document removals, or index synchronizations commit cleanly.',
+    description: 'Broadcast after workspace library bindings, document imports/replacements, document removals, or index synchronizations commit cleanly. Payload contains only sanitized identifiers and reason (never file paths or document contents).',
+    parameters: [{ name: 'payload', description: 'Affected workspace/library identifier(s) and change reason.' }],
+  },
+  {
+    name: 'avenlo/memory-changed',
+    mode: 'emit',
+    signature: '\'avenlo/memory-changed\'(detail: { readonly kind: \'forget\' | \'correct\' | \'undo\' | \'revert\' readonly affectedIds?: readonly string[] }): void',
+    summary: 'A memory correction, removal or rollback was committed.',
+    description: 'A memory correction, removal or rollback was committed. Listeners can invalidate stale views.',
+    parameters: [{ name: 'detail', description: 'Operation and affected memory IDs when available.' }],
+  },
+  {
+    name: 'avenlo/memory-updated',
+    mode: 'emit',
+    signature: '\'avenlo/memory-updated\'(detail: { readonly kind: \'remember\' | \'approve\' | \'preference\' }): void',
+    summary: 'A memory write, approval or preference change was committed.',
+    description: 'A memory write, approval or preference change was committed.',
+    parameters: [{ name: 'detail', description: 'Kind of update that prompted the refresh.' }],
+  },
+  {
+    name: 'avenlo/observation-consent-changed',
+    mode: 'emit',
+    signature: '\'avenlo/observation-consent-changed\'(payload: { readonly sessionId: string readonly controlGeneration: number readonly reason: string }): void',
+    summary: 'Broadcast when per-session `observe`/`control` consent grants change, are revoked, or `controlGeneration` advances.',
+    description: 'Broadcast when per-session `observe`/`control` consent grants change, are revoked, or `controlGeneration` advances. Payload contains only sanitized identifiers and reason.',
+    parameters: [{ name: 'payload', description: 'Root session identifier, monotonic control generation, and change reason.' }],
+  },
+  {
+    name: 'avenlo/panic-silent',
+    mode: 'emit',
+    signature: '\'avenlo/panic-silent\'(silent: boolean): void',
+    summary: 'Broadcast global panic silence so active voice calls, pet notices, and computer observation revoke immediately.',
+    description: 'Broadcast global panic silence so active voice calls, pet notices, and computer observation revoke immediately.',
+    parameters: [{ name: 'silent', description: 'Effective global panic silence flag (`true` when panic mute engages).' }],
+  },
+  {
+    name: 'avenlo/promise-fulfilled',
+    mode: 'emit',
+    signature: '\'avenlo/promise-fulfilled\'(info: { readonly id: string readonly source: string readonly text: string readonly settledAt: number }): void',
+    summary: 'Broadcast once when a companion promise transitions from a non-done state to `done`.',
+    description: 'Broadcast once when a companion promise transitions from a non-done state to `done`.',
+    parameters: [{ name: 'info', description: 'Fulfilled promise identifier, source, text, and settlement timestamp.' }],
+  },
+  {
+    name: 'avenlo/silent-changed',
+    mode: 'emit',
+    signature: '\'avenlo/silent-changed\'(silent: boolean): void',
+    summary: 'Broadcast explicit companion silence toggle changes committed by the owner.',
+    description: 'Broadcast explicit companion silence toggle changes committed by the owner.',
+    parameters: [{ name: 'silent', description: 'Effective explicit silence flag (`true` when muted, `false` when unmuted).' }],
+  },
+  {
+    name: 'avenlo/skydive-input-ack',
+    mode: 'emit',
+    signature: '\'avenlo/skydive-input-ack\'(payload: { readonly sessionId: string readonly callId: string readonly requestId?: string readonly source?: \'voice-reflex\' | \'omni\' | \'model-tool\' readonly at: number readonly timings?: { readonly fast_dispatch_received_at: number readonly capability_check_start_at: number readonly capability_check_end_at: number readonly native_dispatch_start_at?: number readonly native_input_ack_at?: number verification_start_at?: number verification_done_at?: number } }): void',
+    summary: 'The first foreground input in a Skydive tool call was acknowledged by the backend.',
+    description: 'The first foreground input in a Skydive tool call was acknowledged by the backend.',
+    parameters: [{ name: 'payload', description: 'In-process correlation only. No coordinates, text or window data.' }],
+  },
+  {
+    name: 'avenlo/skydive-trace',
+    mode: 'emit',
+    signature: '\'avenlo/skydive-trace\'(payload: { readonly traceId: string readonly sessionId?: string readonly callId?: string readonly turn?: number readonly stage: | \'speech_stopped\' | \'asr_final\' | \'route\' | \'model_request\' | \'model_first_token\' | \'tool_call\' | \'input_dispatch\' | \'input_ack\' | \'fg_before\' | \'fg_after\' | \'verify_result\' | \'turn_end\' readonly ts: number readonly route?: \'local_reflex\' | \'agent\' readonly reason?: string readonly action?: string readonly durationMs?: number readonly captureMs?: number readonly pid?: number readonly hwnd?: string readonly exe?: string readonly fgChanged?: boolean readonly outcome?: \'succeeded\' | \'interrupted\' | \'failed\' | \'focus_lost\' | \'paused\' readonly verifyStatus?: \'changed\' | \'unchanged\' | \'unknown\' readonly detail?: string }): void',
+    summary: 'Structured desensitized Skydive trace event shared across `avenlo-observation` and `avenlo-voice`.',
+    description: 'Structured desensitized Skydive trace event shared across `avenlo-observation` and `avenlo-voice`.',
+    parameters: [{ name: 'payload', description: 'Desensitized lifecycle timing, route, focus, and verification metadata.' }],
+  },
+  {
+    name: 'avenlo/token-usage-recorded',
+    mode: 'emit',
+    signature: '\'avenlo/token-usage-recorded\'(sample: { readonly source: \'chat\' | \'qq\' | \'voice\' | \'surf\' | \'companion\' readonly provider?: string | undefined readonly model?: string | undefined readonly inputTokens?: number | undefined readonly cacheReadTokens?: number | undefined readonly cacheWriteTokens?: number | undefined readonly outputTokens?: number | undefined readonly reasoningTokens?: number | undefined readonly totalTokens?: number | undefined readonly callCount?: number | undefined readonly estimated?: boolean | undefined readonly occurredAtMs?: number | undefined readonly day?: string | undefined }): void',
+    summary: 'Record a local token usage sample from any Avenlo surface (QQ, Voice, Surf, Companion).',
+    description: 'Record a local token usage sample from any Avenlo surface (QQ, Voice, Surf, Companion).',
+    parameters: [{ name: 'sample', description: 'Token usage counters, source surface, model route, and estimation flag.' }],
+  },
+  {
     name: 'commands/change',
     mode: 'emit',
     signature: '\'commands/change\'(): void',
@@ -7342,6 +9680,14 @@ export const EVENT_API: readonly EventApiEntry[] = [
     summary: 'Waterfall around every streaming model call (retry, replay, routing).',
     description: 'Waterfall around every streaming model call (retry, replay, routing). Bound to the LlmRuntime; call `next()` to reach the resolved adapter\'s stream, or yield your own chunks to short-circuit.',
     parameters: [{ name: 'options', description: 'the full request. A LOOP-built request carries the process-local {@link markAgentLoopRequest} identity and arrives deep-frozen (mutation throws): its content is a pure function of the session log (the reconstructability Agent Note), so listeners read it, never rewrite it. Hand-built calls do not carry that marker; callers own their request inputs and must keep them unchanged until the stream settles.' }],
+  },
+  {
+    name: 'loader/volatile-update',
+    mode: 'emit',
+    signature: '\'loader/volatile-update\'(paths: readonly (readonly string[])[]): void',
+    summary: 'The loader updated volatile configuration.',
+    description: 'The loader updated volatile configuration. Listeners can refresh dependent settings.',
+    parameters: [{ name: 'paths', description: 'Paths of changed configuration entries.' }],
   },
   {
     name: 'mcp-manager/status',
@@ -7824,6 +10170,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface AfterScheduleRecord {\n    readonly id: ScheduleId;\n    readonly kind: \'after\';\n    readonly title: string;\n    readonly prompt: string;\n    readonly afterSeconds: number;\n    readonly scheduledAt: string;\n}',
   },
   {
+    name: 'AgedPruneOptions',
+    declaration: 'export interface AgedPruneOptions {\n    readonly protectRecentUserTurns?: number;\n    readonly agedThresholdChars?: number;\n    readonly agedHeadChars?: number;\n    readonly agedTailChars?: number;\n    readonly protectedToolNames?: readonly string[];\n    readonly spillDir?: string;\n}',
+  },
+  {
     name: 'Agent',
     declaration: 'export interface Agent {\n    readonly id: SessionId;\n}',
   },
@@ -7918,6 +10268,42 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'AlwaysRetryPolicyConfig',
     declaration: 'export interface AlwaysRetryPolicyConfig {\n    mode: \'always\';\n    backoff?: BackoffConfig;\n}',
+  },
+  {
+    name: 'AmbientActivityCategory',
+    declaration: 'export type AmbientActivityCategory = \'coding\' | \'terminal\' | \'browser\' | \'video\' | \'docs\' | \'chat\' | \'meeting\' | \'game\' | \'other\' | \'idle\' | \'blind\' | \'dnd\';',
+  },
+  {
+    name: 'AmbientCalibrationSnapshot',
+    declaration: 'export interface AmbientCalibrationSnapshot {\n    readonly category: string;\n    readonly cooldownMultiplier: number;\n    readonly consecutiveNegative: number;\n    readonly positiveStreak: number;\n    readonly replied: number;\n    readonly dismissed: number;\n    readonly ignored: number;\n    readonly silencedAfter: number;\n    readonly lastFeedbackAt?: number;\n}',
+  },
+  {
+    name: 'AmbientCandidate',
+    declaration: 'export interface AmbientCandidate {\n    readonly id: string;\n    readonly category: string;\n    readonly dedupeKey: string;\n    readonly sessionId: string | null;\n    readonly text: string;\n    readonly createdAt: number;\n    readonly expiresAt: number;\n    readonly contextFingerprint?: string;\n    readonly requireWorkflowBoundary?: boolean;\n    readonly presentationMode?: AmbientPresentationMode;\n    readonly payload?: Record<string, unknown>;\n}',
+  },
+  {
+    name: 'AmbientCandidateInput',
+    declaration: 'export interface AmbientCandidateInput {\n    readonly id?: string;\n    readonly category: string;\n    readonly dedupeKey?: string;\n    readonly sessionId?: string | null;\n    readonly text: string;\n    readonly ttlMs?: number;\n    readonly createdAt?: number;\n    readonly expiresAt?: number;\n    readonly contextFingerprint?: string;\n    readonly requireWorkflowBoundary?: boolean;\n    readonly presentationMode?: AmbientPresentationMode;\n    readonly payload?: Record<string, unknown>;\n}',
+  },
+  {
+    name: 'AmbientEmitOptions',
+    declaration: 'export interface AmbientEmitOptions {\n    readonly silent?: boolean;\n    readonly panicSilent?: boolean;\n    readonly hasActiveCall?: boolean;\n    readonly proactivity?: number | undefined;\n    readonly minProactivity?: number;\n    readonly minGapMs?: number;\n    readonly maxDailyNotices?: number;\n    readonly categoryCooldownMs?: number;\n    readonly bypassCategoryCooldown?: boolean;\n}',
+  },
+  {
+    name: 'AmbientGateEvaluation',
+    declaration: 'export interface AmbientGateEvaluation {\n    readonly allowed: boolean;\n    readonly reason?: \'l0_coding_flow\' | \'dnd_or_call\' | \'silent_mode\' | \'low_proactivity\' | \'daily_cap\' | \'min_gap\' | \'category_cooldown\';\n    readonly focusLevel: AttentionFocusLevel;\n}',
+  },
+  {
+    name: 'AmbientLiveContext',
+    declaration: 'export interface AmbientLiveContext {\n    readonly fingerprint?: string;\n    readonly inDeepFlow?: boolean;\n    readonly atWorkflowBoundary?: boolean;\n    readonly preferPeripheralGlow?: boolean;\n    readonly nowMs?: number;\n}',
+  },
+  {
+    name: 'AmbientPauseReason',
+    declaration: 'export type AmbientPauseReason = \'disabled\' | \'privacy-vault\' | \'privacy-title\' | \'display-affinity\' | \'dnd-fullscreen\' | \'meeting\' | \'panic-silent\';',
+  },
+  {
+    name: 'AmbientPresentationMode',
+    declaration: 'export type AmbientPresentationMode = \'peripheral-glow\' | \'bubble\';',
   },
   {
     name: 'AnalyticsPreset',
@@ -8068,6 +10454,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type AttachmentId = Branded<\'AttachmentId\'>;',
   },
   {
+    name: 'AttentionEscalation',
+    declaration: 'export interface AttentionEscalation {\n    readonly id: string;\n    readonly sessionId: string | null;\n    readonly kind: string;\n    readonly dedupeKey: string;\n    readonly title: string;\n    readonly detail?: string;\n    readonly severity: EscalationSeverity;\n    readonly createdAt: number;\n    readonly updatedAt: number;\n    readonly occurrences: number;\n    readonly suspended: boolean;\n    readonly metadata?: Record<string, unknown>;\n}',
+  },
+  {
+    name: 'AttentionEscalationInput',
+    declaration: 'export interface AttentionEscalationInput {\n    readonly id?: string;\n    readonly sessionId?: string | null;\n    readonly kind: string;\n    readonly dedupeKey?: string;\n    readonly title: string;\n    readonly detail?: string;\n    readonly severity?: EscalationSeverity;\n    readonly createdAt?: number;\n    readonly metadata?: Record<string, unknown>;\n}',
+  },
+  {
+    name: 'AttentionFocusLevel',
+    declaration: 'export type AttentionFocusLevel = \'L0_CODING_FLOW\' | \'L1_ACTIVE_CHAT\' | \'L2_IDLE_TRANSITION\' | \'L3_DEEP_IDLE\' | \'DND_OR_CALL\';',
+  },
+  {
     name: 'AudioFrame',
     declaration: 'export interface AudioFrame {\n    readonly pcm: string;\n}',
   },
@@ -8148,6 +10546,22 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export class BackendRegistry {\n    register(name: string, backend: StorageBackend): () => void;\n    get(name: string): StorageBackend;\n    names(): string[];\n}',
   },
   {
+    name: 'BackgroundLlmBudgetSnapshot',
+    declaration: 'export interface BackgroundLlmBudgetSnapshot {\n    readonly day: string;\n    readonly usedCalls: number;\n    readonly maxCalls: number;\n    readonly usedTokens: number;\n    readonly maxTokens: number;\n}',
+  },
+  {
+    name: 'BackgroundLlmDenyReason',
+    declaration: 'export type BackgroundLlmDenyReason = \'l0_coding_flow\' | \'dnd_or_call\' | \'silent_mode\' | \'incognito_lens\' | \'reasoning_model_blocked\' | \'daily_call_budget_exceeded\' | \'daily_token_budget_exceeded\';',
+  },
+  {
+    name: 'BackgroundLlmPermitDecision',
+    declaration: 'export interface BackgroundLlmPermitDecision {\n    readonly allowed: boolean;\n    readonly reason?: BackgroundLlmDenyReason;\n    readonly focusLevel: AttentionFocusLevel;\n    readonly remainingCalls: number;\n    readonly remainingTokens: number;\n    readonly reservationId?: string;\n}',
+  },
+  {
+    name: 'BackgroundLlmPermitRequest',
+    declaration: 'export interface BackgroundLlmPermitRequest {\n    readonly kind: string;\n    readonly allowReasoningModels?: boolean;\n    readonly modelId?: string;\n    readonly hasReasoningCapability?: boolean;\n    readonly reasoningEfforts?: readonly string[];\n    readonly lens?: string;\n    readonly estimatedTokens?: number;\n    readonly nowMs?: number;\n    readonly ignoreFocusLevel?: boolean;\n}',
+  },
+  {
     name: 'BackoffConfig',
     declaration: 'export interface BackoffConfig {\n    initialDelayMs?: number;\n    maxDelayMs?: number;\n    jitterRatio?: number;\n}',
   },
@@ -8164,8 +10578,44 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface BashEnvVariableInfo extends BashEnvVariable {\n    contributor: string;\n    key: DshEnvironmentKey;\n}',
   },
   {
+    name: 'BatchStepDispatchOptions',
+    declaration: 'export interface BatchStepDispatchOptions {\n    readonly elementToken?: string;\n    readonly snapshotId?: string;\n    readonly fromZoom?: boolean;\n}',
+  },
+  {
     name: 'BindingOrigin',
     declaration: 'export type BindingOrigin = \'created\' | \'referenced\' | \'discovered\' | \'tracked\';',
+  },
+  {
+    name: 'BodyAction',
+    declaration: 'export type BodyAction = \'comfort\' | \'annoy\' | \'calm\' | \'reroll\';',
+  },
+  {
+    name: 'BodyActionOutcome',
+    declaration: 'export interface BodyActionOutcome {\n    readonly action: import(\'./body-state.ts\').BodyAction;\n    readonly moodLabelBefore: string;\n    readonly moodLabelAfter: string;\n    readonly deltas: readonly {\n        readonly key: string;\n        readonly label: string;\n        readonly delta: number;\n    }[];\n    readonly intimacyDelta: number;\n    readonly saturated: boolean;\n    readonly reactionLine: string;\n}',
+  },
+  {
+    name: 'BodyMetric',
+    declaration: 'export interface BodyMetric {\n    key: string;\n    label: string;\n    value: number;\n}',
+  },
+  {
+    name: 'BodyOverview',
+    declaration: 'export interface BodyOverview {\n    simulated: true;\n    moodEnabled?: boolean;\n    moodLabel?: string;\n    config: HomeBodyConfig;\n    day: string;\n    month: string;\n    calendar: ReturnType<typeof cycleCalendar>;\n    hormones: ReturnType<typeof hormoneLevels>;\n    forecast: ReturnType<typeof cycleForecast>;\n    phase: CyclePhase | null;\n    neurotransmitters: BodyMetric[];\n    derived: BodyMetric[];\n    emotionCandidates: string[];\n    state: BodyMetric[];\n    physical: {\n        hunger: number;\n        thirst: number;\n        sleepiness: number;\n        glucose: number;\n        coreTemp: number;\n        sleeping: boolean;\n        sleepMode: string;\n    };\n    symptoms: string[];\n    flow: number;\n    pain: number;\n    dream: boolean;\n}',
+  },
+  {
+    name: 'BodyUpdate',
+    declaration: 'export type BodyUpdate = Partial<HomeBodyConfig>;',
+  },
+  {
+    name: 'BoundaryDecisionReason',
+    declaration: 'export type BoundaryDecisionReason = \'ready\' | \'boundary-transition\' | \'expired\' | \'context-shifted\' | \'deep-flow-protected\' | \'awaiting-boundary\';',
+  },
+  {
+    name: 'BoundaryDeliveryAction',
+    declaration: 'export type BoundaryDeliveryAction = \'deliver\' | \'hold\' | \'withdraw\';',
+  },
+  {
+    name: 'BoundaryDeliveryEvaluation',
+    declaration: 'export interface BoundaryDeliveryEvaluation<T extends ReplannableAmbientCandidate = ReplannableAmbientCandidate> {\n    readonly candidate: T;\n    readonly action: BoundaryDeliveryAction;\n    readonly reason: BoundaryDecisionReason;\n    readonly resolvedPresentation: AmbientPresentationMode;\n    readonly peripheralGlowHint: boolean;\n}',
   },
   {
     name: 'BoxProps',
@@ -8196,6 +10646,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type BrowserDeviceKind = \'phone\' | \'desktop\' | \'browser\' | \'unknown\';',
   },
   {
+    name: 'BrowserLaneProvider',
+    declaration: 'export interface BrowserLaneProvider {\n    readonly id: string;\n    execute(request: BrowserLaneRequest, signal: AbortSignal): Promise<BrowserLaneResult>;\n    isProfileConfirmed?(sessionId?: string): boolean;\n    dispose?(): void;\n}',
+  },
+  {
+    name: 'BrowserLaneRequest',
+    declaration: 'export interface BrowserLaneRequest {\n    readonly toolName: \'page\' | \'get_browser_state\' | \'browser_prepare\' | \'browser_navigate\' | \'browser_click\' | \'browser_type\' | \'browser_dialog\' | \'browser_set_input_files\' | \'browser_download\' | \'browser_pointer\';\n    readonly args: Readonly<Record<string, unknown>>;\n    readonly sessionId?: string;\n    readonly profileAttachConfirmed?: boolean;\n}',
+  },
+  {
+    name: 'BrowserLaneResult',
+    declaration: 'export interface BrowserLaneResult {\n    readonly ok: boolean;\n    readonly text?: string;\n    readonly data?: Readonly<Record<string, unknown>>;\n    readonly requiresProfileConsent?: boolean;\n    readonly error?: string;\n}',
+  },
+  {
     name: 'BrowserUseProviderName',
     declaration: 'export type BrowserUseProviderName = Branded<\'BrowserUseProviderName\'>;',
   },
@@ -8218,6 +10680,22 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'CachedSnapshotOptions',
     declaration: 'export interface CachedSnapshotOptions {\n    readonly acceptLowerFormatVersion?: boolean;\n}',
+  },
+  {
+    name: 'CaptureGeometry',
+    declaration: 'export interface CaptureGeometry {\n    readonly captureLeft: number;\n    readonly captureTop: number;\n    readonly cropWidth: number;\n    readonly cropHeight: number;\n    readonly outputWidth: number;\n    readonly outputHeight: number;\n    readonly capturedAt: string;\n    readonly pid?: number;\n    readonly hwnd?: number;\n}',
+  },
+  {
+    name: 'CausalRippleAlert',
+    declaration: 'export interface CausalRippleAlert {\n    readonly id: string;\n    readonly createdAt: string;\n    readonly triggerRecordId: MemoryId;\n    readonly triggerText: string;\n    readonly scope?: MemoryScope;\n    readonly supersededRecordId?: MemoryId;\n    readonly supersededText?: string;\n    readonly proposals: readonly RippleRepairProposal[];\n}',
+  },
+  {
+    name: 'CausalRippleClassification',
+    declaration: 'export type CausalRippleClassification = \'contradicted_consequence\' | \'needs_recheck\' | \'unaffected\';',
+  },
+  {
+    name: 'CausalRippleSuggestedAction',
+    declaration: 'export type CausalRippleSuggestedAction = \'invalidate\' | \'review\' | \'keep_historical\';',
   },
   {
     name: 'ChangeRequestActivity',
@@ -8340,6 +10818,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type CheckState = \'pending\' | \'success\' | \'failure\' | \'neutral\' | \'skipped\' | \'cancelled\';',
   },
   {
+    name: 'CitationPreviewRequest',
+    declaration: 'export interface CitationPreviewRequest {\n    readonly libraryId?: string;\n    readonly workspaceId?: string;\n    readonly path: string;\n    readonly quote?: string;\n    readonly page?: number;\n    readonly startLine?: number;\n    readonly endLine?: number;\n    readonly expectedSha256?: string;\n}',
+  },
+  {
+    name: 'CitationPreviewResult',
+    declaration: 'export interface CitationPreviewResult {\n    readonly found: boolean;\n    readonly path: string;\n    readonly page?: number;\n    readonly startLine?: number;\n    readonly endLine?: number;\n    readonly excerpt: string;\n    readonly highlightStart: number;\n    readonly highlightEnd: number;\n    readonly stale: boolean;\n    readonly currentSha256?: string;\n}',
+  },
+  {
     name: 'ClaimOutcome',
     declaration: 'export interface ClaimOutcome {\n    readonly claimed: number;\n    readonly skipped: number;\n}',
   },
@@ -8394,6 +10880,30 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'CliRunOptions',
     declaration: 'export interface CliRunOptions {\n    readonly awaitsUser?: boolean;\n    readonly onLine?: (stream: \'stdout\' | \'stderr\', line: string) => void;\n}',
+  },
+  {
+    name: 'CoDriveAnnotation',
+    declaration: 'export interface CoDriveAnnotation {\n    readonly shape: SkydiveAnnotationShape;\n    readonly accent: SkydiveAnnotationAccent;\n    readonly stepNumber?: number;\n    readonly note?: string;\n    readonly fromPoint?: FastMousePoint;\n    readonly durationMs?: number;\n}',
+  },
+  {
+    name: 'CoDriveEvent',
+    declaration: 'export interface CoDriveEvent {\n    readonly takeoverId?: string;\n    readonly active: boolean;\n    readonly sessionId: string;\n    readonly phase: CoDrivePhase;\n    readonly targetRect?: {\n        readonly x: number;\n        readonly y: number;\n        readonly w: number;\n        readonly h: number;\n    };\n    readonly point?: FastMousePoint;\n    readonly pointerConfirmed?: true;\n    readonly requireConfirmedPointer?: boolean;\n    readonly mode?: CoDriveMode;\n    readonly ripple?: boolean;\n    readonly label?: string;\n    readonly reason?: string;\n    readonly annotation?: CoDriveAnnotation;\n    readonly controlState?: \'off\' | \'idle\' | \'executing\' | \'paused\' | \'revoked\';\n}',
+  },
+  {
+    name: 'CoDriveInterruptInput',
+    declaration: 'export interface CoDriveInterruptInput {\n    readonly sessionId?: string;\n    readonly reason?: \'wm_input\' | \'esc\' | \'panic\';\n    readonly mode?: \'hard_revoke\' | \'soft_yield\';\n    readonly takeoverId?: string;\n    readonly requestId?: string;\n}',
+  },
+  {
+    name: 'CoDriveInterruptReceipt',
+    declaration: 'export interface CoDriveInterruptReceipt {\n    readonly interrupted: boolean;\n    readonly elapsedMs: number;\n    readonly releasedModifiers: boolean;\n    readonly modifierStatus: \'confirmed\' | \'not_needed\' | \'unconfirmed\';\n    readonly softYielded?: boolean;\n    readonly requestId?: string;\n    readonly takeoverId?: string;\n}',
+  },
+  {
+    name: 'CoDriveMode',
+    declaration: 'export type CoDriveMode = \'live\' | \'dry_run\';',
+  },
+  {
+    name: 'CoDrivePhase',
+    declaration: 'export type CoDrivePhase = \'background\' | \'spotlight\' | \'paused\';',
   },
   {
     name: 'CollectedOutput',
@@ -8472,6 +10982,94 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type CompactionTrigger = \'pressure\' | \'context-overflow\';',
   },
   {
+    name: 'CompanionAmbientNow',
+    declaration: 'export interface CompanionAmbientNow {\n    simulated: true;\n    activity: string;\n    location: string;\n    start: string;\n    end: string;\n    resting: \'awake\' | \'nap\' | \'sleep\';\n    duePromises: readonly CompanionAmbientPromiseItem[];\n    timeline: readonly CompanionAmbientTimelineItem[];\n    summary: string;\n}',
+  },
+  {
+    name: 'CompanionAmbientPromiseItem',
+    declaration: 'export interface CompanionAmbientPromiseItem {\n    id: string;\n    text: string;\n    targetDate?: string;\n    dueAt?: number;\n}',
+  },
+  {
+    name: 'CompanionAmbientTimelineItem',
+    declaration: 'export interface CompanionAmbientTimelineItem {\n    title: string;\n    location?: string;\n    start: string;\n    end: string;\n    kind: \'plan\' | \'routine\' | \'rest\';\n    active: boolean;\n}',
+  },
+  {
+    name: 'CompanionExtendedPetAction',
+    declaration: 'export type CompanionExtendedPetAction = CompanionPetAction | \'drink\' | \'poke\' | \'tickle\' | \'soothe\' | \'tail-slap\' | \'sulking\';',
+  },
+  {
+    name: 'CompanionGenerationKind',
+    declaration: 'export type CompanionGenerationKind = \'diary\' | \'daily\' | \'weekly\' | \'monthly\' | \'dayplan\' | \'tomorrow\' | \'schedule\';',
+  },
+  {
+    name: 'CompanionHeroLatestDiary',
+    declaration: 'export interface CompanionHeroLatestDiary {\n    readonly id: string;\n    readonly date: string;\n    readonly moodLabel: string;\n    readonly snippet: string;\n    readonly createdAt: number;\n}',
+  },
+  {
+    name: 'CompanionLearningHighlight',
+    declaration: 'export interface CompanionLearningHighlight {\n    readonly topic: string;\n    readonly title?: string;\n    readonly kind: CompanionLearningReactionKind;\n    readonly at: number;\n    readonly sessionId?: string;\n    readonly graphFilePath?: string;\n    readonly sourceDoc?: {\n        readonly path: string;\n        readonly page?: number;\n    };\n}',
+  },
+  {
+    name: 'CompanionLearningReactionKind',
+    declaration: 'export type CompanionLearningReactionKind = \'explored\' | \'aha\' | \'confused\';',
+  },
+  {
+    name: 'CompanionLifeHeroSnapshot',
+    declaration: 'export interface CompanionLifeHeroSnapshot {\n    readonly name: string;\n    readonly silent: boolean;\n    readonly moodLabel: string;\n    readonly vitals: {\n        readonly hunger: number;\n        readonly thirst: number;\n        readonly sleepiness: number;\n        readonly label: string;\n    };\n    readonly ambientNow: CompanionAmbientNow;\n    readonly recentPetMoment?: CompanionRecentPetMoment;\n    readonly relationship: CompanionRelationshipSummary;\n    readonly autoScheduleEnabled: boolean;\n    readonly diaryHour: number;\n    readonly vibePreset: CompanionVibePreset;\n    readonly teachingStyle: CompanionTeachingStyle;\n    readonly recentLearningHighlights?: readonly CompanionLearningHighlight[];\n    readonly latestDiary?: CompanionHeroLatestDiary;\n    readonly diaryCount: number;\n    readonly lifeSchedulerStatus?: CompanionLifeSchedulerStatus;\n}',
+  },
+  {
+    name: 'CompanionLifeSchedulerReason',
+    declaration: 'export type CompanionLifeSchedulerReason = \'disabled\' | \'startup_grace\' | \'silent_mode\' | \'dnd\' | \'l0_focus\' | \'budget_exhausted\' | \'model_error\' | \'no_idle_session\' | \'already_ran_today\' | \'completed\';',
+  },
+  {
+    name: 'CompanionLifeSchedulerStatus',
+    declaration: 'export interface CompanionLifeSchedulerStatus {\n    readonly autoEnabled: boolean;\n    readonly lastRunAt: number | null;\n    readonly lastDiaryDate: string | null;\n    readonly lastDreamDate: string | null;\n    readonly lastSkipReason: CompanionLifeSchedulerReason | null;\n    readonly lastError: string | null;\n    readonly nextWakeupAt: number | null;\n}',
+  },
+  {
+    name: 'CompanionLifestyleView',
+    declaration: 'export interface CompanionLifestyleView {\n    life: import(\'./life.ts\').LifeOverview;\n    body: import(\'./body-state.ts\').BodyOverview;\n}',
+  },
+  {
+    name: 'CompanionPetAction',
+    declaration: 'export type CompanionPetAction = \'sleep\' | \'wake\' | \'feed\' | \'petting\';',
+  },
+  {
+    name: 'CompanionRecentPetMoment',
+    declaration: 'export interface CompanionRecentPetMoment {\n    readonly kind: CompanionExtendedPetAction;\n    readonly at: number;\n    readonly expiresAt: number;\n    readonly summary: string;\n}',
+  },
+  {
+    name: 'CompanionRelationshipMilestone',
+    declaration: 'export interface CompanionRelationshipMilestone {\n    readonly id: string;\n    readonly title: string;\n    readonly detail: string;\n    readonly achieved: boolean;\n    readonly achievedAt?: number;\n}',
+  },
+  {
+    name: 'CompanionRelationshipStageId',
+    declaration: 'export type CompanionRelationshipStageId = \'acquaintance\' | \'warming\' | \'partner\' | \'tacit\' | \'soulmate\';',
+  },
+  {
+    name: 'CompanionRelationshipSummary',
+    declaration: 'export interface CompanionRelationshipSummary {\n    readonly stageId: CompanionRelationshipStageId;\n    readonly stageLabel: string;\n    readonly toneHint: string;\n    readonly score: number;\n    readonly progressPercent: number;\n    readonly nextStageLabel?: string;\n    readonly companionDays: number;\n    readonly promisesKept: number;\n    readonly milestones: readonly CompanionRelationshipMilestone[];\n}',
+  },
+  {
+    name: 'CompanionSnapshot',
+    declaration: 'export type CompanionSnapshot = {\n    persona: {\n        name: string;\n        description: string;\n        style: CompanionStyle;\n    };\n    silent: boolean;\n    proactivity: number;\n    growthEnabled: boolean;\n    growthPolicy: string;\n    growth: GrowthTrait[];\n    moodEnabled?: boolean;\n    mood: MoodState & {\n        simulated: true;\n    };\n    vitals?: VitalsSnapshot;\n    posture?: SessionPosture;\n};',
+  },
+  {
+    name: 'CompanionStyle',
+    declaration: 'export type CompanionStyle = {\n    length: \'short\' | \'normal\' | \'long\';\n    sass: number;\n    playfulness: number;\n    proactivity: number;\n    cute: number;\n    action: number;\n    swearLevel: \'off\' | \'light\' | \'mid\' | \'custom\';\n    swearWords: string[];\n    filler: boolean;\n    selfMock: boolean;\n    custom: string;\n    userAddresses?: UserAddressEntry[];\n};',
+  },
+  {
+    name: 'CompanionTeachingStyle',
+    declaration: 'export type CompanionTeachingStyle = \'balanced\' | \'analogy-first\' | \'hands-on-lab\' | \'concise-direct\';',
+  },
+  {
+    name: 'CompanionUserRhythmSummary',
+    declaration: 'export interface CompanionUserRhythmSummary {\n    readonly hasSummary: boolean;\n    readonly recordedDays: number;\n    readonly sampleDays: number;\n    readonly totalBuckets: number;\n    readonly activeStartHour: number | null;\n    readonly activeEndHour: number | null;\n    readonly peakFocusHours: readonly number[];\n    readonly peakRelaxHours: readonly number[];\n    readonly pacingHint: string | null;\n}',
+  },
+  {
+    name: 'CompanionVibePreset',
+    declaration: 'export type CompanionVibePreset = \'focus-silent\' | \'quiet-companion\' | \'normal-buddy\' | \'chatty-clingy\';',
+  },
+  {
     name: 'CompositionRowEnablement',
     declaration: 'export type CompositionRowEnablement = boolean | \'conditional\';',
   },
@@ -8498,6 +11096,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ConfinedSandboxMode',
     declaration: 'export type ConfinedSandboxMode = Exclude<SandboxMode, \'danger-full-access\'>;',
+  },
+  {
+    name: 'ConflictArbitrationAction',
+    declaration: 'export type ConflictArbitrationAction = \'keep_newer\' | \'keep_older\' | \'coexist_evolved\';',
   },
   {
     name: 'ConnectionAuthentication',
@@ -8636,6 +11238,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface ContextPressureProjection {\n    pressureTokens?: number;\n    projectedTokens?: number;\n    contextWindow?: number;\n}',
   },
   {
+    name: 'ControlRedirectReason',
+    declaration: 'export type ControlRedirectReason = \'voice_barge_in\' | \'user_steer\';',
+  },
+  {
+    name: 'CoordinateSpace',
+    declaration: 'export type CoordinateSpace = \'screen\' | \'image\';',
+  },
+  {
     name: 'CordisDynamicPackageId',
     declaration: 'export type CordisDynamicPackageId = Branded<\'CordisDynamicPackageId\'>;',
   },
@@ -8732,6 +11342,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface CreateGoalResult {\n    readonly ref: GoalRef;\n}',
   },
   {
+    name: 'CreateProspectiveTriggerInput',
+    declaration: 'export interface CreateProspectiveTriggerInput {\n    readonly triggerType: ProspectiveTriggerType;\n    readonly condition: string;\n    readonly actionPrompt: string;\n    readonly cadence?: ProspectiveCadence;\n    readonly cooldownMs?: number;\n    readonly workspaceId?: string;\n    readonly sessionId?: string;\n    readonly source?: string;\n    readonly sourceText?: string;\n    readonly createdTurnId?: string;\n    readonly sourceMessageKey?: string;\n    readonly utteranceStartedAt?: number | string;\n    readonly createdAt?: string;\n}',
+  },
+  {
     name: 'CreateShareRequest',
     declaration: 'export interface CreateShareRequest {\n    readonly sessionId: string;\n    readonly shareIdPrefix?: string;\n    readonly sessionTitle?: string;\n    readonly accessMode?: \'open\' | \'selected\';\n    readonly ttlMinutes?: number;\n    readonly allowedSubjectIds?: readonly string[];\n    readonly allowsFork?: boolean;\n    readonly sessionMode?: \'view\' | \'write\';\n}',
   },
@@ -8792,6 +11406,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface CuaApplicationState {\n    allowedApps: readonly CuaApplicationGrant[];\n    blockedApps: readonly CuaApplicationGrant[];\n    persistentAvailable: boolean;\n}',
   },
   {
+    name: 'CuaDriverInstance',
+    declaration: 'export interface CuaDriverInstance {\n    isAvailable(): boolean;\n    metadata(asyncOpts_?: {\n        readonly signal: AbortSignal;\n    }): Promise<{\n        readonly driverVersion: string;\n        readonly contractVersion: string;\n    }>;\n    listToolsJson(asyncOpts_?: {\n        readonly signal: AbortSignal;\n    }): Promise<string>;\n    listWindows(input: {\n        readonly pid?: number;\n        readonly onScreenOnly?: boolean;\n    }, asyncOpts_?: {\n        readonly signal: AbortSignal;\n    }): Promise<{\n        readonly windows: readonly CuaWindowInfo[];\n    }>;\n    getWindowState(input: {\n        readonly pid: number;\n        readonly windowId: bigint;\n        readonly query?: string;\n        readonly includeAccessibilityTree?: boolean;\n        readonly includeScreenshot?: boolean;\n        readonly maxElements?: number;\n        readonly maxDepth?: number;\n        readonly maxDimension?: number;\n    }, asyncOpts_?: {\n        readonly signal: AbortSignal;\n    }): Promise<CuaWindowState>;\n    getDesktopState?(input: {\n        readonly includeScreenshot?: boolean;\n        readonly maxDimension?: number;\n        readonly displayId?: string;\n    }, asyncOpts_?: {\n        readonly signal: AbortSignal;\n    }): Promise<{\n        readonly text: string;\n        readonly rawJson: string;\n        readonly structuredJson?: string;\n        readonly isError: boolean;\n        readonly images?: ReadonlyArray<{\n            readonly mimeType: string;\n            readonly dataBase64: string;\n   /* …truncated — full shape in source */',
+  },
+  {
+    name: 'CuaDriverModule',
+    declaration: 'export interface CuaDriverModule {\n    readonly CuaDriver: {\n        create(options: undefined): CuaDriverInstance;\n    };\n    readonly ActionTarget: {\n        readonly Window: {\n            new (inner: {\n                readonly pid: number;\n                readonly windowId: bigint;\n            }): unknown;\n        };\n        readonly Desktop: {\n            new (inner: {\n                readonly displayId: string;\n            }): unknown;\n        };\n    };\n    readonly ClickPosition: {\n        readonly Element: {\n            new (inner: {\n                readonly elementToken: string;\n            }): unknown;\n        };\n        readonly Coordinates: {\n            new (inner: {\n                readonly x: number;\n                readonly y: number;\n            }): unknown;\n        };\n    };\n    readonly InputDeliveryMode: {\n        readonly Background: number;\n        readonly Foreground: number;\n    };\n    readonly ScrollDirection?: {\n        readonly Up: number;\n        readonly Down: number;\n        readonly Left: number;\n        readonly Right: number;\n    };\n}',
+  },
+  {
     name: 'CuaOperation',
     declaration: 'export type CuaOperation = z.output<typeof SystemInputRequest>;',
   },
@@ -8828,6 +11450,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type CuaSystemPermissionState = {\n    platform: \'darwin\';\n    accessibility: boolean;\n    screenRecording: boolean;\n    helper: CuaPermissionProcess;\n    parent: CuaPermissionProcess;\n    launchApplication?: {\n        name: string;\n        path: string;\n        icon?: string | undefined;\n    } | undefined;\n} | {\n    platform: \'windows\';\n    sessionLocked: boolean | null;\n    captureAvailable: boolean;\n    elevated: boolean;\n    helper: Omit<CuaPermissionProcess, \'pid\'>;\n};',
   },
   {
+    name: 'CuaWindowElement',
+    declaration: 'export interface CuaWindowElement {\n    readonly elementIndex: bigint;\n    readonly role: string;\n    readonly depth: number;\n    readonly elementToken?: string;\n    readonly automationId?: string;\n    readonly automation_id?: string;\n    readonly label?: string;\n    readonly value?: string;\n    readonly valueDescription?: string;\n    readonly enabled?: boolean;\n    readonly selected?: boolean;\n    readonly isFocused?: boolean;\n    readonly focused?: boolean;\n    readonly inWebContent?: boolean;\n    readonly actions?: readonly string[];\n    readonly frame?: {\n        readonly x: number;\n        readonly y: number;\n        readonly w: number;\n        readonly h: number;\n    } | CuaWindowInfo[\'bounds\'];\n}',
+  },
+  {
+    name: 'CuaWindowInfo',
+    declaration: 'export interface CuaWindowInfo {\n    readonly windowId: bigint;\n    readonly pid?: number;\n    readonly appName: string;\n    readonly title: string;\n    readonly bounds: {\n        readonly x: number;\n        readonly y: number;\n        readonly width: number;\n        readonly height: number;\n    };\n    readonly isOnScreen: boolean;\n    readonly zIndex?: bigint;\n    readonly layer?: number;\n    readonly minimized?: boolean;\n}',
+  },
+  {
+    name: 'CuaWindowState',
+    declaration: 'export interface CuaWindowState {\n    readonly pid: number;\n    readonly windowId: bigint;\n    readonly snapshotId?: string;\n    readonly appName?: string;\n    readonly windowTitle?: string;\n    readonly elements?: readonly CuaWindowElement[];\n    readonly elementsComplete?: boolean;\n    readonly degraded?: boolean;\n    readonly degradedReason?: string;\n    readonly truncated?: boolean;\n    readonly truncationReason?: string;\n    readonly screenshotWidth?: number;\n    readonly screenshotHeight?: number;\n    readonly screenshotFrameValid?: boolean;\n    readonly windowBounds?: {\n        readonly x: number;\n        readonly y: number;\n        readonly width: number;\n        readonly height: number;\n    };\n    readonly images: ReadonlyArray<{\n        readonly mimeType: string;\n        readonly dataBase64: string;\n    }>;\n}',
+  },
+  {
     name: 'CustomServersList',
     declaration: 'export type CustomServersList = {\n    readonly available: false;\n} | {\n    readonly available: true;\n    readonly revision: string;\n    readonly servers: readonly CustomServerView[];\n};',
   },
@@ -8840,12 +11474,28 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type CustomServerView = CustomServerStatus & {\n    readonly id: string;\n    readonly name: string;\n    readonly raw?: Readonly<Record<string, JsonValue>> | undefined;\n    readonly inherited: boolean;\n};',
   },
   {
+    name: 'CyclePhase',
+    declaration: 'export type CyclePhase = \'period\' | \'follicular\' | \'ovulation\' | \'luteal\' | \'pms\';',
+  },
+  {
+    name: 'DailyBriefingItem',
+    declaration: 'export interface DailyBriefingItem extends ProspectiveIntentItem {\n    readonly rawId?: string;\n    readonly updatedAt?: number;\n}',
+  },
+  {
     name: 'DailyInput',
     declaration: 'export interface DailyInput {\n    readonly time: string;\n    readonly time_zone: string;\n}',
   },
   {
     name: 'DailyScheduleRecord',
     declaration: 'export interface DailyScheduleRecord {\n    readonly id: ScheduleId;\n    readonly kind: \'daily\';\n    readonly title: string;\n    readonly prompt: string;\n    readonly time: string;\n    readonly timeZone: string;\n    readonly scheduledAt: string;\n}',
+  },
+  {
+    name: 'DayPlan',
+    declaration: 'export type DayPlan = {\n    date: string;\n    dayType: string;\n    hint: string;\n    generatedAt: string;\n    changes: {\n        at: string;\n        note: string;\n    }[];\n    title: string;\n    mood: string;\n    items: DayPlanItem[];\n    source?: string;\n    visibility?: \'companion-role\';\n};',
+  },
+  {
+    name: 'DayPlanItem',
+    declaration: 'export type DayPlanItem = {\n    start: string;\n    end: string;\n    activity: string;\n    location: string;\n    detail: string;\n    with: string;\n};',
   },
   {
     name: 'DeepSeekApiKeyHeader',
@@ -8926,6 +11576,34 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'DesktopFileOpenValue',
     declaration: 'export interface DesktopFileOpenValue {\n    readonly opened: true;\n}',
+  },
+  {
+    name: 'DesktopPulseSnapshot',
+    declaration: 'export interface DesktopPulseSnapshot {\n    readonly enabled: boolean;\n    readonly category: AmbientActivityCategory;\n    readonly paused: boolean;\n    readonly pauseReason?: AmbientPauseReason;\n    readonly processTag?: string;\n    readonly idleMs: number;\n    readonly continuousCategoryMs: number;\n    readonly switchCount5m: number;\n    readonly ideTerminalPingPong5m: number;\n    readonly sampledAt: number;\n}',
+  },
+  {
+    name: 'DesktopSkillRecipe',
+    declaration: 'export interface DesktopSkillRecipe {\n    readonly id: string;\n    readonly name: string;\n    readonly description: string;\n    readonly parameters: readonly string[];\n    readonly steps: readonly DesktopSkillRecipeStep[];\n    readonly createdAt: string;\n    readonly updatedAt: string;\n}',
+  },
+  {
+    name: 'DesktopSkillRecipeStep',
+    declaration: 'export interface DesktopSkillRecipeStep {\n    readonly stepIndex: number;\n    readonly action: ObservationAtomicAction[\'kind\'];\n    readonly riskTier: ObservationRiskTier;\n    readonly targetSelector?: string;\n    readonly elementSelector?: {\n        readonly role?: string;\n        readonly name?: string;\n        readonly automationId?: string;\n    };\n    readonly textTemplate?: string;\n    readonly keys?: readonly string[];\n    readonly coords?: {\n        readonly x: number;\n        readonly y: number;\n    };\n    readonly toCoords?: {\n        readonly x: number;\n        readonly y: number;\n    };\n    readonly button?: MouseButton;\n    readonly deltaX?: number;\n    readonly deltaY?: number;\n    readonly durationMs?: number;\n    readonly expectedState?: Readonly<Record<string, unknown>>;\n}',
+  },
+  {
+    name: 'DesktopSkillRecipeStepView',
+    declaration: 'export interface DesktopSkillRecipeStepView {\n    readonly stepIndex: number;\n    readonly action: ObservationAtomicAction[\'kind\'];\n    readonly riskTier: ObservationRiskTier;\n    readonly targetSelector?: string;\n    readonly elementSelector?: {\n        readonly role?: string;\n        readonly name?: string;\n        readonly automationId?: string;\n    };\n    readonly textTemplate?: string;\n    readonly keys?: readonly string[];\n    readonly coords?: {\n        readonly x: number;\n        readonly y: number;\n    };\n    readonly expectedStateSummary?: string;\n}',
+  },
+  {
+    name: 'DesktopSkillRecipeView',
+    declaration: 'export interface DesktopSkillRecipeView {\n    readonly id: string;\n    readonly name: string;\n    readonly description: string;\n    readonly parameters: readonly string[];\n    readonly steps: readonly DesktopSkillRecipeStepView[];\n    readonly createdAt: string;\n    readonly updatedAt: string;\n}',
+  },
+  {
+    name: 'DesktopSkillReplayResult',
+    declaration: 'export interface DesktopSkillReplayResult {\n    readonly ok: boolean;\n    readonly skillId: string;\n    readonly completedSteps: number;\n    readonly totalSteps: number;\n    readonly elapsedMs: number;\n    readonly pendingR2StepIndex?: number;\n    readonly error?: string;\n}',
+  },
+  {
+    name: 'DesktopSkillStoreLike',
+    declaration: 'export interface DesktopSkillStoreLike {\n    listSkills(): Promise<readonly DesktopSkillRecipe[]>;\n    getSkill(skillId: string): Promise<DesktopSkillRecipe | null>;\n    saveSkill(recipe: DesktopSkillRecipe, confirmedByUser: boolean): Promise<DesktopSkillRecipe>;\n    deleteSkill(skillId: string): Promise<boolean>;\n    replaySkill?(skillId: string, params: Readonly<Record<string, string>>, signal: AbortSignal): Promise<DesktopSkillReplayResult>;\n}',
   },
   {
     name: 'DeveloperMessage',
@@ -9032,6 +11710,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface DeviceRevokeResult {\n    readonly state: \'revoked\' | \'partial\' | \'failed\';\n    readonly details?: JsonValue;\n}',
   },
   {
+    name: 'DiaryEntry',
+    declaration: 'export type DiaryEntry = {\n    id: string;\n    date: string;\n    text: string;\n    moodLabel: string;\n    source: string;\n    createdAt: number;\n    visibility?: \'companion-role\';\n};',
+  },
+  {
     name: 'DiffCallView',
     declaration: 'export interface DiffCallView {\n    card: \'diff\';\n    title: string;\n    diffs: FileDiff[];\n    locations?: FileLocation[];\n}',
   },
@@ -9108,8 +11790,20 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface DomainGlobalSpec<G> {\n    readonly schema: ZodType<G>;\n    readonly initial: G;\n}',
   },
   {
+    name: 'DomainHandle',
+    declaration: 'export interface DomainHandle {\n    write(value: JsonValue): void;\n    read(): JsonValue | undefined;\n    clear(): void;\n}',
+  },
+  {
     name: 'DomainImpl',
     declaration: 'export class DomainImpl {\n    readonly name: string;\n    constructor(private readonly ctx: Context, spec: DomainSpec, private readonly unit: KvUnit, records: Map<string, Map<string, unknown>>, globalValue: unknown, private readonly onClosed: () => void);\n    get global(): DomainGlobal<unknown>;\n    table(name: string): KvTable<string, unknown>;\n    close(): Promise<void>;\n}',
+  },
+  {
+    name: 'DomainOptions',
+    declaration: 'export interface DomainOptions {\n    readonly scope?: DomainScope;\n    readonly maxBytes?: number;\n    readonly inheritToSubagents?: boolean;\n    readonly rootsOnly?: boolean;\n}',
+  },
+  {
+    name: 'DomainScope',
+    declaration: 'export type DomainScope = {\n    readonly kind: \'global\';\n} | {\n    readonly kind: \'session\';\n    readonly id: SessionId;\n};',
   },
   {
     name: 'DomainSpec',
@@ -9136,6 +11830,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type DshEnvironmentKey = `${typeof DSH_ENV_PREFIX}${string}`;',
   },
   {
+    name: 'DualLayerOcrResult',
+    declaration: 'export interface DualLayerOcrResult {\n    readonly ok: boolean;\n    readonly engine?: OcrEngineKind;\n    readonly elapsedMs: number;\n    readonly fullText: string;\n    readonly lines: readonly OcrTextLine[];\n    readonly reason?: string;\n}',
+  },
+  {
+    name: 'DuplicatePruneOptions',
+    declaration: 'export interface DuplicatePruneOptions {\n    readonly minDuplicateChars?: number;\n}',
+  },
+  {
     name: 'DynamicCordisPackage',
     declaration: 'export interface DynamicCordisPackage {\n    pluginId: CordisDynamicPluginId;\n    packageId: CordisDynamicPackageId;\n    pluginRunId: CordisDynamicPluginRunId;\n    name: string;\n}',
   },
@@ -9154,6 +11856,22 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'EditGoalRequest',
     declaration: 'export interface EditGoalRequest {\n    readonly objective?: string;\n    readonly maxGoalRounds?: number;\n}',
+  },
+  {
+    name: 'EmbeddingProbeFailure',
+    declaration: 'export interface EmbeddingProbeFailure {\n    readonly ok: false;\n    readonly latencyMs: number;\n    readonly error: string;\n}',
+  },
+  {
+    name: 'EmbeddingProbeRequest',
+    declaration: 'export interface EmbeddingProbeRequest {\n    readonly provider?: string;\n    readonly endpoint: string;\n    readonly model: string;\n    readonly apiKey?: string;\n}',
+  },
+  {
+    name: 'EmbeddingProbeResult',
+    declaration: 'export type EmbeddingProbeResult = EmbeddingProbeSuccess | EmbeddingProbeFailure;',
+  },
+  {
+    name: 'EmbeddingProbeSuccess',
+    declaration: 'export interface EmbeddingProbeSuccess {\n    readonly ok: true;\n    readonly dimensions: number;\n    readonly latencyMs: number;\n    readonly endpoint: string;\n    readonly model: string;\n}',
   },
   {
     name: 'EncodedFileAttachment',
@@ -9214,6 +11932,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'EpochHeader',
     declaration: 'export interface EpochHeader {\n    config: LlmCallConfig;\n    adapterDefaults?: LlmCallConfigAdapterDefaults;\n    tools?: ToolSchema[];\n    system?: never;\n}',
+  },
+  {
+    name: 'EscalationSeverity',
+    declaration: 'export type EscalationSeverity = \'info\' | \'warning\' | \'critical\';',
+  },
+  {
+    name: 'EstimateLayer1SavingsOptions',
+    declaration: 'export interface EstimateLayer1SavingsOptions {\n    readonly duplicate?: DuplicatePruneOptions;\n    readonly staleRead?: StaleReadPruneOptions;\n    readonly search?: FoldSupersededSearchesOptions;\n    readonly aged?: AgedPruneOptions;\n}',
   },
   {
     name: 'EventLogOptions',
@@ -9376,6 +12102,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface ExecutionEnvironmentSnapshot {\n    readonly shellImpl?: ShellImplementation;\n    readonly shellVersion?: string;\n    readonly sandboxMode?: SandboxMode;\n    readonly sandboxRunner?: SandboxRunner;\n    readonly sandboxEnforcement?: SandboxEnforcement;\n}',
   },
   {
+    name: 'ExtendedActionDispatchOptions',
+    declaration: 'export interface ExtendedActionDispatchOptions {\n    readonly deliveryMode?: \'background\' | \'foreground\';\n    readonly elementToken?: string;\n    readonly snapshotId?: string;\n    readonly fromZoom?: boolean;\n    readonly multiMonitorConsented?: boolean;\n    readonly targetWindowHandle?: StableWindowHandle;\n    readonly stepDispatchOptions?: readonly BatchStepDispatchOptions[];\n    readonly mouseSpeed?: MouseSpeedProfile;\n    readonly cornerFailSafe?: boolean;\n    readonly dryRun?: boolean;\n    readonly fastPreparedTarget?: boolean;\n    readonly capturePreClickRoi?: boolean;\n    readonly traceId?: string;\n}',
+  },
+  {
+    name: 'FastControlSettingsPatch',
+    declaration: 'export interface FastControlSettingsPatch {\n    readonly mouseSpeed?: MouseSpeedProfile;\n    readonly dryRunDefault?: boolean;\n    readonly cornerFailSafe?: boolean;\n}',
+  },
+  {
+    name: 'FastMousePoint',
+    declaration: 'export interface FastMousePoint {\n    readonly x: number;\n    readonly y: number;\n}',
+  },
+  {
     name: 'FeedbackCategory',
     declaration: 'export type FeedbackCategory = \'task-result\' | \'instruction-following\' | \'product-interaction\' | \'service-stability\' | \'resource-cost\' | \'security-privacy-permission\' | \'other\';',
   },
@@ -9400,6 +12138,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface FileLocation {\n    path: string;\n    line?: number;\n}',
   },
   {
+    name: 'FileOrganizePreviewPlan',
+    declaration: 'export interface FileOrganizePreviewPlan {\n    readonly warehouseDir: string;\n    readonly items: readonly FileOrganizePreviewPlanItem[];\n    readonly skippedItems: readonly import(\'./file-organizer-rules.ts\').PetOrganizePreviewSkipItem[];\n    readonly summaryByCategory: Readonly<Record<string, number>>;\n    readonly reversibility: FileOrganizeReversibilityLevel;\n    readonly skippedCount: number;\n    readonly conflictCount: number;\n    readonly totalCount: number;\n}',
+  },
+  {
+    name: 'FileOrganizePreviewPlanItem',
+    declaration: 'export interface FileOrganizePreviewPlanItem {\n    readonly sourcePath: string;\n    readonly fileName: string;\n    readonly category: string;\n    readonly targetRelativePath: string;\n    readonly plannedDestPath: string;\n    readonly conflict: boolean;\n    readonly reason: string;\n    readonly matchedCustomRule: boolean;\n}',
+  },
+  {
+    name: 'FileOrganizeReversibilityLevel',
+    declaration: 'export type FileOrganizeReversibilityLevel = \'R1_EXACT_UNDO\';',
+  },
+  {
     name: 'FileReferenceCandidate',
     declaration: 'export interface FileReferenceCandidate {\n    path: string;\n    kind: \'file\' | \'directory\';\n}',
   },
@@ -9422,6 +12172,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'FinishReasonMap',
     declaration: 'export interface FinishReasonMap {\n    \'stop\': {\n        kind: \'stop\';\n    };\n    \'tool-calls\': {\n        kind: \'tool-calls\';\n    };\n    \'max-tokens\': {\n        kind: \'max-tokens\';\n        maxTokens?: number;\n    };\n    \'aborted\': {\n        kind: \'aborted\';\n        failure: LlmFailure;\n    };\n    \'error\': {\n        kind: \'error\';\n        failure: LlmFailure;\n    };\n}',
+  },
+  {
+    name: 'FocusedElementProbe',
+    declaration: 'export interface FocusedElementProbe {\n    readonly activeWindow?: string;\n    readonly focusedElement?: string;\n    readonly isPassword?: boolean;\n    readonly passwordCheckUncertain?: boolean;\n}',
+  },
+  {
+    name: 'FocusSignalInput',
+    declaration: 'export interface FocusSignalInput {\n    readonly explicitLevel?: AttentionFocusLevel | null;\n    readonly desktopCategory?: string | null;\n    readonly desktopPaused?: boolean;\n    readonly pauseReason?: string | null;\n    readonly continuousMinutes?: number;\n    readonly idleMs?: number;\n    readonly activeChatTurn?: boolean;\n    readonly lastChatActivityAt?: number;\n    readonly inCall?: boolean;\n    readonly dnd?: boolean;\n    readonly nowMs?: number;\n}',
+  },
+  {
+    name: 'FoldSupersededSearchesOptions',
+    declaration: 'export interface FoldSupersededSearchesOptions {\n    readonly minSearchChars?: number;\n    readonly protectRecentUserTurns?: number;\n}',
   },
   {
     name: 'ForgeActionFailure',
@@ -9916,8 +12678,56 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface GrantRecord {\n    readonly kind: \'grant\';\n    readonly payload: unknown;\n}',
   },
   {
+    name: 'GrowthEvidenceStatus',
+    declaration: 'export type GrowthEvidenceStatus = \'grounded\' | \'needs_review\' | \'demoted\';',
+  },
+  {
+    name: 'GrowthEvolutionReceipt',
+    declaration: 'export interface GrowthEvolutionReceipt {\n    requestId: string;\n    sessionId: SessionId;\n    turn: number;\n    entries: {\n        id: GrowthId;\n        sourceSeq: number;\n        revision: number;\n    }[];\n}',
+  },
+  {
+    name: 'GrowthEvolutionResult',
+    declaration: 'export interface GrowthEvolutionResult {\n    added: number;\n    traits: string[];\n    scope: GrowthEvolutionScope;\n    notRetained?: number;\n    receipt?: GrowthEvolutionReceipt;\n    interrupted?: true;\n    roots?: GrowthRootOutcome[];\n    skippedRoots?: number;\n}',
+  },
+  {
+    name: 'GrowthEvolutionScope',
+    declaration: 'export type GrowthEvolutionScope = \'current\' | \'all\';',
+  },
+  {
+    name: 'GrowthId',
+    declaration: 'export type GrowthId = Branded<\'AvenloGrowthId\'>;',
+  },
+  {
+    name: 'GrowthNodeLayer',
+    declaration: 'export type GrowthNodeLayer = \'evidence\' | \'pattern\' | \'trait\';',
+  },
+  {
+    name: 'GrowthRootOutcome',
+    declaration: 'export type GrowthRootOutcome = {\n    status: \'completed\' | \'interrupted\';\n    receipt: GrowthEvolutionReceipt;\n} | {\n    status: \'failed\' | \'skipped\';\n    sessionId: SessionId;\n};',
+  },
+  {
+    name: 'GrowthStreamKind',
+    declaration: 'export type GrowthStreamKind = \'trait\' | \'subjective_insight\';',
+  },
+  {
+    name: 'GrowthTrait',
+    declaration: 'export type GrowthTrait = {\n    id: GrowthId;\n    text: string;\n    source: string;\n    weight: number;\n    pinned: boolean;\n    enabled: boolean;\n    createdAt: number;\n    updatedAt: number;\n    layer?: GrowthNodeLayer;\n    stream?: GrowthStreamKind;\n    parentId?: GrowthId;\n    evidenceMemoryIds?: string[];\n    evidenceStatus?: GrowthEvidenceStatus;\n    invalidatedEvidenceIds?: string[];\n};',
+  },
+  {
+    name: 'GrowthUpdate',
+    declaration: 'export type GrowthUpdate = {\n    text?: string;\n    source?: string;\n    weight?: number;\n    pinned?: boolean;\n    enabled?: boolean;\n    layer?: GrowthNodeLayer;\n    stream?: GrowthStreamKind;\n    parentId?: GrowthId | null;\n    evidenceMemoryIds?: readonly string[];\n    evidenceStatus?: GrowthEvidenceStatus;\n};',
+  },
+  {
     name: 'HarnessError',
     declaration: 'export class HarnessError extends Error {\n    readonly code: string;\n    constructor(message: string, code: string, options?: ErrorOptions);\n}',
+  },
+  {
+    name: 'HomeBodyConfig',
+    declaration: 'export interface HomeBodyConfig {\n    enabled: boolean;\n    cycleStart: string;\n    cycleDays: number;\n    periodDays: number;\n    jitter: number;\n    intimacy: number;\n    note: string;\n    extraPrompt: string;\n    alwaysPrompt: string;\n    petCount?: number;\n    sootheCount?: number;\n    treatCount?: number;\n    tailSlapCount?: number;\n    firstMetAt?: number;\n}',
+  },
+  {
+    name: 'HomeSchedule',
+    declaration: 'export type HomeSchedule = {\n    wakeHour: number;\n    sleepHour: number;\n    blocks: {\n        start: number;\n        end: number;\n        text: string;\n    }[];\n    note: string;\n    evolvedAt: number;\n    updatedAt: number;\n    source?: string;\n    visibility?: \'companion-role\';\n};',
   },
   {
     name: 'HookBudget',
@@ -10600,6 +13410,86 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type JsonValue = null | boolean | number | string | JsonValue[] | {\n    [key: string]: JsonValue;\n};',
   },
   {
+    name: 'KnowledgeFileDetail',
+    declaration: 'export interface KnowledgeFileDetail {\n    readonly libraryId?: string;\n    readonly libraryName?: string;\n    readonly revisionId?: string;\n    readonly sha256?: string;\n    readonly path: string;\n    readonly ragflowDocumentId?: string;\n    readonly format: KnowledgeFileFormat;\n    readonly size: number;\n    readonly status: KnowledgeFileStatus | \'oversize\' | \'pending\' | \'processing\' | \'cancelled\';\n    readonly chunkCount: number;\n    readonly embeddingModelKey?: string;\n    readonly diagnostic?: string;\n    readonly blankPages?: readonly number[];\n}',
+  },
+  {
+    name: 'KnowledgeFileDiagnostic',
+    declaration: 'export interface KnowledgeFileDiagnostic {\n    readonly path: string;\n    readonly diagnostic: string;\n}',
+  },
+  {
+    name: 'KnowledgeFileFormat',
+    declaration: 'export type KnowledgeFileFormat = \'pdf\' | \'docx\' | \'pptx\' | \'xlsx\' | \'csv\' | \'tsv\' | \'text\';',
+  },
+  {
+    name: 'KnowledgeFilePage',
+    declaration: 'export interface KnowledgeFilePage {\n    readonly total: number;\n    readonly offset: number;\n    readonly undocumentedOversizedCount: number;\n    readonly items: readonly KnowledgeFileDetail[];\n}',
+  },
+  {
+    name: 'KnowledgeFileStatus',
+    declaration: 'export type KnowledgeFileStatus = \'indexed\' | \'ocr_required\' | \'unsupported\' | \'error\';',
+  },
+  {
+    name: 'KnowledgeIndexedFile',
+    declaration: 'export interface KnowledgeIndexedFile {\n    readonly libraryId?: string;\n    readonly libraryName?: string;\n    readonly path: string;\n    readonly format: KnowledgeFileFormat;\n    readonly chunkCount: number;\n}',
+  },
+  {
+    name: 'KnowledgeLibrarySummary',
+    declaration: 'export interface KnowledgeLibrarySummary {\n    readonly id: string;\n    readonly name: string;\n    readonly fileCount: number;\n    readonly indexedFileCount: number;\n    readonly totalChunks: number;\n    readonly lastSyncedAt: string | null;\n    readonly attachedWorkspaceIds: readonly string[];\n    readonly linkedFolders?: readonly string[];\n}',
+  },
+  {
+    name: 'KnowledgeLocalPdfOcrStatus',
+    declaration: 'export interface KnowledgeLocalPdfOcrStatus {\n    readonly source: \'custom\' | \'bundled\' | \'none\';\n    readonly bundledAvailable: boolean;\n}',
+  },
+  {
+    name: 'KnowledgeOcrCheckItem',
+    declaration: 'export interface KnowledgeOcrCheckItem {\n    readonly name: string;\n    readonly kind: \'package\' | \'model\' | \'engine\';\n    readonly expected: string;\n    readonly status: \'ok\' | \'missing\' | \'version_mismatch\' | \'corrupt\' | \'failed\' | \'skipped\';\n    readonly actual?: string;\n}',
+  },
+  {
+    name: 'KnowledgeOcrInspectionResult',
+    declaration: 'export interface KnowledgeOcrInspectionResult {\n    readonly ready: boolean;\n    readonly items: readonly KnowledgeOcrCheckItem[];\n    readonly failureReason?: \'invalid_paths\' | \'runtime_missing\' | \'model_dir_missing\' | \'timeout\' | \'subprocess_crashed\' | \'engine_init_failed\';\n}',
+  },
+  {
+    name: 'KnowledgePdfCitation',
+    declaration: 'export interface KnowledgePdfCitation {\n    readonly workspaceId: string;\n    readonly libraryId?: string;\n    readonly libraryName?: string;\n    readonly revisionId: string;\n    readonly path: string;\n    readonly sha256: string;\n    readonly page: number;\n    readonly format: \'pdf\';\n}',
+  },
+  {
+    name: 'KnowledgeSearchFilter',
+    declaration: 'export interface KnowledgeSearchFilter {\n    readonly libraryId?: string;\n    readonly pathPrefix?: string;\n    readonly formats?: readonly KnowledgeFileFormat[];\n}',
+  },
+  {
+    name: 'KnowledgeSearchHit',
+    declaration: 'export interface KnowledgeSearchHit {\n    readonly libraryId?: string;\n    readonly libraryName?: string;\n    readonly revisionId?: string;\n    readonly path: string;\n    readonly format: KnowledgeFileFormat;\n    readonly sha256?: string;\n    readonly source?: RagflowSource;\n    readonly page?: number;\n    readonly endPage?: number;\n    readonly ocr?: true;\n    readonly section?: string;\n    readonly tableHeader?: string;\n    readonly startLine?: number;\n    readonly endLine?: number;\n    readonly score: number;\n    readonly snippet: string;\n}',
+  },
+  {
+    name: 'KnowledgeSearchResponse',
+    declaration: 'export interface KnowledgeSearchResponse {\n    readonly unavailableUpdates?: readonly KnowledgeFileDiagnostic[];\n    readonly supportingHits?: readonly KnowledgeSearchHit[];\n    readonly avenloKnowledgeCitations?: readonly KnowledgePdfCitation[];\n    readonly bailianEmbeddingFailed?: true;\n    readonly reranked?: true;\n    readonly rerankDegraded?: true;\n    readonly workspaceRoot: string;\n    readonly autoSynced: boolean;\n    readonly totalHits: number;\n    readonly hits: readonly KnowledgeSearchHit[];\n    readonly retrievalMode?: \'lexical\' | \'vector\' | \'hybrid\';\n}',
+  },
+  {
+    name: 'KnowledgeStatus',
+    declaration: 'export interface KnowledgeStatus {\n    readonly raglite?: true;\n    readonly ragflow?: RagflowKnowledgeStatus;\n    readonly workspaceRoot: string;\n    readonly workspaceHash: string;\n    readonly attachedLibraryIds?: readonly string[];\n    readonly defaultLibraryId?: string | null;\n    readonly libraries?: readonly KnowledgeStatusLibrary[];\n    readonly indexedFileCount: number;\n    readonly indexedFiles?: readonly KnowledgeIndexedFile[];\n    readonly ocrRequiredFiles: readonly KnowledgeFileDiagnostic[];\n    readonly errorFiles: readonly KnowledgeFileDiagnostic[];\n    readonly skippedLargeFiles: number;\n    readonly totalChunks: number;\n    readonly lastSyncedAt: string | null;\n}',
+  },
+  {
+    name: 'KnowledgeStatusLibrary',
+    declaration: 'export interface KnowledgeStatusLibrary {\n    readonly id: string;\n    readonly name: string;\n    readonly indexedFileCount: number;\n    readonly totalChunks: number;\n}',
+  },
+  {
+    name: 'KnowledgeSyncSummary',
+    declaration: 'export interface KnowledgeSyncSummary {\n    readonly ragflow?: RagflowKnowledgeStatus;\n    readonly bailianEmbeddingFailed?: true;\n    readonly workspaceRoot: string;\n    readonly workspaceHash: string;\n    readonly added: readonly string[];\n    readonly updated: readonly string[];\n    readonly removed: readonly string[];\n    readonly unchangedCount: number;\n    readonly ocrRequired: readonly KnowledgeFileDiagnostic[];\n    readonly errors: readonly KnowledgeFileDiagnostic[];\n    readonly skippedLargeFiles: number;\n    readonly indexedFileCount: number;\n    readonly indexedFiles?: readonly KnowledgeIndexedFile[];\n    readonly totalChunks: number;\n    readonly syncedAt: string;\n}',
+  },
+  {
+    name: 'KnowledgeUploadErrorCode',
+    declaration: 'export type KnowledgeUploadErrorCode = \'knowledge/workspace-unavailable\' | \'knowledge/invalid-name\' | \'knowledge/unsupported-format\' | \'knowledge/file-too-large\' | \'knowledge/empty-file\' | \'knowledge/name-conflict\' | \'knowledge/upload-cancelled\' | \'knowledge/upload-failed\' | \'knowledge/ragflow-unavailable\' | \'knowledge/version-conflict\';',
+  },
+  {
+    name: 'KnowledgeUploadReceipt',
+    declaration: 'export interface KnowledgeUploadReceipt {\n    readonly path: string;\n    readonly size: number;\n    readonly bailianEmbeddingFailed?: true;\n    readonly file: KnowledgeFileDetail | null;\n    readonly ragflow?: {\n        readonly state: \'submitted\' | \'upload_failed\' | \'parse_not_started\' | \'name_conflict\';\n        readonly documentId?: string;\n        readonly message?: string;\n    };\n}',
+  },
+  {
+    name: 'KnowledgeUploadResult',
+    declaration: 'export type KnowledgeUploadResult = {\n    readonly ok: true;\n    readonly value: KnowledgeUploadReceipt;\n} | {\n    readonly ok: false;\n    readonly error: {\n        readonly code: KnowledgeUploadErrorCode;\n        readonly message: string;\n        readonly details: Readonly<Record<string, never>>;\n    };\n};',
+  },
+  {
     name: 'KnownSubagentCatalogFields',
     declaration: 'export type KnownSubagentCatalogFields = {\n    readonly mode: \'one-shot\';\n    readonly label?: string;\n} | {\n    readonly mode: \'external\';\n    readonly label?: string;\n    readonly name?: string;\n} | {\n    readonly mode: \'continuable\';\n    readonly label: string;\n    readonly name?: string;\n};',
   },
@@ -10620,8 +13510,48 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface KvUnitDescriptor {\n    readonly name: string;\n    readonly version: number;\n    readonly tables: readonly string[];\n    readonly hasGlobal: boolean;\n    readonly layout?: \'single\' | \'per-record\';\n    readonly compatibleVersions?: readonly number[];\n}',
   },
   {
+    name: 'L1ConnectorAction',
+    declaration: 'export interface L1ConnectorAction {\n    readonly connector: \'wincom\' | \'win11_mcp\';\n    readonly operation: string;\n    readonly target?: string;\n    readonly params: Readonly<Record<string, unknown>>;\n}',
+  },
+  {
+    name: 'L1ConnectorProvider',
+    declaration: 'export interface L1ConnectorProvider {\n    readonly id: string;\n    supports(action: L1ConnectorAction): boolean;\n    execute(action: L1ConnectorAction, signal: AbortSignal): Promise<L1ConnectorResult>;\n    dispose?(): void;\n}',
+  },
+  {
+    name: 'L1ConnectorResult',
+    declaration: 'export interface L1ConnectorResult {\n    readonly ok: boolean;\n    readonly handled: boolean;\n    readonly data?: Readonly<Record<string, unknown>>;\n    readonly error?: string;\n}',
+  },
+  {
+    name: 'Layer1SavingsByPass',
+    declaration: 'export interface Layer1SavingsByPass {\n    readonly dedupChars: number;\n    readonly staleReadChars: number;\n    readonly searchChars: number;\n    readonly agedMaskChars: number;\n}',
+  },
+  {
+    name: 'Layer1SavingsEstimate',
+    declaration: 'export interface Layer1SavingsEstimate {\n    readonly totalCharsSaved: number;\n    readonly candidateSeqs: number;\n    readonly byPass: Layer1SavingsByPass;\n}',
+  },
+  {
+    name: 'LifeCommand',
+    declaration: 'export type LifeCommand = {\n    kind: \'settings\';\n    settings: Partial<LifeSettings>;\n} | {\n    kind: \'diary\';\n    date: string;\n    text: string;\n    moodLabel?: string;\n} | {\n    kind: \'diary-edit\';\n    id: string;\n    date: string;\n    text: string;\n    moodLabel?: string;\n    expectedText: string;\n    expectedDate?: string;\n    expectedMoodLabel?: string;\n} | {\n    kind: \'review\';\n    period: Review[\'kind\'];\n    date: string;\n    text: string;\n} | {\n    kind: \'promise\';\n    text: string;\n    dueAt?: number;\n} | {\n    kind: \'promise-status\';\n    id: string;\n    status: \'done\' | \'missed\';\n} | {\n    kind: \'promise-remove\';\n    id: string;\n} | {\n    kind: \'schedule\';\n    wakeHour: number;\n    sleepHour: number;\n    note: string;\n    blocks?: HomeSchedule[\'blocks\'];\n    expectedBlocks?: HomeSchedule[\'blocks\'];\n} | {\n    kind: \'dayplan\';\n    date: string;\n    title: string;\n    mood: string;\n    items: DayPlanItem[];\n    dayType?: string;\n    hint?: string;\n    expected?: DayPlan | null;\n};',
+  },
+  {
+    name: 'LifeHistoryTarget',
+    declaration: 'export type LifeHistoryTarget = {\n    kind: \'diary\';\n    entry: Pick<DiaryEntry, \'id\' | \'date\' | \'text\' | \'moodLabel\' | \'createdAt\'>;\n} | {\n    kind: \'review\';\n    entry: Pick<Review, \'kind\' | \'key\' | \'text\' | \'createdAt\'>;\n};',
+  },
+  {
+    name: 'LifeOverview',
+    declaration: 'export type LifeOverview = {\n    settings: LifeSettings;\n    diary: DiaryEntry[];\n    reviews: Review[];\n    promises: PromiseItem[];\n    schedule: HomeSchedule;\n    today: DayPlan | null;\n    tomorrow: DayPlan | null;\n    history: DayPlan[];\n};',
+  },
+  {
+    name: 'LifeSettings',
+    declaration: 'export type LifeSettings = {\n    moodEnabled: boolean;\n    diaryEnabled: boolean;\n    diaryHour: number;\n    reviewEnabled: boolean;\n    reviewWeeklyDay: number;\n    reviewMonthlyDay: number;\n    promiseEnabled: boolean;\n    scheduleEnabled: boolean;\n    scheduleEvolveHours: number;\n    dayplanEnabled: boolean;\n    dayplanHour: number;\n    autoScheduleEnabled?: boolean;\n    autoScheduleSessionId?: string | null;\n    teachingStyle?: import(\'./types.ts\').CompanionTeachingStyle;\n    proactiveEnabled?: boolean;\n    proactiveVoiceEnabled?: boolean;\n    proactiveVoiceHotkey?: string;\n    proactiveDailyMaxTurns?: number;\n    proactiveDailyMaxTokens?: number;\n};',
+  },
+  {
     name: 'ListBundlesOptions',
     declaration: 'export interface ListBundlesOptions {\n    readonly names?: readonly string[];\n}',
+  },
+  {
+    name: 'ListEscalationsOptions',
+    declaration: 'export interface ListEscalationsOptions {\n    readonly includeSuspended?: boolean;\n}',
   },
   {
     name: 'ListVersionsOptions',
@@ -10728,8 +13658,36 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface LocalAtInput {\n    readonly date: string;\n    readonly time: string;\n    readonly time_zone: string;\n}',
   },
   {
+    name: 'LocalEmbeddingCandidate',
+    declaration: 'export interface LocalEmbeddingCandidate {\n    readonly runtime: LocalEmbeddingRuntimeKind;\n    readonly endpoint: string;\n    readonly model: string;\n    readonly displayName: string;\n}',
+  },
+  {
+    name: 'LocalEmbeddingProbeNoEmbeddingModel',
+    declaration: 'export interface LocalEmbeddingProbeNoEmbeddingModel {\n    readonly status: \'reachable-no-embedding-model\';\n    readonly runtime: LocalEmbeddingRuntimeKind;\n    readonly baseUrl: string;\n    readonly endpoint: string;\n    readonly discoveredModels: readonly string[];\n}',
+  },
+  {
+    name: 'LocalEmbeddingProbeOutcome',
+    declaration: 'export type LocalEmbeddingProbeOutcome = LocalEmbeddingProbeReady | LocalEmbeddingProbeNoEmbeddingModel | LocalEmbeddingProbeUnreachable;',
+  },
+  {
+    name: 'LocalEmbeddingProbeReady',
+    declaration: 'export interface LocalEmbeddingProbeReady {\n    readonly status: \'ready\';\n    readonly runtime: LocalEmbeddingRuntimeKind;\n    readonly baseUrl: string;\n    readonly endpoint: string;\n    readonly models: readonly LocalEmbeddingCandidate[];\n}',
+  },
+  {
+    name: 'LocalEmbeddingProbeUnreachable',
+    declaration: 'export interface LocalEmbeddingProbeUnreachable {\n    readonly status: \'unreachable\';\n    readonly runtime: LocalEmbeddingRuntimeKind;\n    readonly baseUrl: string;\n    readonly reason: string;\n}',
+  },
+  {
+    name: 'LocalEmbeddingRuntimeKind',
+    declaration: 'export type LocalEmbeddingRuntimeKind = \'ollama\' | \'lmstudio\' | \'openai-compatible\';',
+  },
+  {
     name: 'LocalizedText',
     declaration: 'export type LocalizedText = string | {\n    readonly en: string;\n    readonly [locale: string]: string;\n};',
+  },
+  {
+    name: 'LocalObservationBackendOptions',
+    declaration: 'export interface LocalObservationBackendOptions {\n    readonly platform?: NodeJS.Platform;\n    readonly enableControl?: boolean | (() => boolean);\n    readonly windowListLimit?: number;\n    readonly commandTimeoutMs?: number;\n    readonly screenshotTimeoutMs?: number;\n    readonly maxScreenshotDimension?: number;\n    readonly delegate?: ObservationBackend;\n    readonly idleTimeoutMs?: number;\n    readonly loadCuaDriver?: () => Promise<CuaDriverModule>;\n    readonly groundingEndpoint?: string;\n    readonly mouseSpeed?: MouseSpeedProfile | (() => MouseSpeedProfile);\n    readonly cornerFailSafe?: boolean | (() => boolean);\n}',
   },
   {
     name: 'LogExporterOptions',
@@ -10956,6 +13914,218 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type McpServerRegistration = Omit<EntryInput, \'enabled\'>;',
   },
   {
+    name: 'MemoryAttentionItem',
+    declaration: 'export interface MemoryAttentionItem {\n    readonly id: MemoryId;\n    readonly status: \'stale_suspect\' | \'needs_reverify\';\n    readonly text: string;\n    readonly domain: MemoryDomain;\n    readonly createdAt: string;\n}',
+  },
+  {
+    name: 'MemoryBeliefState',
+    declaration: 'export interface MemoryBeliefState {\n    readonly confidence: number;\n    readonly supportingEvidence: number;\n    readonly refutingEvidence: number;\n    readonly conditions?: readonly string[];\n    readonly updatedAt?: string;\n}',
+  },
+  {
+    name: 'MemoryCardEditDiff',
+    declaration: 'export interface MemoryCardEditDiff {\n    readonly id: MemoryId;\n    readonly cardPath: string;\n    readonly kind: \'modified\' | \'deleted\';\n    readonly oldText: string;\n    readonly newText?: string;\n    readonly blockedReason?: string;\n}',
+  },
+  {
+    name: 'MemoryCardScanReport',
+    declaration: 'export interface MemoryCardScanReport {\n    readonly scannedFiles: number;\n    readonly diffs: readonly MemoryCardEditDiff[];\n    readonly bulkDeleteTripped: boolean;\n    readonly deletedRatio: number;\n    readonly readOnlyExport?: boolean;\n}',
+  },
+  {
+    name: 'MemoryCategory',
+    declaration: 'export type MemoryCategory = \'user_fact\' | \'ai_background\' | \'shared_experience\';',
+  },
+  {
+    name: 'MemoryCodeDriftedItem',
+    declaration: 'export interface MemoryCodeDriftedItem {\n    readonly id: MemoryId;\n    readonly text: string;\n    readonly domain: MemoryDomain;\n    readonly scopeKind: MemoryScope[\'kind\'];\n    readonly missingPaths: readonly string[];\n}',
+  },
+  {
+    name: 'MemoryConsolidateResult',
+    declaration: 'export interface MemoryConsolidateResult {\n    committed: {\n        id: string;\n        text: string;\n        sourceRefs: string[];\n    }[];\n    drafts: {\n        id: string;\n        text: string;\n        reason: string;\n    }[];\n    skippedReason?: string;\n    hygieneSummary?: {\n        readonly score: number;\n        readonly stagedMergeDrafts: number;\n        readonly duplicateClusters: number;\n        readonly contradictions: number;\n        readonly attentionItems: number;\n        readonly flakyProceduralCount?: number;\n        readonly flakyProceduralIds?: readonly MemoryId[];\n    };\n}',
+  },
+  {
+    name: 'MemoryContextCondition',
+    declaration: 'export type MemoryContextCondition = typeof MEMORY_CONTEXT_CONDITIONS[number];',
+  },
+  {
+    name: 'MemoryContradictionPair',
+    declaration: 'export interface MemoryContradictionPair {\n    readonly key: string;\n    readonly olderId: MemoryId;\n    readonly newerId: MemoryId;\n    readonly olderText: string;\n    readonly newerText: string;\n    readonly reason: \'slot-conflict\' | \'polarity-conflict\';\n    readonly signal: string;\n}',
+  },
+  {
+    name: 'MemoryCue',
+    declaration: 'export interface MemoryCue {\n    readonly id: string;\n    readonly sessionId: SessionId;\n    readonly seq: number;\n    readonly snippet: string;\n    readonly kind: MemoryCueKind;\n    readonly salience: number;\n    readonly at: string;\n    readonly consolidated: boolean;\n}',
+  },
+  {
+    name: 'MemoryCueKind',
+    declaration: 'export type MemoryCueKind = \'preference\' | \'experience\' | \'affect\' | \'blocker\' | \'promise\';',
+  },
+  {
+    name: 'MemoryDecision',
+    declaration: 'export interface MemoryDecision {\n    approve: readonly MemoryId[];\n    reject: readonly MemoryId[];\n}',
+  },
+  {
+    name: 'MemoryDomain',
+    declaration: 'export type MemoryDomain = typeof MEMORY_DOMAINS[number];',
+  },
+  {
+    name: 'MemoryDraft',
+    declaration: 'export interface MemoryDraft extends MemoryProposal {\n    id: MemoryId;\n    createdAt: string;\n    draftReason?: \'sensitive\' | \'conflict\' | \'scope-upgrade\' | \'unverified-paraphrase\' | \'cautious\' | \'concurrent-conflict\' | \'subagent-proposal\' | \'oscillation-frozen\' | \'tool-derived\' | \'dream-hygiene\';\n    effectClosureHash?: string;\n    conflictPeerIds?: readonly MemoryId[];\n}',
+  },
+  {
+    name: 'MemoryDreamHygieneResult',
+    declaration: 'export interface MemoryDreamHygieneResult {\n    readonly report: MemoryHealthReport;\n    readonly stagedDrafts: readonly {\n        readonly id: MemoryId;\n        readonly text: string;\n        readonly mergeIds: readonly MemoryId[];\n    }[];\n    readonly skippedExisting: number;\n    readonly flakyProceduralIds?: readonly MemoryId[];\n    readonly expiredShortTermIds?: readonly MemoryId[];\n}',
+  },
+  {
+    name: 'MemoryDuplicateCluster',
+    declaration: 'export interface MemoryDuplicateCluster {\n    readonly key: string;\n    readonly canonicalId: MemoryId;\n    readonly memberIds: readonly MemoryId[];\n    readonly previews: readonly {\n        readonly id: MemoryId;\n        readonly text: string;\n    }[];\n    readonly similarity: number;\n    readonly reason: \'exact\' | \'slot\' | \'near-duplicate\';\n    readonly suggestedMergedText: string;\n}',
+  },
+  {
+    name: 'MemoryEmbeddingMode',
+    declaration: 'export type MemoryEmbeddingMode = typeof MEMORY_EMBEDDING_MODES[number];',
+  },
+  {
+    name: 'MemoryEvolution',
+    declaration: 'export interface MemoryEvolution {\n    id: string;\n    at: string;\n    kind: \'replace\' | \'merge\' | \'expire\' | \'undo\';\n    oldIds: MemoryId[];\n    newIds: MemoryId[];\n    summary: string;\n    before: MemoryRecord[];\n    guards: MemoryRecord[];\n    undoOf?: string;\n}',
+  },
+  {
+    name: 'MemoryEvolutionView',
+    declaration: 'export interface MemoryEvolutionView extends MemoryEvolution {\n    undone: boolean;\n    undoBlocked?: boolean;\n    after?: MemoryRecord[];\n}',
+  },
+  {
+    name: 'MemoryFlakyProcedureItem',
+    declaration: 'export interface MemoryFlakyProcedureItem {\n    readonly id: MemoryId;\n    readonly text: string;\n    readonly domain: MemoryDomain;\n    readonly utilityScore: number;\n}',
+  },
+  {
+    name: 'MemoryFsrsState',
+    declaration: 'export interface MemoryFsrsState {\n    readonly difficulty: number;\n    readonly stabilityDays: number;\n    readonly lastReviewedAt: string;\n    readonly nextReviewAt: string;\n    readonly reps: number;\n    readonly lapses: number;\n    readonly verifiedIntervals: number;\n}',
+  },
+  {
+    name: 'MemoryHealthGrade',
+    declaration: 'export type MemoryHealthGrade = \'healthy\' | \'attention\' | \'rot_risk\';',
+  },
+  {
+    name: 'MemoryHealthReport',
+    declaration: 'export interface MemoryHealthReport {\n    readonly generatedAt: string;\n    readonly score: number;\n    readonly grade: MemoryHealthGrade;\n    readonly summary: {\n        readonly activeCount: number;\n        readonly coreCoveredCount: number;\n        readonly indexedOverflowCount: number;\n        readonly topicBucketCount: number;\n        readonly duplicateClusterCount: number;\n        readonly contradictionCount: number;\n        readonly attentionCount: number;\n        readonly rotCandidateCount: number;\n        readonly flakyProceduralCount?: number;\n        readonly codeDriftedCount?: number;\n    };\n    readonly duplicates: readonly MemoryDuplicateCluster[];\n    readonly contradictions: readonly MemoryContradictionPair[];\n    readonly needsAttention: readonly MemoryAttentionItem[];\n    readonly rotCandidates: readonly MemoryRotCandidate[];\n    readonly flakyProcedures?: readonly MemoryFlakyProcedureItem[];\n    readonly codeDrifted?: readonly MemoryCodeDriftedItem[];\n    readonly topicBuckets: readonly MemoryTopicBucketSummary[];\n    readonly rippleAlerts?: readonly CausalRippleAlert[];\n}',
+  },
+  {
+    name: 'MemoryId',
+    declaration: 'export type MemoryId = Branded<\'AvenloMemoryId\'>;',
+  },
+  {
+    name: 'MemoryKind',
+    declaration: 'export type MemoryKind = typeof MEMORY_KINDS[number];',
+  },
+  {
+    name: 'MemoryLedgerReport',
+    declaration: 'export interface MemoryLedgerReport {\n    ok: boolean;\n    records: number;\n    drafts: number;\n    evolutions: number;\n    issues: string[];\n}',
+  },
+  {
+    name: 'MemoryMastery',
+    declaration: 'export type MemoryMastery = typeof MEMORY_MASTERIES[number];',
+  },
+  {
+    name: 'MemoryOverview',
+    declaration: 'export interface MemoryOverview {\n    storageDir?: string;\n    recallMode?: \'keyword\' | \'hybrid-configured\';\n    embeddingMode?: MemoryEmbeddingMode;\n    bailianAuthorized?: boolean;\n    remoteAuthorized?: boolean;\n    recallStrategy?: MemoryRecallStrategy;\n    preferences?: MemoryPreference[];\n    pending: MemoryDraft[];\n    approved: MemoryRecord[];\n    pendingTotal: number;\n    approvedTotal: number;\n    historyTotal: number;\n    evolutionTotal: number;\n    pendingPage: number;\n    approvedPage: number;\n    historyPage: number;\n    evolutionPage: number;\n    pendingPages: number;\n    approvedPages: number;\n    historyPages: number;\n    evolutionPages: number;\n    history: MemoryRecord[];\n    evolutions: MemoryEvolutionView[];\n    recent: RecentNote[];\n    cautious: boolean;\n    emergentScenes?: readonly MemorySceneSummary[];\n    rippleAlerts?: readonly CausalRippleAlert[];\n    epistemicStatus?: \'GROUNDED_HIGH\' | \'CONFLICTING_EVIDENCE\' | \'FORGOTTEN_TOMBSTONE\' | \'LOW_EVIDENCE_ABSTAIN\';\n}',
+  },
+  {
+    name: 'MemoryOwnerCommand',
+    declaration: 'export type MemoryOwnerCommand = {\n    kind: \'remember\';\n    category: MemoryCategory;\n    text: string;\n    scope?: MemoryScope;\n    expiresAt?: string;\n} | {\n    kind: \'correct\';\n    id: MemoryId;\n    text: string;\n    expiresAt?: string;\n} | {\n    kind: \'changeScope\';\n    id: MemoryId;\n    scope: MemoryScope;\n} | {\n    kind: \'forget\';\n    ids: MemoryId[];\n} | {\n    kind: \'review\';\n    approveIds: MemoryId[];\n    rejectIds: MemoryId[];\n} | {\n    kind: \'undo\';\n    id: string;\n} | {\n    kind: \'cautious\';\n    enabled: boolean;\n};',
+  },
+  {
+    name: 'MemoryOwnerFilter',
+    declaration: 'export type MemoryOwnerFilter = \'all\' | MemoryScope[\'kind\'];',
+  },
+  {
+    name: 'MemoryOwnerPlan',
+    declaration: 'export interface MemoryOwnerPlan {\n    id: string;\n    requiresConfirmation: boolean;\n    summary: string;\n    before: MemoryRecord[];\n    after: MemoryProposal[];\n    command: MemoryOwnerCommand;\n}',
+  },
+  {
+    name: 'MemoryOwnerQuery',
+    declaration: 'export interface MemoryOwnerQuery {\n    text: string;\n    source: \'all\' | \'conversation\' | \'manual\';\n    category?: MemoryCategory | \'all\';\n    domain?: MemoryDomain | \'all\';\n    mastery?: MemoryMastery | \'all\';\n    filePath?: string;\n    historyStatus?: MemoryRecord[\'status\'] | \'all\';\n    scene?: string;\n    tier?: MemoryTier | \'all\';\n}',
+  },
+  {
+    name: 'MemoryOwnerResult',
+    declaration: 'export interface MemoryOwnerResult {\n    write?: MemoryWriteResult;\n    forgotten?: MemoryId[];\n    decision?: MemoryDecision;\n    restored?: MemoryRecord[];\n    enabled?: boolean;\n}',
+  },
+  {
+    name: 'MemoryOwnerSource',
+    declaration: 'export interface MemoryOwnerSource {\n    kind: \'owner-ui\';\n    operationId: string;\n    detail: string;\n    nature: \'reported\';\n}',
+  },
+  {
+    name: 'MemoryPetDigestItem',
+    declaration: 'export interface MemoryPetDigestItem {\n    readonly id: string;\n    readonly kind: \'habit\' | \'topic\' | \'promise\';\n    readonly category: MemoryCategory | \'cue\';\n    readonly text: string;\n    readonly summary: string;\n    readonly updatedAt: string;\n}',
+  },
+  {
+    name: 'MemoryPetDigestOptions',
+    declaration: 'export interface MemoryPetDigestOptions {\n    readonly maxItems?: number;\n    readonly windowDays?: number;\n}',
+  },
+  {
+    name: 'MemoryPreference',
+    declaration: 'export interface MemoryPreference {\n    factId: MemoryId;\n    pinned: boolean;\n    importance: number;\n    updatedAt: string;\n}',
+  },
+  {
+    name: 'MemoryPreferenceUpdate',
+    declaration: 'export interface MemoryPreferenceUpdate {\n    pinned?: boolean;\n    importance?: number;\n}',
+  },
+  {
+    name: 'MemoryProposal',
+    declaration: 'export interface MemoryProposal {\n    category: MemoryCategory;\n    text: string;\n    source: MemorySource;\n    replaces?: MemoryId;\n    derivedFrom?: readonly MemoryId[];\n    merge?: readonly MemoryId[];\n    scope?: MemoryScope;\n    expiresAt?: string;\n    domain?: MemoryDomain;\n    kind?: MemoryKind;\n    topic?: string;\n    mastery?: MemoryMastery;\n    tags?: readonly string[];\n    globs?: readonly string[];\n    readonly anchoredPaths?: readonly string[];\n    artifactRef?: string;\n    facets?: readonly string[];\n    contextCondition?: MemoryContextCondition;\n    trustTier?: MemoryTrustTier;\n    slotKey?: string;\n    transferability?: \'portable\' | \'workspace_bound\';\n    bodyRef?: string;\n    bodySha256?: string;\n    fsrs?: MemoryFsrsState;\n    proceduralSkill?: ProceduralSkillSpec;\n    beliefState?: MemoryBeliefState;\n    scene?: string;\n    occurredFrom?: string;\n    occurredTo?: string;\n    tier?: MemoryTier;\n    reusableKind?: MemoryReusableKind;\n    reuseCount?: number;\n    valueScore?: number;\n    sourceIds?: readonly MemoryId[];\n    conflictGroupId?: string;\n    evolutionIntent?: \'change\' | \'correct\';\n}',
+  },
+  {
+    name: 'MemoryRecallStrategy',
+    declaration: 'export type MemoryRecallStrategy = typeof MEMORY_RECALL_STRATEGIES[number];',
+  },
+  {
+    name: 'MemoryRecord',
+    declaration: 'export interface MemoryRecord extends MemoryDraft {\n    scope: MemoryScope;\n    lastUsedAt: string;\n    useCount: number;\n    historyFrom?: readonly MemoryId[];\n    factId: MemoryId;\n    status: \'active\' | \'superseded\' | \'deleted\' | \'invalidated\' | \'expired\' | \'needs_reverify\' | \'stale_suspect\';\n    approvedBy: string;\n    supersededBy?: MemoryId;\n    invalidatedBy?: MemoryId;\n    serialNo?: number;\n    validFrom?: string;\n    validTo?: string;\n    txId?: string;\n    supersededAt?: string;\n}',
+  },
+  {
+    name: 'MemoryReusableKind',
+    declaration: 'export type MemoryReusableKind = typeof MEMORY_REUSABLE_KINDS[number];',
+  },
+  {
+    name: 'MemoryRevertResult',
+    declaration: 'export interface MemoryRevertResult {\n    readonly kind: \'undo\' | \'forget\';\n    readonly restored: MemoryRecord[];\n    readonly affectedIds: MemoryId[];\n}',
+  },
+  {
+    name: 'MemoryRotCandidate',
+    declaration: 'export interface MemoryRotCandidate {\n    readonly id: MemoryId;\n    readonly text: string;\n    readonly domain: MemoryDomain;\n    readonly scopeKind: MemoryScope[\'kind\'];\n    readonly retention: number;\n    readonly idleDays: number;\n    readonly useCount: number;\n    readonly reason: \'low-retention\' | \'stale-session\';\n}',
+  },
+  {
+    name: 'MemorySceneSummary',
+    declaration: 'export interface MemorySceneSummary {\n    readonly id: string;\n    readonly label: string;\n    readonly count: number;\n    readonly recordIds: readonly MemoryId[];\n    readonly topTags: readonly string[];\n    readonly latestUpdatedAt: string;\n}',
+  },
+  {
+    name: 'MemoryScope',
+    declaration: 'export type MemoryScope = {\n    kind: \'global\';\n} | {\n    kind: \'workspace\';\n    workspaceId: WorkspaceId;\n} | {\n    kind: \'session\';\n    sessionId: SessionId;\n};',
+  },
+  {
+    name: 'MemorySessionSource',
+    declaration: 'export interface MemorySessionSource {\n    kind?: \'session\';\n    sessionId: SessionId;\n    seqs: readonly number[];\n    detail: string;\n    nature: \'reported\' | \'observed\' | \'fictional\';\n}',
+  },
+  {
+    name: 'MemorySource',
+    declaration: 'export type MemorySource = MemorySessionSource | MemoryOwnerSource | MemorySubagentProposalSource;',
+  },
+  {
+    name: 'MemorySubagentProposalSource',
+    declaration: 'export interface MemorySubagentProposalSource {\n    kind: \'subagent-proposal\';\n    rootSessionId: SessionId;\n    subagentSessionId: SessionId;\n    proposalId: string;\n    baseCommitSeq: number;\n    detail: string;\n    nature: \'reported\' | \'observed\';\n    evidenceRefs?: readonly string[];\n    taintedByExternal?: boolean;\n}',
+  },
+  {
+    name: 'MemoryTier',
+    declaration: 'export type MemoryTier = typeof MEMORY_TIERS[number];',
+  },
+  {
+    name: 'MemoryTopicBucketSummary',
+    declaration: 'export interface MemoryTopicBucketSummary {\n    readonly bucket: string;\n    readonly domain: MemoryDomain;\n    readonly count: number;\n    readonly coreCount: number;\n    readonly hint: string;\n}',
+  },
+  {
+    name: 'MemoryTrustTier',
+    declaration: 'export type MemoryTrustTier = typeof MEMORY_TRUST_TIERS[number];',
+  },
+  {
+    name: 'MemoryWriteResult',
+    declaration: 'export interface MemoryWriteResult {\n    state: \'active\' | \'draft\';\n    record?: MemoryRecord;\n    draft?: MemoryDraft;\n    duplicate?: boolean;\n}',
+  },
+  {
     name: 'Mergeability',
     declaration: 'export type Mergeability = \'mergeable\' | \'conflicting\' | \'unknown\';',
   },
@@ -11132,6 +14302,22 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type ModTier = \'prepend\' | \'user\' | \'append\' | \'builtin\' | \'core\';',
   },
   {
+    name: 'MoodDimension',
+    declaration: 'export type MoodDimension = \'energy\' | \'warmth\' | \'calm\';',
+  },
+  {
+    name: 'MoodState',
+    declaration: 'export type MoodState = {\n    label: string;\n    current: Record<MoodDimension, number>;\n    updatedAt: number;\n    reason: string;\n    lastSource: {\n        sessionId: SessionId;\n        eventNo: number;\n    } | null;\n};',
+  },
+  {
+    name: 'MouseButton',
+    declaration: 'export type MouseButton = \'left\' | \'right\' | \'middle\';',
+  },
+  {
+    name: 'MouseSpeedProfile',
+    declaration: 'export type MouseSpeedProfile = \'instant\' | \'fast\' | \'natural\';',
+  },
+  {
     name: 'NativeFileApplication',
     declaration: 'export interface NativeFileApplication {\n    readonly id: string;\n    readonly name: string;\n    readonly default: boolean;\n    readonly icon: string | null;\n}',
   },
@@ -11140,12 +14326,64 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type NativePrepare = Pick<z.infer<typeof Prepare>, \'pointer\'>;',
   },
   {
+    name: 'NormalizedOrganizeUserRules',
+    declaration: 'export interface NormalizedOrganizeUserRules {\n    readonly excludePatterns: readonly string[];\n    readonly extensionOverrides: Readonly<Record<string, string>>;\n    readonly keywordOverrides: readonly OrganizeKeywordRule[];\n}',
+  },
+  {
     name: 'NormalRetryPolicyConfig',
     declaration: 'export interface NormalRetryPolicyConfig {\n    mode: \'normal\';\n    maxRetries?: number;\n    retryableCodes?: string[];\n    backoff?: BackoffConfig;\n}',
   },
   {
     name: 'NpmFileSource',
     declaration: 'export type NpmFileSource = \'jsdelivr\' | \'unpkg\' | \'npmmirror\';',
+  },
+  {
+    name: 'ObservationAction',
+    declaration: 'export type ObservationAction = ObservationAtomicAction | {\n    readonly kind: \'batch\';\n    readonly target: string;\n    readonly steps: readonly ObservationAtomicAction[];\n};',
+  },
+  {
+    name: 'ObservationActionScalar',
+    declaration: 'export type ObservationActionScalar = string | number | boolean | null;',
+  },
+  {
+    name: 'ObservationAtomicAction',
+    declaration: 'export type ObservationAtomicAction = {\n    readonly kind: \'click\';\n    readonly target: string;\n    readonly x: number;\n    readonly y: number;\n    readonly button: MouseButton;\n    readonly coordinateSpace?: CoordinateSpace;\n} | {\n    readonly kind: \'double_click\';\n    readonly target: string;\n    readonly x: number;\n    readonly y: number;\n    readonly button?: MouseButton;\n    readonly coordinateSpace?: CoordinateSpace;\n} | {\n    readonly kind: \'triple_click\';\n    readonly target: string;\n    readonly x: number;\n    readonly y: number;\n    readonly button?: MouseButton;\n    readonly coordinateSpace?: CoordinateSpace;\n} | {\n    readonly kind: \'hover\';\n    readonly target: string;\n    readonly x: number;\n    readonly y: number;\n    readonly coordinateSpace?: CoordinateSpace;\n} | {\n    readonly kind: \'drag\';\n    readonly target: string;\n    readonly x: number;\n    readonly y: number;\n    readonly toX: number;\n    readonly toY: number;\n    readonly button: MouseButton;\n    readonly coordinateSpace?: CoordinateSpace;\n} | {\n    readonly kind: \'scroll\';\n    readonly target: string;\n    readonly x?: number;\n    readonly y?: number;\n    readonly deltaX?: number;\n    readonly deltaY?: number;\n    readonly coordinateSpace?: CoordinateSpace;\n} | {\n    readonly kind: \'type_text\';\n    readonly target: string;\n    readonly text: string;\n} | {\n    readonly kind: \'press_key\';\n    readonly target: string;\n    readonly key: string;\n} | {\n    readonly kind: \'hotkey\';\n    readonly target: str /* …truncated — full shape in source */',
+  },
+  {
+    name: 'ObservationBackend',
+    declaration: 'export interface ObservationBackend {\n    listWindows(signal: AbortSignal): Promise<readonly ObservedWindow[]>;\n    inspectScreen(request: ScreenInspectionRequest, signal: AbortSignal): Promise<ScreenInspectionResult>;\n    performAction?: ((action: ObservationAction, signal: AbortSignal, options?: ExtendedActionDispatchOptions) => Promise<Readonly<Record<string, ObservationActionScalar>>>) | undefined;\n    senseForeground?(signal: AbortSignal): Promise<RawForegroundSenseSample | null>;\n    sampleWatchThumbnail?(request: {\n        readonly target?: string;\n        readonly includeFrame?: boolean;\n        readonly targetWindowHandle?: StableWindowHandle;\n    }, signal: AbortSignal): Promise<RawWatchThumbnailSample | null>;\n    probeFocusedElement?(request: {\n        readonly target?: string;\n    }, signal: AbortSignal): Promise<FocusedElementProbe | null>;\n    probePointElement?(request: PointSecurityProbeRequest, signal: AbortSignal): Promise<PointSecurityProbeResult | null>;\n    sampleRoiGrayscale?(x: number, y: number, radius?: number, signal?: AbortSignal): Promise<RoiGrayscaleSample | null>;\n    dispose?(): void;\n}',
+  },
+  {
+    name: 'ObservationFeatureSettingsPatch',
+    declaration: 'export interface ObservationFeatureSettingsPatch {\n    readonly groundingEndpoint?: string;\n    readonly groundingModel?: string;\n    readonly coDriveEnabled?: boolean;\n    readonly spotlightEnabled?: boolean;\n    readonly mouseSpeed?: MouseSpeedProfile;\n    readonly dryRunDefault?: boolean;\n    readonly cornerFailSafe?: boolean;\n}',
+  },
+  {
+    name: 'ObservationRiskTier',
+    declaration: 'export type ObservationRiskTier = \'R0\' | \'R1\' | \'R2\';',
+  },
+  {
+    name: 'ObservationSettingsView',
+    declaration: 'export interface ObservationSettingsView {\n    readonly enableControl: boolean;\n    readonly ambientEnabled: boolean;\n    readonly ambientCategory: AmbientActivityCategory;\n    readonly ambientPaused: boolean;\n    readonly activeObserveSessions: number;\n    readonly activeControlSessions: number;\n    readonly groundingEndpoint?: string;\n    readonly groundingModel?: string;\n    readonly coDriveEnabled?: boolean;\n    readonly spotlightEnabled?: boolean;\n    readonly mouseSpeed?: MouseSpeedProfile;\n    readonly dryRunDefault?: boolean;\n    readonly cornerFailSafe?: boolean;\n}',
+  },
+  {
+    name: 'ObservationUiStatus',
+    declaration: 'export interface ObservationUiStatus {\n    readonly active: boolean;\n    readonly observeTargets: readonly string[];\n    readonly controlTargets: readonly string[];\n    readonly lastTarget: string | null;\n    readonly updatedAt: string | null;\n    readonly ambientEnabled?: boolean;\n    readonly ambientCategory?: string;\n    readonly ambientPaused?: boolean;\n    readonly liveVisionActive?: boolean;\n    readonly inFlightControl?: boolean;\n}',
+  },
+  {
+    name: 'ObservedWindow',
+    declaration: 'export interface ObservedWindow {\n    readonly id: number;\n    readonly processName: string;\n    readonly title: string;\n    readonly windowId?: string;\n    readonly exePath?: string;\n    readonly displayId?: string;\n    readonly windowClass?: string;\n    readonly bounds?: {\n        readonly x: number;\n        readonly y: number;\n        readonly width: number;\n        readonly height: number;\n    };\n    readonly isForeground?: boolean;\n    readonly zIndex?: number;\n}',
+  },
+  {
+    name: 'OcrEngineKind',
+    declaration: 'export type OcrEngineKind = \'windows_media_ocr\' | \'paddle_ocr_v5_onnx\';',
+  },
+  {
+    name: 'OcrProvider',
+    declaration: 'export interface OcrProvider {\n    readonly id: string;\n    recognizePng(pngBytes: Uint8Array, signal: AbortSignal): Promise<DualLayerOcrResult>;\n    dispose?(): void;\n}',
+  },
+  {
+    name: 'OcrTextLine',
+    declaration: 'export interface OcrTextLine {\n    readonly id: string;\n    readonly text: string;\n    readonly bounds: {\n        readonly x: number;\n        readonly y: number;\n        readonly w: number;\n        readonly h: number;\n    };\n    readonly center: {\n        readonly x: number;\n        readonly y: number;\n    };\n    readonly confidence?: number;\n    readonly engine: OcrEngineKind;\n}',
   },
   {
     name: 'OfficeConversionFormat',
@@ -11244,12 +14482,28 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type OptionalSessionSeq = SessionSeq | null;',
   },
   {
+    name: 'OrganizeKeywordRule',
+    declaration: 'export interface OrganizeKeywordRule {\n    readonly keyword: string;\n    readonly category: string;\n}',
+  },
+  {
     name: 'OTelEventRecord',
     declaration: 'export interface OTelEventRecord {\n    eventName: string;\n    body: string;\n    timestamp: number;\n    severityNumber?: SeverityNumber;\n    attributes?: Record<string, OTelEventScalar | Record<string, OTelEventScalar>>;\n}',
   },
   {
     name: 'OTelEventScalar',
     declaration: 'export type OTelEventScalar = string | number | boolean;',
+  },
+  {
+    name: 'OutputBudgetChangeEvent',
+    declaration: 'export interface OutputBudgetChangeEvent {\n    readonly rootSessionId: string;\n    readonly snapshot: OutputBudgetPoolSnapshot | undefined;\n}',
+  },
+  {
+    name: 'OutputBudgetListener',
+    declaration: 'export type OutputBudgetListener = (event: OutputBudgetChangeEvent) => void;',
+  },
+  {
+    name: 'OutputBudgetPoolSnapshot',
+    declaration: 'export interface OutputBudgetPoolSnapshot {\n    readonly rootSessionId: string;\n    readonly limitTokens: number;\n    readonly usedTokens: number;\n    readonly remainingTokens: number;\n    readonly exhausted: boolean;\n    readonly attachedSessionIds: readonly string[];\n    readonly updatedAt: number;\n}',
   },
   {
     name: 'OwnerIdentityRequest',
@@ -11344,6 +14598,198 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface PermissionSelection {\n    currentValue: string;\n}',
   },
   {
+    name: 'PersonaBaseline',
+    declaration: 'export type PersonaBaseline = Pick<PersonaRecord, \'name\' | \'description\' | \'style\'>;',
+  },
+  {
+    name: 'PersonalTodoCreateInput',
+    declaration: 'export interface PersonalTodoCreateInput {\n    readonly text: string;\n    readonly dueAt?: number | null;\n}',
+  },
+  {
+    name: 'PersonalTodoPatch',
+    declaration: 'export interface PersonalTodoPatch {\n    readonly text?: string;\n    readonly dueAt?: number | null;\n    readonly done?: boolean;\n}',
+  },
+  {
+    name: 'PersonalTodoRecord',
+    declaration: 'export interface PersonalTodoRecord {\n    readonly id: string;\n    readonly text: string;\n    readonly dueAt: number | null;\n    readonly done: boolean;\n    readonly createdAt: number;\n    readonly updatedAt: number;\n}',
+  },
+  {
+    name: 'PersonaRecord',
+    declaration: 'export type PersonaRecord = {\n    name: string;\n    description: string;\n    style: CompanionStyle;\n    silent: boolean;\n    growthEnabled: boolean;\n    growth: GrowthTrait[];\n    readonly growthAutoEvolveEnabled?: boolean;\n    readonly growthAutoEvolveEvery?: number;\n    readonly growthTurnsSinceLastEvolve?: number;\n    readonly growthLastEvolvedAt?: number;\n    readonly growthLastEvolveSummary?: string;\n};',
+  },
+  {
+    name: 'PersonaTreeNode',
+    declaration: 'export interface PersonaTreeNode {\n    readonly trait: GrowthTrait;\n    readonly layer: GrowthNodeLayer;\n    readonly stream: GrowthStreamKind;\n    readonly children: readonly PersonaTreeNode[];\n}',
+  },
+  {
+    name: 'PersonaTreeView',
+    declaration: 'export interface PersonaTreeView {\n    readonly roots: readonly PersonaTreeNode[];\n    readonly traits: readonly GrowthTrait[];\n    readonly patterns: readonly GrowthTrait[];\n    readonly evidences: readonly GrowthTrait[];\n    readonly subjectiveInsights: readonly GrowthTrait[];\n    readonly needsReviewCount: number;\n    readonly demotedCount: number;\n}',
+  },
+  {
+    name: 'PersonaUpdate',
+    declaration: 'export type PersonaUpdate = {\n    name?: string;\n    description?: string;\n    style?: Partial<CompanionStyle>;\n};',
+  },
+  {
+    name: 'PetActionMeta',
+    declaration: 'export interface PetActionMeta {\n    name: string;\n    role: \'idle\' | \'action\' | \'speaking\';\n    pool: PetActionPool;\n    category?: string;\n    weight?: number;\n    noMirror?: boolean;\n    movement?: PetMovement;\n    sleepPhase?: PetSleepPhase;\n}',
+  },
+  {
+    name: 'PetActionPool',
+    declaration: 'export type PetActionPool = \'idle\' | \'turn\' | \'drag\' | \'click\' | \'move\' | \'category\' | \'event\' | \'sleep\' | \'baifan\';',
+  },
+  {
+    name: 'PetAsset',
+    declaration: 'export interface PetAsset {\n    mime: \'video/webm\' | \'video/quicktime\';\n    dataBase64: string;\n    digest: string;\n}',
+  },
+  {
+    name: 'PetBalanceResult',
+    declaration: 'export type PetBalanceResult = {\n    ok: true;\n    provider: string;\n    wallets: {\n        currency: string;\n        recharge: string;\n        bonus: string;\n        total: string;\n    }[];\n} | {\n    ok: true;\n    provider: string;\n    windows: {\n        rolling?: {\n            percent: number;\n            capUsd?: number;\n            resetsAt?: string;\n        };\n        weekly?: {\n            percent: number;\n            capUsd?: number;\n            resetsAt?: string;\n        };\n        monthly: {\n            percent: number;\n            capUsd?: number;\n            resetsAt?: string;\n        };\n    };\n    usage?: {\n        totalTokens: number;\n        inputTokens: number;\n        outputTokens: number;\n        requests: number;\n        spentUsd: number;\n    };\n} | {\n    ok: false;\n    provider: string;\n    reason: \'unsupported\' | \'credential-missing\' | \'account-unavailable\' | \'not-signed-in\' | \'query-failed\' | \'invalid-response\';\n};',
+  },
+  {
+    name: 'PetBubbleAction',
+    declaration: 'export interface PetBubbleAction {\n    readonly id: \'voice-reply\' | \'quick-chat\' | \'start-call\' | \'promote-session\' | \'open-session\' | \'dismiss\' | \'observe-once\' | \'ingest-kb\' | \'ask-file\' | \'open-organized\' | \'refile-organized\' | \'undo-organized\' | \'organize-file\' | (string & {});\n    readonly label: string;\n    readonly primary?: boolean;\n    readonly sessionId?: string;\n    readonly draft?: string;\n}',
+  },
+  {
+    name: 'PetBubbleCapsule',
+    declaration: 'export type PetBubbleCapsule = {\n    readonly tone: \'green\' | \'dark\';\n    readonly label: string;\n};',
+  },
+  {
+    name: 'PetCatalog',
+    declaration: 'export interface PetCatalog {\n    id: string;\n    version: string;\n    revision: number;\n    actions: PetActionMeta[];\n    scheduler: PetSchedulerConfig;\n}',
+  },
+  {
+    name: 'PetChatReplyView',
+    declaration: 'export interface PetChatReplyView {\n    readonly requestId: string;\n    readonly sessionId: string;\n    readonly turn: number;\n    readonly text: string;\n    readonly expiresAt: number;\n}',
+  },
+  {
+    name: 'PetCollectionSummary',
+    declaration: 'export interface PetCollectionSummary {\n    petId: PetId;\n    revision: number;\n    name: string;\n    enabled: boolean;\n    appearance: {\n        id: string;\n        version: string;\n        revision: number;\n    } | null;\n    placement: PetPlacement;\n    growth: {\n        enabled: boolean;\n        currentStageId: string | null;\n    };\n}',
+  },
+  {
+    name: 'PetCollectionView',
+    declaration: 'export interface PetCollectionView {\n    revision: number;\n    pets: PetCollectionSummary[];\n}',
+  },
+  {
+    name: 'PetCommandId',
+    declaration: 'export type PetCommandId = Branded<\'AvenloPetCommandId\'>;',
+  },
+  {
+    name: 'PetCustomAppearance',
+    declaration: 'export interface PetCustomAppearance {\n    id: string;\n    version: string;\n    bytes: number;\n    used: boolean;\n}',
+  },
+  {
+    name: 'PetDesktopInteractionConfig',
+    declaration: 'export interface PetDesktopInteractionConfig {\n    desktopWatchEnabled?: boolean;\n    warehouseDir?: string;\n    organizeRules?: PetOrganizeUserRules;\n    edgePeekEnabled?: boolean;\n    windowSupervisorEnabled?: boolean;\n}',
+  },
+  {
+    name: 'PetFrequency',
+    declaration: 'export interface PetFrequency {\n    idle: number;\n    turn: number;\n    move: number;\n    action: number;\n}',
+  },
+  {
+    name: 'PetGrowthStage',
+    declaration: 'export interface PetGrowthStage {\n    id: string;\n    label: string;\n    appearanceId: string;\n    appearanceVersion: string;\n}',
+  },
+  {
+    name: 'PetId',
+    declaration: 'export type PetId = Branded<\'AvenloPetId\'>;',
+  },
+  {
+    name: 'PetImportFile',
+    declaration: 'export interface PetImportFile {\n    path: string;\n    dataBase64: string;\n}',
+  },
+  {
+    name: 'PetMovement',
+    declaration: 'export interface PetMovement {\n    minDist: number;\n    maxDist: number;\n    margin: number;\n    leadSec: number;\n    tailSec: number;\n}',
+  },
+  {
+    name: 'PetNoticeActionHint',
+    declaration: 'export type PetNoticeActionHint = \'greet\' | \'care\' | \'tease\' | \'think\' | \'listen\' | \'scold\' | \'comfort\' | \'celebrate\' | \'sleepy\' | \'hungry\' | \'thirsty\';',
+  },
+  {
+    name: 'PetOrganizeBatchResult',
+    declaration: 'export interface PetOrganizeBatchResult {\n    readonly ok: boolean;\n    readonly entries: readonly PetOrganizedEntry[];\n    readonly failed: readonly {\n        readonly path: string;\n        readonly reason: string;\n    }[];\n    readonly primaryEntry?: PetOrganizedEntry;\n    readonly primaryCategory?: string;\n    readonly reason?: string;\n}',
+  },
+  {
+    name: 'PetOrganizedEntry',
+    declaration: 'export interface PetOrganizedEntry {\n    readonly entryId: string;\n    readonly petId: string;\n    readonly sourcePath: string;\n    readonly targetPath: string;\n    readonly fileName: string;\n    readonly category: string;\n    readonly reason: string;\n    readonly status: \'moved\' | \'refiled\' | \'undone\';\n    readonly createdAt: number;\n    readonly updatedAt: number;\n}',
+  },
+  {
+    name: 'PetOrganizePreviewItem',
+    declaration: 'export type PetOrganizePreviewItem = PetOrganizePreviewMoveItem | PetOrganizePreviewSkipItem;',
+  },
+  {
+    name: 'PetOrganizePreviewMoveItem',
+    declaration: 'export interface PetOrganizePreviewMoveItem {\n    readonly action: \'move\';\n    readonly sourcePath: string;\n    readonly targetCategory: string;\n    readonly plannedDestPath: string;\n    readonly reason: string;\n    readonly matchedCustomRule: boolean;\n}',
+  },
+  {
+    name: 'PetOrganizePreviewSkipItem',
+    declaration: 'export interface PetOrganizePreviewSkipItem {\n    readonly action: \'skip\';\n    readonly sourcePath: string;\n    readonly reason: PetOrganizeSkipReason;\n    readonly detail: string;\n}',
+  },
+  {
+    name: 'PetOrganizeSkipReason',
+    declaration: 'export type PetOrganizeSkipReason = \'restricted\' | \'excluded-by-rule\' | \'missing\' | \'not-a-file\' | \'too-large\' | \'already-in-warehouse\' | \'transient\' | \'invalid-path\';',
+  },
+  {
+    name: 'PetOrganizeUserRules',
+    declaration: 'export interface PetOrganizeUserRules {\n    readonly excludePatterns?: readonly string[];\n    readonly extensionOverrides?: Readonly<Record<string, string>>;\n    readonly keywordOverrides?: readonly OrganizeKeywordRule[];\n}',
+  },
+  {
+    name: 'PetPhysics',
+    declaration: 'export interface PetPhysics {\n    gravity: number;\n    elasticity: number;\n    friction: number;\n    force: number;\n    topBounce: boolean;\n    petCollision: boolean;\n    collisionShake: boolean;\n    tiltGravity: boolean;\n    shakeThrow: boolean;\n}',
+  },
+  {
+    name: 'PetPlacement',
+    declaration: 'export interface PetPlacement {\n    x: number;\n    y: number;\n    width: number;\n    height: number;\n}',
+  },
+  {
+    name: 'PetPlaybackReceipt',
+    declaration: 'export interface PetPlaybackReceipt extends PlaybackIdentity {\n    status: \'playing\' | \'ended\' | \'failed\' | \'cancelled\';\n    reason?: string;\n}',
+  },
+  {
+    name: 'PetProactiveChatConfig',
+    declaration: 'export interface PetProactiveChatConfig {\n    enabled: boolean;\n    vibePreset: PetVibePreset;\n    dailyMaxTurns?: number;\n    dailyMaxTokens?: number;\n    voiceEnabled?: boolean;\n    voiceHotkey?: string;\n}',
+  },
+  {
+    name: 'PetProfile',
+    declaration: 'export interface PetProfile {\n    name: string;\n    sizePx: number;\n    sizePercent: number;\n    anchor: \'top-left\' | \'top-right\' | \'bottom-left\' | \'bottom-right\';\n    offsetX: number;\n    offsetY: number;\n    fixed: boolean;\n    workEnabled: boolean;\n    automaticWhisper?: {\n        enabled: boolean;\n        minMinutes: number;\n        maxMinutes: number;\n    };\n    proactiveChat?: PetProactiveChatConfig;\n    ambientSightEnabled?: boolean;\n    startupGreeting?: {\n        enabled: boolean;\n        mode?: \'off\' | \'display\' | \'speak\';\n        lines?: string[];\n    };\n    voiceBroadcast?: boolean;\n    clickSound: boolean;\n    notifications: boolean;\n    lockScreen: boolean;\n    tray: boolean;\n    desktopInteraction?: PetDesktopInteractionConfig;\n    frequency: PetFrequency;\n    physics: PetPhysics;\n}',
+  },
+  {
+    name: 'PetSchedulerConfig',
+    declaration: 'export interface PetSchedulerConfig {\n    top: {\n        idle: number;\n        turn: number;\n        move: number;\n    };\n    categories: Record<string, number>;\n    action?: number;\n}',
+  },
+  {
+    name: 'PetSleepPhase',
+    declaration: 'export type PetSleepPhase = \'start\' | \'loop\' | \'end\';',
+  },
+  {
+    name: 'PetUpdate',
+    declaration: 'export interface PetUpdate {\n    enabled?: boolean;\n    boundSessionId?: SessionId | null;\n    profile?: Partial<PetProfile>;\n    appearance?: {\n        id: string;\n        version: string;\n    };\n    growth?: {\n        enabled?: boolean;\n        stages?: PetGrowthStage[];\n        currentStageId?: string | null;\n    };\n    placement?: PetPlacement;\n}',
+  },
+  {
+    name: 'PetVibePreset',
+    declaration: 'export type PetVibePreset = \'focus-silent\' | \'quiet-companion\' | \'normal-buddy\' | \'chatty-clingy\';',
+  },
+  {
+    name: 'PetView',
+    declaration: 'export interface PetView {\n    revision: number;\n    enabled: boolean;\n    boundSessionId: SessionId | null;\n    profile: PetProfile;\n    appearance: {\n        id: string;\n        version: string;\n        revision: number;\n        actions: {\n            name: string;\n            role: \'idle\' | \'action\' | \'speaking\';\n            pool?: PetActionPool;\n            category?: string;\n        }[];\n    } | null;\n    growth: {\n        enabled: boolean;\n        currentStageId: string | null;\n        stages: PetGrowthStage[];\n    };\n    placement: PetPlacement;\n    renderer: {\n        generation: number;\n        ready: boolean;\n    };\n    command: PlaybackRecord | null;\n    work: PetWorkView;\n    workSessions?: readonly import(\'./work.ts\').PetWorkSessionItem[];\n    pendingAppearance: {\n        requestId: string;\n        id: string;\n        version: string;\n        revision: number;\n        actions: {\n            name: string;\n            role: \'idle\' | \'action\' | \'speaking\';\n        }[];\n    } | null;\n    startupGreeting?: {\n        greetingId: string;\n        generation: number;\n        text: string;\n        expiresAt: number;\n    } | null;\n}',
+  },
+  {
+    name: 'PetWhisperView',
+    declaration: 'export interface PetWhisperView {\n    petId: PetId;\n    sessionId: SessionId;\n    requestId: string;\n    messageId?: MessageId;\n    turn?: number;\n    generation: number;\n    text: string;\n    expiresAt: number;\n    silentNotice?: true;\n    noticeId?: string;\n    actions?: readonly PetBubbleAction[];\n    priority?: \'normal\' | \'interactive\';\n    actionHint?: PetNoticeActionHint;\n    imageName?: string;\n    capsule?: PetBubbleCapsule;\n    walkTarget?: {\n        readonly x: number;\n        readonly y: number;\n    };\n}',
+  },
+  {
+    name: 'PetWorkSessionItem',
+    declaration: 'export interface PetWorkSessionItem {\n    readonly sessionId: string;\n    readonly title: string;\n    readonly state: PetWorkState;\n    readonly task: string | null;\n    readonly updatedAt: number;\n}',
+  },
+  {
+    name: 'PetWorkState',
+    declaration: 'export type PetWorkState = (typeof PET_WORK_STATES)[number];',
+  },
+  {
+    name: 'PetWorkView',
+    declaration: 'export interface PetWorkView {\n    state: PetWorkState | \'idle\';\n    task: string | null;\n}',
+  },
+  {
     name: 'PiAiChatTemplateKwarg',
     declaration: 'export type PiAiChatTemplateKwarg = string | number | boolean | null | PiAiChatTemplatePlaceholder;',
   },
@@ -11404,8 +14850,36 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type PiAiThinkingTokenBudgetField = NonNullable<OpenAICompletionsCompat[\'thinkingTokenBudgetField\']>;',
   },
   {
+    name: 'PlatformBackendFactory',
+    declaration: 'export type PlatformBackendFactory = (options: LocalObservationBackendOptions) => ObservationBackend;',
+  },
+  {
     name: 'PlatformSession',
     declaration: 'export interface PlatformSession {\n    readonly origin: string;\n    readonly token: string;\n    readonly userId: AccountUserId | null;\n    readonly embeddedPageDist?: string;\n    readonly requestHeaders?: Readonly<Record<string, string>>;\n}',
+  },
+  {
+    name: 'PlaybackId',
+    declaration: 'export type PlaybackId = Branded<\'AvenloPlaybackId\'>;',
+  },
+  {
+    name: 'PlaybackIdentity',
+    declaration: 'export interface PlaybackIdentity extends PlaybackLookup {\n    petId: PetId;\n    commandId: PetCommandId;\n    appearanceRevision: number;\n    rendererGeneration: number;\n}',
+  },
+  {
+    name: 'PlaybackLookup',
+    declaration: 'export interface PlaybackLookup {\n    sessionId: SessionId;\n    playbackId: PlaybackId;\n}',
+  },
+  {
+    name: 'PlaybackOutcome',
+    declaration: 'export type PlaybackOutcome = \'ok\' | \'ignored\' | \'unknown\' | \'invalid\' | \'identity-mismatch\';',
+  },
+  {
+    name: 'PlaybackRecord',
+    declaration: 'export interface PlaybackRecord extends PlaybackIdentity {\n    name: string;\n    status: PlaybackStatus;\n    createdAt: number;\n    updatedAt: number;\n    endedAt?: number;\n    reason?: string;\n    cancelRequestedAt?: number;\n    cancelReason?: string;\n    rendererTerminalReported: boolean;\n}',
+  },
+  {
+    name: 'PlaybackStatus',
+    declaration: 'export type PlaybackStatus = \'accepted\' | \'playing\' | \'ended\' | \'failed\' | \'cancelled\';',
   },
   {
     name: 'PluginChange',
@@ -11512,6 +14986,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type PluginVersionList = {\n    readonly status: \'listed\';\n    readonly installed: string;\n    readonly registry: Registry;\n    readonly attempts: readonly RegistryAttempt[];\n    readonly versions: readonly PluginVersion[];\n    readonly omitted: number;\n} | {\n    readonly status: \'refused\';\n    readonly problem: \'not-updatable\' | \'not-found\' | \'network\' | \'unknown\';\n    readonly reason: string;\n    readonly attempts: readonly RegistryAttempt[];\n};',
   },
   {
+    name: 'PointSecurityProbeRequest',
+    declaration: 'export interface PointSecurityProbeRequest {\n    readonly x: number;\n    readonly y: number;\n    readonly target?: string;\n}',
+  },
+  {
+    name: 'PointSecurityProbeResult',
+    declaration: 'export interface PointSecurityProbeResult {\n    readonly safe: boolean;\n    readonly reason?: \'password_blocked\' | \'r2_requires_transactional\' | \'blocked_command_surface\' | \'probe_unavailable\';\n    readonly windowId?: string;\n    readonly pid?: number;\n    readonly exePath?: string;\n    readonly processName?: string;\n    readonly windowTitle?: string;\n    readonly className?: string;\n    readonly elementName?: string;\n    readonly parentName?: string;\n    readonly automationId?: string;\n    readonly role?: string;\n    readonly isPassword?: boolean;\n    readonly passwordCheckUncertain?: boolean;\n}',
+  },
+  {
     name: 'PostToolDecision',
     declaration: 'export type PostToolDecision = {\n    kind: \'accept\';\n    content?: ContentBlock[];\n    value?: never;\n    additionalContexts?: UserMessage[];\n} | {\n    kind: \'accept\';\n    value: JsonValue;\n    content?: never;\n    additionalContexts?: UserMessage[];\n} | {\n    kind: \'block\';\n    feedback: ContentBlock[];\n    info?: ToolErrorInfo;\n    additionalContexts?: UserMessage[];\n};',
   },
@@ -11568,6 +15050,30 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface PrincipalMap {\n    owner: {\n        readonly kind: \'owner\';\n    };\n}',
   },
   {
+    name: 'ProactiveDeliveryChannel',
+    declaration: 'export interface ProactiveDeliveryChannel {\n    readonly id: string;\n    routeAndDeliver(input: {\n        readonly eventKey: string;\n        readonly category: string;\n        readonly text: string;\n        readonly focusState: AttentionFocusLevel;\n        readonly afkMinutes: number;\n        readonly hasActiveVoiceCall: boolean;\n        readonly nowMs: number;\n    }): Promise<ProactiveDeliveryRouteResult>;\n    confirmDesktopDelivery?(eventKey: string, delivered: boolean, nowMs?: number): void;\n}',
+  },
+  {
+    name: 'ProactiveDeliveryRequest',
+    declaration: 'export interface ProactiveDeliveryRequest {\n    readonly eventKey: string;\n    readonly category: string;\n    readonly text: string;\n    readonly nowMs?: number;\n    readonly afkMinutes?: number;\n    readonly hasActiveVoiceCall?: boolean;\n}',
+  },
+  {
+    name: 'ProactiveDeliveryRouteResult',
+    declaration: 'export interface ProactiveDeliveryRouteResult {\n    readonly delivered: boolean;\n    readonly surface: ProactiveDeliverySurface;\n    readonly eventKey: string;\n    readonly reason?: string;\n}',
+  },
+  {
+    name: 'ProactiveDeliverySurface',
+    declaration: 'export type ProactiveDeliverySurface = \'desktop_pet\' | \'qq_owner_dm\' | \'suppressed\';',
+  },
+  {
+    name: 'ProactiveFeedbackOutcome',
+    declaration: 'export type ProactiveFeedbackOutcome = \'replied\' | \'dismissed\' | \'ignored\' | \'silenced_after\';',
+  },
+  {
+    name: 'ProceduralSkillSpec',
+    declaration: 'export interface ProceduralSkillSpec {\n    readonly goal: string;\n    readonly applicability?: string;\n    readonly steps: readonly string[];\n    readonly pitfallCues?: readonly string[];\n    readonly outcome: \'success\' | \'failure_recovery\';\n}',
+  },
+  {
     name: 'ProductEvent',
     declaration: 'export type ProductEvent = {\n    [K in keyof ProductEventMap]: {\n        eventName: K;\n        attributes: ProductEventMap[K];\n        timestamp: number;\n    };\n}[keyof ProductEventMap];',
   },
@@ -11616,6 +15122,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface ProjectionStateMeta {\n    seq: SessionSeqCursor;\n    stateVersion: number;\n    registered: boolean;\n    error: boolean;\n}',
   },
   {
+    name: 'PromiseItem',
+    declaration: 'export type PromiseItem = {\n    id: string;\n    text: string;\n    dueAt: number;\n    status: \'pending\' | \'done\' | \'missed\';\n    source: string;\n    conversation: string;\n    createdAt: number;\n    doneAt: number;\n    remindedAt: number;\n    callId?: string;\n    resolvedAt?: number;\n    updatedAt?: number;\n};',
+  },
+  {
     name: 'PromptAssembly',
     declaration: 'export interface PromptAssembly extends PromptPresentation {\n    systemUpdates: (retry: boolean) => readonly SystemUpdate[];\n    tools: ToolSchema[];\n}',
   },
@@ -11660,6 +15170,34 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type PromptSubmitResult = {\n    text: string;\n    context?: readonly string[];\n    drop?: undefined;\n} | {\n    drop: string;\n    text?: undefined;\n    context?: undefined;\n};',
   },
   {
+    name: 'ProspectiveCadence',
+    declaration: 'export type ProspectiveCadence = \'once\' | \'recurring\' | \'until_resolved\';',
+  },
+  {
+    name: 'ProspectiveIntentItem',
+    declaration: 'export interface ProspectiveIntentItem {\n    readonly id: string;\n    readonly source: ProspectiveIntentSource;\n    readonly text: string;\n    readonly dueAt?: number;\n    readonly targetDate?: string;\n    readonly triggerCue: ProspectiveTriggerCue;\n    readonly priority: number;\n}',
+  },
+  {
+    name: 'ProspectiveIntentSource',
+    declaration: 'export type ProspectiveIntentSource = \'companion-promise\' | \'pet-todo\' | \'memory-promise\';',
+  },
+  {
+    name: 'ProspectiveStatus',
+    declaration: 'export type ProspectiveStatus = \'armed\' | \'fired\' | \'resolved\' | \'snoozed\';',
+  },
+  {
+    name: 'ProspectiveTrigger',
+    declaration: 'export interface ProspectiveTrigger {\n    readonly id: string;\n    readonly triggerType: ProspectiveTriggerType;\n    readonly condition: string;\n    readonly actionPrompt: string;\n    readonly cadence: ProspectiveCadence;\n    readonly status: ProspectiveStatus;\n    readonly cooldownMs: number;\n    readonly workspaceId?: string;\n    readonly snoozeUntil?: string;\n    readonly createdAt: string;\n    readonly updatedAt: string;\n    readonly lastFiredAt?: string;\n    readonly fireCount: number;\n    readonly resolvedAt?: string;\n    readonly sourceText?: string;\n    readonly createdTurnId?: string;\n    readonly sourceMessageKey?: string;\n    readonly utteranceStartedAt?: number;\n    readonly droppedByTombstone?: boolean;\n}',
+  },
+  {
+    name: 'ProspectiveTriggerCue',
+    declaration: 'export type ProspectiveTriggerCue = \'overdue\' | \'due-soon\' | \'time-window\' | \'return-greeting\' | \'idle-gentle\';',
+  },
+  {
+    name: 'ProspectiveTriggerType',
+    declaration: 'export type ProspectiveTriggerType = \'topic_mention\' | \'workspace_enter\' | \'app_context\' | \'time_window\' | \'before_action\';',
+  },
+  {
     name: 'ProviderRequestId',
     declaration: 'export type ProviderRequestId = Branded<\'ProviderRequestId\'>;',
   },
@@ -11669,7 +15207,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'PrunedEntry',
-    declaration: 'export interface PrunedEntry {\n    readonly originalSeq: SessionSeq;\n    readonly replacementSeq: SessionSeq;\n    readonly callId: ToolCallId;\n    readonly charsBefore: number;\n    readonly charsAfter: number;\n}',
+    declaration: 'export interface PrunedEntry {\n    readonly originalSeq: SessionSeq;\n    readonly replacementSeq: SessionSeq;\n    readonly callId: ToolCallId;\n    readonly charsBefore: number;\n    readonly charsAfter: number;\n    readonly spillPath?: string;\n}',
   },
   {
     name: 'PruneResult',
@@ -11728,6 +15266,178 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export abstract class PtcRuntime extends Service {\n    abstract readonly language: string;\n    abstract readonly isolation: string;\n    get programFormat(): PtcProgramFormat;\n    get retainsState(): boolean;\n    release(owner: object): Promise<void>;\n    registerEnvironmentInitializer(program: string): () => Promise<void>;\n    get executionInstructions(): string;\n    get sandboxMode(): SandboxMode | undefined;\n    get timeout(): {\n        defaultMs: number;\n        maxMs: number;\n    } | undefined;\n    constructor(ctx: Context);\n    abstract resolve(request: PtcRunRequest): PtcRunSpec;\n    abstract run(spec: PtcRunSpec): Promise<PtcRunResult>;\n}',
   },
   {
+    name: 'QqBiliLoginPhase',
+    declaration: 'export type QqBiliLoginPhase = \'idle\' | \'waiting\' | \'scanned\' | \'expired\' | \'ok\';',
+  },
+  {
+    name: 'QqChatMessageItem',
+    declaration: 'export interface QqChatMessageItem {\n    readonly id: string;\n    readonly scopeKey: string;\n    readonly direction: \'in\' | \'out\';\n    readonly senderId: string;\n    readonly senderName: string;\n    readonly text: string;\n    readonly quoteText?: string | undefined;\n    readonly createdAt: number;\n}',
+  },
+  {
+    name: 'QqCompanionUiOverview',
+    declaration: 'export interface QqCompanionUiOverview {\n    readonly availability: \'available\' | \'unavailable\';\n    readonly unavailableReason?: string | undefined;\n    readonly revision: number;\n    readonly gatewayStatus: QqGatewayStatus;\n    readonly maskedBotQq: string;\n    readonly maskedOwnerQq: string;\n    readonly wsUrl: string;\n    readonly hasOneBotToken: boolean;\n    readonly activeDeliveryTarget: QqDeliveryTarget;\n    readonly silentLatchActive: boolean;\n    readonly ttsConfig: {\n        readonly backend: QqTtsBackend;\n        readonly voiceId: string;\n        readonly speechRate: number;\n        readonly hasApiKey: boolean;\n        readonly nativeSilkAvailable?: boolean | undefined;\n    };\n    readonly surfConfig: {\n        readonly enabled: boolean;\n        readonly publicCommentLockedOff: true;\n        readonly biliPausedUntilMs: number | null;\n        readonly douyinPausedUntilMs?: number | null | undefined;\n        readonly dailyTokensUsed: number;\n        readonly dailyTokensCap: typeof DAILY_SURF_TOKENS_CAP;\n        readonly frameCount?: number | undefined;\n    };\n    readonly surfStatus: QqSurfRuntimeStatus;\n    readonly counts: {\n        readonly stickersTotal: number;\n        readonly peersTotal: number;\n        readonly surfLogsToday: number;\n    };\n    readonly autoReplyEnabled?: boolean | undefined;\n    readonly groupReplyMode?: QqGroupReplyMode | undefined;\n    readonly voiceReplyMode?: QqVoiceReplyMode | undefined;\n    readonly allowStrangerPrivate?: boolean | und /* …truncated — full shape in source */',
+  },
+  {
+    name: 'QqContactSyncResult',
+    declaration: 'export interface QqContactSyncResult {\n    readonly friendsCount: number;\n    readonly groupsCount: number;\n    readonly syncedAt: number;\n    readonly conversations: readonly QqConversationSummary[];\n}',
+  },
+  {
+    name: 'QqContactTrustStatus',
+    declaration: 'export type QqContactTrustStatus = \'known\' | \'allowlisted\' | \'blocked\';',
+  },
+  {
+    name: 'QqConversationSummary',
+    declaration: 'export interface QqConversationSummary {\n    readonly scopeKey: string;\n    readonly targetType: \'private\' | \'group\';\n    readonly targetId: string;\n    readonly displayName: string;\n    readonly trustStatus: QqContactTrustStatus;\n    readonly lastMessage: string;\n    readonly lastAt: number;\n    readonly messageCount: number;\n    readonly isOwner?: boolean | undefined;\n}',
+  },
+  {
+    name: 'QqDeleteMemoryInput',
+    declaration: 'export interface QqDeleteMemoryInput {\n    readonly id: number;\n}',
+  },
+  {
+    name: 'QqDeliveryTarget',
+    declaration: 'export type QqDeliveryTarget = \'desktop_pet\' | \'qq_owner_dm\' | \'silent\';',
+  },
+  {
+    name: 'QqExtractMemoriesInput',
+    declaration: 'export interface QqExtractMemoriesInput {\n    readonly scopeKey: string;\n}',
+  },
+  {
+    name: 'QqExtractMemoriesResult',
+    declaration: 'export interface QqExtractMemoriesResult {\n    readonly extracted: number;\n    readonly items: readonly QqLearnedMemoryItem[];\n    readonly reason: string;\n}',
+  },
+  {
+    name: 'QqGatewayStatus',
+    declaration: 'export type QqGatewayStatus = \'connected\' | \'reconnecting\' | \'disconnected\' | \'disabled\';',
+  },
+  {
+    name: 'QqGroupReplyMode',
+    declaration: 'export type QqGroupReplyMode = \'mention\' | \'smart\' | \'all\';',
+  },
+  {
+    name: 'QqInstallJobState',
+    declaration: 'export type QqInstallJobState = \'idle\' | \'running\' | \'done\' | \'failed\' | \'cancelled\';',
+  },
+  {
+    name: 'QqLearnedMemoryItem',
+    declaration: 'export interface QqLearnedMemoryItem {\n    readonly id: number;\n    readonly scopeKey: string;\n    readonly scopeType: \'owner_main\' | \'social_dm\' | \'social_group\';\n    readonly displayName: string;\n    readonly content: string;\n    readonly originTrust: string;\n    readonly tags: readonly string[];\n    readonly bridgedToCore: boolean;\n    readonly createdAtMs: number;\n}',
+  },
+  {
+    name: 'QqListMemoriesInput',
+    declaration: 'export interface QqListMemoriesInput {\n    readonly scopeKey?: string | undefined;\n    readonly query?: string | undefined;\n    readonly limit?: number | undefined;\n}',
+  },
+  {
+    name: 'QqLocalNapCatImportInput',
+    declaration: 'export interface QqLocalNapCatImportInput {\n    readonly sourcePath: string;\n}',
+  },
+  {
+    name: 'QqLoginActionInput',
+    declaration: 'export interface QqLoginActionInput {\n    readonly action: QqLoginActionKind;\n    readonly acknowledged?: boolean | undefined;\n    readonly asset?: \'shell\' | \'node\' | undefined;\n    readonly forceReinstall?: boolean | undefined;\n    readonly uin?: string | undefined;\n    readonly mode?: \'managed\' | \'external\' | undefined;\n    readonly webuiUrl?: string | undefined;\n    readonly webuiToken?: string | undefined;\n    readonly clearWebuiToken?: boolean | undefined;\n    readonly mirrorBase?: string | undefined;\n    readonly clearMirrorBase?: boolean | undefined;\n    readonly qrKey?: string | undefined;\n}',
+  },
+  {
+    name: 'QqLoginActionKind',
+    declaration: 'export type QqLoginActionKind = \'ack_safety\' | \'qq_connect\' | \'qq_install_cancel\' | \'qq_start\' | \'qq_stop\' | \'qq_kill_and_start\' | \'qq_switch_account\' | \'qq_qr_refresh\' | \'qq_poll\' | \'qq_quick_login\' | \'qq_set_mode\' | \'bili_qr_start\' | \'bili_qr_poll\' | \'bili_logout\';',
+  },
+  {
+    name: 'QqLoginPhase',
+    declaration: 'export type QqLoginPhase = \'idle\' | \'need_provision\' | \'generating_qrcode\' | \'waiting_qrcode\' | \'qrcode_scanned\' | \'initializing\' | \'reconnecting\' | \'offline\' | \'ready\';',
+  },
+  {
+    name: 'QqLoginStateSnapshot',
+    declaration: 'export interface QqLoginStateSnapshot {\n    readonly safetyAcknowledged: boolean;\n    readonly mode: \'managed\' | \'external\';\n    readonly platformSupported: boolean;\n    readonly qq: {\n        readonly installed: boolean;\n        readonly running: boolean | null;\n    };\n    readonly napcat: {\n        readonly installed: boolean;\n        readonly running: boolean;\n        readonly version: string;\n        readonly assetKind?: \'shell\' | \'node\' | undefined;\n        readonly webuiPort: number;\n        readonly onebotPort: number;\n        readonly webuiUrl: string;\n        readonly mirrorBase: string;\n        readonly hasWebuiToken: boolean;\n        readonly lastError: string;\n        readonly lastErrorCode: string;\n    };\n    readonly installJob: {\n        readonly state: QqInstallJobState;\n        readonly stage: string;\n        readonly percent: number;\n        readonly log: string;\n    };\n    readonly login: {\n        readonly phase: QqLoginPhase;\n        readonly isLogin: boolean;\n        readonly qrDataUrl: string;\n        readonly error: string;\n        readonly maskedUin: string;\n        readonly nickname: string;\n        readonly quickList: readonly QqQuickLoginItem[];\n    };\n    readonly bili: {\n        readonly loggedIn: boolean;\n        readonly maskedUid: string;\n        readonly uname: string;\n        readonly phase: QqBiliLoginPhase;\n        readonly qrDataUrl: string;\n        readonly qrKey: string;\n        readonly error: string;\n    };\n}',
+  },
+  {
+    name: 'QqManualSendReceipt',
+    declaration: 'export interface QqManualSendReceipt {\n    readonly sent: true;\n    readonly scopeKey: string;\n    readonly messageId: string;\n    readonly sentAt: number;\n}',
+  },
+  {
+    name: 'QqOwnerAgentCancelReceipt',
+    declaration: 'export interface QqOwnerAgentCancelReceipt {\n    readonly cancelled: boolean;\n    readonly reason: string;\n    readonly task: QqOwnerAgentTaskStatus;\n}',
+  },
+  {
+    name: 'QqOwnerAgentTaskState',
+    declaration: 'export type QqOwnerAgentTaskState = \'idle\' | \'running\' | \'completed\' | \'failed\' | \'cancelled\' | \'timeout\';',
+  },
+  {
+    name: 'QqOwnerAgentTaskStatus',
+    declaration: 'export interface QqOwnerAgentTaskStatus {\n    readonly status: QqOwnerAgentTaskState;\n    readonly taskId?: string | undefined;\n    readonly sessionId?: string | undefined;\n    readonly summary?: string | undefined;\n    readonly startedAtMs?: number | undefined;\n    readonly updatedAtMs?: number | undefined;\n}',
+  },
+  {
+    name: 'QqPanicSilentReceipt',
+    declaration: 'export interface QqPanicSilentReceipt {\n    readonly silent: true;\n    readonly activeDeliveryTarget: \'silent\';\n    readonly triggeredAtMs: number;\n    readonly elapsedMs: number;\n    readonly eventName: typeof SILENT_CHANGED_EVENT;\n}',
+  },
+  {
+    name: 'QqPeerProfile',
+    declaration: 'export interface QqPeerProfile {\n    readonly scopeKey: string;\n    readonly scopeType: \'social_dm\' | \'social_group\';\n    readonly displayName: string;\n    readonly maskedPeerId: string;\n    readonly interactionCount: number;\n    readonly lastActiveAtMs: number;\n    readonly summaryNote: string;\n    readonly isolatedFromOwnerMain: true;\n}',
+  },
+  {
+    name: 'QqProactiveReachoutReceipt',
+    declaration: 'export interface QqProactiveReachoutReceipt {\n    readonly sent: boolean;\n    readonly reason: string;\n    readonly text?: string | undefined;\n    readonly sentAtMs?: number | undefined;\n    readonly status: QqProactiveReachoutStatus;\n}',
+  },
+  {
+    name: 'QqProactiveReachoutStatus',
+    declaration: 'export interface QqProactiveReachoutStatus {\n    readonly enabled: boolean;\n    readonly tension: number;\n    readonly threshold: number;\n    readonly ratePerMin: number;\n    readonly minIntervalMinutes: number;\n    readonly quietStartHour: number;\n    readonly quietEndHour: number;\n    readonly inQuietHours: boolean;\n    readonly lastSentAtMs: number | null;\n    readonly lastReason: string | null;\n}',
+  },
+  {
+    name: 'QqQuickLoginItem',
+    declaration: 'export interface QqQuickLoginItem {\n    readonly uin: string;\n    readonly maskedUin: string;\n    readonly nickname: string;\n}',
+  },
+  {
+    name: 'QqSettingsSaveRequest',
+    declaration: 'export interface QqSettingsSaveRequest {\n    readonly expectedRevision: number;\n    readonly wsUrl?: string | undefined;\n    readonly botQq?: string | undefined;\n    readonly ownerQq?: string | undefined;\n    readonly oneBotToken?: string | undefined;\n    readonly clearOneBotToken?: boolean | undefined;\n    readonly activeDeliveryTarget?: QqDeliveryTarget | undefined;\n    readonly ttsBackend?: QqTtsBackend | undefined;\n    readonly ttsVoiceId?: string | undefined;\n    readonly ttsSpeechRate?: number | undefined;\n    readonly ttsApiKey?: string | undefined;\n    readonly clearTtsApiKey?: boolean | undefined;\n    readonly surfEnabled?: boolean | undefined;\n    readonly surfFrameCount?: number | undefined;\n    readonly autoReplyEnabled?: boolean | undefined;\n    readonly groupReplyMode?: QqGroupReplyMode | undefined;\n    readonly voiceReplyMode?: QqVoiceReplyMode | undefined;\n    readonly allowStrangerPrivate?: boolean | undefined;\n    readonly pokeBackEnabled?: boolean | undefined;\n    readonly biliShareToOwnerEnabled?: boolean | undefined;\n    readonly bubbleHumanizeEnabled?: boolean | undefined;\n    readonly proactiveReachoutEnabled?: boolean | undefined;\n    readonly proactiveMinIntervalMinutes?: number | undefined;\n    readonly proactiveQuietStartHour?: number | undefined;\n    readonly proactiveQuietEndHour?: number | undefined;\n    readonly proactiveThreshold?: number | undefined;\n    readonly proactiveRate?: number | undefined;\n    readonly ownerAgentMode?: QqOwnerAgentMod /* …truncated — full shape in source */',
+  },
+  {
+    name: 'QqStickerFilter',
+    declaration: 'export interface QqStickerFilter {\n    readonly query?: string | undefined;\n    readonly tag?: string | undefined;\n    readonly onlyPinned?: boolean | undefined;\n    readonly onlyNoRandom?: boolean | undefined;\n}',
+  },
+  {
+    name: 'QqStickerPatchInput',
+    declaration: 'export interface QqStickerPatchInput {\n    readonly caption?: string | undefined;\n    readonly tags?: readonly string[] | undefined;\n    readonly noRandom?: boolean | undefined;\n    readonly pinManual?: boolean | undefined;\n}',
+  },
+  {
+    name: 'QqStickerRecord',
+    declaration: 'export interface QqStickerRecord {\n    readonly id: string;\n    readonly caption: string;\n    readonly tags: readonly string[];\n    readonly noRandom: boolean;\n    readonly pinManual: boolean;\n    readonly sizeBytes: number;\n    readonly usageCount: number;\n    readonly updatedAtMs: number;\n    readonly previewDataUrl?: string | undefined;\n}',
+  },
+  {
+    name: 'QqStickerUploadInput',
+    declaration: 'export interface QqStickerUploadInput {\n    readonly fileName: string;\n    readonly dataBase64: string;\n    readonly caption?: string | undefined;\n    readonly tags?: readonly string[] | undefined;\n    readonly noRandom?: boolean | undefined;\n}',
+  },
+  {
+    name: 'QqSurfItem',
+    declaration: 'export interface QqSurfItem {\n    readonly id: string;\n    readonly platform: \'bilibili\' | \'douyin\';\n    readonly title: string;\n    readonly summary: string;\n    readonly moodTag: string;\n    readonly createdAtMs: number;\n    readonly tokensUsed: number;\n    readonly simulatedSurf: true;\n    readonly publicCommentSent: false;\n    readonly videoId?: string | undefined;\n    readonly url?: string | undefined;\n    readonly author?: string | undefined;\n    readonly durationSec?: number | undefined;\n    readonly watchMode?: QqSurfWatchMode | undefined;\n    readonly framesSampled?: number | undefined;\n    readonly frameTimestampsSec?: readonly number[] | undefined;\n    readonly sharedToOwner?: boolean | undefined;\n}',
+  },
+  {
+    name: 'QqSurfRuntimeStatus',
+    declaration: 'export interface QqSurfRuntimeStatus {\n    readonly enabled: boolean;\n    readonly pausedUntilMs: number | null;\n    readonly douyinPausedUntilMs?: number | null | undefined;\n    readonly lastSurfAt: number | null;\n    readonly lastReason: string | null;\n    readonly running: boolean;\n}',
+  },
+  {
+    name: 'QqSurfTriggerInput',
+    declaration: 'export interface QqSurfTriggerInput {\n    readonly platform?: \'auto\' | \'bilibili\' | \'douyin\' | undefined;\n}',
+  },
+  {
+    name: 'QqSurfTriggerResult',
+    declaration: 'export interface QqSurfTriggerResult {\n    readonly surfed: boolean;\n    readonly reason: string;\n    readonly entry?: QqSurfItem | undefined;\n    readonly surfStatus: QqSurfRuntimeStatus;\n}',
+  },
+  {
+    name: 'QqSurfWatchMode',
+    declaration: 'export type QqSurfWatchMode = \'frames_vision\' | \'videoshot_only\' | \'metadata_only\' | \'chat_link\';',
+  },
+  {
+    name: 'QqTestPushReceipt',
+    declaration: 'export interface QqTestPushReceipt {\n    readonly delivered: boolean;\n    readonly reason: string;\n    readonly targetQq: string;\n    readonly sentAt: number;\n}',
+  },
+  {
+    name: 'QqTtsBackend',
+    declaration: 'export type QqTtsBackend = \'edge-whale\' | \'breeze\' | \'bailian\' | \'doubao-seed-2\';',
+  },
+  {
+    name: 'QqVoiceAuditionInput',
+    declaration: 'export interface QqVoiceAuditionInput {\n    readonly backend: QqTtsBackend;\n    readonly voiceId: string;\n    readonly speechRate: number;\n    readonly sampleText?: string | undefined;\n}',
+  },
+  {
+    name: 'QqVoiceReplyMode',
+    declaration: 'export type QqVoiceReplyMode = \'text_only\' | \'rare\' | \'balanced\' | \'frequent\' | \'voice_first\';',
+  },
+  {
     name: 'QuestionTimeoutEvent',
     declaration: 'export type QuestionTimeoutEvent = {\n    remainingMs: number;\n} | {\n    held: true;\n};',
   },
@@ -11738,6 +15448,34 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'QueueAction',
     declaration: 'export type QueueAction = {\n    readonly kind: \'edit\';\n    readonly content: readonly TextBlock[];\n} | {\n    readonly kind: \'remove\';\n} | {\n    readonly kind: \'steer\';\n};',
+  },
+  {
+    name: 'R2ConfirmationPreview',
+    declaration: 'export interface R2ConfirmationPreview {\n    readonly token: string;\n    readonly sessionId: string;\n    readonly actionSummary: string;\n    readonly targetLabel: string;\n    readonly windowId?: string;\n    readonly pid?: number;\n    readonly exePath?: string;\n    readonly controlName?: string;\n    readonly bounds?: {\n        readonly x: number;\n        readonly y: number;\n        readonly w: number;\n        readonly h: number;\n    };\n    readonly ocrOrUiaSnippet?: string;\n    readonly pngBase64?: string;\n    readonly expiresAt: number;\n}',
+  },
+  {
+    name: 'RagflowConnectionState',
+    declaration: 'export interface RagflowConnectionState {\n    readonly active: boolean;\n    readonly endpoint: string;\n    readonly keyConfigured: boolean;\n}',
+  },
+  {
+    name: 'RagflowKnowledgeStatus',
+    declaration: 'export interface RagflowKnowledgeStatus {\n    readonly state: \'unconfigured\' | \'unbound\' | \'unavailable\' | \'ready\';\n    readonly datasetId?: string;\n    readonly message?: string;\n    readonly documentCount?: number;\n    readonly parsedDocumentCount?: number;\n    readonly embeddingModel?: string;\n    readonly embeddingProvider?: \'bailian\' | \'other\' | \'unknown\';\n    readonly fileRevision?: string;\n    readonly inspectedFileCount?: number;\n}',
+  },
+  {
+    name: 'RagflowRuntimeStatus',
+    declaration: 'export interface RagflowRuntimeStatus {\n    readonly state: \'unavailable\' | \'missing\' | \'stopped\' | \'starting\' | \'ready\' | \'stopping\' | \'failed\';\n    readonly endpoint?: string;\n    readonly message?: string;\n}',
+  },
+  {
+    name: 'RagflowSource',
+    declaration: 'export interface RagflowSource {\n    readonly provider: \'ragflow\';\n    readonly documentId: string;\n    readonly chunkId: string;\n}',
+  },
+  {
+    name: 'RawForegroundSenseSample',
+    declaration: 'export interface RawForegroundSenseSample {\n    readonly pid: number;\n    readonly processName: string;\n    readonly title: string;\n    readonly idleMs: number;\n    readonly displayAffinity: number;\n    readonly notificationState: number;\n}',
+  },
+  {
+    name: 'RawWatchThumbnailSample',
+    declaration: 'export interface RawWatchThumbnailSample {\n    readonly target: string;\n    readonly luma64x36: Uint8Array;\n    readonly pngBytes?: Uint8Array;\n    readonly width?: number;\n    readonly height?: number;\n}',
   },
   {
     name: 'ReadAloudStatus',
@@ -11780,6 +15518,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type ReasoningEffortId = Branded<\'ReasoningEffortId\'>;',
   },
   {
+    name: 'RecentNote',
+    declaration: 'export interface RecentNote extends RecentNoteInput {\n    id: string;\n    at: string;\n    shadowedSeqs: readonly number[];\n}',
+  },
+  {
+    name: 'RecentNoteInput',
+    declaration: 'export interface RecentNoteInput {\n    text: string;\n    source: MemorySessionSource;\n    sharing: \'session\' | \'shared\';\n    workspaceId?: string;\n    memoryIds?: readonly MemoryId[];\n}',
+  },
+  {
     name: 'RecommendationDetails',
     declaration: 'export type RecommendationDetails = {\n    readonly status: \'available\';\n    readonly title: LocalizedText;\n    readonly description: LocalizedText;\n    readonly enabled: boolean;\n    readonly connector?: true;\n} | {\n    readonly status: \'installable\';\n    readonly title: LocalizedText;\n    readonly description: LocalizedText;\n} | {\n    readonly status: \'refused\';\n    readonly reason: \'unknown\' | \'unavailable\' | \'not-live-root\' | \'closing\';\n};',
   },
@@ -11818,6 +15564,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'Reload',
     declaration: 'export interface Reload {\n    filename: string;\n    modules: ReloadModules;\n    runtime?: Plugin.Runtime | undefined;\n}',
+  },
+  {
+    name: 'ReminderLease',
+    declaration: 'export interface ReminderLease extends ReminderVersion {\n    token: string;\n    expiresAt: number;\n}',
+  },
+  {
+    name: 'ReminderVersion',
+    declaration: 'export interface ReminderVersion {\n    id: string;\n    updatedAt: number;\n    lastRemindedAt: number | null;\n}',
   },
   {
     name: 'RemoteAccessAction',
@@ -11936,6 +15690,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface RenderedDocumentBytes extends WorkspaceFileBytes {\n    readonly missingFonts: string[];\n    readonly generation: OfficeKitGeneration;\n}',
   },
   {
+    name: 'ReplannableAmbientCandidate',
+    declaration: 'export interface ReplannableAmbientCandidate {\n    readonly id: string;\n    readonly category: string;\n    readonly dedupeKey?: string;\n    readonly sessionId?: string | null;\n    readonly text: string;\n    readonly createdAt?: number;\n    readonly expiresAt?: number;\n    readonly contextFingerprint?: string;\n    readonly requireWorkflowBoundary?: boolean;\n    readonly presentationMode?: AmbientPresentationMode;\n    readonly payload?: Record<string, unknown>;\n}',
+  },
+  {
+    name: 'ReplannedAmbientQueueResult',
+    declaration: 'export interface ReplannedAmbientQueueResult<T extends ReplannableAmbientCandidate = ReplannableAmbientCandidate> {\n    readonly deliver: readonly T[];\n    readonly held: readonly T[];\n    readonly withdrawn: readonly T[];\n    readonly withdrawnIds: readonly string[];\n    readonly peripheralGlowIds: readonly string[];\n    readonly decisions: readonly BoundaryDeliveryEvaluation<T>[];\n}',
+  },
+  {
     name: 'ReplayEnvelope',
     declaration: 'export interface ReplayEnvelope {\n    response: unknown;\n    blocks?: readonly unknown[];\n}',
   },
@@ -11972,12 +15734,16 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface RequestUserInput {\n    readonly role: \'user\';\n    readonly content: UserMessage[\'content\'];\n    readonly id?: never;\n    readonly source?: never;\n}',
   },
   {
+    name: 'ResolveConflictResult',
+    declaration: 'export interface ResolveConflictResult {\n    readonly action: ConflictArbitrationAction;\n    readonly keptIds: readonly MemoryId[];\n    readonly retiredIds: readonly MemoryId[];\n    readonly evolutionKind?: \'evolve\' | \'supersede\' | \'coexist\';\n}',
+  },
+  {
     name: 'ResolvedAlwaysRetryPolicy',
     declaration: 'export interface ResolvedAlwaysRetryPolicy extends ResolvedRetryBackoff {\n    readonly mode: \'always\';\n}',
   },
   {
     name: 'ResolvedConfig',
-    declaration: 'export interface ResolvedConfig {\n    readonly thresholdChars: number;\n    readonly headChars: number;\n    readonly tailChars: number;\n}',
+    declaration: 'export interface ResolvedConfig {\n    readonly thresholdChars: number;\n    readonly headChars: number;\n    readonly tailChars: number;\n    readonly spillDir?: string;\n    readonly spillMinChars?: number;\n    readonly protectedToolNames?: readonly string[];\n}',
   },
   {
     name: 'ResolvedCredential',
@@ -12020,6 +15786,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type RetryPolicyConfig = NormalRetryPolicyConfig | AlwaysRetryPolicyConfig;',
   },
   {
+    name: 'Review',
+    declaration: 'export type Review = {\n    kind: \'daily\' | \'weekly\' | \'monthly\';\n    key: string;\n    text: string;\n    createdAt: number;\n    visibility?: \'companion-role\';\n    meta: Record<string, string | number | boolean | null>;\n};',
+  },
+  {
     name: 'ReviewDecision',
     declaration: 'export type ReviewDecision = \'approved\' | \'changes-requested\' | \'review-required\' | \'none\';',
   },
@@ -12028,8 +15798,24 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type ReviewVerdict = \'approved\' | \'changes-requested\' | \'commented\' | \'dismissed\';',
   },
   {
+    name: 'RippleRepairProposal',
+    declaration: 'export interface RippleRepairProposal {\n    readonly targetRecordId: MemoryId;\n    readonly targetText: string;\n    readonly causedByRecordId: MemoryId;\n    readonly newFactText: string;\n    readonly classification: Exclude<CausalRippleClassification, \'unaffected\'>;\n    readonly suggestedAction: CausalRippleSuggestedAction;\n    readonly reason: string;\n    readonly hopDistance: 1 | 2 | 3;\n    readonly sharedEntities: readonly string[];\n}',
+  },
+  {
+    name: 'RoiBounds',
+    declaration: 'export interface RoiBounds {\n    readonly left: number;\n    readonly top: number;\n    readonly width: number;\n    readonly height: number;\n}',
+  },
+  {
+    name: 'RoiGrayscaleSample',
+    declaration: 'export interface RoiGrayscaleSample {\n    readonly roiBounds: RoiBounds;\n    readonly luma: Uint8Array;\n    readonly captureMs: number;\n    readonly fallbackUsed: boolean;\n}',
+  },
+  {
     name: 'RpcId',
     declaration: 'export type RpcId = Branded<\'rpc-id\'>;',
+  },
+  {
+    name: 'RpcResult',
+    declaration: 'export type RpcResult<T, C extends string = string> = {\n    readonly ok: true;\n    readonly value: T;\n} | {\n    readonly ok: false;\n    readonly code: C;\n    readonly message: string;\n    readonly currentRevision?: number | undefined;\n    readonly fieldErrors?: Record<string, string> | undefined;\n};',
   },
   {
     name: 'RRuleScheduleRecord',
@@ -12206,6 +15992,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ScopeKey',
     declaration: 'export type ScopeKey = object;',
+  },
+  {
+    name: 'ScreenInspectionRequest',
+    declaration: 'export interface ScreenInspectionRequest {\n    readonly target?: string;\n    readonly includeScreenshot?: boolean;\n    readonly includeUiTree?: boolean;\n    readonly maxDimension?: number;\n    readonly uiQuery?: string;\n    readonly shallowUiTree?: boolean;\n    readonly annotateSom?: boolean;\n    readonly zoomRegion?: {\n        readonly x: number;\n        readonly y: number;\n        readonly w: number;\n        readonly h: number;\n    };\n    readonly fromZoom?: boolean;\n}',
+  },
+  {
+    name: 'ScreenInspectionResult',
+    declaration: 'export interface ScreenInspectionResult {\n    readonly target: string;\n    readonly windows?: readonly ObservedWindow[];\n    readonly activeWindow?: ObservedWindow;\n    readonly elementsSummary?: string;\n    readonly screenshotPng?: Uint8Array;\n    readonly screenshotWidth?: number;\n    readonly screenshotHeight?: number;\n    readonly uiTree?: UiTreeSnapshot;\n    readonly securityUiOverflow?: readonly UiElementNode[];\n    readonly securityUiComplete?: boolean;\n    readonly captureGeometry?: CaptureGeometry;\n    readonly somAnnotated?: boolean;\n    readonly ocrLines?: readonly OcrTextLine[];\n    readonly capabilityNotice?: \'text_only_uia_ocr_boundary\';\n}',
   },
   {
     name: 'SearchFileMatches',
@@ -12417,7 +16211,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionEventMap',
-    declaration: 'export interface SessionEventMap {\n    \'turn/start\': {\n        turn: number;\n    };\n    \'turn/end\': {\n        turn: number;\n        reason: TurnEndReason;\n    };\n    \'step/start\': {\n        turn: number;\n        step: number;\n    };\n    \'step/end\': {\n        turn: number;\n        step: number;\n    };\n    \'user/message\': UserMessage;\n    \'developer/message\': {\n        turn: number;\n        step: number;\n        message: DeveloperMessage;\n        headerSeq?: SessionSeq;\n    };\n    \'system/message\': {\n        turn: number;\n        step: number;\n        message: SystemMessage;\n    };\n    \'assistant/message\': {\n        turn: number;\n        step: number;\n        message: AssistantMessage;\n        stream: AssistantStreamRecord[];\n        usage?: TokenUsage;\n        interrupted?: true;\n    };\n    \'assistant/attempt\': {\n        turn: number;\n        step: number;\n        stream: AssistantStreamRecord[];\n    };\n    \'tool/call\': {\n        turn: number;\n        step: number;\n        callId: ToolCallId;\n        name: string;\n        arguments: string;\n    };\n    \'tool/result\': {\n        turn: number;\n        step: number;\n        message: ToolResultMessage;\n        error?: {\n            name: string;\n            code: string;\n            reason?: string;\n        };\n        meta?: JsonValue;\n    };\n    \'request/header\': {\n        header: EpochHeader;\n        reason: RequestHeaderReason;\n        startsSeries?: true;\n    };\n    \'request/context\': RequestContext;\n    \'session/end-seed\': {\n   /* …truncated — full shape in source */',
+    declaration: 'export interface SessionEventMap {\n    \'turn/start\': {\n        turn: number;\n    };\n    \'turn/end\': {\n        turn: number;\n        reason: TurnEndReason;\n    };\n    \'step/start\': {\n        turn: number;\n        step: number;\n    };\n    \'step/end\': {\n        turn: number;\n        step: number;\n    };\n    \'user/message\': UserMessage;\n    \'developer/message\': {\n        turn: number;\n        step: number;\n        message: DeveloperMessage;\n        headerSeq?: SessionSeq;\n    };\n    \'system/message\': {\n        turn: number;\n        step: number;\n        message: SystemMessage;\n    };\n    \'assistant/message\': {\n        turn: number;\n        step: number;\n        message: AssistantMessage;\n        stream: AssistantStreamRecord[];\n        usage?: TokenUsage;\n        interrupted?: true;\n    };\n    \'assistant/attempt\': {\n        turn: number;\n        step: number;\n        stream: AssistantStreamRecord[];\n    };\n    \'tool/call\': {\n        turn: number;\n        step: number;\n        callId: ToolCallId;\n        name: string;\n        arguments: string;\n    };\n    \'tool/result\': {\n        turn: number;\n        step: number;\n        message: ToolResultMessage;\n        error?: {\n            name: string;\n            code: string;\n            reason?: string;\n        };\n        meta?: JsonValue;\n    };\n    \'request/header\': {\n        header: EpochHeader;\n        reason: RequestHeaderReason;\n        startsSeries?: true;\n    };\n    \'request/context\': RequestContext;\n    \'request/effort-override /* …truncated — full shape in source */',
   },
   {
     name: 'SessionEventMetadataFilter',
@@ -12620,6 +16414,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface SessionLogUploadRequest {\n    readonly sessionId: SessionId;\n    readonly purpose?: string;\n}',
   },
   {
+    name: 'SessionMemoryLens',
+    declaration: 'export type SessionMemoryLens = \'full\' | \'workspace\' | \'incognito\';',
+  },
+  {
+    name: 'SessionMemoryPolicy',
+    declaration: 'export interface SessionMemoryPolicy {\n    readonly lens: SessionMemoryLens;\n    readonly mutedIds: readonly MemoryId[];\n}',
+  },
+  {
     name: 'SessionMessage',
     declaration: 'export interface SessionMessage {\n    role: \'user\' | \'assistant\';\n    text: string;\n    toolUses: ToolUseSummary[];\n}',
   },
@@ -12690,6 +16492,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SessionPersistenceStatOptions',
     declaration: 'export interface SessionPersistenceStatOptions {\n    readonly signal?: AbortSignal;\n}',
+  },
+  {
+    name: 'SessionPosture',
+    declaration: 'export type SessionPosture = {\n    label: string;\n    constraints?: string[];\n};',
   },
   {
     name: 'SessionProjectionBaseline',
@@ -12862,6 +16668,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SessionSeqCursor',
     declaration: 'export type SessionSeqCursor = SessionSeq | -1;',
+  },
+  {
+    name: 'SessionSourcePassageRequest',
+    declaration: 'export interface SessionSourcePassageRequest {\n    readonly path?: string;\n    readonly libraryId?: string;\n    readonly label?: string;\n    readonly page?: number;\n    readonly line?: number;\n    readonly maxChars?: number;\n}',
+  },
+  {
+    name: 'SessionSourcePassageResult',
+    declaration: 'export interface SessionSourcePassageResult {\n    readonly found: boolean;\n    readonly path?: string;\n    readonly content?: string;\n    readonly page?: number;\n    readonly startLine?: number;\n    readonly endLine?: number;\n    readonly section?: string;\n    readonly libraryName?: string;\n    readonly truncated?: boolean;\n    readonly reason?: string;\n}',
   },
   {
     name: 'SessionStartInput',
@@ -13288,6 +17102,42 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface SkillViewOptions extends SkillLookupOptions {\n    readonly scope?: ScopeKey | undefined;\n}',
   },
   {
+    name: 'SkydiveAnnotationAccent',
+    declaration: 'export type SkydiveAnnotationAccent = \'sky\' | \'amber\' | \'emerald\' | \'rose\';',
+  },
+  {
+    name: 'SkydiveAnnotationShape',
+    declaration: 'export type SkydiveAnnotationShape = \'circle\' | \'arrow\' | \'box\' | \'step_pin\';',
+  },
+  {
+    name: 'SkydiveInitialFrameAttachment',
+    declaration: 'export interface SkydiveInitialFrameAttachment {\n    readonly attachmentId: string;\n    readonly mediaType: \'image/png\' | \'image/jpeg\' | \'image/webp\' | \'image/gif\';\n    readonly bytes: number;\n    readonly width?: number;\n    readonly height?: number;\n    readonly name?: string;\n}',
+  },
+  {
+    name: 'SkydiveInitialFrameResult',
+    declaration: 'export interface SkydiveInitialFrameResult {\n    readonly attachment: SkydiveInitialFrameAttachment;\n    readonly target: \'screen\';\n    readonly width?: number;\n    readonly height?: number;\n    readonly activeWindow?: {\n        readonly processName: string;\n        readonly title: string;\n    };\n    readonly captureMs: number;\n    readonly capturedAtMs?: number;\n    readonly elementsText?: string;\n}',
+  },
+  {
+    name: 'SkydivePlayControlAction',
+    declaration: 'export type SkydivePlayControlAction = \'pause\' | \'faster\' | \'slower\' | \'resume\' | \'stop\';',
+  },
+  {
+    name: 'SkydivePlayControlResult',
+    declaration: 'export interface SkydivePlayControlResult {\n    readonly handled: boolean;\n    readonly phase: \'idle\' | \'running\' | \'paused_for_human\' | \'stalled\' | \'completed\';\n    readonly gear: SkydiveSpeedGear;\n    readonly spokenAck?: string;\n}',
+  },
+  {
+    name: 'SkydiveReflexKeyRequest',
+    declaration: 'export interface SkydiveReflexKeyRequest {\n    readonly kind: \'key\' | \'hotkey\' | \'scroll\' | \'open\' | \'click\';\n    readonly key?: string;\n    readonly keys?: readonly string[];\n    readonly deltaY?: number;\n    readonly name?: string;\n    readonly traceId?: string;\n}',
+  },
+  {
+    name: 'SkydiveReflexKeyResult',
+    declaration: 'export interface SkydiveReflexKeyResult {\n    readonly handled: boolean;\n    readonly fastKeyboard?: boolean;\n    readonly verified?: boolean;\n    readonly reason?: string;\n}',
+  },
+  {
+    name: 'SkydiveSpeedGear',
+    declaration: 'export type SkydiveSpeedGear = \'normal\' | \'fast\' | \'turbo\';',
+  },
+  {
     name: 'SpeechAutomaticChoice',
     declaration: 'export type SpeechAutomaticChoice = \'auto\';',
   },
@@ -13388,8 +17238,16 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type SshStreamEndpoint = z.infer<typeof streamEndpointSchema>;',
   },
   {
+    name: 'StableWindowHandle',
+    declaration: 'export interface StableWindowHandle {\n    readonly windowId: string;\n    readonly pid: number;\n    readonly exePath: string;\n    readonly processName: string;\n    readonly lastTitle: string;\n    readonly displayId?: string;\n    readonly isForeground: boolean;\n}',
+  },
+  {
     name: 'StagedAttachment',
     declaration: 'export type StagedAttachment = {\n    readonly type: \'file\';\n    readonly attachment: FileAttachmentRef;\n} | {\n    readonly type: \'image\';\n    readonly attachment: ImageAttachmentRef;\n    readonly encodedBytes: number;\n};',
+  },
+  {
+    name: 'StaleReadPruneOptions',
+    declaration: 'export interface StaleReadPruneOptions {\n    readonly minStaleReadChars?: number;\n    readonly protectRecentUserTurns?: number;\n}',
   },
   {
     name: 'StallProfileReader',
@@ -13425,7 +17283,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'StreamableHttpConfig',
-    declaration: 'export interface StreamableHttpConfig {\n    oauth?: McpOAuthConfig;\n    transport: \'streamable-http\';\n    serverName: string;\n    url: string;\n    headers: Record<string, string>;\n    toolCallTimeoutMs: number;\n    startupTimeoutMs?: number;\n    closeTimeoutMs: number;\n    expandTemplates: boolean;\n    failOnStartupError: boolean;\n    maxInstructionBytes?: number;\n    reconnect?: ReconnectConfig;\n    toolLoading: \'eager\' | \'on-demand\';\n    catalogDescriptionMaxLength: number;\n}',
+    declaration: 'export interface StreamableHttpConfig {\n    oauth?: McpOAuthConfig;\n    transport: \'streamable-http\';\n    serverName: string;\n    url: string;\n    headers: Record<string, string>;\n    toolCallTimeoutMs: number;\n    startupTimeoutMs?: number;\n    closeTimeoutMs: number;\n    expandTemplates: boolean;\n    failOnStartupError: boolean;\n    maxInstructionBytes?: number;\n    reconnect?: ReconnectConfig;\n    toolLoading: \'eager\' | \'on-demand\';\n    catalogDescriptionMaxLength: number;\n    schemaCompact?: boolean;\n    freezeToolsDuringSession?: boolean;\n}',
   },
   {
     name: 'StreamChunk',
@@ -13900,6 +17758,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface ToastOptions {\n    timeoutMs?: number;\n}',
   },
   {
+    name: 'TodoPatch',
+    declaration: 'export interface TodoPatch {\n    text?: string;\n    dueAt?: number | null;\n    done?: boolean;\n}',
+  },
+  {
+    name: 'TodoRecord',
+    declaration: 'export interface TodoRecord {\n    id: string;\n    text: string;\n    dueAt: number | null;\n    done: boolean;\n    createdAt: number;\n    updatedAt: number;\n    completedAt: number | null;\n    lastRemindedAt: number | null;\n}',
+  },
+  {
     name: 'TokenMeasurement',
     declaration: 'export interface TokenMeasurement {\n    readonly logRevision: SessionLogOffset;\n    readonly baseline: TokenMeasurementBaseline;\n    readonly surfaceDeltaTokens: number;\n    readonly totalTokens: number;\n    readonly surfaceTokens: number;\n    readonly nodes: readonly TokenSurfaceNode[];\n}',
   },
@@ -13914,6 +17780,58 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'TokenUsage',
     declaration: 'export interface TokenUsage {\n    inputTokens: number;\n    outputTokens: number;\n    totalTokens?: number;\n    cacheReadTokens?: number;\n    cacheWriteTokens?: number;\n    reasoningTokens?: number;\n}',
+  },
+  {
+    name: 'TokenUsageCostEstimate',
+    declaration: 'export interface TokenUsageCostEstimate {\n    readonly usd: number;\n    readonly cny: number;\n    readonly cacheSavedUsd: number;\n    readonly cacheSavedCny: number;\n    readonly pricedCoverage: number;\n}',
+  },
+  {
+    name: 'TokenUsageDayDetail',
+    declaration: 'export interface TokenUsageDayDetail {\n    readonly day: string;\n    readonly totals: TokenUsageTotals;\n    readonly byModel: readonly TokenUsageModelRow[];\n    readonly bySource: readonly TokenUsageSourceRow[];\n}',
+  },
+  {
+    name: 'TokenUsageHeatmapCell',
+    declaration: 'export interface TokenUsageHeatmapCell {\n    readonly day: string;\n    readonly totalTokens: number;\n    readonly inputTokens: number;\n    readonly cacheReadTokens: number;\n    readonly cacheWriteTokens: number;\n    readonly outputTokens: number;\n    readonly reasoningTokens: number;\n    readonly callCount: number;\n    readonly estimatedTokens: number;\n    readonly level: 0 | 1 | 2 | 3 | 4;\n}',
+  },
+  {
+    name: 'TokenUsageModelRow',
+    declaration: 'export interface TokenUsageModelRow {\n    readonly provider: string;\n    readonly model: string;\n    readonly totalTokens: number;\n    readonly inputTokens: number;\n    readonly cacheReadTokens: number;\n    readonly cacheWriteTokens: number;\n    readonly outputTokens: number;\n    readonly reasoningTokens: number;\n    readonly callCount: number;\n    readonly exactTokens: number;\n    readonly estimatedTokens: number;\n    readonly cacheHitRate: number;\n    readonly estimatedUsd: number | null;\n    readonly estimatedCny: number | null;\n}',
+  },
+  {
+    name: 'TokenUsageOverview',
+    declaration: 'export interface TokenUsageOverview {\n    readonly range: {\n        readonly days: TokenUsageRangeDays;\n        readonly startDay: string;\n        readonly endDay: string;\n        readonly today: string;\n    };\n    readonly sourceFilter: TokenUsageSourceFilter;\n    readonly totals: TokenUsageTotals;\n    readonly streaks: TokenUsageStreaks;\n    readonly heatmap: readonly TokenUsageHeatmapCell[];\n    readonly byModel: readonly TokenUsageModelRow[];\n    readonly bySource: readonly TokenUsageSourceRow[];\n    readonly availableSources: readonly TokenUsageSource[];\n    readonly pricingTableVersion: string;\n    readonly backfilling: boolean;\n    readonly updatedAtMs: number;\n}',
+  },
+  {
+    name: 'TokenUsageOverviewQuery',
+    declaration: 'export interface TokenUsageOverviewQuery {\n    readonly days?: TokenUsageRangeDays | undefined;\n    readonly source?: TokenUsageSourceFilter | undefined;\n    readonly timezoneOffsetMinutes?: number | undefined;\n}',
+  },
+  {
+    name: 'TokenUsageRangeDays',
+    declaration: 'export type TokenUsageRangeDays = 90 | 180 | 365;',
+  },
+  {
+    name: 'TokenUsageRecordInput',
+    declaration: 'export interface TokenUsageRecordInput {\n    readonly source: TokenUsageSource;\n    readonly provider?: string | undefined;\n    readonly model?: string | undefined;\n    readonly inputTokens?: number | undefined;\n    readonly cacheReadTokens?: number | undefined;\n    readonly cacheWriteTokens?: number | undefined;\n    readonly outputTokens?: number | undefined;\n    readonly reasoningTokens?: number | undefined;\n    readonly totalTokens?: number | undefined;\n    readonly callCount?: number | undefined;\n    readonly estimated?: boolean | undefined;\n    readonly occurredAtMs?: number | undefined;\n    readonly day?: string | undefined;\n}',
+  },
+  {
+    name: 'TokenUsageSource',
+    declaration: 'export type TokenUsageSource = \'chat\' | \'qq\' | \'voice\' | \'surf\' | \'companion\';',
+  },
+  {
+    name: 'TokenUsageSourceFilter',
+    declaration: 'export type TokenUsageSourceFilter = TokenUsageSource | \'all\';',
+  },
+  {
+    name: 'TokenUsageSourceRow',
+    declaration: 'export interface TokenUsageSourceRow {\n    readonly source: TokenUsageSource;\n    readonly totalTokens: number;\n    readonly inputTokens: number;\n    readonly cacheReadTokens: number;\n    readonly cacheWriteTokens: number;\n    readonly outputTokens: number;\n    readonly reasoningTokens: number;\n    readonly callCount: number;\n    readonly exactTokens: number;\n    readonly estimatedTokens: number;\n    readonly cacheHitRate: number;\n    readonly estimatedUsd: number | null;\n    readonly estimatedCny: number | null;\n}',
+  },
+  {
+    name: 'TokenUsageStreaks',
+    declaration: 'export interface TokenUsageStreaks {\n    readonly currentStreakDays: number;\n    readonly longestStreakDays: number;\n    readonly activeDays: number;\n    readonly peakDay: {\n        readonly day: string;\n        readonly totalTokens: number;\n    } | null;\n}',
+  },
+  {
+    name: 'TokenUsageTotals',
+    declaration: 'export interface TokenUsageTotals {\n    readonly totalTokens: number;\n    readonly inputTokens: number;\n    readonly cacheReadTokens: number;\n    readonly cacheWriteTokens: number;\n    readonly outputTokens: number;\n    readonly reasoningTokens: number;\n    readonly callCount: number;\n    readonly exactTokens: number;\n    readonly estimatedTokens: number;\n    readonly cacheHitRate: number;\n    readonly cacheDenominator: number;\n    readonly cost: TokenUsageCostEstimate;\n}',
   },
   {
     name: 'ToolAdditionBlock',
@@ -14054,6 +17972,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ToolResultMessage',
     declaration: 'export interface ToolResultMessage extends MessageBase {\n    readonly role: \'tool\';\n    readonly source: ToolMessageSource;\n    readonly toolCallId: ToolCallId;\n    readonly isError?: boolean;\n}',
+  },
+  {
+    name: 'ToolResultPruneOutcome',
+    declaration: 'export type ToolResultPruneOutcome = PruneResult;',
   },
   {
     name: 'ToolResultView',
@@ -14284,6 +18206,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface UiElement {\n    readonly type: \'Box\' | \'Text\' | \'Button\';\n    readonly props: Readonly<Record<string, unknown>>;\n}',
   },
   {
+    name: 'UiElementNode',
+    declaration: 'export interface UiElementNode {\n    readonly id: string;\n    readonly role: string;\n    readonly name: string;\n    readonly automationId?: string;\n    readonly patterns?: readonly string[];\n    readonly value?: string;\n    readonly bounds: {\n        readonly x: number;\n        readonly y: number;\n        readonly w: number;\n        readonly h: number;\n    };\n    readonly center?: {\n        readonly x: number;\n        readonly y: number;\n    };\n    readonly enabled?: boolean;\n    readonly isPassword?: true;\n    readonly isFocused?: boolean;\n    readonly elementToken?: string;\n    readonly snapshotId?: string;\n    readonly depth?: number;\n    readonly inWebContent?: boolean;\n}',
+  },
+  {
     name: 'UiElements',
     declaration: 'export interface UiElements {\n    readonly Box: (props: BoxProps) => UiElement;\n    readonly Text: (props: TextProps) => UiElement;\n    readonly Button: (props: ButtonProps) => UiElement;\n}',
   },
@@ -14302,6 +18228,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'UiRenderResult',
     declaration: 'export type UiRenderResult = UiNode;',
+  },
+  {
+    name: 'UiTreeSnapshot',
+    declaration: 'export interface UiTreeSnapshot {\n    readonly windowTitle: string;\n    readonly processName: string;\n    readonly pid: number;\n    readonly windowId?: string;\n    readonly snapshotId?: string;\n    readonly coordinateSpace: \'screen\';\n    readonly truncated: boolean;\n    readonly visitedCount: number;\n    readonly elapsedMs: number;\n    readonly elements: readonly UiElementNode[];\n    readonly omittedReason?: string;\n}',
   },
   {
     name: 'UpdateBundleOptions',
@@ -14332,6 +18262,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface UpstreamSkillsRegistration {\n    readonly name: string;\n    readonly entry: string;\n    readonly set: UpstreamSkillSet;\n    readonly skillsDir?: string | undefined;\n}',
   },
   {
+    name: 'UserAddressEntry',
+    declaration: 'export type UserAddressEntry = {\n    readonly name: string;\n    readonly scene?: UserAddressScene;\n};',
+  },
+  {
+    name: 'UserAddressScene',
+    declaration: 'export type UserAddressScene = \'default\' | \'casual\' | \'focus\' | \'late_night\' | \'hype\';',
+  },
+  {
     name: 'UserMessage',
     declaration: 'export interface UserMessage extends MessageBase {\n    readonly role: \'user\';\n}',
   },
@@ -14348,8 +18286,36 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface ViewerPluginPolicy {\n    readonly plugin: string;\n    readonly mode: \'all\' | \'none\' | \'selected\';\n    readonly endpoints?: readonly string[];\n}',
   },
   {
+    name: 'VisionGrounderProvider',
+    declaration: 'export interface VisionGrounderProvider {\n    readonly id: string;\n    isConfigured(): boolean;\n    locate(request: VisionGrounderRequest, signal: AbortSignal): Promise<VisionGrounderResult>;\n}',
+  },
+  {
+    name: 'VisionGrounderRequest',
+    declaration: 'export interface VisionGrounderRequest {\n    readonly pngBytes: Uint8Array;\n    readonly instruction: string;\n    readonly fromZoom?: {\n        readonly x: number;\n        readonly y: number;\n        readonly w: number;\n        readonly h: number;\n    };\n}',
+  },
+  {
+    name: 'VisionGrounderResult',
+    declaration: 'export interface VisionGrounderResult {\n    readonly ok: boolean;\n    readonly x?: number;\n    readonly y?: number;\n    readonly confidence?: number;\n    readonly fromZoom?: {\n        readonly x: number;\n        readonly y: number;\n        readonly w: number;\n        readonly h: number;\n    };\n    readonly reason?: string;\n}',
+  },
+  {
+    name: 'VitalsDimension',
+    declaration: 'export type VitalsDimension = \'hunger\' | \'thirst\' | \'sleepiness\';',
+  },
+  {
+    name: 'VitalsSnapshot',
+    declaration: 'export type VitalsSnapshot = VitalsState & {\n    label: string;\n    hints: string[];\n    simulated: true;\n};',
+  },
+  {
+    name: 'VitalsState',
+    declaration: 'export type VitalsState = {\n    current: Record<VitalsDimension, number>;\n    updatedAt: number;\n    lastSource: MoodState[\'lastSource\'];\n};',
+  },
+  {
     name: 'VoiceSelection',
     declaration: 'export interface VoiceSelection {\n    readonly voice: string;\n}',
+  },
+  {
+    name: 'WatchBufferedFrame',
+    declaration: 'export interface WatchBufferedFrame {\n    readonly capturedAt: number;\n    readonly target: string;\n    readonly madScore: number;\n    readonly pngBytes: Uint8Array;\n    readonly width: number;\n    readonly height: number;\n}',
   },
   {
     name: 'WebAdmission',
@@ -14474,6 +18440,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'WebRouteKind',
     declaration: 'export type WebRouteKind = \'exact\' | \'prefix\';',
+  },
+  {
+    name: 'WebRtcEncodedContentRect',
+    declaration: 'export interface WebRtcEncodedContentRect {\n    readonly left: number;\n    readonly top: number;\n    readonly width: number;\n    readonly height: number;\n}',
+  },
+  {
+    name: 'WebRtcStreamViewport',
+    declaration: 'export interface WebRtcStreamViewport {\n    readonly displayId: string;\n    readonly physicalBounds: {\n        readonly x: number;\n        readonly y: number;\n        readonly width: number;\n        readonly height: number;\n    };\n    readonly logicalBounds: {\n        readonly x: number;\n        readonly y: number;\n        readonly width: number;\n        readonly height: number;\n    };\n    readonly dpiScale: number;\n    readonly captureEpoch: number;\n    readonly encodedFrameSize?: {\n        readonly width: number;\n        readonly height: number;\n    };\n    readonly encodedContentRect?: WebRtcEncodedContentRect;\n}',
   },
   {
     name: 'WebSearchProvider',
@@ -14650,6 +18624,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'WorkspaceInsertSessionBeforeRequest',
     declaration: 'export interface WorkspaceInsertSessionBeforeRequest {\n    readonly workspaceId: WorkspaceId;\n    readonly sessionId: SessionId;\n    readonly beforeSessionId?: SessionId;\n}',
+  },
+  {
+    name: 'WorkspaceLibraryBinding',
+    declaration: 'export interface WorkspaceLibraryBinding {\n    readonly workspaceId: string;\n    readonly attachedLibraryIds: readonly string[];\n    readonly defaultLibraryId: string | null;\n    readonly libraries: readonly KnowledgeLibrarySummary[];\n}',
   },
   {
     name: 'WorkspaceOrderValue',

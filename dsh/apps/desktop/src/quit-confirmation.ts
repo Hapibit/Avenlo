@@ -65,6 +65,8 @@ export class DesktopQuitConfirmation {
    */
   dispose(): void { this.disposed = true }
 
+  private isDisposed(): boolean { return this.disposed }
+
   private async decide(): Promise<boolean> {
     const inspection = this.options.inspect()
     if (inspection === undefined) return true
@@ -90,8 +92,8 @@ export class DesktopQuitConfirmation {
       cancelId: 1,
       noLink: true,
     })
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- A bypassing quit can dispose while the box is open.
-    if (this.disposed) return false
+    // A bypassing quit can dispose while the box is open.
+    if (this.isDisposed()) return false
     return result.response === 0
   }
 }

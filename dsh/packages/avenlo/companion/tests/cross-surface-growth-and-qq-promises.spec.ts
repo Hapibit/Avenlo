@@ -163,7 +163,10 @@ class EchoChatAdapter extends LlmAdapter {
       .reverse()
       .filter(m => m.role === 'user')
       .map(m => m.content.map(block => (block.type === 'text' ? block.text : '')).join(' ').trim())
-      .find(text => text.length > 0 && !text.startsWith('Current runtime context')) ?? ''
+      .find(text =>
+        text.length > 0
+        && !text.startsWith('Current runtime context')
+        && !text.includes('The following information describes your current session:')) ?? ''
     yield { type: 'block-start', index: 0, blockType: 'text' }
     yield { type: 'block-end', index: 0, block: { type: 'text', text: `回复:${promptText}` } }
     yield { type: 'finish', reason: { kind: 'stop' } }

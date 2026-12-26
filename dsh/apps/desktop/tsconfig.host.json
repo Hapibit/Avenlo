@@ -9,6 +9,9 @@
   ],
   "references": [
     {
+      "path": "../../packages/avenlo/pet/tsconfig.host.json"
+    },
+    {
       "path": "../desktop-host"
     },
     {

@@ -64,7 +64,9 @@ export function resolveDesktopLoginShellConfig(env: NodeJS.ProcessEnv): DesktopL
  */
 export function loginShellCandidates(): readonly string[] {
   let account: string | null = null
-  try { account = userInfo().shell } catch (_error) { /* No account record for this uid: fixed candidates only. */ }
+  try { account = userInfo().shell } catch (error: unknown) {
+    console.warn('desktop login shell: user account shell unavailable, using fallback shells', error)
+  }
   return [...new Set([...account === null || account === '' ? [] : [account], ...FALLBACK_SHELLS])]
 }
 
@@ -135,7 +137,11 @@ function readShell(
       // An asynchronous spawn failure settles through the error listener before a timer or abort
       // listener can run, so the pid is present here.
       const group = -(child.pid as number)
-      try { process.kill(group, 'SIGKILL') } catch (_error) { /* The group already exited. */ }
+      try { process.kill(group, 'SIGKILL') } catch (error: unknown) {
+        if (!(error instanceof Error && 'code' in error && error.code === 'ESRCH')) {
+          console.warn('desktop login shell: failed to terminate probe shell group', error)
+        }
+      }
     }
     // Members that left the process group can keep stdout open after SIGKILL, so a stopped read
     // resolves without waiting for `close`.

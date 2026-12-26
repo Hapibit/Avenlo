@@ -880,4 +880,4 @@ export interface MemoryConsolidateService {
 }
 
 export { defaultScopeKind, isExplicitPromiseText, isTemporaryMemory, needsSensitiveConfirmation } from './confirmation-policy.ts'
-export type { CreateProspectiveTriggerInput, ProspectiveCadence, ProspectiveMatchContext, ProspectiveStatus, ProspectiveTrigger, ProspectiveTriggerType } from './prospective-memory.ts'
+export type { CreateProspectiveTriggerInput, ProspectiveCadence, ProspectiveMatchContext, ProspectiveStatus, ProspectiveTrigger, ProspectiveTriggerType } from './prospective-memory-types.ts'

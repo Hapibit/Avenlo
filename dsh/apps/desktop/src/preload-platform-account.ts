@@ -18,8 +18,8 @@ if (process.isMainFrame && location.origin === allowedOrigin) {
   let value: unknown
   try {
     value = ipcRenderer.sendSync(PLATFORM_IPC.bootstrap)
-  } catch (_bootstrapFailed) {
-    // Initialization failure retains embedded mode so Platform cannot use browser credentials.
+  } catch (bootstrapFailed: unknown) {
+    console.warn('desktop platform: bootstrap failed, staying in embedded mode', bootstrapFailed)
   }
   if (typeof value === 'object' && value !== null && 'token' in value && 'origin' in value
     && typeof value.token === 'string' && value.token.length > 0 && value.origin === location.origin

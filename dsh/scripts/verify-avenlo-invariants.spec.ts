@@ -20,13 +20,19 @@ import {
   findProtectedContextViolations,
   findReflectAndToolArgViolations,
   findRemoteAuthViolations,
+  findSkydiveDangerousBrowserUriViolations,
+  findSkydiveDangerousBrowserUriViolationsForSource,
+  findSkydiveFastActionParityViolations,
   findSkydiveFastActionParityViolationsFromSources,
   findSkydiveReflexSafetyViolations,
+  findSkydiveReflexSafetyViolationsForRoot,
   findToolContractViolations,
   findUnjustifiedOxlintDisableViolations,
   findUnknownCastViolations,
   findUnsafeTypeEscapeViolations,
   findWorkaroundCommentViolations,
+  isAvenloOwnedDesktopPath,
+  isGovernedBaseModPath,
   isProtectedChange,
   loadBaseModLedger,
   loadFileSizeRatchet,
@@ -38,6 +44,7 @@ import {
   REQUIRED_DISABLED_DESKTOP_HOST_ROWS,
   REQUIRED_DISABLED_SDK_MINIMAL_ROWS,
   REQUIRED_DISABLED_WEB_APP_ROWS,
+  REQUIRED_SKYDIVE_BROWSER_URI_GUARD_FILES,
   scanRepository,
 } from './verify-avenlo-invariants.ts'
 
@@ -525,7 +532,7 @@ describe('verify-avenlo-invariants', () => {
     expect(modifierExempt.violations[0]?.what).toContain('bar')
   })
 
-  it('enforces skydive_fast_action stays removed from voice protocol and prompts', () => {
+  it('enforces skydive_fast_action stays removed fail-closed across voice and observation sources', () => {
     expect(findSkydiveFastActionParityViolationsFromSources({
       protocol: 'export const TOOLS = []',
       prompts: 'export const PROMPT = "Use agent tools."',
@@ -539,6 +546,133 @@ describe('verify-avenlo-invariants', () => {
       { rule: 'skydive-fast-action-removed', line: 1 },
       { rule: 'skydive-fast-action-removed', line: 2 },
     ])
+
+    // Fail-closed when required files / observation tree are missing (never default to '').
+    const nonexistentViolations = findSkydiveFastActionParityViolations('/nonexistent')
+    expect(nonexistentViolations.length).toBeGreaterThanOrEqual(3)
+    expect(nonexistentViolations.every(v => v.rule === 'skydive-fast-action-removed')).toBe(true)
+
+    // Moving skydive_fast_action into any observation or voice file cannot evade the gate.
+    const tmpRoot = makeTempDir('avenlo-fast-action-scan-')
+    writeFixture(tmpRoot, 'packages/avenlo/voice/src/aliyun/protocol.ts', 'export const TOOLS = []\n')
+    writeFixture(tmpRoot, 'packages/avenlo/voice/src/prompts.ts', 'export const PROMPT = "clean"\n')
+    writeFixture(tmpRoot, 'packages/avenlo/observation/src/relocated-schema.ts', 'export const LEGACY = "skydive_fast_action"\n')
+    const movedViolations = findSkydiveFastActionParityViolations(tmpRoot)
+    expect(movedViolations).toEqual([
+      expect.objectContaining({
+        file: 'packages/avenlo/observation/src/relocated-schema.ts',
+        line: 1,
+        rule: 'skydive-fast-action-removed',
+      }),
+    ])
+  })
+
+  it('fails closed on non-literal KEY_REFLEX_RULES keys, spread entries, and missing skydive-reflex.ts', () => {
+    const computedKey = findSkydiveReflexSafetyViolations(
+      'packages/avenlo/voice/src/skydive-reflex.ts',
+      'const K = "Enter"\nexport const KEY_REFLEX_RULES = [[/go/, K, "enter"], [/x/, "En" + "ter", "enter"]]\n',
+    )
+    expect(computedKey.map(v => v.rule)).toEqual([
+      'skydive-reflex-no-destructive-keys',
+      'skydive-reflex-no-destructive-keys',
+    ])
+
+    const spreadEntry = findSkydiveReflexSafetyViolations(
+      'packages/avenlo/voice/src/skydive-reflex.ts',
+      'export const KEY_REFLEX_RULES = [...extraRules]\n',
+    )
+    expect(spreadEntry.map(v => v.rule)).toEqual(['skydive-reflex-no-destructive-keys'])
+
+    const missingReflex = findSkydiveReflexSafetyViolationsForRoot('/nonexistent')
+    expect(missingReflex).toEqual([
+      expect.objectContaining({
+        file: 'packages/avenlo/voice/src/skydive-reflex.ts',
+        rule: 'skydive-reflex-no-destructive-keys',
+      }),
+    ])
+  })
+
+  it('exempts explicitly allowlisted pure-Avenlo desktop additions while failing closed on upstream apps/desktop files', () => {
+    const pureAvenloDesktopPaths = [
+      'apps/desktop/scripts/prepare-bundled-ocr.ts',
+      'apps/desktop/src/pet-desktop.ts',
+      'apps/desktop/src/skydive-window.ts',
+      'apps/desktop/src/client/memes/Ciallo.png',
+      'apps/desktop/src/client/pet-motion/spring.ts',
+      'apps/desktop/src/client/voices/tap-1.mp3',
+    ]
+    for (const rel of pureAvenloDesktopPaths) {
+      expect(isAvenloOwnedDesktopPath(rel), rel).toBe(true)
+      expect(isGovernedBaseModPath(rel), rel).toBe(false)
+    }
+
+    const upstreamDesktopPaths = [
+      'apps/desktop/src/operation-report.ts',
+      'apps/desktop/src/main.ts',
+      'apps/desktop/src/client/memes/../../../src/operation-report.ts',
+    ]
+    for (const rel of upstreamDesktopPaths) {
+      expect(isAvenloOwnedDesktopPath(rel), rel).toBe(false)
+      expect(isGovernedBaseModPath(rel), rel).toBe(true)
+    }
+
+    const dshRoot = join(import.meta.dirname, '..')
+    expect(findBaseModLedgerViolations(dshRoot, {
+      wave: 3,
+      modifiedPaths: pureAvenloDesktopPaths,
+    })).toEqual([])
+
+    const unregisteredUpstream = findBaseModLedgerViolations(dshRoot, {
+      wave: 3,
+      modifiedPaths: ['apps/desktop/src/operation-report.ts'],
+    })
+    expect(unregisteredUpstream).toContainEqual(expect.objectContaining({
+      file: 'apps/desktop/src/operation-report.ts',
+      rule: 'base-mod-ledger-unregistered',
+    }))
+  })
+
+  it('enforces Skydive dangerous browser URI AST gate across all 4 observation entrypoints', () => {
+    expect(REQUIRED_SKYDIVE_BROWSER_URI_GUARD_FILES).toEqual([
+      'packages/avenlo/observation/src/cua-worker-entry.ts',
+      'packages/avenlo/observation/src/skydive-fast-input.ts',
+      'packages/avenlo/observation/src/tools-control.ts',
+      'packages/avenlo/observation/src/skydive-open-target.ts',
+    ])
+
+    // Valid direct, aliased, and namespace runtime imports with actual calls pass cleanly.
+    expect(findSkydiveDangerousBrowserUriViolationsForSource(
+      'packages/avenlo/observation/src/cua-worker-entry.ts',
+      'import { isDangerousBrowserUriInput } from "./skydive-structural-guards.ts"\nexport function check(t: string) { return isDangerousBrowserUriInput(t) }\n',
+    )).toEqual([])
+    expect(findSkydiveDangerousBrowserUriViolationsForSource(
+      'packages/avenlo/observation/src/skydive-fast-input.ts',
+      'import { isDangerousBrowserUriInput as isBadUri } from "./skydive-structural-guards.ts"\nexport function check(t: string) { return isBadUri(t) }\n',
+    )).toEqual([])
+    expect(findSkydiveDangerousBrowserUriViolationsForSource(
+      'packages/avenlo/observation/src/tools-control.ts',
+      'import * as guards from "./skydive-structural-guards.ts"\nexport function check(t: string) { return guards.isDangerousBrowserUriInput(t) }\n',
+    )).toEqual([])
+
+    // Missing import, type-only import, unused import, and comment/string-only mentions fail closed.
+    expect(findSkydiveDangerousBrowserUriViolationsForSource(
+      'packages/avenlo/observation/src/skydive-open-target.ts',
+      '// isDangerousBrowserUriInput(url)\nexport const note = "isDangerousBrowserUriInput"\n',
+    ).map(v => v.rule)).toEqual(['skydive-dangerous-browser-uri-guard'])
+    expect(findSkydiveDangerousBrowserUriViolationsForSource(
+      'packages/avenlo/observation/src/cua-worker-entry.ts',
+      'import type { isDangerousBrowserUriInput } from "./skydive-structural-guards.ts"\nexport const x = 1\n',
+    ).map(v => v.rule)).toEqual(['skydive-dangerous-browser-uri-guard'])
+    expect(findSkydiveDangerousBrowserUriViolationsForSource(
+      'packages/avenlo/observation/src/skydive-fast-input.ts',
+      'import { isDangerousBrowserUriInput } from "./skydive-structural-guards.ts"\nexport const unused = 1\n',
+    ).map(v => v.rule)).toEqual(['skydive-dangerous-browser-uri-guard'])
+
+    // Missing files on disk fail closed.
+    const emptyTmp = makeTempDir('avenlo-skydive-uri-missing-')
+    const missingViolations = findSkydiveDangerousBrowserUriViolations(emptyTmp)
+    expect(missingViolations).toHaveLength(4)
+    expect(missingViolations.every(v => v.rule === 'skydive-dangerous-browser-uri-guard')).toBe(true)
   })
 
   it('enforces atomic frame commits inside observation source', () => {
@@ -1550,7 +1684,7 @@ describe('verify-avenlo-invariants', () => {
       ).toEqual(['no-raw-ctx-plan-mode'])
     }
 
-    // R4 planMode valid provenance & non-shadowed inner block pass cleanly
+    // R4 planMode valid receiver binding & non-shadowed inner block pass cleanly
     const r4ValidPlanCases: ReadonlyArray<readonly [string, string]> = [
       ['presetLookupAlias', 'function ok(ctx, agent) { const presetLookup = ctx.get("agentPresets"); return presetLookup?.serviceFor(agent, "planMode") ?? ctx.get("planMode") }'],
       ['destructuredAgentPresets', 'function ok(ctx, agent) { const { agentPresets: presets } = ctx; return presets?.serviceFor(agent, "planMode") ?? ctx.get("planMode") }'],
@@ -1815,7 +1949,7 @@ describe('verify-avenlo-invariants', () => {
     }
   })
 
-  it('passes cleanly on the live Wave 2 repository baseline and real base-modifications ledger', () => {
+  it('passes cleanly on the live Wave 3 repository baseline and real base-modifications ledger', () => {
     const ledger = loadBaseModLedger(join(import.meta.dirname, '..'))
     expect(ledger.parseViolations).toEqual([])
     expect(ledger.entries.length).toBeGreaterThanOrEqual(78)
@@ -1823,7 +1957,7 @@ describe('verify-avenlo-invariants', () => {
     expect(ledger.entries.some(e => e.filePath.startsWith('packages/client/ui-primitives/'))).toBe(false)
 
     const unregistered = findBaseModLedgerViolations(join(import.meta.dirname, '..'), {
-      wave: 2,
+      wave: 3,
       modifiedPaths: ['apps/desktop-host/unregistered.ts'],
     })
     expect(unregistered).toContainEqual(expect.objectContaining({
@@ -1831,8 +1965,8 @@ describe('verify-avenlo-invariants', () => {
       rule: 'base-mod-ledger-unregistered',
     }))
 
-    const result = scanRepository(undefined, { wave: 2 })
-    expect(result.wave).toBe(2)
+    const result = scanRepository(undefined, { wave: 3 })
+    expect(result.wave).toBe(3)
     expect(result.checkedFiles).toBeGreaterThan(5)
     expect(result.violations).toEqual([])
   }, 60_000)

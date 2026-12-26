@@ -92,7 +92,11 @@ interface SubagentToolBinding {
   readonly nonRestrictable: Set<string>
 }
 
-/** 判断指定 Agent 是否为非根子代理（`origin === 'subagent'`）。 */
+/**
+ * 判断指定 Agent 是否为非根子代理（`origin === 'subagent'`）。
+ * @param agent - 待判定的 Agent 实例或 `undefined`。
+ * @returns 属于子代理时返回 `true`，否则返回 `false`。
+ */
 export function isSubagentAgent(agent: Pick<Agent, 'session'> | undefined): boolean {
   return agent?.session.header.origin === 'subagent'
 }
@@ -122,7 +126,10 @@ export class SubagentToolIsolation {
     this.onDebug = options.onDebug
   }
 
-  /** 为单个子代理施加工具隔离；根会话与缺少 `tools.restrict` 的极简上下文将安全跳过。 */
+  /**
+   * 为单个子代理施加工具隔离；根会话与缺少 `tools.restrict` 的极简上下文将安全跳过。
+   * @param agent - 目标 Agent 实例。
+   */
   applyToAgent(agent: Agent): void {
     if (!isSubagentAgent(agent)) return
     const tools = readToolRestrictPort(agent)
@@ -145,7 +152,10 @@ export class SubagentToolIsolation {
     }
   }
 
-  /** 在 `agent/disposed` 时释放该子代理的全部 `restrict` disposer，确保零泄漏。 */
+  /**
+   * 在 `agent/disposed` 时释放该子代理的全部 `restrict` disposer，确保零泄漏。
+   * @param agent - 已销毁的 Agent 实例。
+   */
   releaseAgent(agent: Agent): void {
     const binding = this.bindings.get(agent)
     if (binding === undefined) return
@@ -159,7 +169,10 @@ export class SubagentToolIsolation {
     }
   }
 
-  /** 当前已受控的子代理数量（便于资源泄漏测试校验）。 */
+  /**
+   * 获取当前已受控的子代理数量（便于资源泄漏测试校验）。
+   * @returns 正在追踪工具隔离绑定的子代理数量。
+   */
   trackedCount(): number {
     return this.bindings.size
   }
@@ -279,6 +292,8 @@ function isContextSessionLive(ctx: Context, sessionId: string): boolean {
 
 /**
  * 在 `avenlo-companion` 宿主上下文中安装 3 项超级 Agent 治理基础设施，并通过 `ctx.effect` 托管全生命周期清理。
+ * @param ctx - `avenlo-companion` 的 Cordis 宿主上下文。
+ * @returns 包含工具隔离器、输出预算池、KV-Cache 遥测与手动释放函数的运行时句柄。
  */
 export function installSuperAgentGovernance(ctx: Context): SuperAgentGovernanceHandle {
   const logDebug = (message: string, error: unknown): void => {
