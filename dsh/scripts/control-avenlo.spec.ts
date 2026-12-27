@@ -325,6 +325,7 @@ describe('control-avenlo CLI', () => {
     })
     try {
       const doctor = await runDoctorCommand({ quick: true, diffAuditRoot: cleanGitSandbox })
+      expect(doctor.checks.filter(c => !c.passed)).toEqual([])
       expect(doctor.ok).toBe(true)
       expect(doctor.checks.every(c => c.passed)).toBe(true)
       expect(doctor.checks.map(c => c.id)).toEqual([

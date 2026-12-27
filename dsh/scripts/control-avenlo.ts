@@ -1033,6 +1033,32 @@ export async function runDoctorCommand(
     ...(nodeCheck.ok ? {} : { nextCommand: 'nvm use 24.24.0' }),
   }
 
+  const invStart = performance.now()
+  let invOutcome: ControlCheckOutcome
+  try {
+    const inv = scanRepository(dshRoot)
+    const ok = inv.violations.length === 0
+    invOutcome = {
+      id: 'avenlo-invariants',
+      label: 'Avenlo AST & wiring invariants',
+      passed: ok,
+      durationMs: Number((performance.now() - invStart).toFixed(1)),
+      detail: ok
+        ? `${String(inv.checkedFiles)} source files, ${String(inv.remoteClasses)} @Remote classes / ${String(inv.remoteMethods)} methods`
+        : summarizeInvariantViolations(inv.violations),
+      ...(ok ? {} : { nextCommand: 'pnpm run verify-avenlo-invariants' }),
+    }
+  } catch (error: unknown) {
+    invOutcome = {
+      id: 'avenlo-invariants',
+      label: 'Avenlo AST & wiring invariants',
+      passed: false,
+      durationMs: Number((performance.now() - invStart).toFixed(1)),
+      detail: error instanceof Error ? error.message : String(error),
+      nextCommand: 'pnpm run verify-avenlo-invariants',
+    }
+  }
+
   // Run env-mutating in-process harnesses (both set process.env['DSH_HOME']) sequentially so they
   // cannot race on temp directories, while overlapping with compaction probes, diff-audit, and gates.
   const envEvalsPromise = (async (): Promise<readonly [ControlCheckOutcome, ControlCheckOutcome]> => {
@@ -1143,32 +1169,6 @@ export async function runDoctorCommand(
     ? Promise.resolve<readonly ControlCheckOutcome[]>([])
     : runGatesCommand('full', dshRoot, { excludeIds: new Set(['verify-avenlo-invariants']) })
       .then(report => report.gates)
-
-  const invStart = performance.now()
-  let invOutcome: ControlCheckOutcome
-  try {
-    const inv = scanRepository(dshRoot)
-    const ok = inv.violations.length === 0
-    invOutcome = {
-      id: 'avenlo-invariants',
-      label: 'Avenlo AST & wiring invariants',
-      passed: ok,
-      durationMs: Number((performance.now() - invStart).toFixed(1)),
-      detail: ok
-        ? `${String(inv.checkedFiles)} source files, ${String(inv.remoteClasses)} @Remote classes / ${String(inv.remoteMethods)} methods`
-        : summarizeInvariantViolations(inv.violations),
-      ...(ok ? {} : { nextCommand: 'pnpm run verify-avenlo-invariants' }),
-    }
-  } catch (error: unknown) {
-    invOutcome = {
-      id: 'avenlo-invariants',
-      label: 'Avenlo AST & wiring invariants',
-      passed: false,
-      durationMs: Number((performance.now() - invStart).toFixed(1)),
-      detail: error instanceof Error ? error.message : String(error),
-      nextCommand: 'pnpm run verify-avenlo-invariants',
-    }
-  }
 
   const [[evalOutcome, memoryOutcome], compactionOutcome, diffOutcome, fullGates] = await Promise.all([
     envEvalsPromise,
