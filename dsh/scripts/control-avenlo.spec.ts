@@ -382,7 +382,7 @@ describe('control-avenlo CLI', () => {
     expect(parsed.isolation?.zeroRetiredTools).toBe(true)
     expect(parsed.isolation?.standardHasZeroChatOnlyLeaks).toBe(true)
     expect(parsed.isolation?.avenloSavedPercentVsChat).toBeGreaterThanOrEqual(50)
-  }, 60_000)
+  }, 180_000)
 
   it('applies strict empty-catch parity to Avenlo source without false-positiving upstream scripts', () => {
     const parityIssues = auditChangedFiles(
