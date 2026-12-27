@@ -26,7 +26,11 @@ function renderCaption() {
   const value = hide ? '' : state.caption || ''
   if (streamText.textContent !== value) streamText.textContent = value
   stream.hidden = !value
-  row.hidden = !value && !statusLine.textContent
+  const nextHidden = !value && !statusLine.textContent
+  if (row.hidden !== nextHidden) {
+    row.hidden = nextHidden
+    invalidateButtonRects()
+  }
 }
 
 function renderLevel() {
@@ -81,6 +85,26 @@ function render() {
   statusLine.parentElement.classList.toggle('error', error)
   statusLine.parentElement.classList.toggle('urgent', error || Boolean(busy || questionPending))
   renderCaption()
+  invalidateButtonRects()
+}
+
+function isFastPathStateUpdate(previous, next) {
+  return Boolean(previous)
+    && previous.enabled === next.enabled
+    && previous.sessionId === next.sessionId
+    && previous.running === next.running
+    && previous.voicePhase === next.voicePhase
+    && previous.takeover === next.takeover
+    && previous.controlling === next.controlling
+    && previous.questionPending === next.questionPending
+    && previous.busy === next.busy
+    && previous.dark === next.dark
+    && previous.locale === next.locale
+    && previous.feedback === next.feedback
+    && previous.feedbackKind === next.feedbackKind
+    && previous.shortcut === next.shortcut
+    && previous.liveVision === next.liveVision
+    && previous.mediaState === next.mediaState
 }
 
 function update(next) {
@@ -91,8 +115,7 @@ function update(next) {
     lastEscape = 0
   }
   // Audio levels and streamed text never replace buttons or re-announce the call state.
-  if (previous && Object.keys(previous).length === Object.keys(next).length
-    && Object.keys(next).every(key => key === 'voiceLevel' || key === 'caption' || key === 'pointerAway' || (Object.hasOwn(previous, key) && previous[key] === next[key]))) {
+  if (isFastPathStateUpdate(previous, next)) {
     if (next.voiceLevel !== previous.voiceLevel) renderLevel()
     if (next.caption !== previous.caption) renderCaption()
     if (next.pointerAway !== previous.pointerAway) pointer.classList.toggle('away', next.pointerAway === true)
@@ -118,6 +141,25 @@ async function act(type) {
 
 const interactiveButtons = [stop, voice, exit]
 let hoveringControls = false
+let cachedButtonRects = null
+
+function invalidateButtonRects() {
+  cachedButtonRects = null
+}
+
+function getInteractiveButtonRects() {
+  if (cachedButtonRects !== null) return cachedButtonRects
+  const rects = []
+  for (const btn of interactiveButtons) {
+    if (!btn || btn.hidden || btn.disabled) continue
+    const rect = btn.getBoundingClientRect()
+    if (rect.width > 0 && rect.height > 0) {
+      rects.push({ left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom })
+    }
+  }
+  cachedButtonRects = rects
+  return rects
+}
 
 function setHoveringControls(next) {
   if (hoveringControls === next || typeof bridge.hover !== 'function') return
@@ -126,16 +168,17 @@ function setHoveringControls(next) {
 }
 
 function isPointOverControls(x, y) {
-  return interactiveButtons.some((btn) => {
-    if (!btn || btn.hidden || btn.disabled) return false
-    const rect = btn.getBoundingClientRect()
-    return rect.width > 0 && rect.height > 0 && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom
-  })
+  const rects = getInteractiveButtonRects()
+  for (const rect of rects) {
+    if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) return true
+  }
+  return false
 }
 
 stop.onclick = () => { if (!stop.hidden && !stop.disabled) void act('stop') }
 voice.onclick = () => { void act('voice') }
 exit.onclick = () => { void act('exit') }
+window.addEventListener('resize', invalidateButtonRects)
 window.addEventListener('mousemove', event => { setHoveringControls(isPointOverControls(event.clientX, event.clientY)) })
 document.documentElement.addEventListener('mouseleave', () => { setHoveringControls(false) })
 window.addEventListener('blur', () => {
@@ -166,6 +209,7 @@ function clearHiddenCaption() {
 document.addEventListener('visibilitychange', clearHiddenCaption)
 window.addEventListener('pagehide', () => {
   setHoveringControls(false)
+  window.removeEventListener('resize', invalidateButtonRects)
   document.removeEventListener('visibilitychange', clearHiddenCaption)
   unsubscribe()
 }, { once: true })

@@ -64,6 +64,7 @@ const SCREEN_SEND_BACKLOG_BYTES = 256 * 1024
 const SCREEN_SEND_INTERVAL_MS = 1_000
 // Poll only while audio is flowing. An empty read must not consume a full upload slot.
 const SCREEN_PROBE_INTERVAL_MS = 120
+const RESOLVED_VOID: Promise<void> = Promise.resolve()
 
 /**
  * Aliyun Bailian Qwen-Omni realtime provider.
@@ -157,7 +158,6 @@ class AliyunVoiceSession implements VoiceProviderSession {
   readonly answer = undefined
 
   #socket: WebSocket | undefined
-  #sendTail: Promise<void> = Promise.resolve()
   #connectPromise: Promise<void> | undefined
   #settleConnect: ((error?: Error) => void) | undefined
   #closePromise: Promise<void> | undefined
@@ -417,15 +417,16 @@ class AliyunVoiceSession implements VoiceProviderSession {
   }
 
   #sendFrames(frames: readonly UnknownRecord[]): Promise<void> {
-    const operation = this.#sendTail.then(() => {
-      const socket = this.#socket
-      if (!socket || socket.readyState !== WebSocket.OPEN) {
-        throw new Error('Aliyun realtime session is not connected')
-      }
+    const socket = this.#socket
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error('Aliyun realtime session is not connected'))
+    }
+    try {
       for (const frame of frames) socket.send(JSON.stringify(frame))
-    })
-    this.#sendTail = operation.then(() => undefined, () => undefined)
-    return operation
+      return RESOLVED_VOID
+    } catch (error) {
+      return Promise.reject(asError(error))
+    }
   }
 
   #send(frame: UnknownRecord): Promise<void> {

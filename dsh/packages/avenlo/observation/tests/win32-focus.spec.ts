@@ -223,4 +223,53 @@ describe('win32-focus owned PID detection & pre-keyboard foreground recovery', (
     expect(fail).toMatchObject({ ok: false, error: 'focus_lost' })
     expect(timeoutSlept).toBe(60)
   })
+
+  it('caches (hwnd, pid) exePath lookups for 500ms with a bounded 64-entry cap and refreshes immediately on PID reuse', () => {
+    let nowMs = 1_000
+    let activeHwnd = 0x200n
+    const pidByHwnd = new Map<bigint, number>([[0x200n, 500], [0x201n, 500]])
+    let pid500Exe = 'C:\\Apps\\app-500-v1.exe'
+    const readExe = vi.fn((pid: number) => (pid === 500 ? pid500Exe : `C:\\Apps\\app-${String(pid)}.exe`))
+    const api: Win32FocusApi = {
+      getForegroundWindow: () => activeHwnd,
+      getWindowPid: h => pidByHwnd.get(h) ?? 0,
+      getWindowThreadId: () => 1,
+      getCurrentThreadId: () => 2,
+      setForegroundWindow: () => true,
+      bringWindowToTop: () => true,
+      attachThreadInput: () => true,
+      readExe,
+    }
+    const mgr = createWin32FocusManager({ api, ownedPids: new Set([1]), now: () => nowMs })
+
+    // Repeated sampling within 500ms hits (hwnd, pid)->exePath cache.
+    expect(mgr.sampleForeground()?.exe).toBe('C:\\Apps\\app-500-v1.exe')
+    nowMs += 499
+    expect(mgr.sampleForeground()?.exe).toBe('C:\\Apps\\app-500-v1.exe')
+    expect(readExe).toHaveBeenCalledTimes(1)
+
+    // Rapid PID reuse on a new HWND immediately refreshes even within the 500ms TTL window.
+    pid500Exe = 'C:\\Apps\\app-500-v2.exe'
+    activeHwnd = 0x201n
+    expect(mgr.sampleForeground()?.exe).toBe('C:\\Apps\\app-500-v2.exe')
+    expect(readExe).toHaveBeenCalledTimes(2)
+
+    // Advancing past 500ms TTL refreshes the original HWND entry from api.readExe.
+    nowMs += 1
+    activeHwnd = 0x200n
+    expect(mgr.sampleForeground()?.exe).toBe('C:\\Apps\\app-500-v2.exe')
+    expect(readExe).toHaveBeenCalledTimes(3)
+
+    // Filling >64 distinct (hwnd, pid) entries evicts oldest entries including 0x200n:500.
+    for (let i = 1; i <= 64; i += 1) {
+      const h = BigInt(0x1000 + i)
+      pidByHwnd.set(h, 1000 + i)
+      activeHwnd = h
+      expect(mgr.sampleForeground()?.exe).toBe(`C:\\Apps\\app-${String(1000 + i)}.exe`)
+    }
+    expect(readExe).toHaveBeenCalledTimes(67)
+    activeHwnd = 0x200n
+    expect(mgr.sampleForeground()?.exe).toBe('C:\\Apps\\app-500-v2.exe')
+    expect(readExe).toHaveBeenCalledTimes(68)
+  })
 })

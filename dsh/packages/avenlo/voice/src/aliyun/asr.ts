@@ -1,9 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import WebSocket from 'ws'
 import type { RawData } from 'ws'
+import { ASR_RECONNECT_DELAYS_MS, AsrReconnectBudget } from '../asr-reconnect-policy.js'
 import { aliyunProviderFailure, aliyunSocketFailure } from '../failure.js'
 import { aliyunWorkspaceHeaders } from './config.js'
 import { ALIYUN_WORKSPACE_HOST_RE } from './protocol.js'
+
+export { ASR_RECONNECT_DELAYS_MS }
 
 /** 阿里云音频推理 socket 的最小接口；正式运行由 ws 的 WebSocket 满足，测试可注入替身。 */
 export interface VoiceSocket {
@@ -155,9 +158,6 @@ export function trackClose(socket: VoiceSocket): () => Promise<void> {
   }
 }
 
-/** 非预期 ASR 连接中断的默认有界指数退避毫秒序列。 */
-export const ASR_RECONNECT_DELAYS_MS = [250, 1_000, 3_000] as const
-
 /** 阿里云流式 ASR 任务事件回调与连接选项。 */
 export interface AliyunAsrEvents extends SocketOptions {
   onFinal: (text: string, segmentId: string) => void
@@ -174,7 +174,8 @@ export type AsrOptions = AliyunAsrEvents
 
 /**
  * 建立流式识别任务。输入为 16 kHz 单声道 PCM16；须等 onReady 后发送。
- * 配置 `reconnectDelaysMs` 时，首次就绪后的非预期中断会按退避序列自动重连。
+ * 配置 `reconnectDelaysMs` 时，首次就绪后的非预期中断会按带抖动退避序列自动重连，
+ * 对致命认证错误立即失败，并在连接稳定满 10 秒后才重置重试预算。
  * @param options - 识别连接参数、事件回调与可选自动重连退避配置。
  * @returns 支持推入 PCM16、结束识别与物理关闭的控制器。
  */
@@ -185,7 +186,7 @@ export function createAliyunAsr(options: AsrOptions) {
   let finishing = false
   let everReady = false
   let currentReady = false
-  let reconnectAttempt = 0
+  const reconnectBudget = new AsrReconnectBudget()
   let currentSocket: VoiceSocket | undefined
   let currentTaskId = ''
   let closeCurrent: (() => Promise<void>) | undefined
@@ -220,6 +221,7 @@ export function createAliyunAsr(options: AsrOptions) {
     if (closed || closing) return
     closing = true
     closed = true
+    reconnectBudget.reset()
     clearTimers()
     retireCurrentSocket()
     options.onError(error)
@@ -229,13 +231,16 @@ export function createAliyunAsr(options: AsrOptions) {
     if (closed || closing) return
     clearTimeout(startupTimer)
     startupTimer = undefined
-    if (!everReady || finishing || delays.length === 0 || reconnectAttempt >= delays.length) {
+    if (!everReady || finishing) {
+      terminalFail(error)
+      return
+    }
+    const next = reconnectBudget.nextRetry(error, delays)
+    if (next === undefined) {
       terminalFail(error)
       return
     }
     retireCurrentSocket()
-    const attempt = ++reconnectAttempt
-    const delayMs = delays[attempt - 1] ?? 3_000
     clearTimeout(reconnectTimer)
     reconnectTimer = setTimeout(() => {
       reconnectTimer = undefined
@@ -245,7 +250,8 @@ export function createAliyunAsr(options: AsrOptions) {
       } catch (openErr) {
         scheduleReconnectOrFail(openErr instanceof Error ? openErr : new Error(String(openErr)))
       }
-    }, delayMs)
+    }, next.delayMs)
+    reconnectTimer.unref()
   }
 
   const openTask = (): void => {
@@ -296,13 +302,12 @@ export function createAliyunAsr(options: AsrOptions) {
           currentReady = true
           clearTimeout(startupTimer)
           startupTimer = undefined
+          reconnectBudget.markReady()
           if (!everReady) {
             everReady = true
-            reconnectAttempt = 0
             options.onReady?.()
           } else {
-            const attempt = reconnectAttempt
-            reconnectAttempt = 0
+            const attempt = reconnectBudget.attempt
             console.warn(`[avenlo-voice] trace mode=asr stage=asr_reconnected attempt=${attempt} ts=${Date.now()}`)
             options.onReconnected?.(attempt)
           }
@@ -383,6 +388,7 @@ export function createAliyunAsr(options: AsrOptions) {
       closing = true
       closed = true
       currentReady = false
+      reconnectBudget.reset()
       clearTimers()
       const activeClose = closeCurrent
       closeCurrent = undefined

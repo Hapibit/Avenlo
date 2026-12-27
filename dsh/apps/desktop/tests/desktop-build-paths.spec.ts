@@ -80,10 +80,14 @@ describe('desktop build paths', () => {
       .toContain(join('targets', 'win-x64', 'runtime', 'primary-runtime'))
   })
 
-  it('locates the unpacked Windows ARM64 executable and resources', () => {
+  it('locates the unpacked Windows ARM64 and macOS executables and resources', () => {
     expect(unpackedDesktopPaths('out', 'win-arm64')).toEqual({
-      executable: join('out', 'win-arm64-unpacked', 'DeepSeek Harness.exe'),
+      executable: join('out', 'win-arm64-unpacked', 'Avenlo.exe'),
       resources: join('out', 'win-arm64-unpacked', 'resources'),
+    })
+    expect(unpackedDesktopPaths('out', 'mac-arm64')).toEqual({
+      executable: join('out', 'mac-arm64', 'Avenlo.app', 'Contents', 'MacOS', 'Avenlo'),
+      resources: join('out', 'mac-arm64', 'Avenlo.app', 'Contents', 'Resources'),
     })
   })
 

@@ -419,10 +419,20 @@ export async function synthesizeOpenAiCompatiblePreview(
   return { wav: encodePcm16ToWav(pcm, OPENAI_PREVIEW_SAMPLE_RATE), latencyMs: Math.max(0, Math.round(performance.now() - startedAt)) }
 }
 
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([0x00ff]).buffer)[0] === 0xff
+
 function pcm16Rms(chunk: Buffer): number {
-  const sampleCount = Math.floor(chunk.length / 2)
+  const sampleCount = chunk.length >>> 1
   if (sampleCount === 0) return 0
   let sumSquares = 0
+  if (IS_LITTLE_ENDIAN && (chunk.byteOffset & 1) === 0) {
+    const samples = new Int16Array(chunk.buffer, chunk.byteOffset, sampleCount)
+    for (let index = 0; index < sampleCount; index += 1) {
+      const sample = samples[index] ?? 0
+      sumSquares += sample * sample
+    }
+    return Math.sqrt(sumSquares / sampleCount)
+  }
   for (let index = 0; index < sampleCount; index += 1) {
     const sample = chunk.readInt16LE(index * 2)
     sumSquares += sample * sample
@@ -523,7 +533,8 @@ export class OpenAiCompatibleSessionVoiceProvider implements VoiceProvider {
     let speaking = false
     let segmentSeq = 0
     let activeSegmentId = ''
-    const preRollChunks: Buffer[] = []
+    const preRollChunks: (Buffer | undefined)[] = []
+    let preRollHead = 0
     let preRollBytes = 0
     const speechChunks: Buffer[] = []
     let speechBytes = 0
@@ -536,6 +547,12 @@ export class OpenAiCompatibleSessionVoiceProvider implements VoiceProvider {
     let activeTts: ActiveHttpTts | undefined
     const inFlightTtsTasks = new Set<Promise<void>>()
     const finishedResponseIds = new Set<string>()
+
+    const clearPreRoll = (): void => {
+      preRollChunks.length = 0
+      preRollHead = 0
+      preRollBytes = 0
+    }
 
     const appendSpeechSlice = (chunk: Buffer): number => {
       const room = Math.max(0, DEFAULT_MAX_ASR_PCM_BYTES - speechBytes)
@@ -552,17 +569,32 @@ export class OpenAiCompatibleSessionVoiceProvider implements VoiceProvider {
     }
 
     const resetSpeechBuffers = (): void => {
-      speaking = false; activeSegmentId = ''; speechChunks.length = 0
-      speechBytes = 0; voicedBytes = 0; trailingSilenceBytes = 0; preRollChunks.length = 0; preRollBytes = 0
+      speaking = false
+      activeSegmentId = ''
+      speechChunks.length = 0
+      speechBytes = 0
+      voicedBytes = 0
+      trailingSilenceBytes = 0
+      clearPreRoll()
       clearIdleCommitTimer()
     }
 
     const pushPreRoll = (frame: Buffer): void => {
       const copy = Buffer.from(frame)
-      preRollChunks.push(copy); preRollBytes += copy.length
-      while (preRollChunks.length > 0 && preRollBytes > VAD_PRE_ROLL_MAX_BYTES) {
-        const dropped = preRollChunks.shift()
+      preRollChunks.push(copy)
+      preRollBytes += copy.length
+      while (preRollHead < preRollChunks.length && preRollBytes > VAD_PRE_ROLL_MAX_BYTES) {
+        const dropped = preRollChunks[preRollHead]
+        preRollChunks[preRollHead] = undefined
+        preRollHead += 1
         if (dropped !== undefined) preRollBytes -= dropped.length
+      }
+      if (preRollHead === preRollChunks.length) {
+        preRollChunks.length = 0
+        preRollHead = 0
+      } else if (preRollHead >= 32 && preRollHead * 2 >= preRollChunks.length) {
+        preRollChunks.splice(0, preRollHead)
+        preRollHead = 0
       }
     }
 
@@ -706,14 +738,24 @@ export class OpenAiCompatibleSessionVoiceProvider implements VoiceProvider {
           if (frame.length < 2) continue
           if (pcm16Rms(frame) >= speechRmsThreshold) {
             if (!speaking) {
-              speaking = true; activeSegmentId = `oai-asr-${String(++segmentSeq)}`
-              for (const preChunk of preRollChunks.splice(0)) { speechChunks.push(preChunk); speechBytes += preChunk.length }
-              preRollBytes = 0; lastProgressAt = Date.now()
+              speaking = true
+              activeSegmentId = `oai-asr-${String(++segmentSeq)}`
+              for (let idx = preRollHead; idx < preRollChunks.length; idx += 1) {
+                const preChunk = preRollChunks[idx]
+                if (preChunk !== undefined) {
+                  speechChunks.push(preChunk)
+                  speechBytes += preChunk.length
+                }
+              }
+              clearPreRoll()
+              lastProgressAt = Date.now()
               events.onEvent({ type: 'user.speech.started', itemId: activeSegmentId })
             } else if (Date.now() - lastProgressAt >= 200) {
-              lastProgressAt = Date.now(); events.onSpeechProgress?.(activeSegmentId)
+              lastProgressAt = Date.now()
+              events.onSpeechProgress?.(activeSegmentId)
             }
-            voicedBytes += appendSpeechSlice(frame); trailingSilenceBytes = 0
+            voicedBytes += appendSpeechSlice(frame)
+            trailingSilenceBytes = 0
             if (speechBytes >= DEFAULT_MAX_ASR_PCM_BYTES) commitSpeech()
           } else if (speaking) {
             trailingSilenceBytes += appendSpeechSlice(frame)

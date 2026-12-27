@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
@@ -652,11 +652,6 @@ export class SpokenPlaybackCoordinator {
     this.traceCall(trace, 'summary_ready', undefined, now)
   }
 
-  private logTtsInput(trace: VoiceTurnTrace | undefined, text: string, source: string): void {
-    if (trace === undefined) return
-    this.traceCall(trace, 'tts_input', [`source=${source}`, `sha256=${createHash('sha256').update(text).digest('hex')}`, `chars=${text.length}`])
-  }
-
   private beginSpeechResponse(responseId: string, trace: VoiceTurnTrace | undefined): void {
     this.activeResponseIdValue = responseId
     this.activeSpeechTiming = { responseId, audioBytes: 0, finished: false }
@@ -717,7 +712,7 @@ export class SpokenPlaybackCoordinator {
       for (const [index, sentence] of accepted.entries()) {
         const isFinalSegment = shouldFinish && index === accepted.length - 1
         if (isFinalSegment) state.finishedSpeaking = true
-        this.enqueueOwnedSpeakSegment(state, sentence, isFinalSegment, trace)
+        this.enqueueOwnedSpeakSegment(state, sentence, isFinalSegment)
       }
       return
     }
@@ -733,10 +728,9 @@ export class SpokenPlaybackCoordinator {
   }
 
   private enqueueOwnedSpeakSegment(
-    state: OwnedStreamSpeechState, sentence: string, finish: boolean, trace: VoiceTurnTrace | undefined,
+    state: OwnedStreamSpeechState, sentence: string, finish: boolean,
   ): void {
     this.enqueueOwnedSpeechTask(state, true, async () => {
-      this.logTtsInput(trace, sentence, 'spoken-stream')
       await this.host.provider.speakSegment?.(sentence, state.responseId, { finish })
     })
   }
@@ -832,7 +826,6 @@ export class SpokenPlaybackCoordinator {
     this.speechCancel = this.speechCancel.then(async () => {
       if (this.host.isTerminated() || generation !== this.speechGenerationValue
         || this.activeResponseIdValue !== responseId || this.host.syncSilentState()) return
-      this.logTtsInput(trace, summary, source)
       if (canSpeak) await this.host.provider.speak?.(summary, responseId)
       else await this.host.provider.speakSegment?.(summary, responseId, { finish: true })
     }).catch((error: unknown) => {

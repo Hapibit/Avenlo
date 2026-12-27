@@ -398,6 +398,10 @@ export function isValidWhisperOutputText(output: string | undefined): output is 
     && Buffer.byteLength(output) <= 256
 }
 
+const DOMAIN_ENVELOPE_OVERHEAD_BYTES = Buffer.byteLength('{"domain":"avenlo-pet","scope":{"kind":"global"},"value":}')
+const WORST_CASE_RENDERER = { generation: Number.MAX_SAFE_INTEGER, ready: false } as const
+const WORST_CASE_COMMAND_REASON = '\\'.repeat(256)
+
 /**
  * Compute worst-case serialized domain projection byte size for a `PetView`, reserving space for
  * terminal command receipts and maximum JSON escaping so accepted commands cannot fail budget later.
@@ -405,22 +409,24 @@ export function isValidWhisperOutputText(output: string | undefined): output is 
  * @returns Worst-case UTF-8 JSON payload size in bytes.
  */
 function measurePetViewBudgetBytes(view: PetView): number {
-  const value: PetView = {
-    ...view,
-    renderer: { generation: Number.MAX_SAFE_INTEGER, ready: false },
-    command: view.command === null ? null : {
-      ...view.command,
-      status: 'cancelled',
-      createdAt: Number.MAX_SAFE_INTEGER,
-      updatedAt: Number.MAX_SAFE_INTEGER,
-      endedAt: Number.MAX_SAFE_INTEGER,
-      cancelRequestedAt: Number.MAX_SAFE_INTEGER,
-      reason: '\\'.repeat(256),
-      cancelReason: 'renderer-invalidated',
-      rendererTerminalReported: false,
-    },
-  }
-  return Buffer.byteLength(JSON.stringify({ domain: 'avenlo-pet', scope: { kind: 'global' }, value }))
+  const value: PetView = view.command === null
+    ? { ...view, renderer: WORST_CASE_RENDERER }
+    : {
+      ...view,
+      renderer: WORST_CASE_RENDERER,
+      command: {
+        ...view.command,
+        status: 'cancelled',
+        createdAt: Number.MAX_SAFE_INTEGER,
+        updatedAt: Number.MAX_SAFE_INTEGER,
+        endedAt: Number.MAX_SAFE_INTEGER,
+        cancelRequestedAt: Number.MAX_SAFE_INTEGER,
+        reason: WORST_CASE_COMMAND_REASON,
+        cancelReason: 'renderer-invalidated',
+        rendererTerminalReported: false,
+      },
+    }
+  return DOMAIN_ENVELOPE_OVERHEAD_BYTES + Buffer.byteLength(JSON.stringify(value))
 }
 
 /**

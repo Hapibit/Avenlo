@@ -11,23 +11,14 @@ import { excludeWindowFromCapture } from './capture-exclusion.ts'
 import { applyWin32ToolWindowStyle } from './ghost-spotlight-win32.ts'
 import { PET_IPC, runDesktopTeardown } from './pet-ipc.ts'
 import {
-  convertPhysicalRectToDip,
-  createExternalDragButtonProbe,
-  createSystemWin32ForegroundProbe,
-  doesForegroundWindowOverlap,
-  readNativeWindowHandle,
-  type ForegroundWindowInfo,
+  convertPhysicalRectToDip, createExternalDragButtonProbe, createSystemWin32ForegroundProbe,
+  doesForegroundWindowOverlap, readNativeWindowHandle, type ForegroundWindowInfo,
 } from './pet-window-win32.ts'
 import { loadWin32Koffi } from './win32-koffi.ts'
 
 export {
-  convertPhysicalRectToDip,
-  createWin32ForegroundProbe,
-  DWMWA_CLOAKED,
-  DWMWA_EXTENDED_FRAME_BOUNDS,
-  type ForegroundWindowInfo,
-  type PhysicalToDipScreenApi,
-  type Win32ForegroundApi,
+  convertPhysicalRectToDip, createWin32ForegroundProbe, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+  type ForegroundWindowInfo, type PhysicalToDipScreenApi, type Win32ForegroundApi,
 } from './pet-window-win32.ts'
 export { loadWin32Koffi } from './win32-koffi.ts'
 
@@ -86,6 +77,8 @@ export interface PetWindowHandle {
   setSkydivePassive(passive: boolean): boolean
   /** 紧急隐藏（panic-hide）期间释放穿透与焦点热区并暂停命中轮询，解除后恢复。 */
   setPanicHidden?(hidden: boolean): boolean
+  /** 睡眠或静默态下抑制跨屏光标视线 IPC 转发。 */
+  setGazeSuppressed?(suppressed: boolean): boolean
   /** 按需开启或关闭系统截屏与录屏排除；仅在 Skydive 活跃或被动穿透期间启用。 */
   setCaptureExcluded?(excluded: boolean): boolean
 }
@@ -114,10 +107,7 @@ const WINDOW_SUPERVISOR_POLL_MS = 250
 let cachedWin32ButtonProbe: (() => boolean) | null | undefined
 let customExternalDragProbe: (() => boolean) | undefined
 
-let cachedWin32ForegroundProbe:
-  | ((selfWindow: BrowserWindow, extraExcludedHandle?: (hwnd: bigint) => boolean) => ForegroundWindowInfo | null)
-  | null
-  | undefined
+let cachedWin32ForegroundProbe: ((w: BrowserWindow, ex?: (hwnd: bigint) => boolean) => ForegroundWindowInfo | null) | null | undefined
 let customForegroundWindowProbe: (() => ForegroundWindowInfo | null) | undefined
 
 /** 注入或清除外拖鼠标按键探测钩子（仅供确定性单测验证磁吸穿透恢复，生产默认走 Win32 GetAsyncKeyState）。 */
@@ -193,14 +183,14 @@ function stopSharedTimer(clearFn: typeof clearInterval | undefined): void {
   }
 }
 
-function reconcileSharedPointerTimer(): void {
+function reconcileSharedPointerTimer(skipEntry?: ScheduledPointerWindow): void {
   const currentSetInterval = globalThis.setInterval
   const currentClearInterval = globalThis.clearInterval
   if (sharedPointerTimer !== undefined && sharedTimerSetInterval !== currentSetInterval) {
     stopSharedTimer(sharedTimerClearInterval)
   }
   for (const entry of [...activePointerWindows]) {
-    if (entry.ownerSetInterval !== currentSetInterval || !entry.isEligible()) activePointerWindows.delete(entry)
+    if (entry.ownerSetInterval !== currentSetInterval || (entry !== skipEntry && !entry.isEligible())) activePointerWindows.delete(entry)
   }
   if (activePointerWindows.size === 0) {
     stopSharedTimer(sharedTimerClearInterval ?? currentClearInterval)
@@ -390,7 +380,9 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
   let fullscreenSuppressed = false
   let skydivePassive = false
   let panicHidden = false
+  let gazeSuppressed = false
   const inputSuppressed = (): boolean => skydivePassive || panicHidden
+  const isMinimized = (): boolean => typeof window.isMinimized === 'function' && window.isMinimized()
   let captureExcluded = false
   let windowSupervisorEnabled = options.windowSupervisor === true
   let windowSupervisorYielded = false
@@ -464,11 +456,11 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
   let lastEmittedGaze: { nx: number; ny: number } | undefined
   const round4 = (value: number): number => Math.round(value * 10_000) / 10_000
 
-  const emitCursorGazeIfMoved = (cursor: { x: number; y: number }): void => {
+  const emitCursorGazeIfMoved = (cursor: { x: number; y: number }, minimized: boolean): void => {
     const onGaze = options.onCursorGaze
     if (onGaze === undefined || !Number.isFinite(cursor.x) || !Number.isFinite(cursor.y)) return
-    const minimized = typeof window.isMinimized === 'function' && window.isMinimized()
-    if (!wantsVisible || !window.isVisible() || inputState.dragging || minimized || fullscreenSuppressed || inputSuppressed()) {
+    if (!wantsVisible || !window.isVisible() || inputState.dragging || minimized
+      || fullscreenSuppressed || inputSuppressed() || gazeSuppressed) {
       lastCursorScreen = { x: cursor.x, y: cursor.y }
       lastEmittedGaze = undefined
       return
@@ -518,7 +510,6 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
   let lastSyncedInputRevision = -1
   let lastPolledCursorX = Number.NaN
   let lastPolledCursorY = Number.NaN
-  let lastPolledInMagnetZone = false
   const invalidateViewport = (): void => {
     cachedViewport = undefined
     inputSyncRevision += 1
@@ -540,7 +531,7 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     options.onViewportChange?.({ ...next })
   }
 
-  const syncInput = (): void => {
+  const syncInput = (minimizedOverride?: boolean): void => {
     if (!alive()) return
     if (inputSuppressed()) {
       externalDragStartedAt = undefined; externalDragTimedOut = false; overlayOutsideSince = undefined
@@ -555,11 +546,8 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
       return
     }
     const cursor = screen.getCursorScreenPoint()
-    if (
-      cursor.x === lastPolledCursorX && cursor.y === lastPolledCursorY
-      && lastSyncedInputRevision === inputSyncRevision && !inputState.menuOpen
-      && externalDragStartedAt === undefined && !lastPolledInMagnetZone
-    ) return
+    const cursorMoved = cursor.x !== lastPolledCursorX || cursor.y !== lastPolledCursorY
+    if (!cursorMoved && lastSyncedInputRevision === inputSyncRevision && !inputState.menuOpen && externalDragStartedAt === undefined) return
     const viewport = readCachedViewport()
     const localX = cursor.x - viewport.x
     const localY = cursor.y - viewport.y
@@ -585,11 +573,10 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
       && probeX < bodyRight + EXTERNAL_DRAG_MAGNET_MARGIN
       && probeY >= bodyTop - EXTERNAL_DRAG_MAGNET_MARGIN
       && probeY < bodyBottom + EXTERNAL_DRAG_MAGNET_MARGIN
-    const buttonDown = inMagnetZone && isExternalDragButtonDown()
+    const buttonDown = inMagnetZone && (cursorMoved || externalDragStartedAt !== undefined) && isExternalDragButtonDown()
     lastPolledCursorX = cursor.x
     lastPolledCursorY = cursor.y
     lastSyncedInputRevision = inputSyncRevision
-    lastPolledInMagnetZone = inMagnetZone
     if (!buttonDown) {
       externalDragStartedAt = undefined
       externalDragTimedOut = false
@@ -601,7 +588,7 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     }
 
     applyInput(baseAccepts || externalDragAccepts || corridorHit)
-    emitCursorGazeIfMoved(cursor)
+    emitCursorGazeIfMoved(cursor, minimizedOverride ?? isMinimized())
 
     if (!inputState.menuOpen || !window.isVisible()) {
       overlayOutsideSince = undefined
@@ -616,9 +603,9 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
 
   const pointerEntry: ScheduledPointerWindow = {
     ownerSetInterval: globalThis.setInterval,
-    isEligible: () => alive() && wantsVisible && !fullscreenSuppressed && !inputSuppressed() && window.isVisible(),
+    isEligible: () => alive() && wantsVisible && !fullscreenSuppressed && !inputSuppressed() && window.isVisible() && !isMinimized(),
     tick: () => {
-      syncInput()
+      syncInput(false)
       const yielded = syncWindowSupervisor()
       const elapsed = Date.now() - lastTopmostAssertMs
       if (alive() && wantsVisible && !fullscreenSuppressed && !inputSuppressed() && !yielded && window.isVisible()
@@ -627,19 +614,21 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
       }
     },
   }
-  const syncPointerSchedule = (): void => {
-    if (pointerEntry.isEligible()) activePointerWindows.add(pointerEntry)
+  const syncPointerSchedule = (eligibleOverride?: boolean): void => {
+    if (eligibleOverride ?? pointerEntry.isEligible()) activePointerWindows.add(pointerEntry)
     else activePointerWindows.delete(pointerEntry)
-    reconcileSharedPointerTimer()
+    reconcileSharedPointerTimer(pointerEntry)
   }
+  const onScheduleEvent = (): void => { syncPointerSchedule() }
   const visibilityRequested = (): boolean => wantsVisible
   const showIfReady = (): void => {
-    const minimized = typeof window.isMinimized === 'function' && window.isMinimized()
+    const minimized = isMinimized()
     if (alive() && loaded && wantsVisible && (!window.isVisible() || minimized)) {
       if (minimized && typeof window.restore === 'function') window.restore()
       window.showInactive()
-      syncPointerSchedule()
-      syncInput()
+      const eligible = pointerEntry.isEligible()
+      syncPointerSchedule(eligible)
+      syncInput(eligible ? false : undefined)
       if (alive() && visibilityRequested() && window.isVisible()) reassertTopmost()
     }
   }
@@ -653,6 +642,11 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
   const preventNavigation = (event: { preventDefault(): void }): void => { event.preventDefault() }
   const petContents = window.webContents
   const onShow = (): void => { invalidateViewport(); syncPointerSchedule() }
+  const onRestore = (): void => {
+    invalidateViewport()
+    syncPointerSchedule()
+    syncInput()
+  }
 
   const cleanup = (): void => {
     if (disposed) return
@@ -664,7 +658,9 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
       runDesktopTeardown('pet-window-unbind', () => {
         window.removeListener('ready-to-show', onReady)
         window.removeListener('show', onShow)
-        window.removeListener('hide', syncPointerSchedule)
+        window.removeListener('hide', onScheduleEvent)
+        window.removeListener('minimize', onScheduleEvent)
+        window.removeListener('restore', onRestore)
         window.removeListener('move', onNativeGeometryChange)
         window.removeListener('resize', onNativeGeometryChange)
         window.removeListener('blur', onBlur)
@@ -683,7 +679,9 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
 
   window.once('ready-to-show', onReady)
   window.on('show', onShow)
-  window.on('hide', syncPointerSchedule)
+  window.on('hide', onScheduleEvent)
+  window.on('minimize', onScheduleEvent)
+  window.on('restore', onRestore)
   window.on('move', onNativeGeometryChange)
   window.on('resize', onNativeGeometryChange)
   window.on('blur', onBlur)
@@ -833,9 +831,10 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
         syncPointerSchedule()
       } else {
         inputSyncRevision += 1
-        syncPointerSchedule()
+        const eligible = pointerEntry.isEligible()
+        syncPointerSchedule(eligible)
         if (window.isVisible()) {
-          syncInput()
+          syncInput(eligible ? false : undefined)
           if (!syncWindowSupervisor(true)) reassertTopmost()
         }
       }
@@ -855,6 +854,12 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     setPanicHidden: (hidden) => {
       if (!alive() || typeof hidden !== 'boolean') return false
       const was = inputSuppressed(); panicHidden = hidden; syncInputSuppression(was); return true
+    },
+    setGazeSuppressed: (suppressed) => {
+      if (!alive() || typeof suppressed !== 'boolean') return false
+      gazeSuppressed = suppressed
+      if (suppressed) lastEmittedGaze = undefined
+      return true
     },
     setCaptureExcluded: (excluded) => {
       if (!alive() || typeof excluded !== 'boolean') return false

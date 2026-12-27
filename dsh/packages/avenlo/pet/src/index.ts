@@ -321,7 +321,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       const value: unknown = JSON.parse(nextJson)
       domain.write(value as Parameters<DomainHandle['write']>[0])
     }
-    publish(); ctx.effect(() => store.subscribe(publish))
+    publish(); ctx.effect(() => store.subscribe((kind) => { if (kind === 'persisted') publish() }))
     ctx.provide('avenloPetTodos', todos)
     ctx.provide('avenloPetPresence', {
       verifiedPetTextForMessage: (sessionId: string, messageId: string) =>
@@ -564,7 +564,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       () => { syncDesktopWatcher() },
     )
     ctx.effect(() => {
-      const unsubStore = store.subscribe(() => { syncDesktopWatcher() })
+      const unsubStore = store.subscribe((kind) => { if (kind === 'persisted') syncDesktopWatcher() })
       const claimed = ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => { store.observeWhisperClaim(agent, message, turn) }, { global: true })
       const discarded = ctx.on('agent/inbox/discarded', ({ agent, message }) => { store.observeWhisperDiscard(agent, message) }, { global: true })
       return () => { unsubStore(); claimed(); discarded() }

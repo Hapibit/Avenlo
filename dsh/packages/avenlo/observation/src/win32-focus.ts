@@ -64,6 +64,9 @@ function toBigInt(raw: unknown): bigint {
   return 0n
 }
 
+const PID_EXE_CACHE_TTL_MS = 500
+const PID_EXE_CACHE_MAX_ENTRIES = 64
+
 export function loadWin32FocusApi(loadKoffiFn: typeof loadWin32KoffiModule = loadWin32KoffiModule): Win32FocusApi | undefined {
   if (process.platform !== 'win32' || process.env.VITEST !== undefined) return undefined
   const koffi = loadKoffiFn()
@@ -109,13 +112,31 @@ export function createWin32FocusManager(
     readonly api?: Win32FocusApi
     readonly ownedPids?: ReadonlySet<number>
     readonly sleepMs?: (ms: number) => Promise<void>
+    readonly now?: () => number
   } = {},
 ) {
   let cachedApi = options.api
   let apiResolved = options.api !== undefined
+  const exeCache = new Map<string, { readonly exe: string | undefined; readonly expiresAt: number }>()
+  const now = options.now ?? Date.now
   const getApi = (): Win32FocusApi | undefined => {
     if (!apiResolved) { apiResolved = true; cachedApi = loadWin32FocusApi() }
     return cachedApi
+  }
+  const readExeCached = (api: Win32FocusApi, hwnd: bigint, pid: number): string | undefined => {
+    if (api.readExe === undefined) return undefined
+    const key = `${String(hwnd)}:${String(pid)}`
+    const ts = now()
+    const hit = exeCache.get(key)
+    if (hit !== undefined && ts < hit.expiresAt) return hit.exe
+    if (hit !== undefined) exeCache.delete(key)
+    const exe = api.readExe(pid)
+    if (exeCache.size >= PID_EXE_CACHE_MAX_ENTRIES) {
+      const oldest = exeCache.keys().next().value
+      if (oldest !== undefined) exeCache.delete(oldest)
+    }
+    exeCache.set(key, { exe, expiresAt: ts + PID_EXE_CACHE_TTL_MS })
+    return exe
   }
   const sleep = options.sleepMs ?? (ms => new Promise<void>((resolve) => { setTimeout(resolve, ms).unref() }))
   let lastExpectedHwnd = 0n
@@ -124,7 +145,7 @@ export function createWin32FocusManager(
   const snapshot = (api: Win32FocusApi, hwnd: bigint): ForegroundSnapshot | undefined => {
     if (hwnd <= 0n) return undefined
     const pid = api.getWindowPid(hwnd)
-    const exe = pid > 0 ? api.readExe?.(pid) : undefined
+    const exe = pid > 0 ? readExeCached(api, hwnd, pid) : undefined
     const title = api.readTitle?.(hwnd)
     return { hwnd: `0x${hwnd.toString(16)}`, pid, ...(exe ? { exe } : {}), ...(title ? { title } : {}) }
   }

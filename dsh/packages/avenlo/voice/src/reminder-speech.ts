@@ -7,6 +7,7 @@ interface ReminderSpeechOptions {
 
 const MAX_REMINDER_AUDIO_BYTES = 2_400_000
 const REMINDER_SYNTH_TIMEOUT_MS = 45_000
+const EMPTY_BUFFER = Buffer.alloc(0)
 
 /** 单次提醒合成。调用方负责播放，取消信号同时中止音色状态查询及合成。 */
 const SECRET_OUTBOUND_REGEX = new RegExp([
@@ -127,7 +128,8 @@ export function createReminderSpeech(options: ReminderSpeechOptions) {
       signal.throwIfAborted()
       if (!config.apiKey || !config.voice) throw new Error('TTS configuration is incomplete')
 
-      const queue: Buffer[] = []
+      const queue: (Buffer | undefined)[] = []
+      let queueHead = 0
       const state: {
         wakeConsumer: (() => void) | undefined
         finished: boolean
@@ -142,7 +144,7 @@ export function createReminderSpeech(options: ReminderSpeechOptions) {
         failure: undefined,
         active: true,
         totalBytes: 0,
-        carry: Buffer.alloc(0),
+        carry: EMPTY_BUFFER,
         task: undefined,
       }
 
@@ -181,19 +183,33 @@ export function createReminderSpeech(options: ReminderSpeechOptions) {
               }
             },
             onAudio: (rawChunk) => {
-              if (!state.active) return
+              if (!state.active || rawChunk.length === 0) return
               state.totalBytes += rawChunk.length
               if (state.totalBytes > MAX_REMINDER_AUDIO_BYTES) {
                 fail(new Error('Reminder audio too large'))
                 return
               }
-              const combined = state.carry.length > 0 ? Buffer.concat([state.carry, rawChunk]) : Buffer.from(rawChunk)
-              const evenLength = combined.length - (combined.length % 2)
+              if (state.carry.length === 0) {
+                if ((rawChunk.length & 1) === 0) {
+                  queue.push(rawChunk)
+                  wake()
+                  return
+                }
+                const evenLength = rawChunk.length - 1
+                if (evenLength > 0) {
+                  queue.push(rawChunk.subarray(0, evenLength))
+                  wake()
+                }
+                state.carry = rawChunk.subarray(evenLength)
+                return
+              }
+              const combined = Buffer.concat([state.carry, rawChunk])
+              const evenLength = combined.length - (combined.length & 1)
               if (evenLength > 0) {
-                queue.push(combined.subarray(0, evenLength))
+                queue.push(evenLength === combined.length ? combined : combined.subarray(0, evenLength))
                 wake()
               }
-              state.carry = evenLength < combined.length ? Buffer.from(combined.subarray(evenLength)) : Buffer.alloc(0)
+              state.carry = evenLength < combined.length ? combined.subarray(evenLength) : EMPTY_BUFFER
             },
             onFinished: () => {
               if (!state.active) return
@@ -215,8 +231,17 @@ export function createReminderSpeech(options: ReminderSpeechOptions) {
 
       try {
         while (true) {
-          if (queue.length > 0) {
-            const nextChunk = queue.shift()
+          if (queueHead < queue.length) {
+            const nextChunk = queue[queueHead]
+            queue[queueHead] = undefined
+            queueHead += 1
+            if (queueHead === queue.length) {
+              queue.length = 0
+              queueHead = 0
+            } else if (queueHead >= 32 && queueHead * 2 >= queue.length) {
+              queue.splice(0, queueHead)
+              queueHead = 0
+            }
             if (nextChunk !== undefined) yield nextChunk
             continue
           }

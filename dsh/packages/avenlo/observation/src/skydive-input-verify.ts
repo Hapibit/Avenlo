@@ -11,10 +11,10 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { readEncodedImageDimensions, type EncodedImageDimensions } from './capture-geometry-utils.ts'
-import type { ObservationCaptureStore } from './capture-store.ts'
+import type { CachedScreenshotEntry, ObservationCaptureStore } from './capture-store.ts'
 import { normalizeObservationTarget } from './consent.ts'
 import { SKYDIVE_CAPTURE_MAX_DIMENSION } from './frame-budget.ts'
-import { patchFrameSha256 } from './frame-snapshot.ts'
+import { isSameFrameEntry, patchFrameSha256 } from './frame-snapshot.ts'
 import { isAbortOrTimeoutError, pickDefined, sanitizeSecurityError } from './internal-utils.ts'
 import {
   captureFusedPostActionScreenshot,
@@ -150,16 +150,11 @@ export class SkydiveInputVerificationService {
           ? { width: lastShot.geometry.outputWidth, height: lastShot.geometry.outputHeight }
           : undefined))
       : undefined
-    let priorSha256: string | undefined
-    if (lastShot !== undefined && lastShot.png.byteLength > 0) {
-      if (lastShot.sha256 !== undefined) {
-        priorSha256 = lastShot.sha256
-      } else {
-        priorSha256 = createHash('sha256').update(lastShot.png).digest('hex')
-        if (captureStore !== undefined) patchFrameSha256(captureStore, request.sessionId, lastShot, priorSha256)
-      }
-    }
-    const promise = this.runVerification(request, priorTargetKey, priorSha256, priorRawDimensions)
+    const priorSha256 = lastShot !== undefined && lastShot.png.byteLength > 0 ? lastShot.sha256 : undefined
+    const deferredPriorShot = priorSha256 === undefined && lastShot !== undefined && lastShot.png.byteLength > 0
+      ? lastShot
+      : undefined
+    const promise = this.runVerification(request, priorTargetKey, priorSha256, priorRawDimensions, deferredPriorShot)
     const record: VerificationRecord = {
       requestId: request.requestId,
       sessionId: request.sessionId,
@@ -180,8 +175,9 @@ export class SkydiveInputVerificationService {
   private async runVerification(
     request: ScheduleInputVerificationRequest,
     priorTargetKey: string | undefined,
-    priorSha256: string | undefined,
+    initialPriorSha256: string | undefined,
     priorRawDimensions: EncodedImageDimensions | undefined,
+    deferredPriorShot: CachedScreenshotEntry | undefined,
   ): Promise<SkydiveVerificationOutcome> {
     // Yield one microtask so fast-path `input_ack` always returns to callers strictly before verification starts.
     await Promise.resolve()
@@ -196,6 +192,20 @@ export class SkydiveInputVerificationService {
       return { status: 'unknown', requestId, reason: 'aborted', verificationStartAt, verificationDoneAt }
     }
 
+    const captureStore = this.deps.getCaptureStore()
+    let priorSha256 = initialPriorSha256
+    if (priorSha256 === undefined && deferredPriorShot !== undefined) {
+      const currentShot = captureStore?.getLastScreenshot(sessionId)
+      if (isSameFrameEntry(currentShot, deferredPriorShot)) {
+        if (currentShot?.sha256 !== undefined) {
+          priorSha256 = currentShot.sha256
+        } else {
+          priorSha256 = createHash('sha256').update(deferredPriorShot.png).digest('hex')
+          if (captureStore !== undefined) patchFrameSha256(captureStore, sessionId, deferredPriorShot, priorSha256)
+        }
+      }
+    }
+
     const backend = this.deps.resolveBackend()
     const isKeyboardFullscreenAction = baseline?.roi === undefined
       && (actionKind === 'press_key' || actionKind === 'hotkey' || actionKind === 'type_text')
@@ -205,7 +215,6 @@ export class SkydiveInputVerificationService {
       ...pickDefined({ targetWindowHandle: request.targetWindowHandle }),
     }
 
-    const captureStore = this.deps.getCaptureStore()
     const fgProcessName = request.targetWindowHandle?.processName
       || captureStore?.getLastWindows(sessionId).find(w => w.isForeground === true)?.processName
     const effectiveSettleMs = resolveAdaptiveFusedSettleMs({

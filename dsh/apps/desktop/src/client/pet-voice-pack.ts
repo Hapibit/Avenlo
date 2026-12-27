@@ -102,9 +102,15 @@ export function createPetVoicePackPlayer(options: PetVoicePackOptions): PetVoice
   const lastPlayedAt = new Map<PetVoiceClipKind, number>()
   const lastIndexByKind = new Map<PetVoiceClipKind, number>()
   let activeAudio: HTMLAudioElement | undefined
+  let activeRelease: (() => void) | undefined
   let disposed = false
 
   const stop = (): void => {
+    const release = activeRelease
+    if (release !== undefined) {
+      release()
+      return
+    }
     const current = activeAudio
     if (current === undefined) return
     activeAudio = undefined
@@ -138,9 +144,26 @@ export function createPetVoicePackPlayer(options: PetVoicePackOptions): PetVoice
           console.warn('pet-voice-pack: reset currentTime fallback', seekError instanceof Error ? seekError.name : typeof seekError)
         }
       }
-      activeAudio = audio
-      void Promise.resolve(audio.play()).catch((error: unknown) => {
+      let released = false
+      const release = (): void => {
+        if (released) return
+        released = true
+        if (typeof audio.removeEventListener === 'function') {
+          audio.removeEventListener('ended', release)
+          audio.removeEventListener('error', release)
+        }
         if (activeAudio === audio) activeAudio = undefined
+        if (activeRelease === release) activeRelease = undefined
+        stopAudioElement(audio)
+      }
+      if (typeof audio.addEventListener === 'function') {
+        audio.addEventListener('ended', release)
+        audio.addEventListener('error', release)
+      }
+      activeAudio = audio
+      activeRelease = release
+      void Promise.resolve(audio.play()).catch((error: unknown) => {
+        release()
         if (!(error instanceof DOMException && error.name === 'NotAllowedError')) {
           console.debug('pet-voice-pack: audio playback skipped:', error)
         }
@@ -148,6 +171,7 @@ export function createPetVoicePackPlayer(options: PetVoicePackOptions): PetVoice
       return true
     } catch {
       activeAudio = undefined
+      activeRelease = undefined
       return false
     }
   }

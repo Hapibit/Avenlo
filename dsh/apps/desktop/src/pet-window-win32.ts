@@ -124,51 +124,89 @@ function decodeUtf16Slice(buf: Uint16Array, length: number): string {
   return result
 }
 
+/** Optional same-HWND caching cadence for {@link createWin32ForegroundProbe}. */
+export interface Win32ForegroundProbeOptions {
+  /** Reuse the cached probe result while foreground HWND is unchanged within this window (ms). */
+  readonly sameHwndCacheMs?: number
+  readonly now?: () => number
+}
+
 /** Build a stateful foreground probe reusing FFI scratch buffers while filtering non-app and cloaked windows. */
 export function createWin32ForegroundProbe(
   api: Win32ForegroundApi,
   resolveDipRect: (physical: { left: number; top: number; right: number; bottom: number }, win: BrowserWindow) => Rectangle,
   selfHandleOf: (win: BrowserWindow) => bigint | undefined,
   isExcludedHandle?: (hwnd: bigint) => boolean,
+  options?: Win32ForegroundProbeOptions,
 ): (win: BrowserWindow, extraExcludedHandle?: (hwnd: bigint) => boolean) => ForegroundWindowInfo | null {
   const rectBuf = new Int32Array(4)
   const textBuf = new Uint16Array(256)
   const classBuf = new Uint16Array(256)
   const cloakedBuf = new Uint32Array(1)
+  const sameHwndCacheMs = options?.sameHwndCacheMs ?? 0
+  const clock = options?.now ?? (() => Date.now())
+  let cachedHwnd: bigint | undefined
+  let cachedWin: BrowserWindow | undefined
+  let cachedAtMs = 0
+  let cachedResult: ForegroundWindowInfo | null = null
+  const storeCache = (hwnd: bigint | undefined, win: BrowserWindow, result: ForegroundWindowInfo | null): ForegroundWindowInfo | null => {
+    if (sameHwndCacheMs > 0 && hwnd !== undefined && hwnd !== 0n) {
+      cachedHwnd = hwnd
+      cachedWin = win
+      cachedAtMs = clock()
+      cachedResult = result
+    }
+    return result
+  }
   return (win: BrowserWindow, extraExcludedHandle?: (hwnd: bigint) => boolean): ForegroundWindowInfo | null => {
     const hwnd = api.getForegroundWindow()
-    if (hwnd === null || hwnd === undefined) return null
+    if (hwnd === null || hwnd === undefined) {
+      cachedHwnd = undefined
+      return null
+    }
     const hwndAddr = api.addressOf?.(hwnd)
-    if (hwndAddr !== undefined) {
-      const normalizedHwnd = toHandleBigInt(hwndAddr)
-      if (normalizedHwnd !== undefined && normalizedHwnd !== 0n) {
-        const selfHandle = selfHandleOf(win)
-        if ((selfHandle !== undefined && selfHandle !== 0n && normalizedHwnd === selfHandle)
-          || isExcludedHandle?.(normalizedHwnd) === true
-          || extraExcludedHandle?.(normalizedHwnd) === true) {
-          return { isSelf: true, rect: { x: 0, y: 0, width: 0, height: 0 }, isZoomed: false, title: '' }
-        }
+    const normalizedHwnd = hwndAddr === undefined ? undefined : toHandleBigInt(hwndAddr)
+    if (
+      sameHwndCacheMs > 0
+      && normalizedHwnd !== undefined
+      && normalizedHwnd !== 0n
+      && normalizedHwnd === cachedHwnd
+      && win === cachedWin
+    ) {
+      const elapsed = clock() - cachedAtMs
+      if (elapsed >= 0 && elapsed < sameHwndCacheMs) return cachedResult
+    }
+    if (normalizedHwnd !== undefined && normalizedHwnd !== 0n) {
+      const selfHandle = selfHandleOf(win)
+      if ((selfHandle !== undefined && selfHandle !== 0n && normalizedHwnd === selfHandle)
+        || isExcludedHandle?.(normalizedHwnd) === true
+        || extraExcludedHandle?.(normalizedHwnd) === true) {
+        return storeCache(normalizedHwnd, win, { isSelf: true, rect: { x: 0, y: 0, width: 0, height: 0 }, isZoomed: false, title: '' })
       }
     }
-    if (api.isWindowVisible !== undefined && !api.isWindowVisible(hwnd)) return null
-    if (api.isIconic !== undefined && api.isIconic(hwnd)) return null
+    if (api.isWindowVisible !== undefined && !api.isWindowVisible(hwnd)) return storeCache(normalizedHwnd, win, null)
+    if (api.isIconic !== undefined && api.isIconic(hwnd)) return storeCache(normalizedHwnd, win, null)
     if (api.dwmGetWindowAttribute !== undefined) {
       cloakedBuf[0] = 0
-      if (api.dwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, cloakedBuf, 4) === 0 && cloakedBuf[0] !== 0) return null
+      if (api.dwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, cloakedBuf, 4) === 0 && cloakedBuf[0] !== 0) {
+        return storeCache(normalizedHwnd, win, null)
+      }
     }
     if (api.getClassNameW !== undefined) {
       const className = decodeUtf16Slice(classBuf, api.getClassNameW(hwnd, classBuf, 256))
-      if (IGNORED_SHELL_CLASSES.has(className)) return null
+      if (IGNORED_SHELL_CLASSES.has(className)) return storeCache(normalizedHwnd, win, null)
     }
     const gotExtendedBounds = api.dwmGetWindowAttribute !== undefined
       && api.dwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, rectBuf, 16) === 0
-    if (!gotExtendedBounds && !api.getWindowRect(hwnd, rectBuf)) return null
+    if (!gotExtendedBounds && !api.getWindowRect(hwnd, rectBuf)) return storeCache(normalizedHwnd, win, null)
     const [left = 0, top = 0, right = 0, bottom = 0] = rectBuf
     const rect = resolveDipRect({ left, top, right, bottom }, win)
     const title = decodeUtf16Slice(textBuf, api.getWindowTextW(hwnd, textBuf, 256))
-    return { rect, isZoomed: api.isZoomed(hwnd), title }
+    return storeCache(normalizedHwnd, win, { rect, isZoomed: api.isZoomed(hwnd), title })
   }
 }
+
+const SYSTEM_FOREGROUND_SAME_HWND_CACHE_MS = 1000
 
 /** Bind user32.dll and optional dwmapi.dll primitives via koffi for live Win32 foreground polling. */
 export function createSystemWin32ForegroundProbe(
@@ -205,6 +243,8 @@ export function createSystemWin32ForegroundProbe(
     },
     resolveDipRect,
     selfHandleOf,
+    undefined,
+    { sameHwndCacheMs: SYSTEM_FOREGROUND_SAME_HWND_CACHE_MS },
   )
 }
 

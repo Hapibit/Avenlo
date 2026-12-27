@@ -494,11 +494,35 @@ export function decodeSerializedDesktopScreenshot(
   return parsed
 }
 
+function extractBase64Prefix(base64Data: string, targetChars: number): string | undefined {
+  const len = base64Data.length
+  if (len < 32) return undefined
+  if (len >= targetChars) {
+    let cleanPrefix = true
+    for (let i = 0; i < targetChars; i += 1) {
+      const c = base64Data.charCodeAt(i)
+      if (c <= 0x20 || c >= 0x7f) {
+        cleanPrefix = false
+        break
+      }
+    }
+    if (cleanPrefix) return base64Data.slice(0, targetChars)
+  }
+  let collected = ''
+  for (let i = 0; i < len && collected.length < targetChars; i += 1) {
+    const c = base64Data.charCodeAt(i)
+    if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d || c === 0x0b || c === 0x0c) continue
+    if (c >= 0x80 && /\s/u.test(base64Data.charAt(i))) continue
+    collected += base64Data.charAt(i)
+  }
+  return collected.length >= 32 ? collected : undefined
+}
+
 function readPngDimensions(base64Data: string): { readonly width: number; readonly height: number } | undefined {
   try {
-    const clean = base64Data.replace(/\s+/gu, '')
-    if (clean.length < 32) return undefined
-    const header = Buffer.from(clean.slice(0, 44), 'base64')
+    const prefix = extractBase64Prefix(base64Data, 44)
+    if (prefix === undefined) return undefined
+    const header = Buffer.from(prefix, 'base64')
     if (header.byteLength < 24 || header[0] !== 0x89 || header[1] !== 0x50 || header[2] !== 0x4e || header[3] !== 0x47) {
       return undefined
     }

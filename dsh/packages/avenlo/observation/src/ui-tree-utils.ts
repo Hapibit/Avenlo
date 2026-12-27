@@ -224,16 +224,24 @@ export function decodeBase64Screenshot(
     return { ok: false, reason: `截图尺寸超出保护范围 (${String(width)}x${String(height)})` }
   }
 
-  if (typeof input.imageBase64 !== 'string' || input.imageBase64.trim().length === 0) {
+  const raw = input.imageBase64
+  if (typeof raw !== 'string' || raw.length === 0) {
     return { ok: false, reason: '截图 Base64 数据为空' }
   }
-
-  const cleanBase64 = input.imageBase64.replace(/\s+/gu, '')
-  if (!/^[A-Za-z0-9+/]+=*$/u.test(cleanBase64)) {
-    return { ok: false, reason: '截图 Base64 编码格式损坏' }
+  let buf: Buffer | undefined
+  if ((raw.length & 3) === 0 && Buffer.byteLength(raw, 'utf8') === raw.length && !raw.includes('-') && !raw.includes('_')) {
+    let pad = 0
+    if (raw.charCodeAt(raw.length - 1) === 0x3d) pad = raw.charCodeAt(raw.length - 2) === 0x3d ? 2 : 1
+    const candidate = Buffer.from(raw, 'base64')
+    if (candidate.byteLength === (raw.length / 4) * 3 - pad) buf = candidate
   }
-
-  const decoded = new Uint8Array(Buffer.from(cleanBase64, 'base64'))
+  if (buf === undefined) {
+    const cleanBase64 = raw.replace(/\s+/gu, '')
+    if (cleanBase64.length === 0) return { ok: false, reason: '截图 Base64 数据为空' }
+    if (!/^[A-Za-z0-9+/]+=*$/u.test(cleanBase64)) return { ok: false, reason: '截图 Base64 编码格式损坏' }
+    buf = Buffer.from(cleanBase64, 'base64')
+  }
+  const decoded = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
   const validated = validateImageBuffer(decoded, width, height, safeMax)
   if (!validated.ok) {
     return { ok: false, reason: validated.reason }
@@ -727,10 +735,15 @@ export function mapImageCoordsToScreen(
  */
 export function sanitizeUiText(raw: unknown, maxCodepoints: number): string {
   if (typeof raw !== 'string') return ''
-  const cleaned = raw.replace(/[\r\n\t]+/gu, ' ').replace(/\p{Cc}/gu, '').trim()
+  let hasCtrl = false
+  for (let i = 0; i < raw.length; i += 1) {
+    const c = raw.charCodeAt(i)
+    if (c <= 0x1f || (c >= 0x7f && c <= 0x9f)) { hasCtrl = true; break }
+  }
+  const cleaned = hasCtrl ? raw.replace(/[\r\n\t]+/gu, ' ').replace(/\p{Cc}/gu, '').trim() : raw.trim()
+  if (cleaned.length <= maxCodepoints) return cleaned
   const codepoints = Array.from(cleaned)
-  if (codepoints.length <= maxCodepoints) return cleaned
-  return codepoints.slice(0, Math.max(0, maxCodepoints)).join('')
+  return codepoints.length <= maxCodepoints ? cleaned : codepoints.slice(0, Math.max(0, maxCodepoints)).join('')
 }
 
 const SECRET_BEARER_RE = /\b(?:bearer|basic)\s+[a-z0-9._~+/=-]{4,}/giu
@@ -760,10 +773,10 @@ const SECRET_KV_RE = new RegExp(
  * @returns Redacted string with secret patterns replaced by `[REDACTED]`.
  */
 export function scrubUiSecretValue(value: string): string {
-  return value
-    .replace(SECRET_KV_RE, '[REDACTED]')
-    .replace(SECRET_BEARER_RE, '[REDACTED]')
-    .replace(SECRET_TOKEN_RE, '[REDACTED]')
+  if (value.length < 5) return value
+  let out = value.includes(':') || value.includes('=') ? value.replace(SECRET_KV_RE, '[REDACTED]') : value
+  if (out.length >= 10) out = out.replace(SECRET_BEARER_RE, '[REDACTED]')
+  return out.length >= 9 ? out.replace(SECRET_TOKEN_RE, '[REDACTED]') : out
 }
 
 /**

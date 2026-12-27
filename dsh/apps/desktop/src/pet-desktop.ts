@@ -102,6 +102,9 @@ interface Lease {
   home?: PetDesktopHome
   sizePercent?: number
   menuOpen?: boolean
+  sleeping?: boolean
+  softSleeping?: boolean
+  companionSleeping?: boolean
   unbind: () => void
 }
 
@@ -283,6 +286,21 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
     })
   }
   const syncAllPrimarySides = (): void => { for (const lease of leases.values()) syncLeasePrimarySide(lease) }
+  let primarySideSyncTimer: ReturnType<typeof setTimeout> | undefined
+  const clearPrimarySideSyncTimer = (): void => {
+    if (primarySideSyncTimer === undefined) return
+    clearTimeout(primarySideSyncTimer)
+    primarySideSyncTimer = undefined
+  }
+  const scheduleSyncAllPrimarySides = (): void => {
+    if (disposed || primarySideSyncTimer !== undefined) return
+    primarySideSyncTimer = setTimeout(() => {
+      primarySideSyncTimer = undefined
+      if (!disposed) syncAllPrimarySides()
+    }, 16)
+  }
+  const isLeaseGazeSuppressed = (lease: Lease): boolean => Boolean(lease.sleeping || lease.softSleeping || lease.companionSleeping)
+  const syncLeaseGazeSuppressed = (lease: Lease): void => { lease.handle.setGazeSuppressed?.(isLeaseGazeSuppressed(lease)) }
 
   const settle = (lease: Lease, error?: Error): void => {
     for (const waiter of lease.waiters) {
@@ -313,6 +331,10 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
     lease.active = undefined
     lease.command = undefined
     lease.lastPrimarySide = undefined
+    lease.sleeping = false
+    lease.softSleeping = false
+    lease.companionSleeping = false
+    syncLeaseGazeSuppressed(lease)
     lease.readyAnnounced = false
     lease.commands.clear()
     lease.todoRequests.clear()
@@ -323,6 +345,7 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
   const close = (lease: Lease): void => {
     if (leases.get(lease.petId) !== lease) return
     leases.delete(lease.petId)
+    if (leases.size === 0) clearPrimarySideSyncTimer()
     renderers.delete(lease.petContents)
     lease.unbind()
     resetLeaseChannel(lease, 'pet window closed')
@@ -331,6 +354,7 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
     try { notify(lease, { type: 'closed', generation: lease.generation }) } catch (error) { console.warn('pet: owner close notification failed', error instanceof Error ? error.name : typeof error) }
   }
   const revokeOwner = (): void => {
+    clearPrimarySideSyncTimer()
     nativeReminder?.cancel()
     nativeReminderSeen.clear()
     ownerToken = undefined
@@ -369,10 +393,11 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
     ownerContents.on('did-stop-loading', loaded)
     ownerContents.on('destroyed', gone)
     ownerContents.on('render-process-gone', gone)
-    owner.on('moved', syncAllPrimarySides)
-    owner.on('resized', syncAllPrimarySides)
+    owner.on('moved', scheduleSyncAllPrimarySides)
+    owner.on('resized', scheduleSyncAllPrimarySides)
     owner.on('closed', gone)
     releaseOwnerWatch = () => {
+      clearPrimarySideSyncTimer()
       safeUnbind('pet-watch-owner-contents-unbind', !owner.isDestroyed() && !ownerContents.isDestroyed(), () => {
         ownerContents.removeListener('did-start-navigation', navigation)
         ownerContents.removeListener('did-finish-load', loaded)
@@ -382,8 +407,8 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
         ownerContents.removeListener('render-process-gone', gone)
       })
       safeUnbind('pet-watch-owner-unbind', !owner.isDestroyed(), () => {
-        owner.removeListener('moved', syncAllPrimarySides)
-        owner.removeListener('resized', syncAllPrimarySides)
+        owner.removeListener('moved', scheduleSyncAllPrimarySides)
+        owner.removeListener('resized', scheduleSyncAllPrimarySides)
         owner.removeListener('closed', gone)
       })
       if (observedOwner === owner) observedOwner = undefined
@@ -498,9 +523,18 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
       const validated = validateCompanionStateCommand(i, l.generation)
       if (validated.primarySide !== undefined) l.lastPrimarySide = validated.primarySide
       if (validated.command.fullscreenSuppressed !== undefined) l.handle.setFullscreenSuppressed(validated.command.fullscreenSuppressed)
+      if (validated.command.resting !== undefined) {
+        l.companionSleeping = validated.command.resting === 'sleep'
+        syncLeaseGazeSuppressed(l)
+      }
       return validated.command
     },
-    'soft-sleep': (l, i) => ({ kind: 'soft-sleep', generation: l.generation, sleeping: bool(i.sleeping, 'invalid pet soft-sleep state') }),
+    'soft-sleep': (l, i) => {
+      const sleeping = bool(i.sleeping, 'invalid pet soft-sleep state')
+      l.softSleeping = sleeping
+      syncLeaseGazeSuppressed(l)
+      return { kind: 'soft-sleep', generation: l.generation, sleeping }
+    },
     'panic-hide': (l, i) => { const hidden = bool(i.hidden, 'invalid pet panic-hide state'); l.handle.setPanicHidden?.(hidden); return { kind: 'panic-hide', generation: l.generation, hidden } },
     speaking: (l, i) => validateSpeakingCommand(i, l.generation),
     behavior: (l, i) => {
@@ -633,6 +667,8 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
     },
     'sleep-state': (l, i) => {
       const sleeping = bool(i.sleeping, 'invalid pet sleep state')
+      l.sleeping = sleeping
+      syncLeaseGazeSuppressed(l)
       const hasInteraction = i.interactionId !== undefined || i.interactionStartedAt !== undefined
       if (hasInteraction && l.ownerEpoch === undefined) throw new TypeError('invalid pet sleep interaction')
       notify(l, {
@@ -692,6 +728,7 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
     screen[op]('display-metrics-changed', onDisplayChange)
   }
   const cleanupCore = (): void => {
+    clearPrimarySideSyncTimer()
     setDisplayWatch(false)
     for (const lease of [...leases.values()]) close(lease)
     releaseOwnerWatch?.()
@@ -845,7 +882,8 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
           },
           onCursorGaze: (gaze: { nx: number; ny: number }) => {
             const activeLease = leases.get(petId)
-            if (!activeLease?.active || !activeLease.loaded || !activeLease.rendererReady || activeLease.handle.window.isDestroyed()) return
+            if (!activeLease?.active || !activeLease.loaded || !activeLease.rendererReady
+              || isLeaseGazeSuppressed(activeLease) || activeLease.handle.window.isDestroyed()) return
             runDesktopTeardown('pet-cursor-gaze', () => {
               send(activeLease, validateCursorGazeMessage({ type: 'cursor-gaze', generation: activeLease.generation, nx: gaze.nx, ny: gaze.ny }))
             })
@@ -1034,25 +1072,10 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
       try {
         send(lease, {
           ...pickDefined({
-            type: 'notice' as const,
-            generation: lease.generation,
-            text: resolvedText,
-            noticeId,
+            type: 'notice' as const, generation: lease.generation, text: resolvedText, noticeId,
             actions: actions !== undefined && actions.length > 0 ? actions : undefined,
-            priority,
-            reaction,
-            actionHint,
-            imageName,
-            capsule,
-            call,
-            chat,
-            requestId,
-            attemptId,
-            sessionId,
-            muted,
-            whisper,
-            todo,
-            reminder,
+            priority, reaction, actionHint, imageName, capsule, call, chat,
+            requestId, attemptId, sessionId, muted, whisper, todo, reminder,
           }),
           ...(attachIdentity ? rendererIdentity(lease) : {}),
         })
@@ -1340,7 +1363,13 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
       ? lease.candidateAssets.get(rawDigest)
       : undefined
     if (cached === undefined) return empty(404)
-    return new Response(request.method === 'HEAD' ? null : new Uint8Array(cached.bytes), {
+    let body: Uint8Array<ArrayBuffer> | null = null
+    if (request.method !== 'HEAD') {
+      body = cached.bytes.buffer instanceof ArrayBuffer
+        ? new Uint8Array(cached.bytes.buffer, cached.bytes.byteOffset, cached.bytes.byteLength)
+        : new Uint8Array(cached.bytes)
+    }
+    return new Response(body, {
       status: 200,
       headers: { 'Content-Type': cached.mime, 'Content-Length': String(cached.bytes.byteLength), 'Cache-Control': 'no-store' },
     })

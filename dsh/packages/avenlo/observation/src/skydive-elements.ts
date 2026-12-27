@@ -23,27 +23,72 @@ const INTERACTIVE_ROLES = new Set([
   'treeitem', 'switch', 'toggle',
 ])
 
+interface CachedSkydiveElementMeta {
+  readonly name: string
+  readonly automationId: string | undefined
+  readonly role: string
+  readonly label: string
+  formattedRole?: string
+  formattedLabel?: string
+  lastGeometry?: CaptureGeometry
+  lastCaptureLeft?: number
+  lastCaptureTop?: number
+  lastCropWidth?: number
+  lastCropHeight?: number
+  lastOutputWidth?: number
+  lastOutputHeight?: number
+  lastBoundsX?: number
+  lastBoundsY?: number
+  lastBoundsW?: number
+  lastBoundsH?: number
+  lastPoint?: { readonly x: number; readonly y: number } | undefined
+}
+
+const elementMetaCache = new WeakMap<UiElementNode, CachedSkydiveElementMeta>()
+
 /** Normalize a UIA control role string by stripping `ControlType.` prefix and `Control` suffix. */
 export function normalizeElementRole(role: string): string {
-  return role.trim().toLowerCase().replace(/^controltype\./u, '').replace(/control$/u, '')
+  const trimmed = role.trim().toLowerCase()
+  const withoutPrefix = trimmed.startsWith('controltype.') ? trimmed.slice(12) : trimmed
+  return withoutPrefix.endsWith('control') ? withoutPrefix.slice(0, -7) : withoutPrefix
 }
 
 function resolveElementLabel(node: UiElementNode): string {
   return sanitizeUiText(scrubUiSecretValue(node.name || node.automationId || ''), 32).trim()
 }
 
-function mapCenterToImage(
+function getElementMeta(node: UiElementNode): CachedSkydiveElementMeta {
+  const cached = elementMetaCache.get(node)
+  if (
+    cached !== undefined
+    && cached.name === node.name
+    && cached.automationId === node.automationId
+    && cached.role === node.role
+  ) {
+    return cached
+  }
+  const meta: CachedSkydiveElementMeta = {
+    name: node.name,
+    automationId: node.automationId,
+    role: node.role,
+    label: resolveElementLabel(node),
+  }
+  elementMetaCache.set(node, meta)
+  return meta
+}
+
+function isValidGeometry(geometry: CaptureGeometry): boolean {
+  const { captureLeft, captureTop, cropWidth, cropHeight, outputWidth, outputHeight } = geometry
+  return Number.isFinite(captureLeft) && Number.isFinite(captureTop)
+    && Number.isFinite(cropWidth) && Number.isFinite(cropHeight) && cropWidth > 0 && cropHeight > 0
+    && Number.isFinite(outputWidth) && Number.isFinite(outputHeight) && outputWidth > 0 && outputHeight > 0
+}
+
+function mapCenterToImageValidated(
   node: UiElementNode,
   geometry: CaptureGeometry,
 ): { readonly x: number; readonly y: number } | undefined {
   const { captureLeft, captureTop, cropWidth, cropHeight, outputWidth, outputHeight } = geometry
-  if (
-    !Number.isFinite(captureLeft) || !Number.isFinite(captureTop)
-    || !Number.isFinite(cropWidth) || !Number.isFinite(cropHeight) || cropWidth <= 0 || cropHeight <= 0
-    || !Number.isFinite(outputWidth) || !Number.isFinite(outputHeight) || outputWidth <= 0 || outputHeight <= 0
-  ) {
-    return undefined
-  }
   const cx = node.bounds.x + node.bounds.w / 2
   const cy = node.bounds.y + node.bounds.h / 2
   if (
@@ -56,6 +101,42 @@ function mapCenterToImage(
   const imgX = Math.max(0, Math.min(outputWidth - 1, Math.round(((cx - captureLeft) * outputWidth) / cropWidth)))
   const imgY = Math.max(0, Math.min(outputHeight - 1, Math.round(((cy - captureTop) * outputHeight) / cropHeight)))
   return { x: imgX, y: imgY }
+}
+
+function mapCenterToImageCached(
+  node: UiElementNode,
+  meta: CachedSkydiveElementMeta,
+  geometry: CaptureGeometry,
+): { readonly x: number; readonly y: number } | undefined {
+  if (
+    meta.lastGeometry === geometry
+    && meta.lastCaptureLeft === geometry.captureLeft
+    && meta.lastCaptureTop === geometry.captureTop
+    && meta.lastCropWidth === geometry.cropWidth
+    && meta.lastCropHeight === geometry.cropHeight
+    && meta.lastOutputWidth === geometry.outputWidth
+    && meta.lastOutputHeight === geometry.outputHeight
+    && meta.lastBoundsX === node.bounds.x
+    && meta.lastBoundsY === node.bounds.y
+    && meta.lastBoundsW === node.bounds.w
+    && meta.lastBoundsH === node.bounds.h
+  ) {
+    return meta.lastPoint
+  }
+  const point = mapCenterToImageValidated(node, geometry)
+  meta.lastGeometry = geometry
+  meta.lastCaptureLeft = geometry.captureLeft
+  meta.lastCaptureTop = geometry.captureTop
+  meta.lastCropWidth = geometry.cropWidth
+  meta.lastCropHeight = geometry.cropHeight
+  meta.lastOutputWidth = geometry.outputWidth
+  meta.lastOutputHeight = geometry.outputHeight
+  meta.lastBoundsX = node.bounds.x
+  meta.lastBoundsY = node.bounds.y
+  meta.lastBoundsW = node.bounds.w
+  meta.lastBoundsH = node.bounds.h
+  meta.lastPoint = point
+  return point
 }
 
 /**
@@ -97,33 +178,65 @@ export function projectSkydiveElements(
   geometry: CaptureGeometry,
   max = MAX_SKYDIVE_ELEMENTS,
 ): UiElementNode[] {
-  if (nodes.length === 0 || max <= 0) return []
-  const candidates: Array<{
-    readonly node: UiElementNode
-    readonly interactiveRank: 0 | 1
-    readonly focusedRank: 0 | 1
-    readonly index: number
-  }> = []
+  if (nodes.length === 0 || max <= 0 || !isValidGeometry(geometry)) return []
+  const interactiveFocused: UiElementNode[] = []
+  const interactiveNormal: UiElementNode[] = []
+  const otherFocused: UiElementNode[] = []
+  const otherNormal: UiElementNode[] = []
   for (let i = 0; i < nodes.length; i += 1) {
     const node = nodes[i]
     if (node === undefined) continue
     if (node.enabled === false || node.isPassword === true) continue
     if (node.bounds.w < 4 || node.bounds.h < 4) continue
-    if (resolveElementLabel(node).length === 0) continue
-    if (mapCenterToImage(node, geometry) === undefined) continue
-    candidates.push({
-      node,
-      interactiveRank: INTERACTIVE_ROLES.has(normalizeElementRole(node.role)) ? 0 : 1,
-      focusedRank: node.isFocused === true ? 0 : 1,
-      index: i,
-    })
+    const isFocused = node.isFocused === true
+    const interactiveCount = interactiveFocused.length + interactiveNormal.length
+    if (!isFocused && interactiveCount >= max) continue
+    const isInteractive = INTERACTIVE_ROLES.has(normalizeElementRole(node.role))
+    if (!isInteractive) {
+      if (interactiveCount >= max) continue
+      if (!isFocused && interactiveCount + otherFocused.length + otherNormal.length >= max) continue
+    }
+    const point = mapCenterToImageValidated(node, geometry)
+    if (point === undefined) continue
+    const meta = getElementMeta(node)
+    if (meta.label.length === 0) continue
+    meta.lastGeometry = geometry
+    meta.lastCaptureLeft = geometry.captureLeft
+    meta.lastCaptureTop = geometry.captureTop
+    meta.lastCropWidth = geometry.cropWidth
+    meta.lastCropHeight = geometry.cropHeight
+    meta.lastOutputWidth = geometry.outputWidth
+    meta.lastOutputHeight = geometry.outputHeight
+    meta.lastBoundsX = node.bounds.x
+    meta.lastBoundsY = node.bounds.y
+    meta.lastBoundsW = node.bounds.w
+    meta.lastBoundsH = node.bounds.h
+    meta.lastPoint = point
+    if (isInteractive) {
+      if (isFocused) {
+        interactiveFocused.push(node)
+        if (interactiveFocused.length >= max) break
+      } else {
+        interactiveNormal.push(node)
+      }
+    } else if (isFocused) {
+      otherFocused.push(node)
+    } else {
+      otherNormal.push(node)
+    }
   }
-  candidates.sort((a, b) =>
-    (a.interactiveRank - b.interactiveRank)
-    || (a.focusedRank - b.focusedRank)
-    || (a.index - b.index),
-  )
-  return candidates.slice(0, max).map(item => item.node)
+  const result: UiElementNode[] = []
+  const pushUpToMax = (bucket: readonly UiElementNode[]): void => {
+    for (let i = 0; i < bucket.length && result.length < max; i += 1) {
+      const item = bucket[i]
+      if (item !== undefined) result.push(item)
+    }
+  }
+  pushUpToMax(interactiveFocused)
+  pushUpToMax(interactiveNormal)
+  pushUpToMax(otherFocused)
+  pushUpToMax(otherNormal)
+  return result
 }
 
 /**
@@ -134,14 +247,16 @@ export function formatSkydiveElements(
   projected: readonly UiElementNode[],
   geometry: CaptureGeometry,
 ): string | undefined {
+  if (projected.length === 0 || !isValidGeometry(geometry)) return undefined
   const lines: string[] = []
   for (const node of projected) {
-    const point = mapCenterToImage(node, geometry)
+    const meta = getElementMeta(node)
+    if (meta.label.length === 0) continue
+    const point = mapCenterToImageCached(node, meta, geometry)
     if (point === undefined) continue
-    const role = sanitizeUiText(node.role, 24).trim() || 'control'
-    const label = resolveElementLabel(node).replaceAll('"', '\'')
-    if (label.length === 0) continue
-    lines.push(`${node.id} ${role} "${label}" @(${String(point.x)},${String(point.y)})`)
+    meta.formattedRole ??= sanitizeUiText(node.role, 24).trim() || 'control'
+    meta.formattedLabel ??= meta.label.replaceAll('"', '\'')
+    lines.push(`${node.id} ${meta.formattedRole} "${meta.formattedLabel}" @(${String(point.x)},${String(point.y)})`)
   }
   if (lines.length === 0) return undefined
   return `可点元素（优先 element_id，勿同时传 x/y）:\n${wrapUntrustedDesktopData(lines.join('\n'))}`

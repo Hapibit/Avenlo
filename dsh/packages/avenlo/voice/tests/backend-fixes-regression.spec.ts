@@ -15,7 +15,7 @@ import { LIVE_AUDIO_PATH, LIVE_CALLS_PATH, LIVE_EVENTS_PATH } from '../src/ids.t
 import { PTT_RELEASE_SILENCE_BYTES } from '../src/protocol.ts'
 import { AliyunSessionVoiceProvider } from '../src/provider/aliyun-asr-tts.ts'
 import type { VoiceProvider, VoiceProviderEvents } from '../src/provider/types.ts'
-import { registerLiveVoiceRoutes } from '../src/routes.ts'
+import { AUDIO_WS_HEARTBEAT_INTERVAL_MS, AUDIO_WS_MAX_PAYLOAD_BYTES, registerLiveVoiceRoutes } from '../src/routes.ts'
 import { closeWebSocket } from '../src/socket-close.ts'
 import { SpokenStreamExtractor } from '../src/text.ts'
 import { createHttpExchange, createTestAgent, createTestRegistry, installMockVoiceEphemeralLlm, mountRouteRegistry } from './test-doubles.ts'
@@ -1203,5 +1203,79 @@ describe('voice backend P0/P1/P2 regression coverage', () => {
     expect(built.followup).toHaveBeenCalledTimes(2)
 
     await expect(call.close()).resolves.toBeUndefined()
+  })
+
+  it('enforces 256 KiB maxPayload and 20s ping/pong heartbeat termination on /audio WebSocket', async () => {
+    const built = createTestAgent('audio-ws-hardening')
+    const provider: VoiceProvider = {
+      kind: 'aliyun',
+      sessionOwned: true,
+      status: async () => ({ kind: 'aliyun', ready: true, hasKey: true, voices: [] }),
+      start: async () => ({
+        kind: 'aliyun',
+        callId: 'audio-ws-hardening-call',
+        transport: 'aliyun-websocket',
+        sessionOwned: true,
+        connect: async () => {},
+        send: async () => {},
+        sendAudio: async () => {},
+        cancelSpeech: async () => {},
+        close: async () => {},
+      }),
+    }
+    const registry = new LiveCallRegistry(() => built.agent, { aliyun: provider })
+    const call = await registry.start({ sessionId: 'audio-ws-hardening' })
+    cleanups.push(() => call.close())
+
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const { ctx, upgrades } = await mountRouteRegistry(registry, registerLiveVoiceRoutes)
+    cleanups.push(() => ctx.fiber.dispose())
+
+    const upgradeHandler = upgrades.get(LIVE_AUDIO_PATH)
+    expect(upgradeHandler).toBeDefined()
+    if (!upgradeHandler) throw new Error(`expected upgrade handler for ${LIVE_AUDIO_PATH}`)
+
+    const server = createServer()
+    server.on('upgrade', (req, socket, head) => {
+      if (socket instanceof Socket) upgradeHandler(req, socket, head)
+    })
+    await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve) })
+    cleanups.push(async () => {
+      server.closeAllConnections()
+      await new Promise<void>((resolve) => { server.close(() => { resolve() }) })
+    })
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('expected numeric port')
+
+    // 1. Oversized frame (> 256 KiB) is rejected with close code 1009 (Message Too Big).
+    const oversizedClient = new WebSocket(`ws://127.0.0.1:${address.port}${LIVE_AUDIO_PATH}?call=${call.callToken}`)
+    cleanups.push(() => { oversizedClient.terminate() })
+    await new Promise<void>((resolve, reject) => {
+      oversizedClient.once('open', () => { resolve() })
+      oversizedClient.once('error', reject)
+    })
+    const oversizedClose = new Promise<number>((resolve) => {
+      oversizedClient.once('close', (code) => { resolve(code) })
+    })
+    oversizedClient.send(Buffer.alloc(AUDIO_WS_MAX_PAYLOAD_BYTES + 1024))
+    expect(await oversizedClose).toBe(1009)
+
+    // 2. Dead client that ignores server ping (autoPong: false) is terminated after missed pong cycle.
+    const silentClient = new WebSocket(`ws://127.0.0.1:${address.port}${LIVE_AUDIO_PATH}?call=${call.callToken}`, { autoPong: false })
+    cleanups.push(() => { silentClient.terminate() })
+    let pingsReceived = 0
+    silentClient.on('ping', () => { pingsReceived += 1 })
+    await new Promise<void>((resolve, reject) => {
+      silentClient.once('open', () => { resolve() })
+      silentClient.once('error', reject)
+    })
+    const silentClosed = new Promise<void>((resolve) => {
+      silentClient.once('close', () => { resolve() })
+    })
+    vi.advanceTimersByTime(AUDIO_WS_HEARTBEAT_INTERVAL_MS)
+    await waitFor(() => (pingsReceived >= 1 ? true : undefined))
+    vi.advanceTimersByTime(AUDIO_WS_HEARTBEAT_INTERVAL_MS)
+    await silentClosed
+    expect(pingsReceived).toBe(1)
   })
 })

@@ -214,13 +214,20 @@ export function isDangerousBrowserUriInput(text: string): boolean {
   if (text.length === 0) return false
   const stripped = stripControlAndZeroWidthChars(text, false)
   if (stripped.length > 0 && DANGEROUS_URI_SCHEME_RE.test(stripped)) return true
-  const lineSeparated = stripControlAndZeroWidthChars(text, true)
-  if (lineSeparated.length > 0 && DANGEROUS_URI_SCHEME_RE.test(lineSeparated)) return true
-  if (stripped.includes('%') || lineSeparated.includes('%')) {
-    const decodedStripped = stripControlAndZeroWidthChars(decodePercentSequencesSafely(stripped), false)
+  const hasLineBreak = /[\r\n\t]/u.test(text)
+  const lineSeparated = hasLineBreak ? stripControlAndZeroWidthChars(text, true) : stripped
+  if (hasLineBreak && lineSeparated.length > 0 && DANGEROUS_URI_SCHEME_RE.test(lineSeparated)) return true
+  if (stripped.includes('%') || (hasLineBreak && lineSeparated.includes('%'))) {
+    const decodedRaw = decodePercentSequencesSafely(stripped)
+    const decodedStripped = stripControlAndZeroWidthChars(decodedRaw, false)
     if (decodedStripped.length > 0 && DANGEROUS_URI_SCHEME_RE.test(decodedStripped)) return true
-    const decodedLineSep = stripControlAndZeroWidthChars(decodePercentSequencesSafely(lineSeparated), true)
-    if (decodedLineSep.length > 0 && DANGEROUS_URI_SCHEME_RE.test(decodedLineSep)) return true
+    if (hasLineBreak) {
+      const decodedLineSep = stripControlAndZeroWidthChars(decodePercentSequencesSafely(lineSeparated), true)
+      if (decodedLineSep.length > 0 && DANGEROUS_URI_SCHEME_RE.test(decodedLineSep)) return true
+    } else if (/[\r\n\t]/u.test(decodedRaw)) {
+      const decodedLineSep = stripControlAndZeroWidthChars(decodedRaw, true)
+      if (decodedLineSep.length > 0 && DANGEROUS_URI_SCHEME_RE.test(decodedLineSep)) return true
+    }
   }
   return false
 }

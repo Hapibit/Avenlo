@@ -123,18 +123,26 @@ export interface NonActivatingWin32OverlayStyleOptions extends Win32ToolWindowSt
   readonly clickThrough?: boolean
 }
 
+const windowHandleCache = new WeakMap<object, bigint>()
+
 function readWindowHandleBigInt(window: Win32NativeHandleWindowLike): bigint | undefined {
+  const cached = windowHandleCache.get(window)
+  if (cached !== undefined) return cached
   if (typeof window.getNativeWindowHandle !== 'function') return undefined
   try {
     const buf = window.getNativeWindowHandle()
     if (!Buffer.isBuffer(buf)) return undefined
-    if (buf.byteLength >= 8) return buf.readBigUInt64LE(0)
-    if (buf.byteLength >= 4) return BigInt(buf.readUInt32LE(0))
+    let hwnd: bigint | undefined
+    if (buf.byteLength >= 8) hwnd = buf.readBigUInt64LE(0)
+    else if (buf.byteLength >= 4) hwnd = BigInt(buf.readUInt32LE(0))
+    if (hwnd !== undefined && hwnd !== 0n) {
+      windowHandleCache.set(window, hwnd)
+    }
+    return hwnd
   } catch (error: unknown) {
     reportDesktopMainFallback('spotlight-win32-hwnd', error, true)
     return undefined
   }
-  return undefined
 }
 
 /**
@@ -158,6 +166,7 @@ export function applyWin32ToolWindowStyle(
     const currentRaw = api.getWindowLongPtr(hwnd, GWL_EXSTYLE)
     const current = typeof currentRaw === 'bigint' ? currentRaw : BigInt(currentRaw)
     const desired = current | BigInt(WS_EX_TOOLWINDOW)
+    if (desired === current) return true
     api.setWindowLongPtr(hwnd, GWL_EXSTYLE, arch === 'ia32' ? Number(BigInt.asIntN(32, desired)) : desired)
     api.setWindowPos(
       hwnd,
@@ -200,6 +209,7 @@ export function applyNonActivatingWin32OverlayStyles(
     const desired = options.clickThrough === true
       ? (current | baseMask | transparentBit)
       : ((current | baseMask) & ~transparentBit)
+    if (desired === current) return true
     api.setWindowLongPtr(hwnd, GWL_EXSTYLE, arch === 'ia32' ? Number(BigInt.asIntN(32, desired)) : desired)
     api.setWindowPos(
       hwnd,

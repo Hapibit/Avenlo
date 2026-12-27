@@ -18,21 +18,27 @@ import {
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { PeerId, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { decodeSerializedDesktopScreenshot } from '../src/backend-window-codec.ts'
 import { readEncodedImageDimensions } from '../src/capture-geometry-utils.ts'
 import { encodePreviewJpegLocal } from '../src/frame-budget.ts'
 import { ObservationCaptureStore } from '../src/capture-store.ts'
 import { ObservationConsentManager } from '../src/consent.ts'
 import { assemblePngBytes } from '../src/internal-utils.ts'
 import { LiveVisionStreamManager } from '../src/live-vision-stream.ts'
+import { fuseOcrWithUiTree } from '../src/ocr-fusion.ts'
 import { ObservationUiRemote } from '../src/remote.ts'
+import { formatSkydiveElements, projectSkydiveElements } from '../src/skydive-elements.ts'
 import {
   captureFusedPostActionScreenshot,
   CRUISE_JPEG_MAX_BYTES,
   CRUISE_SCREENSHOT_MAX_DIMENSION,
 } from '../src/skydive-fast-act.ts'
+import { SkydiveInputVerificationService } from '../src/skydive-input-verify.ts'
+import { isDangerousBrowserUriInput } from '../src/skydive-structural-guards.ts'
 import { ObservationStateRegistry } from '../src/state.ts'
 import { ObservationGuardStore } from '../src/tools-verify.ts'
-import type { ObservationBackend, OcrProvider } from '../src/types.ts'
+import type { CaptureGeometry, ObservationBackend, OcrProvider, OcrTextLine, UiElementNode } from '../src/types.ts'
+import { decodeBase64Screenshot, sanitizeUiText, scrubUiSecretValue } from '../src/ui-tree-utils.ts'
 import { encodeBgra32ToRgb24PngAsync } from '../src/win32-desktop-capture.ts'
 
 const deflateAsync = promisify(deflate)
@@ -376,5 +382,138 @@ describe('Avenlo Skydive Hot-Path Performance, Deduplication, Compaction & Secur
     streamCtrl.abort()
     await iter.next().catch(() => undefined)
     expect('isSkydiveAutoSuppressed' in consent).toBe(false)
+  })
+
+  it('preserves strict parity for R5 observation optimizations (base64 decode, Y-band OCR fusion, element WeakMap, deferred sha256, URI guard)', async () => {
+    // 1. O(1) PNG header extraction + strict SIMD base64 validation + zero-copy view
+    const rawPng = Buffer.alloc(64 * 1024, 0x33)
+    rawPng[0] = 0x89
+    rawPng[1] = 0x50
+    rawPng[2] = 0x4e
+    rawPng[3] = 0x47
+    rawPng[4] = 0x0d
+    rawPng[5] = 0x0a
+    rawPng[6] = 0x1a
+    rawPng[7] = 0x0a
+    rawPng.writeUInt32BE(13, 8)
+    rawPng.write('IHDR', 12, 'ascii')
+    rawPng.writeUInt32BE(1920, 16)
+    rawPng.writeUInt32BE(1080, 20)
+    const cleanB64 = rawPng.toString('base64')
+    const wrappedB64 = `  \n${cleanB64.slice(0, 20)}\r\n${cleanB64.slice(20, 60)} \t ${cleanB64.slice(60)}\n`
+
+    const desktopClean = decodeSerializedDesktopScreenshot({ available: true, images: [{ mimeType: 'image/png', dataBase64: cleanB64 }] }, 4096, 'empty')
+    expect(desktopClean.ok).toBe(true)
+    if (desktopClean.ok) {
+      expect(desktopClean.width).toBe(1920)
+      expect(desktopClean.height).toBe(1080)
+      expect(Buffer.compare(desktopClean.pngBytes, rawPng)).toBe(0)
+    }
+    const desktopWrapped = decodeSerializedDesktopScreenshot({ available: true, images: [{ mimeType: 'image/png', dataBase64: wrappedB64 }] }, 4096, 'empty')
+    expect(desktopWrapped.ok).toBe(true)
+    if (desktopWrapped.ok) {
+      expect(desktopWrapped.width).toBe(1920)
+      expect(desktopWrapped.height).toBe(1080)
+      expect(Buffer.compare(desktopWrapped.pngBytes, rawPng)).toBe(0)
+    }
+
+    // Strict base64 validation rejects base64url, interior '=', invalid ASCII, non-ASCII, and empty inputs.
+    expect(decodeBase64Screenshot({ width: 10, height: 10, imageBase64: '   \n\t ' })).toEqual({ ok: false, reason: '截图 Base64 数据为空' })
+    expect(decodeBase64Screenshot({ width: 10, height: 10, imageBase64: 'AA-_' })).toEqual({ ok: false, reason: '截图 Base64 编码格式损坏' })
+    expect(decodeBase64Screenshot({ width: 10, height: 10, imageBase64: 'AA=A' })).toEqual({ ok: false, reason: '截图 Base64 编码格式损坏' })
+    expect(decodeBase64Screenshot({ width: 10, height: 10, imageBase64: '===' })).toEqual({ ok: false, reason: '截图 Base64 编码格式损坏' })
+    expect(decodeBase64Screenshot({ width: 10, height: 10, imageBase64: 'A===' })).toEqual({ ok: false, reason: '截图体积超出上限 (0 字节)' })
+    expect(decodeBase64Screenshot({ width: 10, height: 10, imageBase64: '\u0141AAA' })).toEqual({ ok: false, reason: '截图 Base64 编码格式损坏' })
+    expect(decodeBase64Screenshot({ width: 10, height: 10, imageBase64: '\u0169' })).toEqual({ ok: false, reason: '截图 Base64 编码格式损坏' })
+    expect(decodeBase64Screenshot({ width: 1920, height: 1080, imageBase64: `\u0169${cleanB64.slice(1)}` })).toEqual({ ok: false, reason: '截图 Base64 编码格式损坏' })
+    expect(decodeBase64Screenshot({ width: 10, height: 10, imageBase64: 'A\u012dAA' })).toEqual({ ok: false, reason: '截图 Base64 编码格式损坏' })
+    expect(decodeBase64Screenshot({ width: 10, height: 10, imageBase64: 'AAAA!' })).toEqual({ ok: false, reason: '截图 Base64 编码格式损坏' })
+
+    // 2. sanitizeUiText + scrubUiSecretValue parity
+    expect(sanitizeUiText('  Hello\r\n\tWorld\u0000\u007f  ', 50)).toBe('Hello World')
+    expect(sanitizeUiText('🚀'.repeat(10), 4)).toBe('🚀'.repeat(4))
+    expect(sanitizeUiText('short', 10)).toBe('short')
+    expect(sanitizeUiText('abc', 0)).toBe('')
+    expect(scrubUiSecretValue('pwd:a')).toBe('[REDACTED]')
+    expect(scrubUiSecretValue('Bearer abcd1234')).toBe('[REDACTED]')
+    expect(scrubUiSecretValue('token sk-abcdef123456')).toBe('token [REDACTED]')
+    expect(scrubUiSecretValue('Action Button 42')).toBe('Action Button 42')
+
+    // 3. Y-band spatial index OCR fusion across band boundaries (y=128, 256), password redaction, and unlabeled canvas
+    const uiNodes: UiElementNode[] = [
+      { id: 'e1', role: 'Button', name: 'Save File', bounds: { x: 20, y: 118, w: 120, h: 24 }, enabled: true },
+      { id: 'e2', role: 'Edit', name: 'Password', isPassword: true, bounds: { x: 20, y: 246, w: 160, h: 28 }, enabled: true },
+      { id: 'e3', role: 'Canvas', name: '', bounds: { x: 400, y: 200, w: 300, h: 200 }, enabled: true },
+      { id: 'e4', role: 'Pane', name: '', bounds: { x: 400, y: 500, w: 300, h: 200 }, enabled: true },
+      { id: 'e5', role: 'Button', name: 'Inside Pane', bounds: { x: 450, y: 550, w: 80, h: 30 }, enabled: true },
+    ]
+    const ocrLines: OcrTextLine[] = [
+      { id: 'r1', text: 'Save File', bounds: { x: 24, y: 120, w: 110, h: 20 }, center: { x: 79, y: 130 }, engine: 'windows_media_ocr' },
+      { id: 'r2', text: 's3cr3t!', bounds: { x: 24, y: 250, w: 100, h: 20 }, center: { x: 74, y: 260 }, engine: 'windows_media_ocr' },
+      { id: 'r3', text: 'Floating Label', bounds: { x: 20, y: 340, w: 120, h: 24 }, center: { x: 80, y: 352 }, engine: 'windows_media_ocr' },
+      { id: 'r4', text: 'Save File', bounds: { x: 0, y: 0, w: 0, h: 0 }, center: { x: 0, y: 0 }, engine: 'windows_media_ocr' },
+    ]
+    const fused = fuseOcrWithUiTree({
+      uiElements: uiNodes,
+      ocrLines,
+      imageCapable: false,
+      groundingEndpointConfigured: false,
+      viewportBounds: { w: 1280, h: 720 },
+    })
+    expect(fused.ocrLines.map(l => ({ id: l.id, text: l.text }))).toEqual([{ id: 'ocr_1', text: 'Floating Label' }])
+    expect(fused.diagnostics).toMatchObject({
+      deduplicatedOcrCount: 2,
+      redactedPasswordOcrCount: 1,
+      addedOcrNodeCount: 1,
+      unlabeledCanvasRegionsCount: 1,
+    })
+
+    // 4. skydive-elements 4-bucket projection + WeakMap invalidation on mutation
+    const geo: CaptureGeometry = {
+      captureLeft: 0, captureTop: 0, cropWidth: 1000, cropHeight: 1000,
+      outputWidth: 500, outputHeight: 500, capturedAt: '2026-12-26T00:00:00.000Z',
+    }
+    const mutableNode = {
+      id: 'e1', role: 'Button', name: 'Initial', bounds: { x: 100, y: 200, w: 100, h: 100 }, enabled: true,
+    }
+    const proj1 = projectSkydiveElements([mutableNode], geo)
+    expect(formatSkydiveElements(proj1, geo)).toContain('e1 Button "Initial" @(75,125)')
+    mutableNode.name = 'Updated'
+    mutableNode.bounds.x = 300
+    expect(formatSkydiveElements([mutableNode], geo)).toContain('e1 Button "Updated" @(175,125)')
+
+    // 5. SkydiveInputVerificationService defers priorSha256 past schedule() synchronous return
+    const ctx = new Context()
+    onTestFinished(async () => { await ctx.fiber.dispose() })
+    const store = new ObservationCaptureStore()
+    const sidVerify = SessionId('r5-deferred-sha')
+    store.setLastScreenshot(sidVerify, { png: rawPng, targetKey: 'screen', expiresAt: Date.now() + 60_000 })
+    const verifySvc = new SkydiveInputVerificationService({
+      ctx,
+      resolveBackend: () => ({ listWindows: async () => [], inspectScreen: async () => ({ target: 'screen' }) }),
+      getCaptureStore: () => store,
+      getGuardStore: () => undefined,
+    })
+    const handle = verifySvc.schedule({
+      requestId: 'r5-defer-1',
+      sessionId: sidVerify,
+      targetLabel: 'screen',
+      actionKind: 'click',
+      deliveredAt: performance.now(),
+      signal: new AbortController().signal,
+    })
+    // Synchronously right after schedule(): sha256 MUST NOT have been computed/patched yet!
+    expect(store.getLastScreenshot(sidVerify)?.sha256).toBeUndefined()
+    await handle.promise
+    // After verification settles: sha256 is backfilled asynchronously.
+    expect(store.getLastScreenshot(sidVerify)?.sha256).toMatch(/^[0-9a-f]{64}$/u)
+
+    // 6. isDangerousBrowserUriInput preserves multiline & percent-encoded newline parity
+    expect(isDangerousBrowserUriInput('https://example.com/search?q=hello')).toBe(false)
+    expect(isDangerousBrowserUriInput('javascript:alert(1)')).toBe(true)
+    expect(isDangerousBrowserUriInput('hello\njavascript:alert(1)')).toBe(true)
+    expect(isDangerousBrowserUriInput('hello%0ajavascript:alert(1)')).toBe(true)
+    expect(isDangerousBrowserUriInput('ja\u200bvascript:alert(1)')).toBe(true)
+    expect(isDangerousBrowserUriInput('chrome://settings')).toBe(true)
   })
 })

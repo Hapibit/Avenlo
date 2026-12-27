@@ -1,4 +1,6 @@
 import { expect, it, vi } from 'vitest'
+import { ASR_RECONNECT_STABLE_MS } from '../src/asr-reconnect-policy.js'
+import { LiveVoiceError } from '../src/failure.js'
 import { AliyunSessionVoiceProvider } from '../src/provider/aliyun-asr-tts.js'
 import type { VoiceProviderEvents } from '../src/provider/types.js'
 import type { AsrOptions } from '../src/aliyun/asr.js'
@@ -151,6 +153,7 @@ it('does not fabricate onSpeechStopped from final ASR callback completion', asyn
 
 it('reconnects mid-call ASR drops with 250/1000/3000ms backoff, logs stage=asr_reconnected, and fails after 3 attempts', async () => {
   vi.useFakeTimers()
+  vi.spyOn(Math, 'random').mockReturnValue(0)
   const logs: string[] = []
   vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
     logs.push(args.map(item => String(item)).join(' '))
@@ -193,6 +196,9 @@ it('reconnects mid-call ASR drops with 250/1000/3000ms backoff, logs stage=asr_r
     asrInstances[1]?.options.onFinal('恢复正常', 'seg-rec')
     expect(onFinalTranscript).toHaveBeenCalledWith('seg-rec', '恢复正常')
 
+    // Connection stays healthy for >= 10s stability window -> resets retry budget.
+    await vi.advanceTimersByTimeAsync(ASR_RECONNECT_STABLE_MS)
+
     // Now fail 3 consecutive reconnects (250ms, 1000ms, 3000ms) -> closes session cleanly.
     asrInstances[1]?.options.onError(new Error('drop 1'))
     await vi.advanceTimersByTimeAsync(250)
@@ -205,6 +211,74 @@ it('reconnects mid-call ASR drops with 250/1000/3000ms backoff, logs stage=asr_r
     expect(onClose).toHaveBeenCalledWith('ASR failed')
 
     await session.close()
+  } finally {
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+  }
+})
+
+it('fails fast on fatal ASR auth errors and stops flapping reconnect storms within the 10s stability window', async () => {
+  vi.useFakeTimers()
+  vi.spyOn(Math, 'random').mockReturnValue(0)
+  vi.spyOn(console, 'warn').mockImplementation(() => {})
+  try {
+    // 1. Fatal auth error (401 / API_KEY_INVALID) fails immediately without scheduling retries.
+    const authInstances: MockAsrInstance[] = []
+    factories.asr.mockImplementation((options: AsrOptions) => {
+      const handle = { options, appendPcm: vi.fn(), close: vi.fn().mockResolvedValue(undefined) }
+      authInstances.push(handle)
+      return handle
+    })
+    const authClose = vi.fn()
+    const authProvider = new AliyunSessionVoiceProvider({
+      resolveConfig: () => ({ baseUrl: 'https://dashscope.aliyuncs.com', apiKey: 'test' }),
+      resolveVoice: () => 'voice',
+    })
+    const authSession = await authProvider.start(
+      { sessionId: 's', realtimeSessionId: 'call-auth-fail', voice: '', instructions: '', signal: new AbortController().signal },
+      { onEvent: vi.fn(), onClose: authClose },
+    )
+    const authConn = authSession.connect()
+    authInstances[0]?.options.onReady?.()
+    await authConn
+    authInstances[0]?.options.onError(new LiveVoiceError('auth', 401, 'Invalid key', 401, 'API_KEY_INVALID'))
+    expect(authClose).toHaveBeenCalledWith('ASR failed')
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(authInstances).toHaveLength(1)
+    await authSession.close()
+
+    // 2. Flapping connection (ready -> drop in 200ms < 10s) exhausts budget in 3 retries instead of infinite loop.
+    const flapInstances: MockAsrInstance[] = []
+    factories.asr.mockImplementation((options: AsrOptions) => {
+      const handle = { options, appendPcm: vi.fn(), close: vi.fn().mockResolvedValue(undefined) }
+      flapInstances.push(handle)
+      return handle
+    })
+    const flapClose = vi.fn()
+    const flapSession = await authProvider.start(
+      { sessionId: 's', realtimeSessionId: 'call-flap', voice: '', instructions: '', signal: new AbortController().signal },
+      { onEvent: vi.fn(), onClose: flapClose },
+    )
+    const flapConn = flapSession.connect()
+    flapInstances[0]?.options.onReady?.()
+    await flapConn
+    flapInstances[0]?.options.onError(new Error('flap-1'))
+    await vi.advanceTimersByTimeAsync(250)
+    flapInstances[1]?.options.onReady?.()
+    await vi.advanceTimersByTimeAsync(200)
+    flapInstances[1]?.options.onError(new Error('flap-2'))
+    await vi.advanceTimersByTimeAsync(1_000)
+    flapInstances[2]?.options.onReady?.()
+    await vi.advanceTimersByTimeAsync(200)
+    flapInstances[2]?.options.onError(new Error('flap-3'))
+    await vi.advanceTimersByTimeAsync(3_000)
+    flapInstances[3]?.options.onReady?.()
+    await vi.advanceTimersByTimeAsync(200)
+    flapInstances[3]?.options.onError(new Error('flap-4'))
+    expect(flapClose).toHaveBeenCalledWith('ASR failed')
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(flapInstances).toHaveLength(4)
+    await flapSession.close()
   } finally {
     vi.restoreAllMocks()
     vi.useRealTimers()
@@ -298,7 +372,7 @@ it('ignores late onFinished/onError from retired ASR sockets during reconnect ba
     asrInstances[0]?.options.onError(new Error('late-error-from-0-again'))
     expect(onClose).not.toHaveBeenCalled()
 
-    await vi.advanceTimersByTimeAsync(250)
+    await vi.advanceTimersByTimeAsync(320)
     expect(asrInstances).toHaveLength(2)
     asrInstances[1]?.options.onReady?.()
     expect(onClose).not.toHaveBeenCalled()
@@ -372,7 +446,7 @@ it('does not throw when old TTS close times out during active cancelSpeech and b
     const chunkB = Buffer.from([5, 6])
     await session.sendAudio(chunkA)
     await session.sendAudio(chunkB)
-    await vi.advanceTimersByTimeAsync(250)
+    await vi.advanceTimersByTimeAsync(320)
     asrInstances[1]?.options.onReady?.()
     expect(asrInstances[1]?.appendPcm.mock.calls.map(call => call[0])).toEqual([chunkA, chunkB])
 
@@ -384,7 +458,7 @@ it('does not throw when old TTS close times out during active cancelSpeech and b
     await session.sendAudio(oldHead)
     await session.sendAudio(keptMid)
     await session.sendAudio(keptTail)
-    await vi.advanceTimersByTimeAsync(1_000)
+    await vi.advanceTimersByTimeAsync(1_260)
     asrInstances[2]?.options.onReady?.()
     const flushed = asrInstances[2]?.appendPcm.mock.calls.map(call => call[0]) ?? []
     expect(flushed).toHaveLength(2)
@@ -433,7 +507,7 @@ it('emits onSpeechStopped for an open ASR segment on unexpected reconnect withou
     // Buffered audio during reconnect is preserved and flushed to the new ASR socket.
     const bufferedChunk = Buffer.from([10, 20, 30, 40])
     await session.sendAudio(bufferedChunk)
-    await vi.advanceTimersByTimeAsync(250)
+    await vi.advanceTimersByTimeAsync(320)
     expect(asrInstances).toHaveLength(2)
     asrInstances[1]?.options.onReady?.()
     expect(asrInstances[1]?.appendPcm).toHaveBeenCalledWith(bufferedChunk)

@@ -163,7 +163,6 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
     const area = requireItem(pickWorkArea(workAreas(), anchorScreen.x + normalWindow.width / 2, anchorScreen.y + normalWindow.height / 2))
     const originX = anchorScreen.x - geometry.viewport.x
     const originY = anchorScreen.y - geometry.viewport.y
-    const pillRect = !dom.statusPill.hidden ? dom.statusPill.getBoundingClientRect() : undefined
     const minX = Math.max(0, area.x - geometry.viewport.x) + 4
     const minY = Math.max(0, area.y - geometry.viewport.y) + 4
     const maxX = Math.max(minX, Math.min(geometry.viewport.width, area.x + area.width - geometry.viewport.x) - 4)
@@ -172,43 +171,65 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
     const top = originY + (parseFloat(dom.body.style.top) || 0)
     const right = left + (parseFloat(dom.body.style.width) || 0)
     const bottom = top + (parseFloat(dom.body.style.height) || 0)
-
     const desiredControlsTop = baseControlsTop ?? (dom.body.style.height !== '' ? bottom - originY + 8 : undefined)
+
+    // Pass 1 (batched DOM reads before any style mutations).
+    const pillRect = !dom.statusPill.hidden ? dom.statusPill.getBoundingClientRect() : undefined
+    const measureControlHeight = (control: HTMLElement, fallback: number): number => {
+      const direct = control.getBoundingClientRect().height || control.offsetHeight
+      if (Number.isFinite(direct) && direct > 0) return direct
+      if (control === dom.composerStack && !dom.composer.hidden) {
+        const inner = dom.composer.getBoundingClientRect().height || dom.composer.offsetHeight
+        if (Number.isFinite(inner) && inner > 0) return inner
+      }
+      return fallback
+    }
+    const dockHeight = desiredControlsTop !== undefined ? measureControlHeight(dom.dock, 38) : 0
+    const composerStackHeight = desiredControlsTop !== undefined ? measureControlHeight(dom.composerStack, 42) : 0
+    const callPanelHeight = desiredControlsTop !== undefined ? measureControlHeight(dom.callPanel, 40) : 0
+    const feedTrayHeight = desiredControlsTop !== undefined ? measureControlHeight(dom.feedTray, 34) : 0
+    const stagedHeight = !dom.composer.hidden ? measuredHeight(dom.stagedFilesBar) : 0
+    const failedHeight = !dom.composer.hidden && !dom.chatLog.hidden ? measuredHeight(dom.failedInputs) : 0
+    const controlWidths: readonly { readonly el: HTMLElement; readonly visible: boolean; readonly width: number }[] = [
+      dom.dock, dom.feedTray, dom.callPanel,
+    ].map((control) => {
+      const visible = control === dom.dock || !control.hidden
+      return { el: control, visible, width: visible ? (control.offsetWidth || control.getBoundingClientRect().width) : 0 }
+    })
+
+    // Pass 1 (batched DOM writes for control positions and composer sizing).
     if (desiredControlsTop !== undefined) {
       const desiredViewportTop = originY + desiredControlsTop
-      const measureControlHeight = (control: HTMLElement, fallback: number): number => {
-        const direct = control.getBoundingClientRect().height || control.offsetHeight
-        if (Number.isFinite(direct) && direct > 0) return direct
-        if (control === dom.composerStack && !dom.composer.hidden) {
-          const inner = dom.composer.getBoundingClientRect().height || dom.composer.offsetHeight
-          if (Number.isFinite(inner) && inner > 0) return inner
-        }
-        return fallback
-      }
-      const clampControlTop = (control: HTMLElement, fallbackHeight: number): number => {
-        const height = measureControlHeight(control, fallbackHeight)
-        const clampedTop = clamp(desiredViewportTop, minY, Math.max(minY, workBottom - height))
-        control.style.top = `${clampedTop - originY}px`
-        control.style.bottom = 'auto'
-        return clampedTop
-      }
-      const dockTopViewport = clampControlTop(dom.dock, 38)
-      clampControlTop(dom.composerStack, 42)
-      clampControlTop(dom.callPanel, 40)
-      const feedTrayHeight = measureControlHeight(dom.feedTray, 34)
+      const dockTopViewport = clamp(desiredViewportTop, minY, Math.max(minY, workBottom - dockHeight))
+      const composerTopViewport = clamp(desiredViewportTop, minY, Math.max(minY, workBottom - composerStackHeight))
+      const callTopViewport = clamp(desiredViewportTop, minY, Math.max(minY, workBottom - callPanelHeight))
       const feedTrayTopViewport = clamp(
         Math.max(minY, dockTopViewport - feedTrayHeight - 4),
         minY,
         Math.max(minY, workBottom - feedTrayHeight),
       )
+      dom.dock.style.top = `${dockTopViewport - originY}px`
+      dom.dock.style.bottom = 'auto'
+      dom.composerStack.style.top = `${composerTopViewport - originY}px`
+      dom.composerStack.style.bottom = 'auto'
+      dom.callPanel.style.top = `${callTopViewport - originY}px`
+      dom.callPanel.style.bottom = 'auto'
       dom.feedTray.style.top = `${feedTrayTopViewport - originY}px`
       dom.feedTray.style.bottom = 'auto'
+    }
+
+    const centerAnchorX = (left + right) / 2
+    for (const { el, visible, width: controlW } of controlWidths) {
+      if (!visible) { el.style.left = ''; continue }
+      const clampedCenter = controlW > 0
+        ? (controlW >= maxX - minX ? (minX + maxX) / 2 : clamp(centerAnchorX, minX + controlW / 2, maxX - controlW / 2))
+        : clamp(centerAnchorX, minX, maxX)
+      el.style.left = `${clampedCenter - originX}px`
     }
 
     if (!dom.composer.hidden) {
       dom.composerStack.style.left = `${String(Math.max(8, Math.round(minX - originX)))}px`
       dom.composerStack.style.right = `${String(Math.max(8, Math.round(originX + normalWindow.width - maxX)))}px`
-      const stagedHeight = measuredHeight(dom.stagedFilesBar)
       if (!dom.failedInputs.hidden) {
         dom.failedInputs.style.setProperty('--pet-failed-above-offset', `${String(stagedHeight > 0 ? stagedHeight + 12 : 6)}px`)
       } else {
@@ -219,7 +240,6 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
         const isAbove = workBottom - stackRect.bottom < 110
         dom.chatLog.classList.toggle('is-above', isAbove)
         if (isAbove) {
-          const failedHeight = measuredHeight(dom.failedInputs)
           const blockingAbove = (failedHeight > 0 ? failedHeight + 6 : 0) + (stagedHeight > 0 ? stagedHeight + 6 : 0)
           const aboveOffset = blockingAbove > 0 ? blockingAbove + 6 : 6
           dom.chatLog.style.setProperty('--pet-chat-log-above-offset', `${aboveOffset}px`)
@@ -240,6 +260,7 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
       }
     }
 
+    // Pass 2 (batched read of active blocking controls, then batched constraint writes).
     let blockingControls: HTMLElement[] = []
     if (!dom.composer.hidden) {
       blockingControls = [
@@ -256,17 +277,32 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
       return rect.width > 0 && rect.height > 0 && rect.bottom > minY ? Math.min(edge, rect.top - STATUS_GAP) : edge
     }, workBottom))
     const floorEdge = blockingControls.length > 0 ? bottomFloor : workBottom
-    dom.status.style.left = ''
     const hasImg = dom.status.classList.contains('has-img')
     const maxBubbleWidth = hasImg ? (dom.status.classList.contains('has-actions') ? 290 : 210) : 410
+    const skydiveChip = dom.skydiveChip
+    const chipVisible = skydiveChip !== undefined && !skydiveChip.hidden
+    const workRailVisible = !dom.workRail.hidden
+    const railMaxHeight = workRailVisible ? Math.max(48, Math.floor(bottomFloor - minY)) : 0
+
+    dom.status.style.left = ''
     dom.status.style.maxWidth = `${Math.max(0, Math.min(maxBubbleWidth, maxX - minX))}px`
     dom.status.style.maxHeight = `${Math.max(0, floorEdge - minY)}px`
+    if (chipVisible) skydiveChip.style.maxWidth = `${Math.max(0, maxX - minX)}px`
+    if (workRailVisible) dom.workRail.style.maxHeight = `${String(railMaxHeight)}px`
+
+    // Pass 3 (batched reads of constrained boxes, followed by final batched style/class writes).
     const width = dom.status.offsetWidth
     const height = dom.status.offsetHeight
+    const statusScrollable = dom.status.scrollHeight > dom.status.clientHeight
+    const chipW = chipVisible ? (skydiveChip.offsetWidth || skydiveChip.getBoundingClientRect().width) : 0
+    const chipH = chipVisible ? (skydiveChip.offsetHeight || skydiveChip.getBoundingClientRect().height || 22) : 0
+    const railW = workRailVisible ? (dom.workRail.offsetWidth || 176) : 0
+    const railH = workRailVisible ? Math.min(railMaxHeight, dom.workRail.offsetHeight || 48) : 0
+
     let x = clamp((left + right - width) / 2, minX, maxX - width)
     let y = top - STATUS_GAP - height
-    dom.status.classList.toggle('is-off-head', y < minY)
-    if (y < minY) {
+    const isOffHead = y < minY
+    if (isOffHead) {
       if (right + STATUS_GAP + width <= maxX) {
         x = right + STATUS_GAP
         y = clamp(top, minY, floorEdge - height)
@@ -279,22 +315,19 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
         y = clamp(y, minY, floorEdge - height)
       }
     }
+    const isObscured = width > maxX - minX || height > workBottom - minY || workBottom - minY < 30
+    dom.status.classList.toggle('is-off-head', isOffHead)
     dom.status.style.left = `${x - originX}px`
     dom.status.style.top = `${y - originY}px`
-    dom.status.classList.toggle('is-obscured', width > maxX - minX || height > workBottom - minY || workBottom - minY < 30)
-    dom.status.classList.toggle('is-scrollable', dom.status.scrollHeight > dom.status.clientHeight)
-    const bubbleActive = dom.status.classList.contains('is-on') && !dom.status.classList.contains('is-obscured')
+    dom.status.classList.toggle('is-obscured', isObscured)
+    dom.status.classList.toggle('is-scrollable', statusScrollable)
+    const bubbleActive = dom.status.classList.contains('is-on') && !isObscured
     if (bubbleActive && pillRect && pillRect.width > 0 && pillRect.height > 0
       && x < pillRect.right && x + width > pillRect.left && y < pillRect.bottom && y + height > pillRect.top) {
       dom.statusPill.hidden = true
     }
 
-    const centerAnchorX = (left + right) / 2
-    const skydiveChip = dom.skydiveChip
-    if (skydiveChip !== undefined && !skydiveChip.hidden) {
-      skydiveChip.style.maxWidth = `${Math.max(0, maxX - minX)}px`
-      const chipW = skydiveChip.offsetWidth || skydiveChip.getBoundingClientRect().width
-      const chipH = skydiveChip.offsetHeight || skydiveChip.getBoundingClientRect().height || 22
+    if (chipVisible) {
       const clampedChipCenter = chipW > 0
         ? (chipW >= maxX - minX ? (minX + maxX) / 2 : clamp(centerAnchorX, minX + chipW / 2, maxX - chipW / 2))
         : clamp(centerAnchorX, minX, maxX)
@@ -310,20 +343,8 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
       skydiveChip.style.left = `${clampedChipCenter - originX}px`
       skydiveChip.style.top = `${chipTop - originY}px`
     }
-    for (const control of [dom.dock, dom.feedTray, dom.callPanel]) {
-      if (control !== dom.dock && control.hidden) { control.style.left = ''; continue }
-      const controlW = control.offsetWidth || control.getBoundingClientRect().width
-      const clampedCenter = controlW > 0
-        ? (controlW >= maxX - minX ? (minX + maxX) / 2 : clamp(centerAnchorX, minX + controlW / 2, maxX - controlW / 2))
-        : clamp(centerAnchorX, minX, maxX)
-      control.style.left = `${clampedCenter - originX}px`
-    }
 
-    if (!dom.workRail.hidden) {
-      const railMaxHeight = Math.max(48, Math.floor(bottomFloor - minY))
-      dom.workRail.style.maxHeight = `${String(railMaxHeight)}px`
-      const railW = dom.workRail.offsetWidth || 176
-      const railH = Math.min(railMaxHeight, dom.workRail.offsetHeight || 48)
+    if (workRailVisible) {
       const pad = maxX - minX >= railW + 8 ? 4 : 0
       const railMinX = minX + pad
       const railMaxX = Math.max(railMinX, maxX - railW - pad)

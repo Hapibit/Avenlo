@@ -83,6 +83,7 @@ const PARALLAX_Y_PX = 1.8
 const VOICE_LIFT_PX = 3.4
 const PRESENCE_PULSE_MS = 380
 const IDLE_FRAME_MIN_INTERVAL_MS = 50
+const IDLE_BREATHING_INTERVAL_MS = 120
 
 const IDLE_RIG_SNAPSHOT: PetLivingRigSnapshot = {
   paused: true,
@@ -150,10 +151,19 @@ export function createPetLivingRig(element: HTMLElement, options: PetLivingRigOp
   const isPaused = (): boolean =>
     disposed || sleeping || sulking || dragging || hidden || panicHidden || doc.hidden || prefersReducedMotion(view)
 
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
+
   const clearSettleTimer = (): void => {
     if (speechSettleTimer !== undefined) {
       clearTimeout(speechSettleTimer)
       speechSettleTimer = undefined
+    }
+  }
+
+  const clearIdleTimer = (): void => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer)
+      idleTimer = undefined
     }
   }
 
@@ -168,6 +178,7 @@ export function createPetLivingRig(element: HTMLElement, options: PetLivingRigOp
       view.cancelAnimationFrame(rafId)
       rafId = undefined
     }
+    clearIdleTimer()
     clearSettleTimer()
   }
 
@@ -332,6 +343,29 @@ export function createPetLivingRig(element: HTMLElement, options: PetLivingRigOp
     speechActive || speechEnvelope > 0 || speechStopAt !== undefined || presencePulseStartedAt !== undefined
     || Math.abs(targetNx - currentNx) > 0.002 || Math.abs(targetNy - currentNy) > 0.002
 
+  const runIdleTick = (): void => {
+    idleTimer = undefined
+    if (isPaused()) {
+      resetToZero()
+      return
+    }
+    advanceAt(clock())
+    scheduleNextTick()
+  }
+
+  const scheduleNextTick = (): void => {
+    if (isPaused()) return
+    if (isHighRateActive()) {
+      clearIdleTimer()
+      if (rafId === undefined) rafId = view.requestAnimationFrame(step)
+      return
+    }
+    if (breathingHz <= 0 && activeDriver === null) return
+    if (rafId === undefined && idleTimer === undefined) {
+      idleTimer = setTimeout(runIdleTick, IDLE_BREATHING_INTERVAL_MS)
+    }
+  }
+
   const step = (_frameTime: number): void => {
     rafId = undefined
     if (isPaused()) {
@@ -339,19 +373,33 @@ export function createPetLivingRig(element: HTMLElement, options: PetLivingRigOp
       return
     }
     const now = clock()
-    if (isHighRateActive() || now - lastStepAt >= IDLE_FRAME_MIN_INTERVAL_MS || now < lastStepAt) advanceAt(now)
-    if (!isPaused()) rafId = view.requestAnimationFrame(step)
+    if (isZeroed || isHighRateActive() || now - lastStepAt >= IDLE_FRAME_MIN_INTERVAL_MS || now < lastStepAt) advanceAt(now)
+    scheduleNextTick()
   }
 
-  const ensureLoop = (): void => {
+  const ensureLoop = (immediateFrame = true): void => {
     if (isPaused()) {
       resetToZero()
       return
     }
-    if (rafId === undefined) {
+    if (rafId !== undefined) return
+    const wakingFromIdle = idleTimer !== undefined
+    if (wakingFromIdle) {
+      if (!immediateFrame && !isHighRateActive()) return
+      clearIdleTimer()
+    }
+    if (isZeroed) {
       lastStepAt = clock()
       lastBrainStepAt = lastStepAt
+    } else if (wakingFromIdle) {
+      const now = clock()
+      if (isHighRateActive()) lastStepAt = now
+      if (now - lastBrainStepAt > IDLE_BREATHING_INTERVAL_MS) lastBrainStepAt = now
+    }
+    if (immediateFrame || isHighRateActive()) {
       rafId = view.requestAnimationFrame(step)
+    } else {
+      scheduleNextTick()
     }
   }
 
@@ -392,7 +440,7 @@ export function createPetLivingRig(element: HTMLElement, options: PetLivingRigOp
         resetToZero()
       } else {
         advanceAt(clock())
-        ensureLoop()
+        ensureLoop(false)
       }
     },
 
@@ -458,7 +506,10 @@ export function createPetLivingRig(element: HTMLElement, options: PetLivingRigOp
       if (activeDriver === driver) return
       activeDriver?.dispose?.()
       activeDriver = driver
-      if (driver !== null) driver.applyPose(latestPoseFrame)
+      if (driver !== null) {
+        driver.applyPose(latestPoseFrame)
+        if (!isPaused()) ensureLoop(false)
+      }
     },
 
     snapshot: () => currentSnapshot,

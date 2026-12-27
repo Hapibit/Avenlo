@@ -1,5 +1,13 @@
 import { isPlainRecord, pickDefined } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import { LIVE_AUDIO_ROUTE } from '../ids.js'
+import {
+  HeadQueue,
+  retireQueuedSegments,
+  selectActivePlaybackSegment,
+  sumRemainingPlaybackSec,
+  type QueuedSegment,
+  type SuspendedSegment,
+} from './aliyun-playback-queue.js'
 import { LiveCallError } from './api.js'
 import {
   addWorkletModule,
@@ -39,13 +47,6 @@ const UNDERRUN_LEAD_SEC = 0.004
 const UNDERRUN_RAMP_SEC = 0.002
 const FADE_STOP_SEC = 0.012
 const INPUT_LEVEL_INTERVAL_MS = 80
-
-function retireSegments(segments: readonly QueuedSegment[], scopePrefix: string): void {
-  for (const seg of segments) {
-    stopAudioNode(seg.node, `${scopePrefix} stop skipped`)
-    disconnectAudioNode(seg.node, `${scopePrefix} disconnect skipped`)
-  }
-}
 
 interface MaybeRampingGainParam {
   value?: number
@@ -135,25 +136,6 @@ type PlaybackTraceState = {
   audibleLogged: boolean
 }
 
-type QueuedSegment = {
-  start: number
-  end: number
-  duration: number
-  rms: number
-  node: AudioBufferSourceNode
-  buffer: AudioBuffer
-  responseId?: string
-  trace?: PlaybackTraceState
-}
-
-type SuspendedSegment = {
-  buffer: AudioBuffer
-  duration: number
-  rms: number
-  responseId?: string
-  trace?: PlaybackTraceState
-}
-
 /** 音频升级走与 Gateway 流相同的 Host，网页环境使用文档的固定入口目录。 */
 export function liveAudioSocketUrl(audioPath: string | undefined, callToken: string): string {
   const rawTransport: unknown = Reflect.get(globalThis, '__DSH_TRANSPORT__')
@@ -225,9 +207,16 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
   const drainedNotified = new Set<string>()
   const cancelledResponseIds = new Set<string>()
   const scheduled = new Set<AudioBufferSourceNode>()
-  const queuedSegments: QueuedSegment[] = []
-  const suspendedTail: SuspendedSegment[] = []
+  const queuedSegments = new HeadQueue<QueuedSegment<PlaybackTraceState>>()
+  const suspendedTail = new HeadQueue<SuspendedSegment<PlaybackTraceState>>()
+  const activeResponseCounts = new Map<string, number>()
   const retiringCleanups = new Set<() => void>()
+  const trackResponseId = (id: string | undefined, delta: 1 | -1): void => {
+    if (id === undefined) return
+    const next = (activeResponseCounts.get(id) ?? 0) + delta
+    if (next > 0) activeResponseCounts.set(id, next)
+    else activeResponseCounts.delete(id)
+  }
   let outputAnalyser: AnalyserNode | undefined
   let outputBuffer: Uint8Array<ArrayBuffer> | undefined
   if (typeof context.createAnalyser === 'function') {
@@ -269,9 +258,7 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
 
   const isDisposed = (): boolean => closedByUs
 
-  const hasPendingSegmentsFor = (responseId: string): boolean =>
-    queuedSegments.some(seg => seg.responseId === responseId)
-    || suspendedTail.some(seg => seg.responseId === responseId)
+  const hasPendingSegmentsFor = (responseId: string): boolean => (activeResponseCounts.get(responseId) ?? 0) > 0
 
   const acceptResponseId = (responseId: string): void => {
     if (!cancelledResponseIds.has(responseId) && responseId !== inboundResponseId) {
@@ -314,38 +301,27 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
     if (closedByUs || context.state !== 'running') return
     const now = context.currentTime
     if (scheduled.size === 0) {
-      if (suspendedTail.length === 0) stopOutputMeter(true, true)
+      if (suspendedTail.empty) stopOutputMeter(true, true)
       return
     }
-    // Check active/future segments without mutating queuedSegments; only 'ended' / clearPlayback retire nodes.
-    const remainingSegments = now > 0
-      ? queuedSegments.filter(seg => seg.end > now)
-      : queuedSegments
-    if (remainingSegments.length === 0) {
+    const selection = selectActivePlaybackSegment(queuedSegments, now)
+    if (selection === undefined) {
       smoothedOutput = 0
       options.onOutputLevel?.(0)
       outputMeterTimer = globalThis.setTimeout(sampleOutput, 50)
       return
     }
-    const activeSeg = remainingSegments.find(seg => seg.start <= now + 0.06 && seg.end > now)
-      ?? remainingSegments.at(0)
     let analyserRms: number | undefined
     if (outputAnalyser !== undefined && outputBuffer !== undefined) {
       try {
         analyserRms = rmsFromAnalyser(outputAnalyser, outputBuffer)
       } catch (error) {
-        // Fallback to direct PCM RMS.
         logAudioFallback('output analyser RMS read fallback', error)
         analyserRms = undefined
       }
     }
-    const targetRms = Math.max(activeSeg?.rms ?? 0, analyserRms ?? 0)
-    const traceSeg = (activeSeg?.trace !== undefined && activeSeg.rms > 0.0005
-      ? activeSeg
-      : remainingSegments.find(seg => seg.trace !== undefined && seg.rms > 0.0005 && seg.start <= now + 0.06 && seg.end > now))
-      ?? activeSeg
-      ?? remainingSegments.find(seg => seg.trace !== undefined)
-    recordPlaybackTrace(context, now, traceSeg, analyserRms, options.onPlaybackStart)
+    const targetRms = Math.max(selection.active.rms, analyserRms ?? 0)
+    recordPlaybackTrace(context, now, selection.trace, analyserRms, options.onPlaybackStart)
     smoothedOutput = smoothLevel(smoothedOutput, targetRms, 0.55, 0.25)
     options.onOutputLevel?.(smoothedOutput < 0.004 ? 0 : smoothedOutput)
     outputMeterTimer = globalThis.setTimeout(sampleOutput, 50)
@@ -393,8 +369,8 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
     dropInboundUntil = acceptNewAudioImmediately ? 0 : performance.now() + 700
     if (!acceptNewAudioImmediately) {
       addBoundedSet(cancelledResponseIds, inboundResponseId, 16)
-      for (const seg of queuedSegments) addBoundedSet(cancelledResponseIds, seg.responseId, 16)
-      for (const seg of suspendedTail) addBoundedSet(cancelledResponseIds, seg.responseId, 16)
+      queuedSegments.forEach((seg) => { addBoundedSet(cancelledResponseIds, seg.responseId, 16) })
+      suspendedTail.forEach((seg) => { addBoundedSet(cancelledResponseIds, seg.responseId, 16) })
     }
     pendingTrace = undefined
     inboundResponseId = undefined
@@ -402,8 +378,9 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
     // Clear scheduled BEFORE stopping nodes so synchronous or async 'ended' events exit early.
     const nodesToStop = [...scheduled]
     scheduled.clear()
-    queuedSegments.length = 0
-    suspendedTail.length = 0
+    queuedSegments.clear()
+    suspendedTail.clear()
+    activeResponseCounts.clear()
     suspendedOverflowed = false
     nextStart = 0
     const retiringGain = playbackGain
@@ -517,12 +494,16 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
   }
 
   const createDecodedSegment = (samples: Int16Array): { buffer: AudioBuffer; rms: number } => {
-    const buffer = context.createBuffer(1, samples.length, ALIYUN_OUTPUT_SAMPLE_RATE)
+    const len = samples.length
+    const buffer = context.createBuffer(1, len, ALIYUN_OUTPUT_SAMPLE_RATE)
     const channel = buffer.getChannelData(0)
-    for (let index = 0; index < samples.length; index += 1) {
-      channel[index] = (samples[index] ?? 0) / 0x8000
+    let sumSquares = 0
+    for (let index = 0; index < len; index += 1) {
+      const normalized = (samples[index] ?? 0) / 0x8000
+      channel[index] = normalized
+      sumSquares += normalized * normalized
     }
-    return { buffer, rms: rmsFromPcm16(samples) }
+    return { buffer, rms: len === 0 ? 0 : Math.min(1, Math.sqrt(sumSquares / len)) }
   }
 
   const mountScheduledSegment = (
@@ -561,6 +542,7 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
     nextStart = end
     scheduled.add(node)
     if (segmentResponseId !== undefined) drainedNotified.delete(segmentResponseId)
+    trackResponseId(segmentResponseId, 1)
     queuedSegments.push({
       start,
       end,
@@ -585,13 +567,8 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
     }
     node.addEventListener('ended', () => {
       if (!scheduled.delete(node)) return
-      let finishedResponseId: string | undefined
-      const segIdx = queuedSegments.findIndex(item => item.node === node)
-      const removed = segIdx >= 0 ? queuedSegments.at(segIdx) : undefined
-      if (removed !== undefined) {
-        finishedResponseId = removed.responseId
-        queuedSegments.splice(segIdx, 1)
-      }
+      const finishedResponseId = queuedSegments.removeFirst(seg => seg.node === node)?.responseId
+      trackResponseId(finishedResponseId, -1)
       node.disconnect()
       if (
         finishedResponseId !== undefined
@@ -600,73 +577,69 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
       ) {
         reportPlaybackDrained(finishedResponseId)
       }
-      if (scheduled.size === 0 && suspendedTail.length === 0) {
-        stopOutputMeter(true, false, finishedResponseId)
-      }
+      if (scheduled.size === 0 && suspendedTail.empty) stopOutputMeter(true, false, finishedResponseId)
     })
     if (outputMeterTimer === undefined) sampleOutput()
   }
 
   const trimSuspendedBacklog = (incomingDuration: number): void => {
     const evictedIds = new Set<string>()
-    let suspendedSec = suspendedTail.reduce((sum, item) => sum + item.duration, 0)
     const now = context.currentTime
-    let preSuspendSec = queuedSegments.reduce((sum, item) => sum + Math.max(0, item.end - Math.max(now, item.start)), 0)
-    while (suspendedTail.length > 0 && preSuspendSec + suspendedSec + incomingDuration > SUSPENDED_BACKLOG_LIMIT_SEC) {
+    let { preSuspendSec, suspendedSec } = sumRemainingPlaybackSec(queuedSegments, suspendedTail, now)
+    while (!suspendedTail.empty && preSuspendSec + suspendedSec + incomingDuration > SUSPENDED_BACKLOG_LIMIT_SEC) {
       const dropped = suspendedTail.shift()
       if (dropped !== undefined) {
         suspendedSec = Math.max(0, suspendedSec - dropped.duration)
+        trackResponseId(dropped.responseId, -1)
         if (dropped.responseId !== undefined) evictedIds.add(dropped.responseId)
       }
     }
-    while (queuedSegments.length > 0 && preSuspendSec + suspendedSec + incomingDuration > SUSPENDED_BACKLOG_LIMIT_SEC) {
+    let evictedQueued = false
+    while (!queuedSegments.empty && preSuspendSec + suspendedSec + incomingDuration > SUSPENDED_BACKLOG_LIMIT_SEC) {
       const dropped = queuedSegments.shift()
       if (dropped === undefined) break
+      evictedQueued = true
       preSuspendSec = Math.max(0, preSuspendSec - Math.max(0, dropped.end - Math.max(now, dropped.start)))
       scheduled.delete(dropped.node)
+      trackResponseId(dropped.responseId, -1)
       stopAudioNode(dropped.node, 'evicted segment stop skipped')
       disconnectAudioNode(dropped.node, 'evicted segment disconnect skipped')
       if (dropped.responseId !== undefined) evictedIds.add(dropped.responseId)
-      if (queuedSegments.length === 0) nextStart = 0
     }
+    if (evictedQueued && queuedSegments.empty) nextStart = 0
     for (const evictedId of evictedIds) {
-      if (!hasPendingSegmentsFor(evictedId) && speechFinishedResponseIds.has(evictedId)) {
-        reportPlaybackDrained(evictedId)
-      }
+      if (!hasPendingSegmentsFor(evictedId) && speechFinishedResponseIds.has(evictedId)) reportPlaybackDrained(evictedId)
     }
   }
 
   const realignQueuedAfterResume = (now: number): void => {
-    if (queuedSegments.length === 0) return
+    if (queuedSegments.empty) return
     const needsRealign = suspendedOverflowed || queuedSegments.some(seg => seg.end <= now)
     if (!needsRealign) return
-    const preserved = queuedSegments.splice(0)
+    const preserved = queuedSegments.drain()
+    for (const seg of preserved) trackResponseId(seg.responseId, -1)
     scheduled.clear()
     nextStart = now + IDLE_PLAYBACK_LEAD_SEC
-    retireSegments(preserved, 'realign segment')
-    for (const seg of preserved) {
-      mountScheduledSegment(seg.buffer, seg.rms, seg.responseId, seg.trace, false)
-    }
+    retireQueuedSegments(preserved, 'realign segment')
+    for (const seg of preserved) mountScheduledSegment(seg.buffer, seg.rms, seg.responseId, seg.trace, false)
   }
 
   const flushSuspendedTail = (): void => {
     if (isDisposed() || context.state !== 'running') return
-    if (wasSuspended) {
-      realignQueuedAfterResume(context.currentTime)
-    }
+    if (wasSuspended) realignQueuedAfterResume(context.currentTime)
     wasSuspended = false
     suspendedOverflowed = false
-    if (suspendedTail.length === 0) return
-    const pending = suspendedTail.splice(0)
+    if (suspendedTail.empty) return
+    const pending = suspendedTail.drain()
     if (nextStart <= context.currentTime) nextStart = 0
     for (const seg of pending) {
+      trackResponseId(seg.responseId, -1)
       mountScheduledSegment(seg.buffer, seg.rms, seg.responseId, seg.trace, false)
     }
   }
 
   const schedulePcm16 = (data: ArrayBuffer): void => {
-    if (data.byteLength < 2) return
-    if (performance.now() < dropInboundUntil) return
+    if (data.byteLength < 2 || performance.now() < dropInboundUntil) return
     const segmentResponseId = inboundResponseId
     if (segmentResponseId !== undefined && cancelledResponseIds.has(segmentResponseId)) return
     const activeTrace = pendingTrace
@@ -674,40 +647,28 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
       wasSuspended = true
       const allSamples = new Int16Array(data, 0, Math.floor(data.byteLength / 2))
       const maxSamples = Math.max(1, Math.floor(SUSPENDED_BACKLOG_LIMIT_SEC * ALIYUN_OUTPUT_SAMPLE_RATE))
-      const samples = allSamples.length > maxSamples
-        ? allSamples.subarray(allSamples.length - maxSamples)
-        : allSamples
+      const samples = allSamples.length > maxSamples ? allSamples.subarray(allSamples.length - maxSamples) : allSamples
       const { buffer, rms } = createDecodedSegment(samples)
-      const now = context.currentTime
-      const preSuspendSec = queuedSegments.reduce((sum, item) => sum + Math.max(0, item.end - Math.max(now, item.start)), 0)
-      const suspendedSec = suspendedTail.reduce((sum, item) => sum + item.duration, 0)
-      if (!suspendedOverflowed && suspendedTail.length === 0 && preSuspendSec + buffer.duration <= SUSPENDED_BACKLOG_LIMIT_SEC + 0.001) {
+      const { preSuspendSec, suspendedSec } = sumRemainingPlaybackSec(queuedSegments, suspendedTail, context.currentTime)
+      if (!suspendedOverflowed && suspendedTail.empty && preSuspendSec + buffer.duration <= SUSPENDED_BACKLOG_LIMIT_SEC + 0.001) {
         mountScheduledSegment(buffer, rms, segmentResponseId, activeTrace, false)
         return
       }
       suspendedOverflowed = true
-      if (queuedSegments.length > 0 && suspendedSec + preSuspendSec > 0) {
-        const moved = queuedSegments.splice(0)
+      if (!queuedSegments.empty && suspendedSec + preSuspendSec > 0) {
+        const moved = queuedSegments.drain()
         scheduled.clear()
         nextStart = 0
-        retireSegments(moved, 'suspended tail segment')
+        retireQueuedSegments(moved, 'suspended tail segment')
         for (const item of moved) {
-          suspendedTail.push({
-            buffer: item.buffer,
-            duration: item.duration,
-            rms: item.rms,
-            ...pickDefined({ responseId: item.responseId, trace: item.trace }),
-          })
+          const { buffer: b, duration: d, rms: r, responseId: rid, trace: tr } = item
+          suspendedTail.push({ buffer: b, duration: d, rms: r, ...pickDefined({ responseId: rid, trace: tr }) })
         }
       }
       trimSuspendedBacklog(buffer.duration)
       if (segmentResponseId !== undefined) drainedNotified.delete(segmentResponseId)
-      suspendedTail.push({
-        buffer,
-        duration: buffer.duration,
-        rms,
-        ...pickDefined({ responseId: segmentResponseId, trace: activeTrace }),
-      })
+      trackResponseId(segmentResponseId, 1)
+      suspendedTail.push({ buffer, duration: buffer.duration, rms, ...pickDefined({ responseId: segmentResponseId, trace: activeTrace }) })
       return
     }
     flushSuspendedTail()
@@ -764,13 +725,19 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
           const finishedId = control.responseId
           addBoundedSet(speechFinishedResponseIds, finishedId, 32)
           if (inboundResponseId === undefined) {
-            for (const seg of queuedSegments) seg.responseId ??= finishedId
-            for (const seg of suspendedTail) seg.responseId ??= finishedId
+            const assign = (seg: { responseId?: string }): void => {
+              if (seg.responseId === undefined) {
+                seg.responseId = finishedId
+                trackResponseId(finishedId, 1)
+              }
+            }
+            queuedSegments.forEach(assign)
+            suspendedTail.forEach(assign)
           }
           if (!hasPendingSegmentsFor(finishedId)) {
             drainedNotified.delete(finishedId)
             reportPlaybackDrained(finishedId)
-            if (scheduled.size === 0 && suspendedTail.length === 0) options.onPlaybackIdle?.(finishedId)
+            if (scheduled.size === 0 && suspendedTail.empty) options.onPlaybackIdle?.(finishedId)
           }
           return
         }
@@ -1000,7 +967,7 @@ async function createWorkletCapture(
 function recordPlaybackTrace(
   audioCtx: AudioContext,
   now: number,
-  traceSeg: QueuedSegment | undefined,
+  traceSeg: QueuedSegment<PlaybackTraceState> | undefined,
   analyserRms: number | undefined,
   onPlaybackStart: AliyunPeerOptions['onPlaybackStart'],
 ): void {

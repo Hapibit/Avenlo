@@ -1,6 +1,6 @@
 ﻿<# Remove only owned registrations; independently failed operations leave a diagnostic report. #>
 param([Parameter(Mandatory)][string]$Directory,
-    [string]$ExecutableName = 'DeepSeek Harness.exe',
+    [string]$ExecutableName = 'Avenlo.exe',
     [Parameter(Mandatory)][string]$EnvironmentKey,
     [Parameter(Mandatory)][string]$OwnerKey,
     [Parameter(Mandatory)][string]$ProtocolKey,
@@ -15,7 +15,20 @@ param([Parameter(Mandatory)][string]$Directory,
     [string]$UninstallerName)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'command-path.ps1')
+function Assert-LeafFileName([string]$Value, [string]$ParameterName) {
+    if ([string]::IsNullOrWhiteSpace($Value) -or $Value.Contains('\') -or $Value.Contains('/') -or $Value.Contains('..') -or $Value -eq '.' -or [IO.Path]::GetFileName($Value) -ne $Value) {
+        throw "Invalid ${ParameterName}: must be a leaf file name without path separators or '..'"
+    }
+}
+Assert-LeafFileName $ExecutableName 'ExecutableName'
+if (-not [string]::IsNullOrEmpty($UninstallerName)) {
+    Assert-LeafFileName $UninstallerName 'UninstallerName'
+}
 $failures = [Collections.Generic.List[string]]::new()
+$ownedExecutables = @((Join-Path $Directory $ExecutableName))
+if ($ExecutableName -ne 'DeepSeek Harness.exe') {
+    $ownedExecutables += (Join-Path $Directory 'DeepSeek Harness.exe')
+}
 try {
     if (-not $MutexName -or $MutexName -eq 'default') {
         $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -42,31 +55,33 @@ if (-not $UnownedOnly) { try {
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($ProtocolKey + '\shell\open\command')
     try { $registered = if ($key) { $key.GetValue('') } else { $null } }
     finally { if ($key) { $key.Dispose() } }
-    $expected = '"' + (Join-Path $Directory $ExecutableName) + '" "%1"'
-    if ($registered -eq $expected) {
+    $expectedCommands = $ownedExecutables | ForEach-Object { '"' + $_ + '" "%1"' }
+    if ($null -ne $registered -and $expectedCommands -contains $registered) {
         [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($ProtocolKey, $false)
     }
 } catch {
     $failures.Add("[unverified] Remove protocol registration`r`nHKCU\$ProtocolKey`r`nCode: $($_.Exception.HResult)`r`nReason: $($_.Exception.Message)")
 } }
-foreach ($uninstallEntry in @($UninstallKey, $LegacyUninstallKey)) {
-    if (-not $uninstallEntry) { continue }
-    try {
-        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($uninstallEntry)
-        try { $registered = if ($key) { $key.GetValue('UninstallString') } else { $null } }
-        finally { if ($key) { $key.Dispose() } }
-        if ($null -eq $registered) { continue }
-        if ($registered -isnot [string]) { throw 'UninstallString is not a string' }
-        # Only the command emitted by the per-user installer is eligible for removal.
-        if ($registered -match '^\s*"([^"]+)"\s+/currentuser\s*$') {
-            $target = [IO.Path]::GetFullPath($Matches[1])
-            $expected = [IO.Path]::GetFullPath((Join-Path $Directory $UninstallerName))
-            if ($target -eq $expected) {
-                [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($uninstallEntry, $false)
+if (-not [string]::IsNullOrEmpty($UninstallerName)) {
+    foreach ($uninstallEntry in @($UninstallKey, $LegacyUninstallKey)) {
+        if (-not $uninstallEntry) { continue }
+        try {
+            $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($uninstallEntry)
+            try { $registered = if ($key) { $key.GetValue('UninstallString') } else { $null } }
+            finally { if ($key) { $key.Dispose() } }
+            if ($null -eq $registered) { continue }
+            if ($registered -isnot [string]) { throw 'UninstallString is not a string' }
+            # Only the command emitted by the per-user installer is eligible for removal.
+            if ($registered -match '^\s*"([^"]+)"\s+/currentuser\s*$') {
+                $target = [IO.Path]::GetFullPath($Matches[1])
+                $expected = [IO.Path]::GetFullPath((Join-Path $Directory $UninstallerName))
+                if ($target -eq $expected) {
+                    [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($uninstallEntry, $false)
+                }
             }
+        } catch {
+            $failures.Add("[unverified] Inspect or remove uninstall entry`r`nHKCU\$uninstallEntry [UninstallString]`r`nCode: $($_.Exception.HResult)`r`nReason: $($_.Exception.Message)")
         }
-    } catch {
-        $failures.Add("[unverified] Inspect or remove uninstall entry`r`nHKCU\$uninstallEntry [UninstallString]`r`nCode: $($_.Exception.HResult)`r`nReason: $($_.Exception.Message)")
     }
 }
 foreach ($link in @($DesktopLink, $StartMenuLink)) {
@@ -74,7 +89,7 @@ foreach ($link in @($DesktopLink, $StartMenuLink)) {
     try {
         if ([IO.Path]::GetExtension($link) -ne '.lnk' -or -not (Test-Path -LiteralPath $link -PathType Leaf)) { continue }
         $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
-        if ($shortcut.TargetPath -eq (Join-Path $Directory $ExecutableName)) {
+        if ($ownedExecutables -contains $shortcut.TargetPath) {
             [IO.File]::Delete($link)
         }
     } catch {

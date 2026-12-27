@@ -151,6 +151,7 @@ export interface DshDesktopProductApi {
 
 /** Scheme of Desktop-owned application documents. */
 export const SCHEME = 'dsh-app'
+const SCHEME_PREFIX = `${SCHEME}://`
 
 /** Trusted Desktop Pet document URL. */
 export const PET_DOCUMENT_URL = `${SCHEME}://pet/index.html`
@@ -204,9 +205,26 @@ export function syncPetWindowsLocale(
 export function assertDesktopSender(event: IpcMainInvokeEvent, hostnames: readonly string[]): void {
   const senderFrame = event.senderFrame
   if (senderFrame === null) throw new Error('dsh desktop: rejected IPC without a sender frame')
+  const rawUrl = senderFrame.url
+  if (typeof rawUrl === 'string' && rawUrl.startsWith(SCHEME_PREFIX)) {
+    const prefixLen = SCHEME_PREFIX.length
+    for (let i = 0; i < hostnames.length; i += 1) {
+      const host = hostnames[i]
+      if (host !== undefined && host.length > 0) {
+        const slashPos = prefixLen + host.length
+        if (
+          rawUrl.length > slashPos
+          && rawUrl.charCodeAt(slashPos) === 47
+          && rawUrl.startsWith(host, prefixLen)
+        ) {
+          return
+        }
+      }
+    }
+  }
   let url: URL
   try {
-    url = new URL(senderFrame.url)
+    url = new URL(rawUrl)
   } catch {
     throw new Error('dsh desktop: rejected IPC with an invalid sender frame URL')
   }

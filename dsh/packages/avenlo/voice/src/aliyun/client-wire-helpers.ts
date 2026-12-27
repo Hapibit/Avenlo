@@ -321,28 +321,41 @@ const MAX_RECONNECT_AUDIO_BYTES = 96_000
 
 /** Bounded PCM16 ring buffer holding audio chunks captured while the realtime socket reconnects. */
 export class AliyunReconnectAudioBuffer {
-  readonly #chunks: Buffer[] = []
+  readonly #chunks: (Buffer | undefined)[] = []
+  #head = 0
   #bytes = 0
 
-  get length(): number { return this.#chunks.length }
+  get length(): number { return this.#chunks.length - this.#head }
 
   enqueue(pcm16: Buffer): void {
     const copy = Buffer.from(pcm16)
     this.#chunks.push(copy)
     this.#bytes += copy.length
-    while (this.#bytes > MAX_RECONNECT_AUDIO_BYTES && this.#chunks.length > 1) {
-      const dropped = this.#chunks.shift()
+    while (this.#bytes > MAX_RECONNECT_AUDIO_BYTES && this.#chunks.length - this.#head > 1) {
+      const dropped = this.#chunks[this.#head]
+      this.#chunks[this.#head] = undefined
+      this.#head += 1
       if (dropped !== undefined) this.#bytes -= dropped.length
+    }
+    if (this.#head >= 32 && this.#head * 2 >= this.#chunks.length) {
+      this.#chunks.splice(0, this.#head)
+      this.#head = 0
     }
   }
 
   drain(): Buffer[] {
-    this.#bytes = 0
-    return this.#chunks.splice(0)
+    const out: Buffer[] = []
+    for (let i = this.#head; i < this.#chunks.length; i += 1) {
+      const chunk = this.#chunks[i]
+      if (chunk !== undefined) out.push(chunk)
+    }
+    this.clear()
+    return out
   }
 
   clear(): void {
     this.#chunks.length = 0
+    this.#head = 0
     this.#bytes = 0
   }
 }

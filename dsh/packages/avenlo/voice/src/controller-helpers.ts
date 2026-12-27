@@ -615,20 +615,34 @@ export function hasValidPcmAudio(pcm16: Buffer): boolean {
   return false
 }
 
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([0x00ff]).buffer)[0] === 0xff
+
 /**
  * 检测麦克风输入 PCM16 音频块的均方能量是否高于说话续期阈值（约 1.5% 满量程）。
  * @param pcm16 - 16 kHz 单声道 PCM16 音频帧。
  * @returns 检测到足够说话能量时返回 `true`。
  */
 export function hasMicSpeechEnergy(pcm16: Buffer): boolean {
-  const sampleCount = Math.floor(pcm16.length / 2)
+  const sampleCount = pcm16.length >>> 1
+  if (sampleCount === 0) return false
+  // Roughly 1.5% of full scale. Quiet frames and silence must not extend a deadline.
+  const threshold = sampleCount * 250_000
   let squares = 0
-  for (let index = 0; index < sampleCount; index++) {
+  if (IS_LITTLE_ENDIAN && (pcm16.byteOffset & 1) === 0) {
+    const samples = new Int16Array(pcm16.buffer, pcm16.byteOffset, sampleCount)
+    for (let index = 0; index < sampleCount; index += 1) {
+      const sample = samples[index] ?? 0
+      squares += sample * sample
+      if (squares > threshold) return true
+    }
+    return false
+  }
+  for (let index = 0; index < sampleCount; index += 1) {
     const sample = pcm16.readInt16LE(index * 2)
     squares += sample * sample
+    if (squares > threshold) return true
   }
-  // Roughly 1.5% of full scale. Quiet frames and silence must not extend a deadline.
-  return squares > sampleCount * 500 ** 2
+  return false
 }
 
 const RECEIPT_OUTCOME_BY_KIND: Readonly<Record<string, 'cancelled' | 'blocked' | 'interrupted' | 'max-tokens'>> = {

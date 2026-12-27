@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { expect, it, vi } from 'vitest'
 import { ASR_RECONNECT_DELAYS_MS, createAliyunAsr, parseEvent } from '../src/aliyun/asr.js'
+import { ASR_RECONNECT_STABLE_MS } from '../src/asr-reconnect-policy.js'
 import { createAliyunTts } from '../src/aliyun/tts.js'
 class Socket extends EventEmitter {
   sent: (string | Buffer)[] = []
@@ -23,6 +24,12 @@ function action(frame: string | Buffer): string | undefined {
   return typeof header === 'object' && header !== null && 'action' in header && typeof header.action === 'string'
     ? header.action
     : undefined
+}
+
+function requireSocket(list: readonly Socket[], idx: number): Socket {
+  const socket = list[idx]
+  if (socket === undefined) throw new Error(`expected socket at index ${String(idx)}`)
+  return socket
 }
 
 it('delivers final ASR text and suppresses late results', () => {
@@ -142,6 +149,7 @@ it('rejects unsafe or ambiguous realtime addresses before creating a socket', ()
 
 it('reconnects unexpected ASR drops with bounded backoff (250ms, 1000ms, 3000ms) and logs stage=asr_reconnected', async () => {
   vi.useFakeTimers()
+  vi.spyOn(Math, 'random').mockReturnValue(0)
   const logs: string[] = []
   vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
     logs.push(args.map(item => String(item)).join(' '))
@@ -207,6 +215,9 @@ it('reconnects unexpected ASR drops with bounded backoff (250ms, 1000ms, 3000ms)
     })), false)
     expect(onFinal).toHaveBeenCalledWith('重连后继续识别', `${id3}:1`)
 
+    // Stay healthy across the 10s stability window so the retry budget resets cleanly.
+    await vi.advanceTimersByTimeAsync(ASR_RECONNECT_STABLE_MS)
+
     // Exhaust all 3 retries (250ms, 1000ms, 3000ms) -> settles terminal onError once.
     third.emit('close')
     await vi.advanceTimersByTimeAsync(250)
@@ -219,6 +230,92 @@ it('reconnects unexpected ASR drops with bounded backoff (250ms, 1000ms, 3000ms)
     expect(onError).toHaveBeenCalledTimes(1)
 
     await asr.close()
+  } finally {
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+  }
+})
+
+it('prevents flapping ASR reconnect storms (<10s stability window), applies jitter, and fails fast on fatal auth errors', async () => {
+  vi.useFakeTimers()
+  vi.spyOn(Math, 'random').mockReturnValue(0.8)
+  vi.spyOn(console, 'warn').mockImplementation(() => {})
+  try {
+    // 1. Flapping socket (ready -> immediate close < 10s) must exhaust the 3-attempt budget instead of looping forever.
+    const created: Socket[] = []
+    const onError = vi.fn<(error: Error) => void>()
+    const asr = createAliyunAsr({
+      apiKey: 'test',
+      baseUrl: 'https://dashscope.aliyuncs.com',
+      reconnectDelaysMs: ASR_RECONNECT_DELAYS_MS,
+      onFinal: () => {},
+      onError,
+      socketFactory: () => {
+        const s = new Socket()
+        created.push(s)
+        return s
+      },
+    })
+    const readySocket = (s: Socket): void => {
+      s.emit('open')
+      s.emit('message', Buffer.from(JSON.stringify({ header: { event: 'task-started', task_id: taskId(s) } })), false)
+    }
+    const firstSocket = requireSocket(created, 0)
+    readySocket(firstSocket)
+    // Drop #1: base 250 + floor(250 * 0.25 * 0.8) = 300ms (jittered!).
+    firstSocket.emit('close')
+    await vi.advanceTimersByTimeAsync(299)
+    expect(created).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(created).toHaveLength(2)
+    const secondSocket = requireSocket(created, 1)
+    readySocket(secondSocket)
+    // Flap after 500ms (< 10s) -> attempt stays 1 -> attempt 2 at 1200ms.
+    await vi.advanceTimersByTimeAsync(500)
+    secondSocket.emit('close')
+    await vi.advanceTimersByTimeAsync(1_200)
+    expect(created).toHaveLength(3)
+    const thirdSocket = requireSocket(created, 2)
+    readySocket(thirdSocket)
+    // Flap after 500ms -> attempt 3 at 3600ms.
+    await vi.advanceTimersByTimeAsync(500)
+    thirdSocket.emit('close')
+    await vi.advanceTimersByTimeAsync(3_600)
+    expect(created).toHaveLength(4)
+    const fourthSocket = requireSocket(created, 3)
+    readySocket(fourthSocket)
+    // Flap after 500ms -> budget exhausted -> immediate terminal onError, no 5th socket!
+    await vi.advanceTimersByTimeAsync(500)
+    fourthSocket.emit('close')
+    expect(onError).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(created).toHaveLength(4)
+    await asr.close()
+
+    // 2. Fatal auth errors (InvalidApiKey / HTTP 401) fail fast with zero retries.
+    const authSockets: Socket[] = []
+    const authError = vi.fn<(error: Error) => void>()
+    const authAsr = createAliyunAsr({
+      apiKey: 'test',
+      baseUrl: 'https://dashscope.aliyuncs.com',
+      reconnectDelaysMs: ASR_RECONNECT_DELAYS_MS,
+      onFinal: () => {},
+      onError: authError,
+      socketFactory: () => {
+        const s = new Socket()
+        authSockets.push(s)
+        return s
+      },
+    })
+    const authSocket = requireSocket(authSockets, 0)
+    readySocket(authSocket)
+    authSocket.emit('message', Buffer.from(JSON.stringify({
+      header: { event: 'task-failed', task_id: taskId(authSocket), error_code: 'InvalidApiKey' },
+    })), false)
+    expect(authError).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(authSockets).toHaveLength(1)
+    await authAsr.close()
   } finally {
     vi.restoreAllMocks()
     vi.useRealTimers()

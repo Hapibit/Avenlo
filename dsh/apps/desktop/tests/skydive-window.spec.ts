@@ -3,6 +3,14 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron'
 import { installSkydiveWindow, skydiveBounds, type SkydiveDesktop } from '../src/skydive-window.ts'
 import { SKYDIVE_IPC as ipc, SKYDIVE_URL } from '../src/skydive-protocol.ts'
+import { createCloudField } from '../src/voice-cloud.ts'
+import {
+  applyNonActivatingWin32OverlayStyles,
+  WS_EX_NOACTIVATE,
+  WS_EX_TOOLWINDOW,
+  WS_EX_TRANSPARENT,
+} from '../src/ghost-spotlight-win32.ts'
+import type { Win32KoffiModule } from '../src/win32-koffi.ts'
 
 const mocks = vi.hoisted(() => ({
   windows: [] as FakeWindow[],
@@ -455,4 +463,167 @@ it('P1-8: preserves takeover and executing controlState across enabled false -> 
   call(ipc.sync, owner, { ...state, enabled: true, sessionId: 'b' })
   expect(bar.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false)
   expect(bar.webContents.send).toHaveBeenLastCalledWith(ipc.view, expect.objectContaining({ takeover: 'idle' }))
+})
+
+it('suppresses duplicate view publishes, coalesces high-frequency voiceLevel-only updates to 16ms, and flushes control/caption changes immediately', () => {
+  vi.useFakeTimers()
+  call(ipc.sync, owner, { ...state, voiceLevel: 0.1 })
+  const bar = mocks.windows[0]
+  expect(bar).toBeDefined()
+  if (!bar) return
+  call(ipc.ready, bar)
+  expect(bar.webContents.send).toHaveBeenCalledTimes(1)
+
+  // Identical state sync must NOT emit a duplicate IPC message.
+  call(ipc.sync, owner, { ...state, voiceLevel: 0.1 })
+  call(ipc.sync, owner, { ...state, voiceLevel: 0.1 })
+  expect(bar.webContents.send).toHaveBeenCalledTimes(1)
+
+  // Burst of voiceLevel-only updates coalesces into a single 16ms flush with the latest level.
+  call(ipc.sync, owner, { ...state, voiceLevel: 0.25 })
+  call(ipc.sync, owner, { ...state, voiceLevel: 0.55 })
+  call(ipc.sync, owner, { ...state, voiceLevel: 0.85 })
+  expect(bar.webContents.send).toHaveBeenCalledTimes(1)
+
+  vi.advanceTimersByTime(15)
+  expect(bar.webContents.send).toHaveBeenCalledTimes(1)
+  vi.advanceTimersByTime(1)
+  expect(bar.webContents.send).toHaveBeenCalledTimes(2)
+  expect(bar.webContents.send).toHaveBeenLastCalledWith(ipc.view, expect.objectContaining({ voiceLevel: 0.85 }))
+
+  // Caption/phase/takeover changes flush immediately (0ms delay) and supersede any queued voiceLevel tick.
+  call(ipc.sync, owner, { ...state, voiceLevel: 0.9 })
+  expect(bar.webContents.send).toHaveBeenCalledTimes(2)
+  call(ipc.sync, owner, { ...state, voiceLevel: 0.9, caption: '打开浏览器' })
+  expect(bar.webContents.send).toHaveBeenCalledTimes(3)
+  expect(bar.webContents.send).toHaveBeenLastCalledWith(ipc.view, expect.objectContaining({ voiceLevel: 0.9, caption: '打开浏览器' }))
+  vi.advanceTimersByTime(32)
+  expect(bar.webContents.send).toHaveBeenCalledTimes(3)
+
+  // Pending coalesced voiceLevel timer is cancelled cleanly on dispose().
+  call(ipc.sync, owner, { ...state, voiceLevel: 0.3, caption: '打开浏览器' })
+  desktop.dispose()
+  vi.advanceTimersByTime(32)
+  expect(bar.webContents.send).toHaveBeenCalledTimes(3)
+})
+
+function smoothstep01(t: number): number {
+  if (t <= 0) return 0
+  if (t >= 1) return 1
+  return t * t * (3 - 2 * t)
+}
+
+it('desktop createCloudField(96) matches reference trigonometric formula within <= 1 byte per channel and Win32 overlay styles skip no-op writes', () => {
+  const size = 96
+  const draw = createCloudField(size)
+  const actual = new Uint8ClampedArray(size * size * 4)
+  const time = 2.345
+  const energy = 0.65
+  draw(actual, time, energy)
+
+  const { sin, cos } = Math
+  const coords = new Float32Array(size)
+  const edge = new Float32Array(size * size)
+  const flowX = new Float32Array(size)
+  const flowY = new Float32Array(size)
+  const step = 2 / size
+  for (let i = 0; i < size; i++) coords[i] = (i + .5) * step - 1
+  for (let row = 0, i = 0; row < size; row++) {
+    const y = coords[row] ?? 0
+    for (let col = 0; col < size; col++, i++) {
+      const x = coords[col] ?? 0
+      const petal = Math.cos(8 * Math.atan2(y, x))
+      edge[i] = .789 + .033 * petal - .012 * petal * petal - Math.hypot(x, y)
+    }
+  }
+  const feather = .017 + 1.6 / size
+  const halfNegFeather = -.5 * feather
+  const invFeather = 1 / feather
+  const invDepth1 = 1 / .255
+  const invDepth2 = 1 / .097
+  const invPearl = 1 / .085
+  const swell = .008 * sin(2 * time) + .038 * energy
+  const shiftX = .19 * cos(time)
+  const shiftY = .17 * sin(time)
+  const driftScale = .088 + .05 * energy
+  const skyEnergy = 39 + 12 * energy
+  const twoTime = 2 * time
+  for (let i = 0; i < size; i++) {
+    const p = coords[i] ?? 0
+    flowX[i] = .108 * sin(4.2 * p - twoTime) + .046 * cos(7 * p + time)
+    flowY[i] = .14 * cos(3.7 * p + twoTime) + .039 * sin(6 * p - time)
+  }
+  const expected = new Uint8ClampedArray(size * size * 4)
+  for (let i = 0, row = 0; row < size; row++) {
+    const y = coords[row] ?? 0
+    const fx = flowX[row] ?? 0
+    const depthY = .058 * y
+    const pearlY = .62 - .22 * y
+    const blueY = .49 * y
+    for (let col = 0; col < size; col++, i++) {
+      const k = 4 * i
+      const fy = flowY[col] ?? 0
+      const drift = fx + fy
+      const distance = (edge[i] ?? 0) + swell + driftScale * drift
+      if (distance < halfNegFeather) continue
+      const a = (coords[col] ?? 0) + fx
+      const b = y + fy
+      const depth = distance + .222 * drift + depthY
+      const wash = .65 * smoothstep01((depth + .012) * invDepth1)
+        + .35 * smoothstep01((depth - .058) * invDepth2)
+      const px = a + shiftX + .06
+      const py = b - .275 - shiftY
+      const pool = smoothstep01(1 - 1.18 * px * px - 1.72 * py * py)
+      const sx = a - shiftX
+      const sy = b + .34 + shiftY
+      const sky = smoothstep01(1 - 1.57 * sx * sx - 2.46 * sy * sy)
+      const blue = smoothstep01(.5 + .33 * sin(4.7 * a - 3 * b - time) + blueY)
+      const pearl = (1 - smoothstep01(distance * invPearl)) * pearlY
+      const alpha = smoothstep01(.5 + distance * invFeather)
+      expected[k] = 103 + 68 * pearl - 101 * wash + 14 * sky + 9 * blue
+      expected[k + 1] = 218 + 22 * pearl - 34 * wash - 36 * pool + skyEnergy * sky - 33 * blue
+      expected[k + 2] = 252 - 8 * pool - 12 * sky
+      expected[k + 3] = 255 * alpha * (.83 + .17 * wash)
+    }
+  }
+  let maxDiff = 0
+  for (let i = 0; i < actual.length; i++) {
+    const diff = Math.abs((actual[i] ?? 0) - (expected[i] ?? 0))
+    if (diff > maxDiff) maxDiff = diff
+  }
+  expect(maxDiff).toBeLessThanOrEqual(1)
+
+  // Win32 overlay styles skip SetWindowLongPtrW + SetWindowPos when desired === current and cache HWND reads.
+  const handleBuf = Buffer.alloc(8)
+  handleBuf.writeBigUInt64LE(0x55aa1n, 0)
+  const getNativeWindowHandle = vi.fn(() => handleBuf)
+  const fakeWin = { getNativeWindowHandle }
+  const setWindowLongPtr = vi.fn(() => 0n)
+  const setWindowPos = vi.fn(() => true)
+  const alreadyApplied = BigInt(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)
+  const fakeKoffi: Win32KoffiModule = {
+    load: () => ({
+      func: (sig: string) => {
+        if (sig.includes('GetWindowLongPtrW')) return () => alreadyApplied
+        if (sig.includes('SetWindowLongPtrW')) return setWindowLongPtr
+        if (sig.includes('SetWindowPos')) return setWindowPos
+        return () => 0
+      },
+    }),
+  }
+  expect(applyNonActivatingWin32OverlayStyles(fakeWin, {
+    clickThrough: true,
+    loadKoffi: () => fakeKoffi,
+    platform: 'win32',
+    arch: 'x64',
+  })).toBe(true)
+  expect(applyNonActivatingWin32OverlayStyles(fakeWin, {
+    clickThrough: true,
+    loadKoffi: () => fakeKoffi,
+    platform: 'win32',
+    arch: 'x64',
+  })).toBe(true)
+  expect(setWindowLongPtr).not.toHaveBeenCalled()
+  expect(setWindowPos).not.toHaveBeenCalled()
+  expect(getNativeWindowHandle).toHaveBeenCalledTimes(1)
 })

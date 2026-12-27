@@ -21,6 +21,14 @@ const MAX_OPEN_PET_DB_HANDLES = 8
 const DEFAULT_PET_DB_IDLE_CLOSE_MS = 15_000
 const MAX_CACHED_STATEMENTS = 96
 
+/** Opaque SQLite version stamp combining connection `data_version`, process-local write sequence, and handle open generation. */
+export interface PetCoreDbVersionStamp {
+  readonly source: 'pool' | 'port'
+  readonly dataVersion: number
+  readonly localSeq: number
+  readonly openSeq: number
+}
+
 /**
  * 与 `packages/avenlo/memory/src/core-db-schema.ts` 逐列一致的 Pet 及共享因果承诺表幂等 DDL，
  * 并附带 `pet_organized_entries` 的 4 条高频查询索引。
@@ -129,6 +137,8 @@ interface PooledDbHandle {
   readonly filePath: string
   readonly db: DatabaseSync
   readonly readOnly: boolean
+  readonly openSeq: number
+  readonly dataVersionStmt: StatementSync
   readonly statements: Map<string, StatementSync>
   txDepth: number
   savepointSeq: number
@@ -141,7 +151,27 @@ interface PooledDbHandle {
 const petDbPool = new Map<string, PooledDbHandle>()
 const sharedPathListeners = new Map<string, Set<AvenloCoreDomainListener>>()
 const pathOpQueues = new Map<string, Promise<unknown>>()
+const localWriteSeqByPath = new Map<string, number>()
+let nextHandleOpenSeq = 1
 let exitHookRegistered = false
+
+function bumpLocalWriteSeq(key: string): void {
+  localWriteSeqByPath.set(key, (localWriteSeqByPath.get(key) ?? 0) + 1)
+}
+
+interface LocalWriteSeqCapable {
+  getLocalWriteSeq(): number
+}
+
+function hasLocalWriteSeq(port: AvenloCoreDbPort): port is AvenloCoreDbPort & LocalWriteSeqCapable {
+  return 'getLocalWriteSeq' in port && typeof port.getLocalWriteSeq === 'function'
+}
+
+function readPortLocalWriteSeq(port: AvenloCoreDbPort): number | undefined {
+  if (!hasLocalWriteSeq(port)) return undefined
+  const seq = port.getLocalWriteSeq()
+  return Number.isFinite(seq) ? seq : undefined
+}
 
 function canonicalDbKey(filePath: string): string {
   const resolved = resolve(filePath)
@@ -173,6 +203,29 @@ function sameIdentity(a: FileIdentity, b: FileIdentity): boolean {
     && a.birthtimeNs === b.birthtimeNs
 }
 
+function sameFileSnapshot(a: FileIdentity, b: FileIdentity): boolean {
+  return sameIdentity(a, b)
+    && a.size === b.size
+    && a.mtimeNs === b.mtimeNs
+}
+
+const EXPECTED_STAMP_SQLITE_ERROR = /not open|closed|no such table/iu
+
+function readHandleDataVersion(
+  handle: PooledDbHandle,
+  context: 'captureVersionStamp' | 'isVersionStampCurrent',
+): number {
+  try {
+    const row = handle.dataVersionStmt.get() as { data_version?: number } | undefined
+    return typeof row?.data_version === 'number' ? row.data_version : 0
+  } catch (error: unknown) {
+    if (!(error instanceof Error && EXPECTED_STAMP_SQLITE_ERROR.test(error.message))) {
+      process.emitWarning(`avenlo-pet-db: ${context} data_version failed: ${String(error)}`)
+    }
+    return 0
+  }
+}
+
 function refreshHandleIdentity(handle: PooledDbHandle): void {
   const next = readFileIdentity(handle.filePath)
   if (next !== undefined) handle.identity = next
@@ -187,6 +240,7 @@ function clearIdleTimer(handle: PooledDbHandle): void {
 
 function disposeHandle(handle: PooledDbHandle): void {
   clearIdleTimer(handle)
+  bumpLocalWriteSeq(handle.key)
   if (petDbPool.get(handle.key) === handle) petDbPool.delete(handle.key)
   handle.statements.clear()
   closeSqliteSafely(handle.db)
@@ -292,6 +346,8 @@ function openFreshHandle(
       filePath,
       db,
       readOnly: mode === 'readonly',
+      openSeq: nextHandleOpenSeq++,
+      dataVersionStmt: db.prepare('PRAGMA data_version'),
       statements: new Map(),
       txDepth: 0,
       savepointSeq: 0,
@@ -301,6 +357,7 @@ function openFreshHandle(
       lastUsedAt: Date.now(),
     }
     petDbPool.set(key, handle)
+    bumpLocalWriteSeq(key)
     scheduleIdleClose(handle, idleCloseMs)
     return handle
   } catch (error: unknown) {
@@ -457,6 +514,7 @@ export class PetCoreDb implements AvenloCoreDbPort {
     }
     this.port = port
     this.schemaEnsuredOnPort = false
+    bumpLocalWriteSeq(this.pathKey)
     return true
   }
 
@@ -465,6 +523,7 @@ export class PetCoreDb implements AvenloCoreDbPort {
     if (this.port !== port) return
     this.port = undefined
     this.schemaEnsuredOnPort = false
+    bumpLocalWriteSeq(this.pathKey)
     for (const [listener, oldUnsub] of [...this.activeListeners]) {
       oldUnsub()
       if (!this.closed) this.activeListeners.set(listener, this.subscribeLocalPathListener(listener))
@@ -478,7 +537,7 @@ export class PetCoreDb implements AvenloCoreDbPort {
   withRead<T>(fn: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T, fallback: T): T {
     if (this.closed) return fallback
     if (this.port !== undefined) return this.port.withRead(fn, fallback)
-    if (!existsSync(this.dbPath)) return fallback
+    if (!petDbPool.has(this.pathKey) && !existsSync(this.dbPath)) return fallback
     let handle: PooledDbHandle | undefined
     try {
       handle = acquirePooledHandle(this.dbPath, 'readonly', this.idleCloseMs)
@@ -529,6 +588,7 @@ export class PetCoreDb implements AvenloCoreDbPort {
       handle.db.exec(nested ? `RELEASE SAVEPOINT ${spName}` : 'COMMIT')
       handle.txDepth -= 1
       if (handle.txDepth === 0) {
+        bumpLocalWriteSeq(handle.key)
         refreshHandleIdentity(handle)
         if (this.isClosed() && petDbPool.get(handle.key) === handle) disposeHandle(handle)
         else if (petDbPool.get(handle.key) === handle) scheduleIdleClose(handle, this.idleCloseMs)
@@ -559,6 +619,55 @@ export class PetCoreDb implements AvenloCoreDbPort {
       const row = prepare('PRAGMA data_version').get() as { data_version?: number } | undefined
       return typeof row?.data_version === 'number' ? row.data_version : 0
     }, 0)
+  }
+
+  /** 捕获当前连接可见的 SQLite 版本指纹（用于 `PetStore` 热点只读路径免 `SELECT payload_json` 与 `JSON.parse` 快跳）。 */
+  captureVersionStamp(): PetCoreDbVersionStamp | undefined {
+    if (this.closed) return undefined
+    if (this.port !== undefined) {
+      const localSeq = readPortLocalWriteSeq(this.port)
+      if (localSeq === undefined) return undefined
+      const dataVersion = this.port.getSqliteDataVersion()
+      return dataVersion > 0 ? { source: 'port', dataVersion, localSeq, openSeq: 0 } : undefined
+    }
+    const handle = petDbPool.get(this.pathKey) ?? acquirePooledHandle(this.dbPath, 'readonly', this.idleCloseMs)
+    if (handle === undefined) return undefined
+    const dataVersion = readHandleDataVersion(handle, 'captureVersionStamp')
+    if (dataVersion <= 0) return undefined
+    return {
+      source: 'pool',
+      dataVersion,
+      localSeq: localWriteSeqByPath.get(this.pathKey) ?? 0,
+      openSeq: handle.openSeq,
+    }
+  }
+
+  /**
+   * 校验 SQLite 数据库自上次 `stamp` 以来是否未发生任何进程内提交、句柄替换、外部文件替换或跨进程写入。
+   * 跨进程写入会使 SQLite 立即递增 `PRAGMA data_version`，进程内写入立即递增 `localWriteSeq`。
+   */
+  isVersionStampCurrent(stamp: PetCoreDbVersionStamp): boolean {
+    if (this.closed) return false
+    if (this.port !== undefined) {
+      if (stamp.source !== 'port') return false
+      const localSeq = readPortLocalWriteSeq(this.port)
+      return localSeq !== undefined && localSeq === stamp.localSeq && this.port.getSqliteDataVersion() === stamp.dataVersion
+    }
+    if (stamp.source !== 'pool') return false
+    const handle = petDbPool.get(this.pathKey)
+    if (handle === undefined || handle.openSeq !== stamp.openSeq) return false
+    if ((localWriteSeqByPath.get(this.pathKey) ?? 0) !== stamp.localSeq) return false
+    if (handle.txDepth === 0) {
+      const currentIdentity = readFileIdentity(this.dbPath)
+      if (currentIdentity === undefined || !sameFileSnapshot(handle.identity, currentIdentity)) {
+        disposeHandle(handle)
+        return false
+      }
+    }
+    const dataVersion = readHandleDataVersion(handle, 'isVersionStampCurrent')
+    if (dataVersion <= 0) return false
+    handle.lastUsedAt = Date.now()
+    return dataVersion === stamp.dataVersion
   }
 
   /** 广播领域状态变更事件（同时同步给同路径池化实例与宿主 `avenloCoreDb`）。 */

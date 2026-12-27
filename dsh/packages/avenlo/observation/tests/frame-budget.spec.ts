@@ -7,7 +7,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { describe, expect, it } from 'vitest'
 import { requireSharp } from '../../../attachment/attachment-local/src/sharp.ts'
 import { ObservationCaptureStore } from '../src/capture-store.ts'
-import { budgetFrameDims, encodeBudgetFrame, encodePreviewJpegLocal, fitsDeepSeekBudget } from '../src/frame-budget.ts'
+import { budgetFrameDims, encodeBudgetFrame, encodePreviewJpegLocal, fitsDeepSeekBudget, SKYDIVE_CAPTURE_MAX_DIMENSION } from '../src/frame-budget.ts'
 import { ObservationStateRegistry } from '../src/state.ts'
 import { dedupAndPersistScreenshot, processZoomMedia } from '../src/tools-capture.ts'
 import { resolvePostActionDiagnosticHint } from '../src/tools-verify.ts'
@@ -43,6 +43,37 @@ describe('frame-budget (DeepSeek 1024-token budget)', () => {
     })
     expect(Math.abs(mapped.x - 2559)).toBeLessThanOrEqual(2)
     expect(Math.abs(mapped.y - 1439)).toBeLessThanOrEqual(2)
+  })
+
+  it('binary-search budgetFrameDims matches linear scan exactly across >100 resolutions', () => {
+    const linearOracle = (srcWidth: number, srcHeight: number): { readonly width: number; readonly height: number } => {
+      const w = Math.max(1, Math.round(srcWidth))
+      const h = Math.max(1, Math.round(srcHeight))
+      if (fitsDeepSeekBudget(w, h)) return { width: w, height: h }
+      const isLand = w >= h
+      const longSrc = isLand ? w : h
+      const shortSrc = isLand ? h : w
+      for (let longEdge = Math.min(longSrc, SKYDIVE_CAPTURE_MAX_DIMENSION); longEdge >= 1; longEdge -= 1) {
+        const shortEdge = Math.max(1, Math.ceil((shortSrc * longEdge) / longSrc))
+        const cw = isLand ? longEdge : shortEdge
+        const ch = isLand ? shortEdge : longEdge
+        if (fitsDeepSeekBudget(cw, ch)) return { width: cw, height: ch }
+      }
+      return { width: 1, height: 1 }
+    }
+
+    const widths = [1, 14, 15, 42, 320, 640, 800, 1024, 1280, 1366, 1568, 1600, 1920, 2048, 2560, 3440, 3840, 5120, 7680]
+    const heights = [1, 42, 480, 720, 768, 900, 1080, 1176, 1200, 1440, 1600, 2160, 4320]
+    let checked = 0
+    for (const w of widths) {
+      for (const h of heights) {
+        expect(budgetFrameDims(w, h), `${String(w)}x${String(h)}`).toEqual(linearOracle(w, h))
+        checked += 1
+      }
+    }
+    expect(checked).toBeGreaterThanOrEqual(100)
+    expect(budgetFrameDims(Number.NaN, 1080)).toEqual({ width: 1, height: 1 })
+    expect(budgetFrameDims(1920, Number.NaN)).toEqual({ width: 1, height: 1 })
   })
 
   it('Skydive 3-state hint: no "勿重复" for press_key/full-screen MAD; emits hint for click with ROI evidence', () => {

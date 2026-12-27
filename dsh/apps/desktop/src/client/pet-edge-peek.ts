@@ -194,6 +194,13 @@ export function createPetEdgePeekController(options: PetEdgePeekOptions = {}): P
         cancelPendingFrame = undefined
         tick()
       }
+      if (state === 'PEEK_EXIT' && engageHolding) {
+        const timer = globalThis.setTimeout(run, Math.max(0, Math.ceil(idleRemainingMs)))
+        cancelPendingFrame = () => {
+          globalThis.clearTimeout(timer)
+        }
+        return
+      }
       if (options.requestFrame !== undefined) {
         const id = options.requestFrame(run)
         cancelPendingFrame = () => {
@@ -248,6 +255,7 @@ export function createPetEdgePeekController(options: PetEdgePeekOptions = {}): P
     targetExposure: number,
     currentMs: number,
   ): void => {
+    stopLoop()
     state = nextState
     transitionKind = kind
     engageHolding = false
@@ -338,7 +346,11 @@ export function createPetEdgePeekController(options: PetEdgePeekOptions = {}): P
       if (nextSuppressed) {
         if (state === 'NORMAL' || state === 'SUPPRESSED') return
         stopLoop()
-        frozen = { state, transitionKind, pausedAtMs: now(), idleRemainingMs }
+        const pausedAtMs = now()
+        if (state === 'PEEK_EXIT' && engageHolding) {
+          idleRemainingMs = Math.max(0, idleRemainingMs - Math.max(0, pausedAtMs - lastTickMs))
+        }
+        frozen = { state, transitionKind, pausedAtMs, idleRemainingMs }
         state = 'SUPPRESSED'
         angleDeg = 0
         exposure = 1
@@ -414,6 +426,8 @@ export function createPetEdgePeekController(options: PetEdgePeekOptions = {}): P
         if (engageHolding) {
           idleRemainingMs = EDGE_IDLE_MS
           lastTickMs = currentMs
+          stopLoop()
+          ensureLoop()
         }
         return true
       }

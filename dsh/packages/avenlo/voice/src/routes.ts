@@ -80,6 +80,10 @@ import {
 } from './routes-settings.js'
 
 const MAX_VOICE_BASE64_LENGTH = 14 * 1024 * 1024
+/** `/audio` 音频 WebSocket 单帧负载上限（256 KiB），防御恶意超大帧 DoS。 */
+export const AUDIO_WS_MAX_PAYLOAD_BYTES = 256 * 1024
+/** `/audio` 音频 WebSocket 心跳 ping/pong 巡检周期（20 秒）。 */
+export const AUDIO_WS_HEARTBEAT_INTERVAL_MS = 20_000
 const VOICE_MIME_TYPES = new Set([
   'audio/wav',
   'audio/x-wav',
@@ -695,13 +699,33 @@ function resolveUpgradeCall(
 function registerAudioUpgrade(webCtx: Context, registry: LiveCallRegistry): void {
   if (typeof webCtx.webServer.registerUpgrade !== 'function') return
   webCtx.effect(() => {
-    const sockets = new WebSocketServer({ noServer: true })
+    const sockets = new WebSocketServer({ noServer: true, maxPayload: AUDIO_WS_MAX_PAYLOAD_BYTES })
+    const aliveClients = new WeakSet<WebSocket>()
+    const heartbeatTimer = setInterval(() => {
+      for (const client of sockets.clients) {
+        if (client.readyState !== client.OPEN) continue
+        if (!aliveClients.has(client)) {
+          terminateQuietly(client, webCtx.logger)
+          continue
+        }
+        aliveClients.delete(client)
+        try {
+          client.ping()
+        } catch (error) {
+          webCtx.logger.debug('[avenlo-voice] audio client ping failed: %s', errorMessage(error))
+          terminateQuietly(client, webCtx.logger)
+        }
+      }
+    }, AUDIO_WS_HEARTBEAT_INTERVAL_MS)
+    heartbeatTimer.unref()
     const dispose = webCtx.webServer.registerUpgrade({
       path: LIVE_AUDIO_PATH,
       handler: (req, socket, head) => {
         const resolved = resolveUpgradeCall(webCtx, req, registry)
         if ('status' in resolved) { rejectUpgrade(socket, resolved.status, resolved.message); return }
         sockets.handleUpgrade(req, socket, head, (ws) => {
+          aliveClients.add(ws)
+          ws.on('pong', () => { aliveClients.add(ws) })
           ws.on('error', (error) => { webCtx.logger.error(`[avenlo-voice] audio websocket error: ${errorMessage(error)}`) })
           const failAttachment = (error: unknown): void => {
             webCtx.logger.error(`[avenlo-voice] audio attachment failed: ${errorMessage(error)}`)
@@ -718,15 +742,16 @@ function registerAudioUpgrade(webCtx: Context, registry: LiveCallRegistry): void
       },
     })
     return () => {
+      clearInterval(heartbeatTimer)
       dispose()
-      for (const client of sockets.clients) {
-        try { client.terminate() } catch (error) {
-          webCtx.logger.debug('[avenlo-voice] audio client terminate skipped: %s', errorMessage(error))
-        }
-      }
+      for (const client of sockets.clients) terminateQuietly(client, webCtx.logger)
       sockets.close()
     }
   }, 'avenlo-voice audio upgrade')
+}
+
+function terminateQuietly(ws: WebSocket, logger?: Context['logger']): void {
+  try { ws.terminate() } catch (error) { logger?.debug('[avenlo-voice] audio client terminate skipped: %s', errorMessage(error)) }
 }
 
 function closeQuietly(ws: WebSocket, code: number, reason: string, logger?: Context['logger']): void {

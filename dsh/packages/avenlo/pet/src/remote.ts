@@ -140,6 +140,8 @@ declare module '@deepseek-ai/dsh-llm' { interface MessageSourceMap { 'avenlo-pet
 /** 原根Session的桌宠owner控制面，非用户输入明确标注avenlo-pet来源。 */
 export class PetUiRemote extends TypertRemoteService {
   private version = 0
+  private collectionVersion = 0
+  private whisperVersion = 0
   private readonly observers = new Set<() => void>()
   private readonly inputs = new Map<string, { sessionId: SessionId; text: string }>()
   private readonly whispers = new Map<string, { petId: PetId; sessionId: SessionId; imageName: string | undefined }>()
@@ -191,7 +193,12 @@ export class PetUiRemote extends TypertRemoteService {
       }
       return []
     })
-    ctx.effect(() => store.subscribe(() => { this.version++; for (const notify of this.observers) notify() }))
+    ctx.effect(() => store.subscribe((kind) => {
+      if (kind !== 'whisper') this.version++
+      if (kind === 'persisted' || kind === 'runtime') this.collectionVersion++
+      if (kind !== 'work') this.whisperVersion++
+      for (const notify of this.observers) notify()
+    }))
     subscribeAvenloMemoryChanged(ctx, (detail) => {
       const memCtx = ctx.get('avenloMemoryContext') as {
         isTombstoned?: (text: string, scope?: string, options?: { readonly sessionId?: string }) => boolean
@@ -592,19 +599,35 @@ export class PetUiRemote extends TypertRemoteService {
     if (result.agent.session.id !== sessionId || this.root(sessionId) !== result.agent) throw new Error('pet: resolved Agent is not the exact live root session')
     return result.agent
   }
-  private wait(version: number, signal: AbortSignal): Promise<void> {
-    signal.throwIfAborted(); if (version !== this.version) return Promise.resolve()
+  private waitChannel(readVersion: () => number, seen: number, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted()
+    if (seen !== readVersion()) return Promise.resolve()
     return new Promise((resolve, reject) => {
-      const cleanup = () => { this.observers.delete(changed); signal.removeEventListener('abort', aborted) }
-      const changed = () => { cleanup(); resolve() }
+      const cleanup = () => {
+        this.observers.delete(changed)
+        signal.removeEventListener('abort', aborted)
+      }
+      const changed = () => {
+        if (seen === readVersion()) return
+        cleanup()
+        resolve()
+      }
       const aborted = () => {
         cleanup()
         const reason: unknown = signal.reason
         reject(reason instanceof Error ? reason : new Error('pet: stream aborted', { cause: reason }))
       }
-      this.observers.add(changed); signal.addEventListener('abort', aborted, { once: true })
-      if (signal.aborted) aborted(); else if (version !== this.version) changed()
+      this.observers.add(changed)
+      signal.addEventListener('abort', aborted, { once: true })
+      if (signal.aborted) {
+        aborted()
+      } else if (seen !== readVersion()) {
+        changed()
+      }
     })
+  }
+  private wait(version: number, signal: AbortSignal): Promise<void> {
+    return this.waitChannel(() => this.version, version, signal)
   }
   private async hasLoggedRequest(agent: Agent, requestId: string, signal: AbortSignal): Promise<boolean> {
     const query = this.ctx.get('sessionQuery')
@@ -645,9 +668,9 @@ export class PetUiRemote extends TypertRemoteService {
     return (async function* (self: PetUiRemote): AsyncIterable<PetCollectionView> {
       while (true) {
         combined.throwIfAborted()
-        const version = self.version
+        const version = self.collectionVersion
         yield await self.store.readCollectionView(combined)
-        await self.wait(version, combined)
+        await self.waitChannel(() => self.collectionVersion, version, combined)
       }
     })(this)
   }
@@ -663,7 +686,15 @@ export class PetUiRemote extends TypertRemoteService {
     return (async function* (self: PetUiRemote): AsyncIterable<PetView> {
       let version = 0
       const observers = new Set<() => void>()
-      const off = await self.store.subscribePetFresh(id, () => { version++; for (const notify of observers) notify() }, combined)
+      const off = await self.store.subscribePetFresh(
+        id,
+        () => {
+          version++
+          for (const notify of observers) notify()
+        },
+        combined,
+        true,
+      )
       try {
         while (true) {
           combined.throwIfAborted()
@@ -704,12 +735,15 @@ export class PetUiRemote extends TypertRemoteService {
       let hasYielded = false, lastJson = ''
       while (true) {
         combined.throwIfAborted()
-        const version = self.version
+        const version = self.whisperVersion
         const result = await self.store.readPetWhisper(id, combined)
-        if (!result.exists || (hasYielded && result.pending === true)) { await self.wait(version, combined); continue }
+        if (!result.exists || (hasYielded && result.pending === true)) {
+          await self.waitChannel(() => self.whisperVersion, version, combined)
+          continue
+        }
         const nextJson = JSON.stringify(result.value)
         if (!hasYielded || nextJson !== lastJson) { hasYielded = true; lastJson = nextJson; yield result.value }
-        await self.wait(version, combined)
+        await self.waitChannel(() => self.whisperVersion, version, combined)
       }
     })(this)
   }

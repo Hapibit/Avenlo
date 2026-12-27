@@ -1,8 +1,14 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
+import * as fsPromises from 'node:fs/promises'
+import { mkdtemp, mkdir, rm, symlink, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { forwardWebRequest, removeLegacyHostCookies, serveWebDocument } from '../src/web-document.ts'
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const original = await importOriginal<typeof import('node:fs/promises')>()
+  return { ...original, open: vi.fn(original.open) }
+})
 
 const roots: string[] = []
 afterEach(async () => {
@@ -133,4 +139,175 @@ it('applies CSP, supports injectBootReady: false, Range 206/416, .mp3/.wav MIME,
   if (linked) {
     expect((await serveWebDocument(new Request('dsh-app://app/escape/secret.txt'), root)).status).toBe(403)
   }
+})
+
+it('serves HEAD, mid-file/suffix/single-byte 206 Range, 416, directory 404, symlink escape on cached root, and boot-injected HTML parity', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'desktop-web-range-'))
+  const outside = await mkdtemp(join(tmpdir(), 'desktop-web-escape-'))
+  roots.push(root, outside)
+  await mkdir(join(root, 'nested'))
+  const htmlSource = '<html><head><title>App</title></head><body>ok</body></html>'
+  await writeFile(join(root, 'index.html'), htmlSource)
+  const payload = Uint8Array.from({ length: 256 }, (_, i) => i)
+  await writeFile(join(root, 'payload.bin'), payload)
+  await writeFile(join(outside, 'secret.bin'), 'top-secret')
+
+  const headFull = await serveWebDocument(new Request('dsh-app://app/payload.bin', { method: 'HEAD' }), root)
+  expect(headFull.status).toBe(200)
+  expect(headFull.headers.get('accept-ranges')).toBe('bytes')
+  expect(headFull.headers.get('content-length')).toBe('256')
+  expect((await headFull.arrayBuffer()).byteLength).toBe(0)
+
+  const headRange = await serveWebDocument(
+    new Request('dsh-app://app/payload.bin', { method: 'HEAD', headers: { range: 'bytes=10-29' } }),
+    root,
+  )
+  expect(headRange.status).toBe(206)
+  expect(headRange.headers.get('content-length')).toBe('20')
+  expect(headRange.headers.get('content-range')).toBe('bytes 10-29/256')
+  expect((await headRange.arrayBuffer()).byteLength).toBe(0)
+
+  const midRange = await serveWebDocument(
+    new Request('dsh-app://app/payload.bin', { headers: { range: 'bytes=64-127' } }),
+    root,
+  )
+  expect(midRange.status).toBe(206)
+  expect(midRange.headers.get('content-length')).toBe('64')
+  expect(midRange.headers.get('content-range')).toBe('bytes 64-127/256')
+  expect(new Uint8Array(await midRange.arrayBuffer())).toEqual(payload.slice(64, 128))
+
+  const suffixRange = await serveWebDocument(
+    new Request('dsh-app://app/payload.bin', { headers: { range: 'bytes=-16' } }),
+    root,
+  )
+  expect(suffixRange.status).toBe(206)
+  expect(suffixRange.headers.get('content-length')).toBe('16')
+  expect(suffixRange.headers.get('content-range')).toBe('bytes 240-255/256')
+  expect(new Uint8Array(await suffixRange.arrayBuffer())).toEqual(payload.slice(240))
+
+  const singleByte = await serveWebDocument(
+    new Request('dsh-app://app/payload.bin', { headers: { range: 'bytes=0-0' } }),
+    root,
+  )
+  expect(singleByte.status).toBe(206)
+  expect(singleByte.headers.get('content-length')).toBe('1')
+  expect(singleByte.headers.get('content-range')).toBe('bytes 0-0/256')
+  expect(new Uint8Array(await singleByte.arrayBuffer())).toEqual(Uint8Array.from([0]))
+
+  const unsatisfiable = await serveWebDocument(
+    new Request('dsh-app://app/payload.bin', { headers: { range: 'bytes=256-300' } }),
+    root,
+  )
+  expect(unsatisfiable.status).toBe(416)
+  expect(unsatisfiable.headers.get('content-range')).toBe('bytes */256')
+  expect(unsatisfiable.headers.get('content-length')).toBe('0')
+
+  const multiRange = await serveWebDocument(
+    new Request('dsh-app://app/payload.bin', { headers: { range: 'bytes=0-1, 4-5' } }),
+    root,
+  )
+  expect(multiRange.status).toBe(200)
+  expect(new Uint8Array(await multiRange.arrayBuffer())).toEqual(payload)
+
+  expect((await serveWebDocument(new Request('dsh-app://app/nested'), root)).status).toBe(404)
+  expect((await serveWebDocument(new Request('dsh-app://app/payload.bin', { method: 'POST' }), root)).status).toBe(405)
+
+  const injectedGet = await serveWebDocument(new Request('dsh-app://app/'), root)
+  const injectedText = await injectedGet.text()
+  const injectedLen = Buffer.byteLength(injectedText, 'utf8')
+  expect(injectedGet.status).toBe(200)
+  expect(injectedGet.headers.get('content-length')).toBe(String(injectedLen))
+  expect(injectedText).toContain('globalThis.__DSH_BOOT_READY__ = Promise.withResolvers()')
+
+  const injectedHead = await serveWebDocument(new Request('dsh-app://app/index.html', { method: 'HEAD' }), root)
+  expect(injectedHead.status).toBe(200)
+  expect(injectedHead.headers.get('content-length')).toBe(String(injectedLen))
+  expect((await injectedHead.arrayBuffer()).byteLength).toBe(0)
+
+  const injectedRange = await serveWebDocument(
+    new Request('dsh-app://app/index.html', { headers: { range: 'bytes=0-11' } }),
+    root,
+  )
+  expect(injectedRange.status).toBe(206)
+  expect(injectedRange.headers.get('content-range')).toBe(`bytes 0-11/${String(injectedLen)}`)
+  expect(await injectedRange.text()).toBe('<html><head>')
+
+  let linked = true
+  try {
+    await symlink(outside, join(root, 'late-escape'), process.platform === 'win32' ? 'junction' : 'dir')
+  } catch {
+    linked = false
+  }
+  if (linked) {
+    expect((await serveWebDocument(new Request('dsh-app://app/late-escape/secret.bin'), root)).status).toBe(403)
+  }
+})
+
+it('blocks symlink escapes across directory symlink rotation without stale realpath caching', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'desktop-web-rotate-'))
+  roots.push(base)
+  const v1 = join(base, 'v1')
+  const v2 = join(base, 'v2')
+  const app = join(base, 'app')
+  await mkdir(v1)
+  await mkdir(v2)
+  await writeFile(join(v1, 'ok.txt'), 'from-v1')
+  await writeFile(join(v1, 'secret.txt'), 'v1-secret')
+  await writeFile(join(v2, 'ok.txt'), 'from-v2')
+
+  const dirLinkType = process.platform === 'win32' ? 'junction' : 'dir'
+  await symlink(v1, app, dirLinkType)
+
+  const initial = await serveWebDocument(new Request('dsh-app://app/ok.txt'), app)
+  expect(initial.status).toBe(200)
+  expect(await initial.text()).toBe('from-v1')
+
+  await rm(app, { recursive: true, force: true })
+  await symlink(v2, app, dirLinkType)
+  await symlink(v1, join(v2, 'leak-dir'), dirLinkType)
+
+  const escapedViaDir = await serveWebDocument(new Request('dsh-app://app/leak-dir/secret.txt'), app)
+  expect(escapedViaDir.status).toBe(403)
+
+  let fileLinked = true
+  try {
+    await symlink(join(v1, 'secret.txt'), join(v2, 'leak.txt'), 'file')
+  } catch {
+    fileLinked = false
+  }
+  if (fileLinked) {
+    const escapedViaFile = await serveWebDocument(new Request('dsh-app://app/leak.txt'), app)
+    expect(escapedViaFile.status).toBe(403)
+  }
+
+  const rotated = await serveWebDocument(new Request('dsh-app://app/ok.txt'), app)
+  expect(rotated.status).toBe(200)
+  expect(await rotated.text()).toBe('from-v2')
+})
+
+it('returns RFC 9110 416 when a file is truncated below Range start between stat and read', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'desktop-web-trunc-'))
+  roots.push(root)
+  const filePath = join(root, 'shrinking.bin')
+  await writeFile(filePath, Uint8Array.from({ length: 128 }, (_, i) => i))
+
+  const realOpen = (await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')).open
+  vi.mocked(fsPromises.open).mockImplementationOnce(async (...args) => {
+    const fh = await realOpen(...args)
+    const realRead = fh.read.bind(fh)
+    vi.spyOn(fh, 'read').mockImplementationOnce(async (...readArgs) => {
+      await truncate(filePath, 16)
+      return await (realRead as (...params: unknown[]) => ReturnType<typeof fh.read>)(...readArgs)
+    })
+    return fh
+  })
+
+  const response = await serveWebDocument(
+    new Request('dsh-app://app/shrinking.bin', { headers: { range: 'bytes=64-95' } }),
+    root,
+  )
+  expect(response.status).toBe(416)
+  expect(response.headers.get('content-length')).toBe('0')
+  expect(response.headers.get('content-range')).toBe('bytes */16')
+  expect((await response.arrayBuffer()).byteLength).toBe(0)
 })

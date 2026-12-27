@@ -274,7 +274,9 @@ export class DesktopHostProcess {
     this.readyReject = reject
   })
   private exitPromise: Promise<void> | undefined
-  private stderr = ''
+  private stderrChunks: string[] = []
+  private stderrHead = 0
+  private stderrChars = 0
   private failureReported = false
   private stopping = false
   private shutdownCompleted = false
@@ -329,7 +331,7 @@ export class DesktopHostProcess {
     })
     this.child = child
     child.stderr?.setEncoding('utf8')
-    child.stderr?.on('data', (chunk: string) => { this.stderr = (this.stderr + chunk).slice(-MAX_HOST_DIAGNOSTIC_CHARS) })
+    child.stderr?.on('data', (chunk: string) => { this.appendStderr(chunk) })
     child.stdout?.pipe(process.stdout)
     const receivers = channels.map(channel => channel.attach(child, {
       fail: (error) => { this.fail(error) },
@@ -394,7 +396,8 @@ export class DesktopHostProcess {
     child.once('error', (error) => { this.fail(error) })
     this.exitPromise = new Promise<void>((resolve) => {
       child.once('close', (code) => {
-        const suffix = this.stderr.trim() === '' ? '' : `: ${this.stderr.trim()}`
+        const stderrTail = this.readStderrTail().trim()
+        const suffix = stderrTail === '' ? '' : `: ${stderrTail}`
         if (code !== 0 && code !== null) this.fail(new Error(`dsh desktop host exited with ${String(code)}${suffix}`))
         else this.fail(new Error(`dsh desktop host stopped${suffix}`))
         resolve()
@@ -508,6 +511,53 @@ export class DesktopHostProcess {
       // This diagnostic reaches expandable UI; arbitrary plugin stderr can contain credentials.
       throw new DesktopHostUncleanExitError(`desktop update: Host did not complete graceful task teardown (exit ${String(child.exitCode)}, signal ${String(child.signalCode)}, shutdown acknowledged ${String(this.shutdownCompleted)}, graceful deadline exceeded ${String(!graceful)})`)
     }
+  }
+
+  private sliceStderrTail(text: string): string {
+    const sliced = text.length > MAX_HOST_DIAGNOSTIC_CHARS
+      ? text.slice(-MAX_HOST_DIAGNOSTIC_CHARS)
+      : text
+    if (sliced.length === 0) return sliced
+    const firstCode = sliced.charCodeAt(0)
+    if (firstCode >= 0xdc00 && firstCode <= 0xdfff) {
+      return sliced.slice(1)
+    }
+    return sliced
+  }
+
+  private appendStderr(chunk: string): void {
+    if (chunk.length === 0) return
+    if (chunk.length >= MAX_HOST_DIAGNOSTIC_CHARS) {
+      const tail = this.sliceStderrTail(chunk)
+      this.stderrChunks = [tail]
+      this.stderrHead = 0
+      this.stderrChars = tail.length
+      return
+    }
+    this.stderrChunks.push(chunk)
+    this.stderrChars += chunk.length
+    while (this.stderrHead < this.stderrChunks.length) {
+      const headChunk = this.stderrChunks[this.stderrHead]
+      if (headChunk === undefined || this.stderrChars - headChunk.length < MAX_HOST_DIAGNOSTIC_CHARS) break
+      this.stderrChars -= headChunk.length
+      this.stderrChunks[this.stderrHead] = ''
+      this.stderrHead += 1
+    }
+    if (this.stderrHead >= 64 && this.stderrHead * 2 >= this.stderrChunks.length) {
+      this.stderrChunks = this.stderrChunks.slice(this.stderrHead)
+      this.stderrHead = 0
+    }
+  }
+
+  private readStderrTail(): string {
+    if (this.stderrChars === 0) return ''
+    const joined = this.stderrHead === 0
+      ? this.stderrChunks.join('')
+      : this.stderrChunks.slice(this.stderrHead).join('')
+    if (joined.length > MAX_HOST_DIAGNOSTIC_CHARS) {
+      return this.sliceStderrTail(joined)
+    }
+    return joined
   }
 
   private fail(error: Error): void {

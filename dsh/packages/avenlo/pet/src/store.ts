@@ -6,7 +6,7 @@ import type { Session, SessionEvent, UserMessage } from '@deepseek-ai/dsh-sessio
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { PetAssets } from './assets.ts'
 import { resolveLimits } from './config.ts'
-import { openPetCoreDb, PetCoreDb, runSerializedForPetDb } from './core-db-client.ts'
+import { openPetCoreDb, PetCoreDb, runSerializedForPetDb, type PetCoreDbVersionStamp } from './core-db-client.ts'
 import { pickDefined } from './shared.ts'
 import type { AvenloCoreDbPort } from './service-contracts.ts'
 import {
@@ -48,40 +48,23 @@ import {
   writePetStatePayload,
 } from './store-persistence.ts'
 import {
-  PetWorkTracker,
-  applyExternalReconcile,
-  applyRuntimeMoodLabel,
-  applyStartupGreetingIfEligible,
-  assertImportAppearanceCandidateBudget,
-  buildGrowthTransitionState,
-  buildNextSurfacedDigestState,
-  claimRuntimeUserInteraction,
-  collectionReferencesAppearance,
-  createPetRuntime,
-  dispatchRuntimePlayback,
-  isRuntimeUserSleeping,
-  prepareExternalReconcile,
-  projectCachedCollectionView,
-  projectCachedDesktopInteraction,
-  projectCandidateView,
-  projectPendingCandidateView,
-  projectCatalogForRuntime,
-  projectRuntimeView,
-  recordRuntimePetInteraction,
-  replacePending,
-  reportRuntimePlayback,
-  resolveCollectionTargetPetId,
-  resolveOptionalRuntimePetId,
-  stageAddedPetCollection,
-  stageRemovedPetCollection,
-  teardownRemovedRuntime,
-  type Pending,
-  type PetRuntime,
+  PetWorkTracker, applyExternalReconcile, applyRuntimeMoodLabel, applyStartupGreetingIfEligible,
+  assertImportAppearanceCandidateBudget, buildGrowthTransitionState, buildNextSurfacedDigestState,
+  claimRuntimeUserInteraction, collectionReferencesAppearance, createPetRuntime, dispatchRuntimePlayback,
+  isRuntimeUserSleeping, prepareExternalReconcile, projectCachedCollectionView, projectCachedDesktopInteraction,
+  projectCandidateView, projectPendingCandidateView, projectCatalogForRuntime, recordRuntimePetInteraction,
+  replacePending, reportRuntimePlayback, resolveCollectionTargetPetId, resolveOptionalRuntimePetId,
+  stageAddedPetCollection, stageRemovedPetCollection, teardownRemovedRuntime, type Pending, type PetRuntime,
 } from './store-runtime-views.ts'
+import {
+  PetStoreViewNotifier, buildPetWhisperReadResult, evaluateExternalPetRefresh,
+  type PetStoreChangeKind, type PetWhisperReadResult,
+} from './store-view-helpers.ts'
 import type { PetWorkState } from './work.ts'
 
 export { extractPetChatReplyText } from './store-text-helpers.ts'
 export { PET_OWNER_SESSION } from './store-whisper-chat.ts'
+export type { PetStoreChangeKind } from './store-view-helpers.ts'
 
 const terminal = ['ended', 'failed', 'cancelled'] as const
 
@@ -99,15 +82,16 @@ export class PetStore {
   private readonly whispers: PetWhisperCoordinator<PetRuntime>
   private readonly chatState: PetChatStateTracker
   private readonly workTracker: PetWorkTracker
+  private readonly viewNotifier: PetStoreViewNotifier
   private readonly unsubscribeDomain: () => void
   private disposed = false
   private closing = false
   private closeTask: Promise<void> | undefined
-  private readonly observers = new Set<() => void>()
   private readonly operations = new Set<Promise<unknown>>()
   private readonly assets: PetAssets
   private readonly sync: PetRefreshController
   private persistedPayload: string
+  private persistedStamp: PetCoreDbVersionStamp | undefined
   /** Validated capacity and size limits for this store instance. */
   readonly limits: PetLimits
 
@@ -132,7 +116,7 @@ export class PetStore {
       peekRuntime: petId => this.runtimes.get(petId),
       entries: () => this.runtimes.entries(),
       values: () => this.runtimes.values(),
-      onWhisperChanged: (runtime) => { this.changedWhisper(runtime) },
+      onWhisperChanged: (runtime) => { this.viewNotifier.changedWhisper(runtime) },
       scheduleDeferredRemoval: (run) => {
         const task = Promise.resolve().then(run)
         this.operations.add(task)
@@ -144,16 +128,17 @@ export class PetStore {
     this.workTracker = new PetWorkTracker({
       isActive,
       assertLive,
-      onWorkChanged: () => { this.changedWork() },
+      onWorkChanged: () => { this.viewNotifier.changedWork(this.runtimes.values()) },
     })
+    this.viewNotifier = new PetStoreViewNotifier(() => this.workTracker.entries(), this.limits.maxSnapshotBytes)
     this.sync = new PetRefreshController({
       isActive,
       readPayload: () => readPetStatePayload(this.coreDb),
       persistedPayload: () => this.persistedPayload,
       runRefresh: (signal, onReadPayload) => this.refreshFromDb(signal, onReadPayload),
       onFirstFailure: () => {
-        for (const runtime of this.runtimes.values()) this.notify(runtime.observers)
-        this.notify(this.observers)
+        for (const runtime of this.runtimes.values()) this.viewNotifier.notifyRuntime(runtime.observers)
+        this.viewNotifier.notifyStore('persisted')
       },
     })
     this.unsubscribeDomain = this.coreDb.subscribeDomainChanged((event) => {
@@ -164,8 +149,9 @@ export class PetStore {
       if (appearance === undefined) throw new Error('pet: missing loaded appearance')
       this.runtimes.set(id, createPetRuntime(state, appearance, this.limits))
     }
-    this.assertCollectionBudget(collection)
-    for (const runtime of this.runtimes.values()) this.assertBudget(this.runtimeView(runtime))
+    assertPetCollectionBudget(buildCollectionSummary(collection), this.limits.maxSnapshotBytes)
+    for (const runtime of this.runtimes.values()) this.runtimeView(runtime)
+    this.persistedStamp = this.coreDb.captureVersionStamp()
   }
 
   /**
@@ -208,35 +194,36 @@ export class PetStore {
     }
   }
 
-  private live(): void { if (this.disposed || this.closing) throw new Error('pet store disposed or closing') }
-  private notify(observers: ReadonlySet<() => void>): void {
-    for (const observer of [...observers]) {
-      try { observer() }
-      catch (_error) { process.emitWarning('pet: observer callback failed') }
-    }
+  private live(): void {
+    if (this.disposed || this.closing) throw new Error('pet store disposed or closing')
+  }
+  private isPersistedPayloadFresh(): boolean {
+    return !this.sync.hasFailure() && this.persistedStamp !== undefined && this.coreDb.isVersionStampCurrent(this.persistedStamp)
   }
   private async refreshFromDb(signal: AbortSignal, onReadPayload?: (payload: string) => void): Promise<void> {
     await this.locked(signal, () => {}, onReadPayload)
   }
   private needsPetRefresh(petId: PetId): boolean {
     this.live()
+    if (this.isPersistedPayloadFresh()) return false
     const payload = this.sync.readCurrentPayload()
-    if (payload === this.persistedPayload) return false
+    if (payload === this.persistedPayload) {
+      this.persistedStamp = this.coreDb.captureVersionStamp()
+      return false
+    }
     this.sync.requestRefresh()
-    let collection: PetCollectionRead
-    try { collection = parseCollection(JSON.parse(payload), this.limits) }
-    catch (error) { throw new Error('pet: invalid external state', { cause: error }) }
-    this.assertCollectionBudget(collection.state)
-    const runtime = this.runtimes.get(petId), current = collection.state.pets[petId]
-    return runtime === undefined || current === undefined || JSON.stringify(runtime.state) !== JSON.stringify(current)
+    return evaluateExternalPetRefresh(payload, this.limits, this.runtimes, petId)
   }
   private requireFreshCollection(): void {
     this.live()
+    if (this.isPersistedPayloadFresh()) return
     const payload = this.sync.readCurrentPayload()
-    if (payload !== this.persistedPayload) {
-      this.sync.requestRefresh()
-      throw new Error('pet: external collection state stale; refresh pending')
+    if (payload === this.persistedPayload) {
+      this.persistedStamp = this.coreDb.captureVersionStamp()
+      return
     }
+    this.sync.requestRefresh()
+    throw new Error('pet: external collection state stale; refresh pending')
   }
   private runtime(petId: PetId): PetRuntime {
     this.live()
@@ -252,10 +239,9 @@ export class PetStore {
    * @param listener 本Store变化通知。
    * @returns 退订函数。
    */
-  subscribe(listener: () => void): () => void {
+  subscribe(listener: (kind: PetStoreChangeKind) => void): () => void {
     this.live()
-    this.observers.add(listener)
-    return () => { this.observers.delete(listener) }
+    return this.viewNotifier.subscribeStore(listener)
   }
   /**
    * Subscribe to state changes for one selected pet.
@@ -264,24 +250,21 @@ export class PetStore {
    * @returns 退订函数。
    */
   subscribePet(petId: PetId, listener: () => void): () => void {
-    return this.observePet(this.runtime(petId), listener)
-  }
-  private observePet(runtime: PetRuntime, listener: () => void): () => void {
-    runtime.observers.add(listener)
-    return () => { runtime.observers.delete(listener) }
+    return this.viewNotifier.observeRuntime(this.runtime(petId), listener)
   }
   /**
    * Subscribe after obtaining a refreshed snapshot of the selected pet.
    * @param petId 目标宠物。
    * @param listener 状态变化通知。
    * @param signal 取消信号。
+   * @param ignoreWhisper 是否忽略纯短句（whisper）内存通知。
    * @returns 已同步宠物的退订函数。
    */
-  async subscribePetFresh(petId: PetId, listener: () => void, signal: AbortSignal): Promise<() => void> {
+  async subscribePetFresh(petId: PetId, listener: () => void, signal: AbortSignal, ignoreWhisper = false): Promise<() => void> {
     return this.locked(signal, () => {
       const runtime = this.runtimes.get(petId)
       if (runtime === undefined) throw new Error('pet: unknown or removed pet')
-      return this.observePet(runtime, listener)
+      return this.viewNotifier.observeRuntime(runtime, listener, ignoreWhisper)
     })
   }
   /**
@@ -291,10 +274,13 @@ export class PetStore {
    * @returns 同步后的视图，已删除时返回 null。
    */
   async readPetView(petId: PetId, signal: AbortSignal): Promise<PetView | null> {
-    return this.locked(signal, () => {
-      const runtime = this.runtimes.get(petId)
-      return runtime === undefined ? null : this.runtimeView(runtime)
-    })
+    signal.throwIfAborted()
+    this.live()
+    const read = (): PetView | null => {
+      const rt = this.runtimes.get(petId)
+      return rt === undefined ? null : this.runtimeView(rt)
+    }
+    return this.isPersistedPayloadFresh() ? read() : this.locked(signal, read)
   }
   /**
    * Retire the matching renderer lease for the selected pet.
@@ -312,16 +298,14 @@ export class PetStore {
    * @param signal 取消信号。
    * @returns 宠物存在状态及同步后的短句。
    */
-  async readPetWhisper(
-    petId: PetId, signal: AbortSignal,
-  ): Promise<{ exists: false } | { exists: true; value: PetWhisperView | null; pending?: boolean }> {
-    return this.locked(signal, () => {
+  async readPetWhisper(petId: PetId, signal: AbortSignal): Promise<PetWhisperReadResult> {
+    signal.throwIfAborted()
+    this.live()
+    const read = (): PetWhisperReadResult => {
       const runtime = this.runtimes.get(petId)
-      if (runtime === undefined) return { exists: false }
-      const value = this.whispers.runtimeWhisper(runtime)
-      const pending = value === null && runtime.whisper !== undefined && runtime.whisper.result === undefined
-      return { exists: true, value, ...(pending ? { pending: true } : {}) }
-    })
+      return buildPetWhisperReadResult(runtime, runtime === undefined ? null : this.whispers.runtimeWhisper(runtime))
+    }
+    return this.isPersistedPayloadFresh() ? read() : this.locked(signal, read)
   }
   /** 等待本Store拥有的持久操作收口；调用方先中止操作生命周期。 */
   async idle(): Promise<void> { while (this.operations.size > 0) await Promise.allSettled([...this.operations]) }
@@ -332,31 +316,14 @@ export class PetStore {
     this.unsubscribeDomain()
     this.sync.abort(new Error('pet store closing'))
     for (const runtime of this.runtimes.values()) this.whispers.clearWhisper(runtime, 'deferred')
-    this.closeTask = (async () => { await this.idle(); this.dispose() })()
+    this.closeTask = (async () => {
+      await this.idle()
+      this.dispose()
+    })()
     return this.closeTask
   }
-  private changedPet(runtime: PetRuntime): void {
-    this.assertBudget(this.runtimeView(runtime))
-    this.notify(runtime.observers)
-    this.notify(this.observers)
-  }
-  private changedWork(): void {
-    let unavailable = false
-    for (const runtime of this.runtimes.values()) {
-      try { this.runtimeView(runtime) }
-      catch (error) {
-        if (!(error instanceof Error) || error.message !== 'pet: work view byte limit') throw error
-        unavailable = true
-      }
-    }
-    for (const runtime of this.runtimes.values()) this.notify(runtime.observers)
-    this.notify(this.observers)
-    if (unavailable) process.emitWarning('pet: work view byte limit')
-  }
-  private changedCollection(): void { this.notify(this.observers) }
-  private changedWhisper(runtime: PetRuntime): void {
-    this.notify(runtime.observers)
-    this.notify(this.observers)
+  private changedPet(runtime: PetRuntime, kind: 'runtime' | 'persisted' = 'runtime'): PetView {
+    return this.viewNotifier.changedPet(runtime, kind)
   }
 
   /**
@@ -649,17 +616,8 @@ export class PetStore {
     this.whispers.observeWhisperSessionEvent(session, event)
   }
 
-  private assertBudget(view: PetView): void {
-    assertPetViewBudget(view, this.limits.maxSnapshotBytes)
-  }
-  private assertWriteBudget(view: PetView, workEnabled: boolean): void {
-    assertPetWriteBudget(view, workEnabled, this.limits.maxSnapshotBytes)
-  }
-  private assertCollectionBudget(collection: PetCollectionState): void {
-    assertPetCollectionBudget(buildCollectionSummary(collection), this.limits.maxSnapshotBytes)
-  }
   private runtimeView(runtime: PetRuntime): PetView {
-    return projectRuntimeView(runtime, this.workTracker.entries(), this.limits.maxSnapshotBytes)
+    return this.viewNotifier.runtimeView(runtime)
   }
   private candidateView(runtime: PetRuntime, next: PetState, appearance: ValidatedAppearance | null): PetView {
     return projectCandidateView(runtime, next, appearance, this.workTracker.entries(), this.limits.maxSnapshotBytes)
@@ -708,9 +666,13 @@ export class PetStore {
   async readCollectionView(signal: AbortSignal): Promise<PetCollectionView> {
     signal.throwIfAborted()
     this.live()
+    if (this.isPersistedPayloadFresh()) return buildCollectionSummary(this.collection)
     if (!this.sync.hasFailure()) {
       const payload = readPetStatePayload(this.coreDb)
-      if (payload === this.persistedPayload) return buildCollectionSummary(this.collection)
+      if (payload === this.persistedPayload) {
+        this.persistedStamp = this.coreDb.captureVersionStamp()
+        return buildCollectionSummary(this.collection)
+      }
     }
     return this.locked(signal, () => buildCollectionSummary(this.collection))
   }
@@ -736,7 +698,7 @@ export class PetStore {
         await this.persistCollection(staged.serialized, staged.committed.state)
       } catch (error) { staged.runtime.playback.dispose(); throw error }
       this.runtimes.set(staged.petId, staged.runtime)
-      this.changedCollection()
+      this.viewNotifier.changedCollection()
       return { petId: staged.petId, collection: buildCollectionSummary(this.collection) }
     })
   }
@@ -768,9 +730,9 @@ export class PetStore {
         await this.persistCollection(staged.serialized, staged.committed.state)
         teardownRemovedRuntime(runtime, (rt, removal) => { this.whispers.clearWhisper(rt, removal) })
         this.runtimes.delete(id)
-        this.notify(runtime.observers)
+        this.viewNotifier.notifyRuntime(runtime.observers)
         runtime.observers.clear()
-        this.changedCollection()
+        this.viewNotifier.changedCollection()
         return buildCollectionSummary(this.collection)
       } finally { runtime.writing = false }
     }))
@@ -778,6 +740,7 @@ export class PetStore {
   private async reconcile(collection: PetCollectionRead, payloadJson: string, signal: AbortSignal): Promise<void> {
     if (payloadJson === this.persistedPayload) {
       this.sync.clearFailure()
+      this.persistedStamp = this.coreDb.captureVersionStamp()
       return
     }
     const changed = await prepareExternalReconcile({
@@ -792,6 +755,7 @@ export class PetStore {
     })
     this.collection = collection.state
     this.persistedPayload = payloadJson
+    this.persistedStamp = this.coreDb.captureVersionStamp()
     this.sync.clearFailure()
     const { removedRuntimes, updatedRuntimes } = applyExternalReconcile({
       collection: collection.state,
@@ -800,9 +764,7 @@ export class PetStore {
       clearWhisper: (runtime, removal) => { this.whispers.clearWhisper(runtime, removal) },
       invalidate: (runtime) => { this.invalidate(runtime) },
     })
-    for (const runtime of removedRuntimes) { this.notify(runtime.observers); runtime.observers.clear() }
-    for (const runtime of updatedRuntimes) this.notify(runtime.observers)
-    this.changedCollection()
+    this.viewNotifier.notifyReconciled(removedRuntimes, updatedRuntimes)
   }
   private async locked<T>(
     signal: AbortSignal,
@@ -841,6 +803,7 @@ export class PetStore {
     if (current.revision !== expected) throw new Error('pet: revision conflict')
   }
   private invalidate(runtime: PetRuntime): void {
+    this.viewNotifier.clearStaged(runtime)
     if (runtime.command) runtime.playback.requestCancel(runtime.command, 'renderer-invalidated')
     this.whispers.clearWhisper(runtime, 'deferred')
     runtime.generation++
@@ -851,6 +814,7 @@ export class PetStore {
     writePetStatePayload(this.coreDb, state.revision, payload, this.persistedPayload)
     this.persistedPayload = payload
     this.collection = state
+    this.persistedStamp = this.coreDb.captureVersionStamp()
     this.coreDb.notifyDomainChanged('pet', { revision: state.revision })
     return Promise.resolve()
   }
@@ -859,10 +823,12 @@ export class PetStore {
     collection: PetCollectionRead, preparedLease?: Pending,
   ): Promise<PetView> {
     const valid = parseState(next, this.limits)
-    this.assertWriteBudget(this.candidateView(runtime, valid, appearance), valid.profile.workEnabled); signal.throwIfAborted(); this.live()
+    assertPetWriteBudget(this.candidateView(runtime, valid, appearance), valid.profile.workEnabled, this.limits.maxSnapshotBytes)
+    signal.throwIfAborted()
+    this.live()
     const root = { format: 2, revision: collection.state.revision, pets: { ...collection.rawPets, [petId]: valid } }
     const committed = parseCollection(root, this.limits)
-    this.assertCollectionBudget(committed.state)
+    assertPetCollectionBudget(buildCollectionSummary(committed.state), this.limits.maxSnapshotBytes)
     const serialized = JSON.stringify(root) + '\n'
     runtime.writing = true
     try {
@@ -873,7 +839,7 @@ export class PetStore {
         : preparedLease.revoked || runtime.pending !== preparedLease
       runtime.state = valid; runtime.appearance = appearance; replacePending(runtime)
       if (invalidates) this.invalidate(runtime)
-      this.changedPet(runtime); return this.runtimeView(runtime)
+      return this.changedPet(runtime, 'persisted')
     } finally { runtime.writing = false }
   }
   private async prepare(
@@ -888,19 +854,21 @@ export class PetStore {
     next.revision = current.revision + 1
     const valid = parseState(next, this.limits)
     const appearance = valid.appearance === null ? null : await this.assets.load(valid.appearance.id, valid.appearance.version)
-    this.assertWriteBudget(this.candidateView(runtime, valid, appearance), valid.profile.workEnabled); signal.throwIfAborted(); this.live()
+    assertPetWriteBudget(this.candidateView(runtime, valid, appearance), valid.profile.workEnabled, this.limits.maxSnapshotBytes)
+    signal.throwIfAborted()
+    this.live()
     if (!changing) return this.commit(petId, runtime, valid, appearance, signal, collection)
     const selection = valid.appearance
     if (appearance === null || selection === null) throw new Error('pet: changed appearance selection required')
     const requestId = randomUUID()
-    this.assertBudget(projectPendingCandidateView({
+    assertPetViewBudget(projectPendingCandidateView({
       runtime,
       preview: appearance,
       appearanceRevision: selection.revision,
       work: this.workTracker.entries(),
       maxSnapshotBytes: this.limits.maxSnapshotBytes,
       requestId,
-    }))
+    }), this.limits.maxSnapshotBytes)
     const releaseAsset = await this.assets.holdCandidate(appearance.id, appearance.version)
     if (signal.aborted || this.disposed || this.closing) {
       releaseAsset()
@@ -910,7 +878,8 @@ export class PetStore {
     const pending: Pending = { requestId, expected: current.revision, next: { ...valid, appearance: selection },
       appearance, origin, phase: 'prepared', revoked: false, releaseAsset }
     replacePending(runtime, pending)
-    this.invalidate(runtime); this.changedPet(runtime); return this.runtimeView(runtime)
+    this.invalidate(runtime)
+    return this.changedPet(runtime)
   }
 
   /**
@@ -1179,7 +1148,11 @@ export class PetStore {
     return this.withPreparedPet(petId, signal, (id, runtime) => this.lockedFor(id, runtime, signal, async (current, collection) => {
       const pending = runtime.pending
       if (!pending || pending.requestId !== requestId) throw new Error('pet: unknown pending request')
-      if (!success) { replacePending(runtime); this.invalidate(runtime); this.changedPet(runtime); return this.runtimeView(runtime) }
+      if (!success) {
+        replacePending(runtime)
+        this.invalidate(runtime)
+        return this.changedPet(runtime)
+      }
       this.compare(current, pending.expected)
       const generation = runtime.generation
       const checked = await this.assets.load(pending.appearance.id, pending.appearance.version)
@@ -1353,9 +1326,9 @@ export class PetStore {
     if (session !== null) text(session, 128)
     if (generation !== runtime.generation || runtime.pending) throw new Error('pet: stale renderer generation or pending appearance')
     if (!runtime.appearance) throw new Error('pet: no confirmed appearance')
-    runtime.ready = true; this.changedPet(runtime)
+    runtime.ready = true
     return applyStartupGreetingIfEligible({
-      view: this.runtimeView(runtime),
+      view: this.changedPet(runtime),
       petId: id,
       runtime,
       startupGreetedPets: this.startupGreetedPets,
@@ -1383,7 +1356,8 @@ export class PetStore {
       // writer已开始的事务仍拥有准入门；撤销公开候选也不能让旧形态在提交期间重新ready/play。
       if (runtime.pending?.phase === 'committing') runtime.pending.revoked = true
       else replacePending(runtime)
-      this.invalidate(runtime); this.changedPet(runtime)
+      this.invalidate(runtime)
+      return this.changedPet(runtime)
     }
     return this.runtimeView(runtime)
   }
@@ -1429,8 +1403,7 @@ export class PetStore {
   stopFor(petId: PetId): PlaybackRecord | null {
     const runtime = this.runtime(petId)
     if (runtime.command) runtime.playback.requestCancel(runtime.command, 'user-stop')
-    this.changedPet(runtime)
-    return this.runtimeView(runtime).command
+    return this.changedPet(runtime).command
   }
   /**
    * Record a playback receipt through the single-pet entry point.
@@ -1486,7 +1459,7 @@ export class PetStore {
       runtime.observers.clear()
     }
     this.runtimes.clear()
-    this.observers.clear()
+    this.viewNotifier.dispose()
     this.whispers.dispose()
     this.chatState.dispose()
     if (this.ownsDb) this.coreDb.close()

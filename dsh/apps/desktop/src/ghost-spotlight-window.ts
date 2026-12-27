@@ -54,6 +54,9 @@ export interface GhostSpotlightHandle {
   dispose(): void
 }
 
+const isSameRectangle = (a: Rectangle | null, b: Rectangle): boolean =>
+  a !== null && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
+
 /**
  * Create a lazy, non-focusable, click-through Ghost Spotlight window controller.
  */
@@ -83,6 +86,8 @@ export function createGhostSpotlight(options: GhostSpotlightOptions = {}): Ghost
   let win32StylesApplied = false
   let rippleSeq = 0
   let lastBounds: Rectangle | null = null
+  let lastAppliedPhysicalBounds: Rectangle | null = null
+  let lastAppliedDipBounds: Rectangle | null = null
   let lastPushedViewState: GhostSpotlightViewState | undefined
   let idleDisposeTimer: ReturnType<typeof setTimeout> | undefined
   let annotationTimer: ReturnType<typeof setTimeout> | undefined
@@ -142,6 +147,8 @@ export function createGhostSpotlight(options: GhostSpotlightOptions = {}): Ghost
     loaded = false
     shownForCurrentLoad = false
     win32StylesApplied = false
+    lastAppliedPhysicalBounds = null
+    lastAppliedDipBounds = null
     lastPushedViewState = undefined
     if (!active.isDestroyed()) {
       runDesktopTeardown('spotlight-idle-destroy', () => {
@@ -192,6 +199,8 @@ export function createGhostSpotlight(options: GhostSpotlightOptions = {}): Ghost
 
     loaded = false
     shownForCurrentLoad = false
+    lastAppliedPhysicalBounds = null
+    lastAppliedDipBounds = null
     lastPushedViewState = undefined
     const created = createWin({
       x: 0,
@@ -237,8 +246,14 @@ export function createGhostSpotlight(options: GhostSpotlightOptions = {}): Ghost
     const resetWindowState = (targetWin: SpotlightWindowLike): void => {
       if (win !== targetWin) return
       clearPointer(); clearAnnotationTimer(); clearDryRunTimer(); clearIdleDisposeTimer()
-      win = undefined; loaded = false; shownForCurrentLoad = false
-      win32StylesApplied = false; lastPushedViewState = undefined; visible = false
+      win = undefined
+      loaded = false
+      shownForCurrentLoad = false
+      win32StylesApplied = false
+      lastAppliedPhysicalBounds = null
+      lastAppliedDipBounds = null
+      lastPushedViewState = undefined
+      visible = false
     }
     const teardownFailedWindow = (): void => {
       resetWindowState(created)
@@ -284,6 +299,8 @@ export function createGhostSpotlight(options: GhostSpotlightOptions = {}): Ghost
     clearDryRunTimer()
     visible = false
     shownForCurrentLoad = false
+    lastAppliedPhysicalBounds = null
+    lastAppliedDipBounds = null
     pendingViewState = { visible: false, phase, ...(label === undefined ? {} : { label }) }
     if (disposed || win === undefined || win.isDestroyed()) {
       clearIdleDisposeTimer()
@@ -341,19 +358,36 @@ export function createGhostSpotlight(options: GhostSpotlightOptions = {}): Ghost
       const layout = resolveOverlayWindowLayout(dipTarget, dipPoint, normalized)
       lastBounds = layout.dipBounds
       const physicalBounds = computeSpotlightPhysicalBounds(spannedRect, layout.dipBounds, screenApi, dipWin, dipTarget)
-      const positionedViaWin32 = platform === 'win32'
-        && positionSpotlightWin32(windowRef, physicalBounds, loadKoffiFn, platform, arch, hasExplicitLoader)
-      let usedFallbackPlacement = false
-      if (!positionedViaWin32 && typeof windowRef.setBounds === 'function') {
-        windowRef.setBounds(layout.dipBounds)
-        usedFallbackPlacement = true
-      }
-      if (!positionedViaWin32 && typeof windowRef.setAlwaysOnTop === 'function') {
-        windowRef.setAlwaysOnTop(true, platform === 'darwin' ? 'floating' : 'screen-saver')
-        usedFallbackPlacement = true
-      }
-      if (platform === 'win32' && (usedFallbackPlacement || !win32StylesApplied)) {
-        win32StylesApplied = applySpotlightWin32Styles(windowRef, loadKoffiFn, platform, arch, hasExplicitLoader)
+      const boundsUnchanged = visible
+        && (platform !== 'win32' || win32StylesApplied)
+        && (platform === 'win32'
+          ? isSameRectangle(lastAppliedPhysicalBounds, physicalBounds)
+          : isSameRectangle(lastAppliedDipBounds, layout.dipBounds))
+      if (!boundsUnchanged) {
+        const positionedViaWin32 = platform === 'win32'
+          && positionSpotlightWin32(windowRef, physicalBounds, loadKoffiFn, platform, arch, hasExplicitLoader)
+        let usedFallbackPlacement = false
+        if (!positionedViaWin32 && typeof windowRef.setBounds === 'function') {
+          windowRef.setBounds(layout.dipBounds)
+          usedFallbackPlacement = true
+        }
+        if (!positionedViaWin32 && typeof windowRef.setAlwaysOnTop === 'function') {
+          windowRef.setAlwaysOnTop(true, platform === 'darwin' ? 'floating' : 'screen-saver')
+          usedFallbackPlacement = true
+        }
+        if (platform === 'win32' && (usedFallbackPlacement || !win32StylesApplied)) {
+          win32StylesApplied = applySpotlightWin32Styles(windowRef, loadKoffiFn, platform, arch, hasExplicitLoader)
+        }
+        if (positionedViaWin32) {
+          lastAppliedPhysicalBounds = physicalBounds
+          lastAppliedDipBounds = layout.dipBounds
+        } else if (usedFallbackPlacement) {
+          lastAppliedPhysicalBounds = null
+          lastAppliedDipBounds = layout.dipBounds
+        } else {
+          lastAppliedPhysicalBounds = null
+          lastAppliedDipBounds = null
+        }
       }
       visible = true
       if (normalized.ripple) {
@@ -441,6 +475,8 @@ export function createGhostSpotlight(options: GhostSpotlightOptions = {}): Ghost
       const active = win
       win = undefined
       loaded = false
+      lastAppliedPhysicalBounds = null
+      lastAppliedDipBounds = null
       lastPushedViewState = undefined
       if (active !== undefined && !active.isDestroyed()) {
         runDesktopTeardown('spotlight-dispose-destroy', () => {

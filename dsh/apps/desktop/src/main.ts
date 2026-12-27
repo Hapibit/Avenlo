@@ -8,7 +8,7 @@ import { isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   app,
-  BrowserWindow,
+  type BrowserWindow,
   nativeTheme,
   powerMonitor,
   protocol,
@@ -441,9 +441,11 @@ async function main(): Promise<void> {
 
   const publishChannel = (state: DesktopChannelState): DesktopChannelState => {
     channelState = state
-    for (const window of BrowserWindow.getAllWindows()) {
+    const window = mainWindow
+    if (window !== undefined && !window.isDestroyed() && (typeof window.webContents.isDestroyed !== 'function' || !window.webContents.isDestroyed())) {
+      const presentation = updatePresentation(updates.state)
       window.webContents.send(DESKTOP_IPC.updatesChannelChanged, state)
-      window.webContents.send(DESKTOP_IPC.updatesPresentation, updatePresentation(updates.state))
+      window.webContents.send(DESKTOP_IPC.updatesPresentation, presentation)
     }
     return state
   }
@@ -475,7 +477,8 @@ async function main(): Promise<void> {
     updateJournal?.state(state)
     updateState = state
     mandatoryRef.current.mandatoryUI?.sync()
-    for (const window of BrowserWindow.getAllWindows()) {
+    const window = mainWindow
+    if (window !== undefined && !window.isDestroyed() && (typeof window.webContents.isDestroyed !== 'function' || !window.webContents.isDestroyed())) {
       window.webContents.send(DESKTOP_IPC.updatesPresentation, updatePresentation(state))
     }
     if (state.phase === 'error' && state.failedOperation !== 'check' && state.failedOperation !== 'configuration') {

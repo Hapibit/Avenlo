@@ -41,13 +41,24 @@ export function budgetFrameDims(srcWidth: number, srcHeight: number): { readonly
   const isLand = w >= h
   const longSrc = isLand ? w : h
   const shortSrc = isLand ? h : w
-  for (let longEdge = Math.min(longSrc, SKYDIVE_CAPTURE_MAX_DIMENSION); longEdge >= 1; longEdge -= 1) {
-    const shortEdge = Math.max(1, Math.ceil((shortSrc * longEdge) / longSrc))
-    const cw = isLand ? longEdge : shortEdge
-    const ch = isLand ? shortEdge : longEdge
-    if (fitsDeepSeekBudget(cw, ch)) return { width: cw, height: ch }
+  let lo = 1
+  let hi = Math.min(longSrc, SKYDIVE_CAPTURE_MAX_DIMENSION)
+  let bestLong = 1
+  let bestShort = 1
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1
+    const shortEdge = Math.max(1, Math.ceil((shortSrc * mid) / longSrc))
+    const cw = isLand ? mid : shortEdge
+    const ch = isLand ? shortEdge : mid
+    if (fitsDeepSeekBudget(cw, ch)) {
+      bestLong = mid
+      bestShort = shortEdge
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
   }
-  return { width: 1, height: 1 }
+  return isLand ? { width: bestLong, height: bestShort } : { width: bestShort, height: bestLong }
 }
 
 interface BudgetFrameAttachments {

@@ -111,12 +111,40 @@ const POTENTIAL_CANVAS_ROLES = new Set<string>([
   'control',
 ])
 
+const Y_BAND_SIZE = 128
+const MAX_INDEXED_BANDS = 64
+
 function normalizeCompareText(text: string): string {
-  return text.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '')
+  const len = text.length
+  if (len === 0) return ''
+  let out = ''
+  for (let i = 0; i < len; i += 1) {
+    const c = text.charCodeAt(i)
+    if (c < 0x20 || c >= 0x7f) {
+      return text.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '')
+    }
+    if (c >= 0x41 && c <= 0x5a) {
+      out += String.fromCharCode(c + 32)
+    } else if ((c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39)) {
+      out += text.charAt(i)
+    }
+  }
+  return out
+}
+
+function hasNonBlankText(text: string | undefined): boolean {
+  if (text === undefined || text.length === 0) return false
+  const c0 = text.charCodeAt(0)
+  if (c0 > 0x20 && c0 < 0x7f) return true
+  return text.trim().length > 0
 }
 
 function rectArea(rect: PixelRect): number {
   return Math.max(0, rect.w) * Math.max(0, rect.h)
+}
+
+function rectsIntersect(a: PixelRect, b: PixelRect): boolean {
+  return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
 }
 
 function intersectionArea(a: PixelRect, b: PixelRect): number {
@@ -147,8 +175,40 @@ function rectsOverlapSubstantially(ocrRect: PixelRect, uiaRect: PixelRect, ocrCe
 
 interface NormalizedUiDedupEntry {
   readonly node: UiElementNode
-  readonly normName: string
-  readonly normValue: string
+  normName?: string
+  normValue?: string
+}
+
+interface LabeledChildPointEntry {
+  readonly node: UiElementNode
+  readonly cx: number
+  readonly cy: number
+}
+
+function addToBand<T>(bands: Map<number, T[]>, band: number, item: T): void {
+  const bucket = bands.get(band)
+  if (bucket !== undefined) {
+    bucket.push(item)
+  } else {
+    bands.set(band, [item])
+  }
+}
+
+function indexRectInYBand<T>(
+  bands: Map<number, T[]>,
+  large: T[],
+  rect: PixelRect,
+  item: T,
+): void {
+  const bStart = Math.floor(rect.y / Y_BAND_SIZE)
+  const bEnd = Math.floor((rect.y + rect.h) / Y_BAND_SIZE)
+  if (!Number.isFinite(bStart) || !Number.isFinite(bEnd) || bEnd - bStart > MAX_INDEXED_BANDS) {
+    large.push(item)
+    return
+  }
+  for (let b = bStart; b <= bEnd; b += 1) {
+    addToBand(bands, b, item)
+  }
 }
 
 function normalizedTextMatches(normOcr: string, normCandidate: string): boolean {
@@ -166,47 +226,113 @@ function normalizedTextMatches(normOcr: string, normCandidate: string): boolean 
 
 function textsMatchForDedup(normOcr: string, entry: NormalizedUiDedupEntry): boolean {
   if (normOcr.length === 0) return false
-  return normalizedTextMatches(normOcr, entry.normName) || normalizedTextMatches(normOcr, entry.normValue)
+  entry.normName ??= normalizeCompareText(entry.node.name)
+  if (normalizedTextMatches(normOcr, entry.normName)) return true
+  entry.normValue ??= entry.node.value ? normalizeCompareText(entry.node.value) : ''
+  return normalizedTextMatches(normOcr, entry.normValue)
 }
 
-function isLabeledInteractiveElement(node: UiElementNode): boolean {
-  if (!node.enabled) return false
-  const hasLabel = node.name.trim().length > 0 || (!node.isPassword && (node.value ?? '').trim().length > 0)
-  if (!hasLabel) return false
-  return INTERACTIVE_UIA_ROLES.has(node.role.toLowerCase()) || (node.patterns !== undefined && node.patterns.length > 0)
+function hasAnyLabeledChildInBounds(
+  el: UiElementNode,
+  childPointsByYBand: ReadonlyMap<number, readonly LabeledChildPointEntry[]>,
+  allLabeledChildPoints: readonly LabeledChildPointEntry[],
+): boolean {
+  const bStart = Math.floor(el.bounds.y / Y_BAND_SIZE)
+  const bEnd = Math.floor((el.bounds.y + el.bounds.h) / Y_BAND_SIZE)
+  if (!Number.isFinite(bStart) || !Number.isFinite(bEnd) || bEnd - bStart > MAX_INDEXED_BANDS) {
+    for (const child of allLabeledChildPoints) {
+      if (child.node !== el && pointInsideRect(child.cx, child.cy, el.bounds)) return true
+    }
+    return false
+  }
+  for (let b = bStart; b <= bEnd; b += 1) {
+    const bucket = childPointsByYBand.get(b)
+    if (bucket === undefined) continue
+    for (const child of bucket) {
+      if (child.node !== el && pointInsideRect(child.cx, child.cy, el.bounds)) return true
+    }
+  }
+  return false
+}
+
+function hasAnyOcrInBounds(
+  elBounds: PixelRect,
+  ocrByYBand: ReadonlyMap<number, readonly OcrTextLine[]>,
+  largeOcrLines: readonly OcrTextLine[],
+  allValidOcrLines: readonly OcrTextLine[],
+): boolean {
+  const matches = (line: OcrTextLine): boolean => (
+    pointInsideRect(line.center.x, line.center.y, elBounds)
+    || rectsOverlapSubstantially(line.bounds, elBounds, line.center)
+  )
+  const bStart = Math.floor(elBounds.y / Y_BAND_SIZE)
+  const bEnd = Math.floor((elBounds.y + elBounds.h) / Y_BAND_SIZE)
+  if (!Number.isFinite(bStart) || !Number.isFinite(bEnd) || bEnd - bStart > MAX_INDEXED_BANDS) {
+    for (const line of allValidOcrLines) {
+      if (matches(line)) return true
+    }
+    return false
+  }
+  for (const line of largeOcrLines) {
+    if (matches(line)) return true
+  }
+  for (let b = bStart; b <= bEnd; b += 1) {
+    const bucket = ocrByYBand.get(b)
+    if (bucket === undefined) continue
+    for (const line of bucket) {
+      if (matches(line)) return true
+    }
+  }
+  return false
 }
 
 function detectUnlabeledCanvasRegions(
+  canvasCandidates: readonly UiElementNode[],
   uiElements: readonly UiElementNode[],
   rawOcrLines: readonly OcrTextLine[],
   explicitRegions: readonly PixelRect[] | undefined,
 ): readonly PixelRect[] {
   const regions: PixelRect[] = explicitRegions ? [...explicitRegions] : []
+  if (canvasCandidates.length === 0) return regions
 
+  const allLabeledChildPoints: LabeledChildPointEntry[] = []
+  const childPointsByYBand = new Map<number, LabeledChildPointEntry[]>()
   for (const el of uiElements) {
-    if (el.bounds.w < 80 || el.bounds.h < 80) continue
-    if (el.name.trim().length > 0 || (el.value ?? '').trim().length > 0) continue
-    if (!POTENTIAL_CANVAS_ROLES.has(el.role.toLowerCase())) continue
+    if (el.bounds.w <= 0 || el.bounds.h <= 0) continue
+    if (!hasNonBlankText(el.name) && !hasNonBlankText(el.value)) continue
+    const entry: LabeledChildPointEntry = {
+      node: el,
+      cx: el.center?.x ?? (el.bounds.x + Math.floor(el.bounds.w / 2)),
+      cy: el.center?.y ?? (el.bounds.y + Math.floor(el.bounds.h / 2)),
+    }
+    allLabeledChildPoints.push(entry)
+    addToBand(childPointsByYBand, Math.floor(entry.cy / Y_BAND_SIZE), entry)
+  }
 
-    const hasChildUi = uiElements.some(other =>
-      other !== el
-      && other.bounds.w > 0
-      && other.bounds.h > 0
-      && (other.name.trim().length > 0 || (other.value ?? '').trim().length > 0)
-      && pointInsideRect(
-        other.center?.x ?? (other.bounds.x + Math.floor(other.bounds.w / 2)),
-        other.center?.y ?? (other.bounds.y + Math.floor(other.bounds.h / 2)),
-        el.bounds,
-      ),
-    )
-    if (hasChildUi) continue
+  const allValidOcrLines: OcrTextLine[] = []
+  const ocrByYBand = new Map<number, OcrTextLine[]>()
+  const largeOcrLines: OcrTextLine[] = []
+  for (const line of rawOcrLines) {
+    if (line.bounds.w <= 0 || line.bounds.h <= 0 || line.text.trim().length === 0) continue
+    allValidOcrLines.push(line)
+    const bStart = Math.floor(line.bounds.y / Y_BAND_SIZE)
+    const bEnd = Math.floor((line.bounds.y + line.bounds.h) / Y_BAND_SIZE)
+    if (!Number.isFinite(bStart) || !Number.isFinite(bEnd) || bEnd - bStart > MAX_INDEXED_BANDS) {
+      largeOcrLines.push(line)
+      continue
+    }
+    for (let b = bStart; b <= bEnd; b += 1) {
+      addToBand(ocrByYBand, b, line)
+    }
+    const centerBand = Math.floor(line.center.y / Y_BAND_SIZE)
+    if (Number.isFinite(centerBand) && (centerBand < bStart || centerBand > bEnd)) {
+      addToBand(ocrByYBand, centerBand, line)
+    }
+  }
 
-    const hasOcrInside = rawOcrLines.some(line =>
-      line.text.trim().length > 0
-      && ((line.bounds.w > 0 && line.bounds.h > 0 && pointInsideRect(line.center.x, line.center.y, el.bounds))
-        || rectsOverlapSubstantially(line.bounds, el.bounds, line.center)),
-    )
-    if (!hasOcrInside) {
+  for (const el of canvasCandidates) {
+    if (hasAnyLabeledChildInBounds(el, childPointsByYBand, allLabeledChildPoints)) continue
+    if (!hasAnyOcrInBounds(el.bounds, ocrByYBand, largeOcrLines, allValidOcrLines)) {
       regions.push(el.bounds)
     }
   }
@@ -214,48 +340,150 @@ function detectUnlabeledCanvasRegions(
   return regions
 }
 
-/**
- * Merge dual-layer OCR lines with a UI Automation element list, deduplicating covered labels,
- * protecting password fields, generating synthetic `ocr_<n>` clickable targets, and detecting
- * the non-vision `text_only_uia_ocr_boundary` capability limit.
- * @param input - OCR lines, optional UI tree/elements, and fusion threshold options.
- * @returns Merged OCR/UIA labels, synthetic OCR nodes, and coverage diagnostics.
- */
-export function fuseOcrWithUiTree(input: OcrFusionInput): OcrFusionResult {
-  const uiElements = input.uiElements ?? input.uiTree?.elements ?? []
-  const passwordNodes = uiElements.filter(el => el.isPassword === true)
-  const labeledUiNodes: readonly NormalizedUiDedupEntry[] = uiElements
-    .filter(el => !el.isPassword && (el.name.trim().length > 0 || (el.value ?? '').trim().length > 0))
-    .map(node => ({
-      node,
-      normName: normalizeCompareText(node.name),
-      normValue: normalizeCompareText(node.value ?? ''),
-    }))
+interface UiFusionIndex {
+  readonly passwordNodes: readonly UiElementNode[]
+  readonly labeledUiNodes: readonly NormalizedUiDedupEntry[]
+  readonly labeledByYBand: ReadonlyMap<number, readonly NormalizedUiDedupEntry[]>
+  readonly largeLabeledUiNodes: readonly NormalizedUiDedupEntry[]
+  readonly canvasCandidates: readonly UiElementNode[]
+  readonly labeledInteractiveUiaCount: number
+}
 
+interface OcrProjectionResult {
+  readonly ocrLines: readonly OcrTextLine[]
+  readonly syntheticNodes: readonly OcrSyntheticNode[]
+  readonly deduplicatedOcrCount: number
+  readonly redactedPasswordOcrCount: number
+}
+
+interface FusionCoverageReport {
+  readonly diagnostics: OcrCoverageDiagnostics
+  readonly capabilityNotice?: typeof TEXT_ONLY_UIA_OCR_BOUNDARY_NOTICE
+  readonly capabilityGuidance?: string
+}
+
+function indexUiElementsForFusion(uiElements: readonly UiElementNode[]): UiFusionIndex {
+  const passwordNodes: UiElementNode[] = []
+  const labeledUiNodes: NormalizedUiDedupEntry[] = []
+  const labeledByYBand = new Map<number, NormalizedUiDedupEntry[]>()
+  const largeLabeledUiNodes: NormalizedUiDedupEntry[] = []
+  const canvasCandidates: UiElementNode[] = []
+  let labeledInteractiveUiaCount = 0
+
+  for (const el of uiElements) {
+    const hasName = hasNonBlankText(el.name)
+    const hasValue = hasNonBlankText(el.value)
+    const hasLabel = hasName || hasValue
+    const roleLower = el.role.toLowerCase()
+
+    if (
+      el.enabled
+      && (hasName || (!el.isPassword && hasValue))
+      && (INTERACTIVE_UIA_ROLES.has(roleLower) || (el.patterns !== undefined && el.patterns.length > 0))
+    ) {
+      labeledInteractiveUiaCount += 1
+    }
+
+    if (el.isPassword === true) {
+      passwordNodes.push(el)
+    } else if (hasLabel) {
+      const entry: NormalizedUiDedupEntry = { node: el }
+      labeledUiNodes.push(entry)
+      if (el.bounds.w > 0 && el.bounds.h > 0) {
+        indexRectInYBand(labeledByYBand, largeLabeledUiNodes, el.bounds, entry)
+      }
+    } else if (el.bounds.w >= 80 && el.bounds.h >= 80 && POTENTIAL_CANVAS_ROLES.has(roleLower)) {
+      canvasCandidates.push(el)
+    }
+  }
+
+  return {
+    passwordNodes,
+    labeledUiNodes,
+    labeledByYBand,
+    largeLabeledUiNodes,
+    canvasCandidates,
+    labeledInteractiveUiaCount,
+  }
+}
+
+function isOverPasswordNode(rawLine: OcrTextLine, passwordNodes: readonly UiElementNode[]): boolean {
+  for (const pw of passwordNodes) {
+    if (
+      rectsOverlapSubstantially(rawLine.bounds, pw.bounds, rawLine.center)
+      || pointInsideRect(rawLine.center.x, rawLine.center.y, pw.bounds)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function isOcrLineCoveredByUia(
+  rawLine: OcrTextLine,
+  cleanText: string,
+  index: UiFusionIndex,
+): boolean {
+  if (index.labeledUiNodes.length === 0) return false
+  const rb = rawLine.bounds
+  if (rb.w <= 0 || rb.h <= 0) {
+    const normOcr = normalizeCompareText(cleanText)
+    if (normOcr.length === 0) return false
+    for (const entry of index.labeledUiNodes) {
+      if (textsMatchForDedup(normOcr, entry)) return true
+    }
+    return false
+  }
+
+  let normOcr: string | undefined
+  const checkEntry = (entry: NormalizedUiDedupEntry): boolean => {
+    if (!rectsIntersect(rb, entry.node.bounds)) return false
+    normOcr ??= normalizeCompareText(cleanText)
+    if (normOcr.length === 0) return false
+    return textsMatchForDedup(normOcr, entry) && rectsOverlapSubstantially(rb, entry.node.bounds, rawLine.center)
+  }
+
+  const bStart = Math.floor(rb.y / Y_BAND_SIZE)
+  const bEnd = Math.floor((rb.y + rb.h) / Y_BAND_SIZE)
+  if (!Number.isFinite(bStart) || !Number.isFinite(bEnd) || bEnd - bStart > MAX_INDEXED_BANDS) {
+    for (const entry of index.labeledUiNodes) {
+      if (checkEntry(entry)) return true
+    }
+    return false
+  }
+
+  for (const entry of index.largeLabeledUiNodes) {
+    if (checkEntry(entry)) return true
+  }
+  for (let b = bStart; b <= bEnd; b += 1) {
+    const bucket = index.labeledByYBand.get(b)
+    if (bucket === undefined) continue
+    for (const entry of bucket) {
+      if (checkEntry(entry)) return true
+    }
+  }
+  return false
+}
+
+function projectNonRedundantOcrLines(
+  rawOcrLines: readonly OcrTextLine[],
+  index: UiFusionIndex,
+): OcrProjectionResult {
   let deduplicatedOcrCount = 0
   let redactedPasswordOcrCount = 0
   const survivingLines: OcrTextLine[] = []
   const syntheticNodes: OcrSyntheticNode[] = []
 
-  for (const rawLine of input.ocrLines) {
+  for (const rawLine of rawOcrLines) {
     const cleanText = sanitizeUiText(scrubUiSecretValue(rawLine.text), 240)
     if (cleanText.length === 0) continue
 
-    const overPassword = passwordNodes.some(pw =>
-      rectsOverlapSubstantially(rawLine.bounds, pw.bounds, rawLine.center)
-      || pointInsideRect(rawLine.center.x, rawLine.center.y, pw.bounds),
-    )
-    if (overPassword) {
+    if (index.passwordNodes.length > 0 && isOverPasswordNode(rawLine, index.passwordNodes)) {
       redactedPasswordOcrCount += 1
       continue
     }
 
-    const normOcr = normalizeCompareText(cleanText)
-    const coveredByUia = labeledUiNodes.some(entry =>
-      textsMatchForDedup(normOcr, entry)
-      && (rawLine.bounds.w <= 0 || rawLine.bounds.h <= 0 || rectsOverlapSubstantially(rawLine.bounds, entry.node.bounds, rawLine.center)),
-    )
-    if (coveredByUia) {
+    if (isOcrLineCoveredByUia(rawLine, cleanText, index)) {
       deduplicatedOcrCount += 1
       continue
     }
@@ -270,7 +498,6 @@ export function fuseOcrWithUiTree(input: OcrFusionInput): OcrFusionResult {
       engine: rawLine.engine,
     }
     survivingLines.push(line)
-
     syntheticNodes.push({
       id: nextId,
       role: 'text',
@@ -284,10 +511,28 @@ export function fuseOcrWithUiTree(input: OcrFusionInput): OcrFusionResult {
     })
   }
 
-  const labeledInteractiveUiaCount = uiElements.filter(isLabeledInteractiveElement).length
-  const addedOcrNodeCount = syntheticNodes.length
-  const labeledTargetCount = labeledInteractiveUiaCount + addedOcrNodeCount
-  const canvasRegions = detectUnlabeledCanvasRegions(uiElements, input.ocrLines, input.unlabeledCanvasRegions)
+  return {
+    ocrLines: survivingLines,
+    syntheticNodes,
+    deduplicatedOcrCount,
+    redactedPasswordOcrCount,
+  }
+}
+
+function buildFusionCoverageReport(
+  input: OcrFusionInput,
+  uiElements: readonly UiElementNode[],
+  index: UiFusionIndex,
+  projection: OcrProjectionResult,
+): FusionCoverageReport {
+  const addedOcrNodeCount = projection.syntheticNodes.length
+  const labeledTargetCount = index.labeledInteractiveUiaCount + addedOcrNodeCount
+  const canvasRegions = detectUnlabeledCanvasRegions(
+    index.canvasCandidates,
+    uiElements,
+    input.ocrLines,
+    input.unlabeledCanvasRegions,
+  )
   const viewportArea = input.viewportBounds !== undefined && input.viewportBounds.w > 0 && input.viewportBounds.h > 0
     ? input.viewportBounds.w * input.viewportBounds.h
     : 0
@@ -297,7 +542,7 @@ export function fuseOcrWithUiTree(input: OcrFusionInput): OcrFusionResult {
     : (canvasRegions.length > 0 ? 1 : 0)
 
   const sparseUiDetected = input.hasDenseUnlabeledCanvas === true
-    || (labeledInteractiveUiaCount < 3 && addedOcrNodeCount < 2 && survivingLines.length < 2)
+    || (index.labeledInteractiveUiaCount < 3 && addedOcrNodeCount < 2 && projection.ocrLines.length < 2)
     || (canvasRegions.length > 0 && (labeledTargetCount < 3 || unlabeledCanvasAreaRatio >= 0.2))
 
   const shouldEmitBoundaryNotice = !input.imageCapable
@@ -305,15 +550,12 @@ export function fuseOcrWithUiTree(input: OcrFusionInput): OcrFusionResult {
     && sparseUiDetected
 
   return {
-    ocrLines: survivingLines,
-    syntheticNodes,
-    fusedElements: [...uiElements, ...syntheticNodes],
     diagnostics: {
       uiaElementCount: uiElements.length,
-      labeledInteractiveUiaCount,
+      labeledInteractiveUiaCount: index.labeledInteractiveUiaCount,
       rawOcrLineCount: input.ocrLines.length,
-      deduplicatedOcrCount,
-      redactedPasswordOcrCount,
+      deduplicatedOcrCount: projection.deduplicatedOcrCount,
+      redactedPasswordOcrCount: projection.redactedPasswordOcrCount,
       addedOcrNodeCount,
       fusedElementCount: uiElements.length + addedOcrNodeCount,
       labeledTargetCount,
@@ -327,5 +569,32 @@ export function fuseOcrWithUiTree(input: OcrFusionInput): OcrFusionResult {
         capabilityGuidance: TEXT_ONLY_UIA_OCR_BOUNDARY_GUIDANCE,
       }
       : {}),
+  }
+}
+
+/**
+ * Merge dual-layer OCR lines with a UI Automation element list, deduplicating covered labels,
+ * protecting password fields, generating synthetic `ocr_<n>` clickable targets, and detecting
+ * the non-vision `text_only_uia_ocr_boundary` capability limit.
+ * @param input - OCR lines, optional UI tree/elements, and fusion threshold options.
+ * @returns Merged OCR/UIA labels, synthetic OCR nodes, and coverage diagnostics.
+ */
+export function fuseOcrWithUiTree(input: OcrFusionInput): OcrFusionResult {
+  const uiElements = input.uiElements ?? input.uiTree?.elements ?? []
+  const index = indexUiElementsForFusion(uiElements)
+  const projection = projectNonRedundantOcrLines(input.ocrLines, index)
+  const report = buildFusionCoverageReport(input, uiElements, index, projection)
+
+  return {
+    ocrLines: projection.ocrLines,
+    syntheticNodes: projection.syntheticNodes,
+    fusedElements: [...uiElements, ...projection.syntheticNodes],
+    diagnostics: report.diagnostics,
+    ...(report.capabilityNotice === undefined
+      ? {}
+      : {
+        capabilityNotice: report.capabilityNotice,
+        capabilityGuidance: report.capabilityGuidance,
+      }),
   }
 }

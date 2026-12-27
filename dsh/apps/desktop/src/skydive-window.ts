@@ -3,11 +3,38 @@ import { BrowserWindow, globalShortcut, ipcMain, nativeTheme, screen, type IpcMa
 import { excludeWindowFromCapture } from './capture-exclusion.ts'
 import type { CoDriveControlState } from './ghost-spotlight-protocol.ts'
 import { applyNonActivatingWin32OverlayStyles } from './ghost-spotlight-win32.ts'
-import { SKYDIVE_IPC, SKYDIVE_URL, skydiveAction, skydiveState, type SkydiveAction, type SkydiveState, type Takeover } from './skydive-protocol.ts'
+import { SKYDIVE_IPC, SKYDIVE_URL, skydiveAction, skydiveState, type SkydiveAction, type SkydiveState, type SkydiveViewState, type Takeover } from './skydive-protocol.ts'
 
 const SHORTCUT = 'CommandOrControl+Shift+Space'
 const READY_TIMEOUT = 10_000
+const VOICE_LEVEL_COALESCE_MS = 16
 const SKYDIVE_HOVER_IPC = 'dsh:skydive:hover'
+
+function isSameSkydiveViewExceptVoiceLevel(a: SkydiveViewState, b: SkydiveViewState): boolean {
+  return a.enabled === b.enabled
+    && a.sessionId === b.sessionId
+    && a.caption === b.caption
+    && a.questionPending === b.questionPending
+    && a.running === b.running
+    && a.voicePhase === b.voicePhase
+    && a.feedback === b.feedback
+    && a.feedbackKind === b.feedbackKind
+    && a.busy === b.busy
+    && a.controlling === b.controlling
+    && a.liveVision === b.liveVision
+    && a.mediaState === b.mediaState
+    && a.locale === b.locale
+    && a.dark === b.dark
+    && a.pointerAway === b.pointerAway
+    && a.takeover === b.takeover
+    && a.shortcut === b.shortcut
+}
+
+function isSameSkydiveViewState(a: SkydiveViewState | undefined, b: SkydiveViewState): boolean {
+  return a !== undefined
+    && a.voiceLevel === b.voiceLevel
+    && isSameSkydiveViewExceptVoiceLevel(a, b)
+}
 
 /** Keep the draggable voice pill and its wider live captions within the work area. */
 export function skydiveBounds(work: Rectangle, previous?: Rectangle): Rectangle {
@@ -59,8 +86,19 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
   let hoveringControls = false
   let lastReportedActive = false
   let timeout: ReturnType<typeof setTimeout> | undefined
+  let voiceLevelTimer: ReturnType<typeof setTimeout> | undefined
+  let pendingVoiceLevelView: SkydiveViewState | undefined
+  let lastSentView: SkydiveViewState | undefined
   let unregisterOwner: (() => void) | undefined
   let lastHotkeyAt = -Infinity
+
+  const clearVoiceLevelTimer = (): void => {
+    if (voiceLevelTimer !== undefined) {
+      clearTimeout(voiceLevelTimer)
+      voiceLevelTimer = undefined
+    }
+    pendingVoiceLevelView = undefined
+  }
 
   const isActive = (): boolean => !disposed && !suspended && !unavailable && state?.enabled === true
   const syncActiveState = (): void => {
@@ -88,6 +126,8 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
   const resetWindow = (): void => {
     clearTimeout(timeout)
     timeout = undefined
+    clearVoiceLevelTimer()
+    lastSentView = undefined
     const current = bar
     bar = undefined
     ready = false
@@ -182,19 +222,24 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
   const publish = (): void => {
     if (!bar || bar.isDestroyed() || !ready || !state) return
     if (!state.enabled || suspended || options.blocked()) {
+      clearVoiceLevelTimer()
       if (pendingDelivered && !readyDelivered) {
         pendingDelivered = false
         readyDelivered = true
         deliver({ type: 'ready' })
       }
       syncCaptureExclusion(false)
-      if (bar.isVisible()) bar.hide()
+      if (bar.isVisible()) {
+        lastSentView = undefined
+        bar.hide()
+      }
       return
     }
     if (bar.webContents.mainFrame.url !== SKYDIVE_URL) { fail(bar); return }
     syncCaptureExclusion(true)
     syncClickThrough()
-    if (!bar.isVisible()) {
+    const justShown = !bar.isVisible()
+    if (justShown) {
       reposition()
       bar.showInactive()
       applyNonActivatingWin32OverlayStyles(bar, { clickThrough })
@@ -204,13 +249,37 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
       pendingDelivered = false
       deliver({ type: 'ready' })
     }
-    bar.webContents.send(SKYDIVE_IPC.view, {
+    const nextView: SkydiveViewState = {
       ...state,
       dark: state.dark ?? nativeTheme.shouldUseDarkColors,
       locale: state.locale ?? options.locale(),
       pointerAway: state.sessionId === pointerSession,
-      shortcut, takeover,
-    })
+      shortcut,
+      takeover,
+    }
+    if (!justShown && isSameSkydiveViewState(lastSentView, nextView)) {
+      clearVoiceLevelTimer()
+      return
+    }
+    if (!justShown && lastSentView !== undefined && isSameSkydiveViewExceptVoiceLevel(lastSentView, nextView)) {
+      pendingVoiceLevelView = nextView
+      if (voiceLevelTimer === undefined) {
+        voiceLevelTimer = setTimeout(() => {
+          voiceLevelTimer = undefined
+          const queued = pendingVoiceLevelView
+          pendingVoiceLevelView = undefined
+          if (!queued || disposed || !bar || bar.isDestroyed() || !ready || !bar.isVisible()) return
+          if (isSameSkydiveViewState(lastSentView, queued)) return
+          lastSentView = queued
+          bar.webContents.send(SKYDIVE_IPC.view, queued)
+        }, VOICE_LEVEL_COALESCE_MS)
+        if (typeof voiceLevelTimer.unref === 'function') voiceLevelTimer.unref()
+      }
+      return
+    }
+    clearVoiceLevelTimer()
+    lastSentView = nextView
+    bar.webContents.send(SKYDIVE_IPC.view, nextView)
   }
   const createBar = (): void => {
     const monitor = screen.getDisplayNearestPoint(screen.getCursorScreenPoint())
@@ -237,7 +306,10 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
     contents.on('preload-error', () => { fail(window) })
     contents.on('render-process-gone', () => { fail(window) })
     window.on('close', (event) => {
-      if (window !== bar || disposed || options.blocked()) return
+      if (window !== bar || disposed || options.blocked()) {
+        clearVoiceLevelTimer()
+        return
+      }
       event.preventDefault()
       if (!deliver({ type: 'exit' })) fail(window)
     })
@@ -343,6 +415,8 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
     suspend() {
       if (disposed || !state?.enabled) return
       suspended = true
+      clearVoiceLevelTimer()
+      lastSentView = undefined
       pointerSession = undefined
       controlState = undefined
       hoveringControls = false

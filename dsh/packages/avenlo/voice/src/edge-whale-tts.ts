@@ -82,11 +82,103 @@ export function formatEdgeSpeechRate(speechRate: number | undefined): string {
   return percent >= 0 ? `+${String(percent)}%` : `${String(percent)}%`
 }
 
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([0x00ff]).buffer)[0] === 0xff
+
 function clampInt16(sample: number): number {
+  if (sample > -1 && sample < 1) {
+    return sample < 0 ? Math.round(sample * 32_768) : Math.round(sample * 32_767)
+  }
   if (!Number.isFinite(sample)) return 0
-  if (sample <= -1) return -32_768
-  if (sample >= 1) return 32_767
-  return sample < 0 ? Math.round(sample * 32_768) : Math.round(sample * 32_767)
+  return sample < 0 ? -32_768 : 32_767
+}
+
+function allocAlignedPcm16(sampleCount: number): { readonly out: Buffer; readonly view: Int16Array | undefined } {
+  if (!IS_LITTLE_ENDIAN) {
+    return { out: Buffer.allocUnsafe(sampleCount * 2), view: undefined }
+  }
+  const out = Buffer.allocUnsafe(sampleCount * 2)
+  if ((out.byteOffset & 1) === 0) {
+    return { out, view: new Int16Array(out.buffer, out.byteOffset, sampleCount) }
+  }
+  const view = new Int16Array(sampleCount)
+  return { out: Buffer.from(view.buffer, view.byteOffset, view.byteLength), view }
+}
+
+function writeDirectMono(c0: Float32Array, usableCount: number, out: Buffer, view: Int16Array | undefined): void {
+  if (view !== undefined) {
+    for (let i = 0; i < usableCount; i += 1) view[i] = clampInt16(c0[i] ?? 0)
+  } else {
+    for (let i = 0; i < usableCount; i += 1) out.writeInt16LE(clampInt16(c0[i] ?? 0), i * 2)
+  }
+}
+
+function writeDirectStereo(
+  c0: Float32Array, c1: Float32Array, usableCount: number, out: Buffer, view: Int16Array | undefined,
+): void {
+  if (view !== undefined) {
+    for (let i = 0; i < usableCount; i += 1) view[i] = clampInt16(((c0[i] ?? 0) + (c1[i] ?? 0)) * 0.5)
+  } else {
+    for (let i = 0; i < usableCount; i += 1) out.writeInt16LE(clampInt16(((c0[i] ?? 0) + (c1[i] ?? 0)) * 0.5), i * 2)
+  }
+}
+
+function writeResampledMono(
+  c0: Float32Array, outLength: number, lastIndex: number, ratio: number, out: Buffer, view: Int16Array | undefined,
+): void {
+  if (view !== undefined) {
+    for (let i = 0; i < outLength; i += 1) {
+      const pos = i * ratio
+      const left = pos >= lastIndex ? lastIndex : Math.floor(pos)
+      const s0 = c0[left] ?? 0
+      const frac = pos - left
+      view[i] = frac === 0 || left === lastIndex
+        ? clampInt16(s0)
+        : clampInt16(s0 * (1 - frac) + (c0[left + 1] ?? 0) * frac)
+    }
+    return
+  }
+  for (let i = 0; i < outLength; i += 1) {
+    const pos = i * ratio
+    const left = pos >= lastIndex ? lastIndex : Math.floor(pos)
+    const s0 = c0[left] ?? 0
+    const frac = pos - left
+    const sample = frac === 0 || left === lastIndex ? s0 : s0 * (1 - frac) + (c0[left + 1] ?? 0) * frac
+    out.writeInt16LE(clampInt16(sample), i * 2)
+  }
+}
+
+function writeResampledStereo(
+  c0: Float32Array, c1: Float32Array, outLength: number, lastIndex: number, ratio: number, out: Buffer, view: Int16Array | undefined,
+): void {
+  if (view !== undefined) {
+    for (let i = 0; i < outLength; i += 1) {
+      const pos = i * ratio
+      const left = pos >= lastIndex ? lastIndex : Math.floor(pos)
+      const s0 = ((c0[left] ?? 0) + (c1[left] ?? 0)) * 0.5
+      const frac = pos - left
+      if (frac === 0 || left === lastIndex) {
+        view[i] = clampInt16(s0)
+      } else {
+        const right = left + 1
+        const s1 = ((c0[right] ?? 0) + (c1[right] ?? 0)) * 0.5
+        view[i] = clampInt16(s0 * (1 - frac) + s1 * frac)
+      }
+    }
+    return
+  }
+  for (let i = 0; i < outLength; i += 1) {
+    const pos = i * ratio
+    const left = pos >= lastIndex ? lastIndex : Math.floor(pos)
+    const s0 = ((c0[left] ?? 0) + (c1[left] ?? 0)) * 0.5
+    const frac = pos - left
+    let sample = s0
+    if (frac !== 0 && left < lastIndex) {
+      const right = left + 1
+      const s1 = ((c0[right] ?? 0) + (c1[right] ?? 0)) * 0.5
+      sample = s0 * (1 - frac) + s1 * frac
+    }
+    out.writeInt16LE(clampInt16(sample), i * 2)
+  }
 }
 
 /**
@@ -110,40 +202,61 @@ export function floatChannelsToPcm16Le(
     return Buffer.alloc(0)
   }
   const usableCount = Math.min(count, firstChannel.length)
-  const channels = channelData.filter(ch => ch.length >= usableCount)
-  const channelCount = channels.length
-  const first = channels.at(0)
-  if (channelCount === 0 || first === undefined) return Buffer.alloc(0)
-
-  const readMono = (index: number): number => {
-    if (channelCount === 1) return first.at(index) ?? 0
-    let sum = 0
-    for (const channel of channels) {
-      sum += channel.at(index) ?? 0
-    }
-    return sum / channelCount
+  const channels: Float32Array[] = []
+  for (let c = 0; c < channelData.length; c += 1) {
+    const ch = channelData[c]
+    if (ch.length >= usableCount) channels.push(ch)
   }
+  const channelCount = channels.length
+  if (channelCount === 0) return Buffer.alloc(0)
+  const c0 = channels[0]
 
   const effectiveRate = Number.isFinite(sampleRate) && sampleRate > 0 ? sampleRate : targetSampleRate
   if (effectiveRate === targetSampleRate) {
-    const out = Buffer.allocUnsafe(usableCount * 2)
-    for (let i = 0; i < usableCount; i += 1) {
-      out.writeInt16LE(clampInt16(readMono(i)), i * 2)
+    const { out, view } = allocAlignedPcm16(usableCount)
+    if (channelCount === 1) {
+      writeDirectMono(c0, usableCount, out, view)
+    } else if (channelCount === 2) {
+      writeDirectStereo(c0, channels[1], usableCount, out, view)
+    } else {
+      for (let i = 0; i < usableCount; i += 1) {
+        let sum = 0
+        for (let c = 0; c < channelCount; c += 1) sum += channels[c][i]
+        const value = clampInt16(sum / channelCount)
+        if (view !== undefined) view[i] = value
+        else out.writeInt16LE(value, i * 2)
+      }
     }
     return out
   }
 
   const outLength = Math.max(1, Math.round((usableCount * targetSampleRate) / effectiveRate))
-  const out = Buffer.allocUnsafe(outLength * 2)
+  const { out, view } = allocAlignedPcm16(outLength)
   const ratio = effectiveRate / targetSampleRate
   const lastIndex = usableCount - 1
-  for (let i = 0; i < outLength; i += 1) {
-    const pos = i * ratio
-    const left = Math.min(lastIndex, Math.floor(pos))
-    const right = Math.min(lastIndex, left + 1)
-    const frac = pos - left
-    const sample = left === right ? readMono(left) : readMono(left) * (1 - frac) + readMono(right) * frac
-    out.writeInt16LE(clampInt16(sample), i * 2)
+  if (channelCount === 1) {
+    writeResampledMono(c0, outLength, lastIndex, ratio, out, view)
+  } else if (channelCount === 2) {
+    writeResampledStereo(c0, channels[1], outLength, lastIndex, ratio, out, view)
+  } else {
+    for (let i = 0; i < outLength; i += 1) {
+      const pos = i * ratio
+      const left = pos >= lastIndex ? lastIndex : Math.floor(pos)
+      let sum0 = 0
+      for (let c = 0; c < channelCount; c += 1) sum0 += channels[c][left]
+      const s0 = sum0 / channelCount
+      const frac = pos - left
+      let sample = s0
+      if (frac !== 0 && left < lastIndex) {
+        const right = left + 1
+        let sum1 = 0
+        for (let c = 0; c < channelCount; c += 1) sum1 += channels[c][right]
+        sample = s0 * (1 - frac) + (sum1 / channelCount) * frac
+      }
+      const value = clampInt16(sample)
+      if (view !== undefined) view[i] = value
+      else out.writeInt16LE(value, i * 2)
+    }
   }
   return out
 }

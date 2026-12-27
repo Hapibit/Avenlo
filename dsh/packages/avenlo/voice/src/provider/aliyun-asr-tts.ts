@@ -1,3 +1,4 @@
+import { ASR_RECONNECT_DELAYS_MS, AsrReconnectBudget } from '../asr-reconnect-policy.js'
 import { LiveVoiceError } from '../failure.js'
 import { addBoundedSetEntry, briefErrorMessage, pickDefined } from '../host-utils.js'
 import { createAliyunAsr, isAliyunSocketCloseTimeoutError } from '../aliyun/asr.js'
@@ -35,7 +36,6 @@ interface ActiveTtsStream {
   readonly waiters: { resolve(): void; reject(error: Error): void }[]
 }
 
-const ASR_RECONNECT_DELAYS_MS = [250, 1_000, 3_000] as const
 /** 16 kHz 单声道 PCM16 重连预缓冲上限（约 2.5 秒音频）。 */
 const ASR_RECONNECT_BUFFER_MAX_BYTES = 80_000
 
@@ -145,17 +145,32 @@ export class AliyunSessionVoiceProvider implements VoiceProvider {
     let retireCurrentAsrInstance: (() => void) | undefined
     let asrConnected = false
     let asrReconnecting = false
-    let asrReconnectAttempt = 0
+    const asrReconnectBudget = new AsrReconnectBudget()
     let asrReconnectTimer: ReturnType<typeof setTimeout> | undefined
     const retiringAsrCloses = new Set<Promise<void>>()
     let activeSpeech: ActiveTtsStream | undefined
     let preparingSpeech: { readonly responseId: string; readonly promise: Promise<ActiveTtsStream> } | undefined
     let pendingTtsClose: Promise<void> | undefined
     const finishedResponseIds = new Set<string>()
-    const reconnectAudioBuffer: Buffer[] = []
+    const reconnectAudioBuffer: (Buffer | undefined)[] = []
+    let reconnectAudioHead = 0
     let reconnectAudioBytes = 0
 
-    const clearReconnectAudioBuffer = (): void => { reconnectAudioBuffer.length = 0; reconnectAudioBytes = 0 }
+    const clearReconnectAudioBuffer = (): void => {
+      reconnectAudioBuffer.length = 0
+      reconnectAudioHead = 0
+      reconnectAudioBytes = 0
+    }
+
+    const drainReconnectAudioBuffer = (): Buffer[] => {
+      const out: Buffer[] = []
+      for (let i = reconnectAudioHead; i < reconnectAudioBuffer.length; i += 1) {
+        const chunk = reconnectAudioBuffer[i]
+        if (chunk !== undefined) out.push(chunk)
+      }
+      clearReconnectAudioBuffer()
+      return out
+    }
 
     const enqueueReconnectAudio = (pcm: Buffer): void => {
       if (pcm.length === 0) return
@@ -165,13 +180,27 @@ export class AliyunSessionVoiceProvider implements VoiceProvider {
         clearReconnectAudioBuffer()
         const evenLength = copy.length - (copy.length % 2)
         const tail = copy.subarray(Math.max(0, evenLength - maxEven), evenLength)
-        if (tail.length > 0) { reconnectAudioBuffer.push(tail); reconnectAudioBytes = tail.length }
+        if (tail.length > 0) {
+          reconnectAudioBuffer.push(tail)
+          reconnectAudioBytes = tail.length
+        }
         return
       }
-      while (reconnectAudioBuffer.length > 0 && reconnectAudioBytes + copy.length > ASR_RECONNECT_BUFFER_MAX_BYTES) {
-        reconnectAudioBytes -= reconnectAudioBuffer.shift()?.length ?? 0
+      while (reconnectAudioHead < reconnectAudioBuffer.length && reconnectAudioBytes + copy.length > ASR_RECONNECT_BUFFER_MAX_BYTES) {
+        const dropped = reconnectAudioBuffer[reconnectAudioHead]
+        reconnectAudioBuffer[reconnectAudioHead] = undefined
+        reconnectAudioHead += 1
+        reconnectAudioBytes -= dropped?.length ?? 0
       }
-      reconnectAudioBuffer.push(copy); reconnectAudioBytes += copy.length
+      if (reconnectAudioHead === reconnectAudioBuffer.length) {
+        reconnectAudioBuffer.length = 0
+        reconnectAudioHead = 0
+      } else if (reconnectAudioHead >= 32 && reconnectAudioHead * 2 >= reconnectAudioBuffer.length) {
+        reconnectAudioBuffer.splice(0, reconnectAudioHead)
+        reconnectAudioHead = 0
+      }
+      reconnectAudioBuffer.push(copy)
+      reconnectAudioBytes += copy.length
     }
 
     const isTerminated = (): boolean => closed || closing
@@ -236,6 +265,7 @@ export class AliyunSessionVoiceProvider implements VoiceProvider {
     const close = (): Promise<void> => {
       if (closePromise) return closePromise
       closing = true; closed = true; asrReconnecting = false; openAsrSegmentId = undefined
+      asrReconnectBudget.reset()
       clearReconnectAudioBuffer()
       clearTimeout(asrReconnectTimer); asrReconnectTimer = undefined
       retireCurrentAsrInstance?.(); retireCurrentAsrInstance = undefined
@@ -388,11 +418,10 @@ export class AliyunSessionVoiceProvider implements VoiceProvider {
         return false
       }
       if (isTerminated()) return false
-      if (asrReconnectAttempt < ASR_RECONNECT_DELAYS_MS.length) {
+      const next = asrReconnectBudget.nextRetry(error, ASR_RECONNECT_DELAYS_MS)
+      if (next !== undefined) {
         retireActiveAsr()
         asrReconnecting = true
-        const attempt = ++asrReconnectAttempt
-        const delayMs = ASR_RECONNECT_DELAYS_MS[attempt - 1] ?? 3_000
         clearTimeout(asrReconnectTimer)
         asrReconnectTimer = setTimeout(() => {
           asrReconnectTimer = undefined
@@ -405,7 +434,8 @@ export class AliyunSessionVoiceProvider implements VoiceProvider {
               closeReason,
             )
           }
-        }, delayMs)
+        }, next.delayMs)
+        asrReconnectTimer.unref()
         return true
       }
       asrReconnecting = false
@@ -432,10 +462,10 @@ export class AliyunSessionVoiceProvider implements VoiceProvider {
           if (!asrConnected) {
             if (rejectConnect === undefined) return
             asrConnected = true
+            asrReconnectBudget.markReady()
             rejectConnect = undefined
             events.onEvent({ type: 'session.started', session: { id: input.realtimeSessionId } })
-            const initialBuffered = reconnectAudioBuffer.splice(0)
-            reconnectAudioBytes = 0
+            const initialBuffered = drainReconnectAudioBuffer()
             for (const chunk of initialBuffered) {
               if (!isCurrentInstance()) break
               try { created.appendPcm(chunk) } catch { break }
@@ -443,15 +473,14 @@ export class AliyunSessionVoiceProvider implements VoiceProvider {
             onInitialReady?.()
             return
           }
-          const attempt = asrReconnectAttempt
+          const attempt = asrReconnectBudget.attempt
           asrReconnecting = false
-          asrReconnectAttempt = 0
+          asrReconnectBudget.markReady()
           console.warn(
             `[avenlo-voice] trace call=${shortCallTag(input.realtimeSessionId)} mode=session `
             + `stage=asr_reconnected attempt=${attempt} ts=${Date.now()}`,
           )
-          const bufferedAudio = reconnectAudioBuffer.splice(0)
-          reconnectAudioBytes = 0
+          const bufferedAudio = drainReconnectAudioBuffer()
           for (const [index, chunk] of bufferedAudio.entries()) {
             if (!isCurrentInstance()) break
             try {

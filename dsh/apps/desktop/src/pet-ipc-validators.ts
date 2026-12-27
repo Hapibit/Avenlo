@@ -160,6 +160,14 @@ export function validateHome(rawHome: unknown): NonNullable<Extract<PetDesktopCo
   }
 }
 
+function isCanonicalBase64Padding(base64: string): boolean {
+  const len = base64.length
+  if (len === 0 || (len & 3) !== 0) return false
+  if (base64.charCodeAt(len - 1) !== 0x3d) return true
+  if (base64.charCodeAt(len - 2) === 0x3d) return 'AQgw'.includes(base64.charAt(len - 3))
+  return 'AEIMQUYcgkosw048'.includes(base64.charAt(len - 2))
+}
+
 function decodeBase64(base64: unknown, maxBytes: number, errorSyntax: string): Buffer {
   if (typeof base64 !== 'string' || !base64 || base64.length > Math.ceil(maxBytes / 3) * 4 || !BASE64_PATTERN.test(base64)) {
     throw new TypeError(errorSyntax)
@@ -398,8 +406,9 @@ export function parsePetAssetBytes(
     }
     return Buffer.from(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength)
   }
+  if (typeof base64 !== 'string') throw new TypeError('invalid pet asset base64 or size')
   const bytes = decodeBase64(base64, maxAssetBytes, 'invalid pet asset base64 or size')
-  if (bytes.toString('base64') !== base64 || bytes.length === 0 || bytes.length > maxAssetBytes
+  if (!isCanonicalBase64Padding(base64) || bytes.length === 0 || bytes.length > maxAssetBytes
     || currentTotalBytes + bytes.length > maxTotalAssetBytes) {
     throw new TypeError('invalid pet asset size')
   }

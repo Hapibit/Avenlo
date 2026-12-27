@@ -15,6 +15,7 @@ import {
   type StreamingMp3Decoder,
 } from '../src/edge-whale-tts.ts'
 import { cleanSpokenBroadcastText } from '../src/reminder-speech.ts'
+import { hasMicSpeechEnergy } from '../src/controller-helpers.ts'
 import { normalizeSpeechRate } from '../src/settings.ts'
 import * as localSapi from '../src/local-sapi-tts.ts'
 import * as liveVoicePlugin from '../src/index.ts'
@@ -51,6 +52,39 @@ describe('edge-whale-tts PCM conversion and streaming safety contracts', () => {
     const resampled = floatChannelsToPcm16Le([new Float32Array([0, 0.25, 0.5, 0.75])], 4, 48_000)
     expect(resampled.length).toBe(4)
     expect(resampled.length % 2).toBe(0)
+    expect(resampled.readInt16LE(0)).toBe(0)
+    expect(resampled.readInt16LE(2)).toBe(16_384)
+
+    // Stereo fractional resampling (44.1kHz -> 24kHz), 3-channel downmix, and Infinity clamping.
+    const chL = new Float32Array([0, 0.4, 0.8, 0.4])
+    const chR = new Float32Array([0.2, 0.6, 0.4, 0.0])
+    const stereo44k = floatChannelsToPcm16Le([chL, chR], 4, 44_100, 24_000)
+    expect(stereo44k.length).toBe(Math.max(1, Math.round((4 * 24_000) / 44_100)) * 2)
+    expect(stereo44k.readInt16LE(0)).toBe(Math.round(0.1 * 32_767))
+
+    const tri = floatChannelsToPcm16Le(
+      [new Float32Array([0.3, Number.POSITIVE_INFINITY]), new Float32Array([0.6, 0]), new Float32Array([0.9, 0])],
+      2,
+      24_000,
+    )
+    expect(tri.readInt16LE(0)).toBe(Math.round(0.6 * 32_767))
+    expect(tri.readInt16LE(2)).toBe(0)
+
+    // hasMicSpeechEnergy exact threshold parity across aligned and odd-byteOffset buffers.
+    expect(hasMicSpeechEnergy(Buffer.alloc(0))).toBe(false)
+    const exactBoundary = Buffer.alloc(16)
+    for (let i = 0; i < 8; i += 1) exactBoundary.writeInt16LE(500, i * 2)
+    expect(hasMicSpeechEnergy(exactBoundary)).toBe(false)
+    const aboveBoundary = Buffer.alloc(16)
+    for (let i = 0; i < 8; i += 1) aboveBoundary.writeInt16LE(500, i * 2)
+    aboveBoundary.writeInt16LE(501, 14)
+    expect(hasMicSpeechEnergy(aboveBoundary)).toBe(true)
+    const oddAligned = Buffer.alloc(17)
+    aboveBoundary.copy(oddAligned, 1)
+    expect(hasMicSpeechEnergy(oddAligned.subarray(1))).toBe(true)
+    const oddSilent = Buffer.alloc(17)
+    exactBoundary.copy(oddSilent, 1)
+    expect(hasMicSpeechEnergy(oddSilent.subarray(1))).toBe(false)
   })
 
   it('requires explicit opt-in under Vitest while staying enabled in production runtime', () => {

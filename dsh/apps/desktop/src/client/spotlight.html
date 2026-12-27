@@ -255,6 +255,12 @@
     #spotlight-root[data-annotation="step_pin"] .spotlight-frame {
       opacity: 0;
     }
+    #spotlight-root[data-annotation="circle"] .spotlight-frame::after,
+    #spotlight-root[data-annotation="arrow"] .spotlight-frame::after,
+    #spotlight-root[data-annotation="step_pin"] .spotlight-frame::after {
+      animation: none;
+      display: none;
+    }
     .spotlight-annotation {
       position: absolute;
       inset: 0;

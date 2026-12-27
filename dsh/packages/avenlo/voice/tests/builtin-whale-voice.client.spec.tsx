@@ -43,10 +43,22 @@ it('ships bigfish-whale-ref.mp3 (> 40 KB) and converts multi-chunk audio buffers
   const info = await stat(assetPath)
   expect(info.size).toBeGreaterThan(40_000)
 
-  // Exceeds 0x8000 chunk size to cover multi-chunk base64 encoding.
-  const large = new Uint8Array(0x8000 + 17)
-  for (let i = 0; i < large.length; i += 1) large[i] = i % 251
-  expect(arrayBufferToBase64(large.buffer)).toBe(Buffer.from(large).toString('base64'))
+  const lengths = [0, 1, 2, 3, 4, 32_767, 32_768, 32_769, 1_920_000]
+  const NodeBuffer = globalThis.Buffer
+  for (const len of lengths) {
+    const sample = new Uint8Array(len)
+    for (let i = 0; i < len; i += 1) sample[i] = (i * 31 + 7) & 0xff
+    const expected = NodeBuffer.from(sample).toString('base64')
+    expect(arrayBufferToBase64(sample.buffer)).toBe(expected)
+
+    // Verify pure-browser lookup-table fallback matches byte-for-byte when global Buffer is absent.
+    vi.stubGlobal('Buffer', undefined)
+    try {
+      expect(arrayBufferToBase64(sample.buffer)).toBe(expected)
+    } finally {
+      vi.stubGlobal('Buffer', NodeBuffer)
+    }
+  }
 })
 
 it('hides unavailable Bailian TTS presets without key, keeps Whale Girl selectable, exposes speech rate & cache clear without preview/volume controls', async () => {

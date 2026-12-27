@@ -1,5 +1,5 @@
 /** Local Web document and authenticated HTTP forwarding for the application window. */
-import { readFile, realpath } from 'node:fs/promises'
+import { open, readFile, realpath, stat, type FileHandle } from 'node:fs/promises'
 import { extname, resolve, sep } from 'node:path'
 
 const MIME: Readonly<Record<string, string>> = {
@@ -53,7 +53,7 @@ const SINGLE_BYTE_RANGE_RE = /^bytes=(\d*)-(\d*)$/iu
 function parseSingleByteRange(header: string | null, total: number): ByteRangeResult {
   if (header === null) return { kind: 'none' }
   const trimmed = header.trim()
-  if (!/^bytes=/iu.test(trimmed)) return { kind: 'none' }
+  if (trimmed.length < 6 || trimmed.slice(0, 6).toLowerCase() !== 'bytes=') return { kind: 'none' }
   const match = SINGLE_BYTE_RANGE_RE.exec(trimmed)
   if (match === null) {
     // Multiple comma-separated ranges fall back to 200 full content per RFC 9110; malformed single range is 416.
@@ -84,6 +84,206 @@ function parseSingleByteRange(header: string | null, total: number): ByteRangeRe
   return { kind: 'range', start, end: Math.min(requestedEnd, total - 1) }
 }
 
+function contentSecurityPolicyForExt(ext: string): string | undefined {
+  if (ext === '.html') return APPLICATION_POLICY
+  if (ext === '.svg') return SVG_POLICY
+  return undefined
+}
+
+function isContainedPath(realTarget: string, realPrefix: string): boolean {
+  if (process.platform === 'win32') {
+    return realTarget.toLowerCase().startsWith(realPrefix.toLowerCase())
+  }
+  return realTarget.startsWith(realPrefix)
+}
+
+function buildBaseDocumentHeaders(realTarget: string): Readonly<Record<string, string>> {
+  const ext = extname(realTarget).toLowerCase()
+  const headers: Record<string, string> = {
+    'content-type': MIME[ext] ?? 'application/octet-stream',
+    'accept-ranges': 'bytes',
+  }
+  const csp = contentSecurityPolicyForExt(ext)
+  if (csp !== undefined) headers['content-security-policy'] = csp
+  return headers
+}
+
+function buildRangeErrorResponse(
+  baseHeaders: Readonly<Record<string, string>>,
+  total: number,
+): Response {
+  return new Response(null, {
+    status: 416,
+    headers: {
+      ...baseHeaders,
+      'content-length': '0',
+      'content-range': `bytes */${String(total)}`,
+    },
+  })
+}
+
+function buildPartialResponse(
+  body: Uint8Array<ArrayBuffer> | null,
+  baseHeaders: Readonly<Record<string, string>>,
+  start: number,
+  end: number,
+  total: number,
+  contentLength: number,
+): Response {
+  return new Response(body, {
+    status: 206,
+    headers: {
+      ...baseHeaders,
+      'content-length': String(contentLength),
+      'content-range': `bytes ${String(start)}-${String(end)}/${String(total)}`,
+    },
+  })
+}
+
+function buildFullResponse(
+  body: Uint8Array<ArrayBuffer> | null,
+  baseHeaders: Readonly<Record<string, string>>,
+  contentLength: number,
+): Response {
+  return new Response(body, {
+    headers: { ...baseHeaders, 'content-length': String(contentLength) },
+  })
+}
+
+function decodeRequestPathname(requestUrl: string): string | null {
+  const pathname = new URL(requestUrl).pathname
+  if (!pathname.includes('%')) return pathname
+  try {
+    return decodeURIComponent(pathname)
+  } catch {
+    return null
+  }
+}
+
+async function resolveContainedTarget(root: string, pathname: string): Promise<string | Response> {
+  const directory = resolve(root)
+  const directoryPrefix = directory.endsWith(sep) ? directory : directory + sep
+  const target = resolve(directory, '.' + (pathname === '/' ? '/index.html' : pathname))
+  if (!target.startsWith(directoryPrefix)) return new Response(null, { status: 403 })
+  let realDirectory: string
+  let realTarget: string
+  try {
+    ;[realDirectory, realTarget] = await Promise.all([realpath(directory), realpath(target)])
+  } catch (error) {
+    const status = errnoHttpStatus(error)
+    if (status !== null) return new Response(null, { status })
+    throw error
+  }
+  const realPrefix = realDirectory.endsWith(sep) ? realDirectory : realDirectory + sep
+  if (!isContainedPath(realTarget, realPrefix)) return new Response(null, { status: 403 })
+  return realTarget
+}
+
+function serveBufferedDocument(
+  body: Buffer<ArrayBuffer> | null,
+  total: number,
+  baseHeaders: Readonly<Record<string, string>>,
+  rangeHeader: string | null,
+  isHead: boolean,
+): Response {
+  const parsedRange = parseSingleByteRange(rangeHeader, total)
+  if (parsedRange.kind === 'unsatisfiable') {
+    return buildRangeErrorResponse(baseHeaders, total)
+  }
+  if (parsedRange.kind === 'range') {
+    const len = parsedRange.end - parsedRange.start + 1
+    const slice = isHead || body === null
+      ? null
+      : new Uint8Array(body.buffer, body.byteOffset + parsedRange.start, len)
+    return buildPartialResponse(slice, baseHeaders, parsedRange.start, parsedRange.end, total, len)
+  }
+  const fullBody = isHead || body === null
+    ? null
+    : new Uint8Array(body.buffer, body.byteOffset, total)
+  return buildFullResponse(fullBody, baseHeaders, total)
+}
+
+async function readRangeSlice(
+  fh: FileHandle,
+  start: number,
+  len: number,
+): Promise<{ readonly buf: Buffer<ArrayBuffer>; readonly bytesRead: number }> {
+  const buf = Buffer.allocUnsafe(len)
+  let bytesRead = 0
+  while (bytesRead < len) {
+    const { bytesRead: n } = await fh.read(buf, bytesRead, len - bytesRead, start + bytesRead)
+    if (n === 0) break
+    bytesRead += n
+  }
+  return { buf, bytesRead }
+}
+
+async function serveHandleDocument(
+  realTarget: string,
+  baseHeaders: Readonly<Record<string, string>>,
+  rangeHeader: string | null,
+  isHead: boolean,
+): Promise<Response> {
+  if (isHead) {
+    let st: Awaited<ReturnType<typeof stat>>
+    try {
+      st = await stat(realTarget)
+    } catch (error) {
+      const status = errnoHttpStatus(error)
+      if (status !== null) return new Response(null, { status })
+      throw error
+    }
+    if (!st.isFile()) return new Response(null, { status: 404 })
+    return serveBufferedDocument(null, st.size, baseHeaders, rangeHeader, true)
+  }
+  let fh: FileHandle
+  try {
+    fh = await open(realTarget, 'r')
+  } catch (error) {
+    const status = errnoHttpStatus(error)
+    if (status !== null) return new Response(null, { status })
+    throw error
+  }
+  try {
+    const st = await fh.stat()
+    if (!st.isFile()) return new Response(null, { status: 404 })
+    const total = st.size
+    const parsedRange = parseSingleByteRange(rangeHeader, total)
+    if (parsedRange.kind === 'unsatisfiable') {
+      return buildRangeErrorResponse(baseHeaders, total)
+    }
+    if (parsedRange.kind === 'range') {
+      const len = parsedRange.end - parsedRange.start + 1
+      const { buf, bytesRead } = await readRangeSlice(fh, parsedRange.start, len)
+      if (bytesRead === 0) {
+        const actualSize = (await fh.stat()).size
+        return buildRangeErrorResponse(baseHeaders, actualSize)
+      }
+      const actualEnd = parsedRange.start + bytesRead - 1
+      return buildPartialResponse(
+        new Uint8Array(buf.buffer, buf.byteOffset, bytesRead),
+        baseHeaders,
+        parsedRange.start,
+        actualEnd,
+        total,
+        bytesRead,
+      )
+    }
+    const buf = await fh.readFile()
+    return buildFullResponse(
+      new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+      baseHeaders,
+      buf.byteLength,
+    )
+  } catch (error) {
+    const status = errnoHttpStatus(error)
+    if (status !== null) return new Response(null, { status })
+    throw error
+  } finally {
+    await fh.close()
+  }
+}
+
 /**
  * Read an application-owned static asset; the index waits for asynchronous Host injections.
  * Supports `Content-Length`, `Accept-Ranges: bytes`, and single-interval HTTP `Range` (`206`/`416`).
@@ -97,75 +297,28 @@ export async function serveWebDocument(
   root: string,
   options?: ServeWebDocumentOptions,
 ): Promise<Response> {
-  if (!['GET', 'HEAD'].includes(request.method)) return new Response(null, { status: 405 })
-  const url = new URL(request.url)
-  let pathname: string
-  try { pathname = decodeURIComponent(url.pathname) } catch { return new Response(null, { status: 400 }) }
-  const target = resolve(root, '.' + (pathname === '/' ? '/index.html' : pathname))
-  const directory = resolve(root)
-  if (!target.startsWith(directory + sep)) return new Response(null, { status: 403 })
-  let realDirectory: string
-  let realTarget: string
-  try {
-    realDirectory = await realpath(directory)
-    realTarget = await realpath(target)
-  } catch (error) {
-    const status = errnoHttpStatus(error)
-    if (status !== null) return new Response(null, { status })
-    throw error
-  }
-  const realPrefix = realDirectory.endsWith(sep) ? realDirectory : realDirectory + sep
-  const contained = process.platform === 'win32'
-    ? realTarget.toLowerCase().startsWith(realPrefix.toLowerCase())
-    : realTarget.startsWith(realPrefix)
-  if (!contained) return new Response(null, { status: 403 })
-  let body: Buffer
-  try { body = await readFile(realTarget) } catch (error) {
-    const status = errnoHttpStatus(error)
-    if (status !== null) return new Response(null, { status })
-    throw error
-  }
-  const ext = extname(realTarget).toLowerCase()
+  if (request.method !== 'GET' && request.method !== 'HEAD') return new Response(null, { status: 405 })
+  const pathname = decodeRequestPathname(request.url)
+  if (pathname === null) return new Response(null, { status: 400 })
+  const resolved = await resolveContainedTarget(root, pathname)
+  if (resolved instanceof Response) return resolved
+  const baseHeaders = buildBaseDocumentHeaders(resolved)
   const injectBootReady = options?.injectBootReady !== false
-  const payload: Uint8Array = injectBootReady && (pathname === '/' || pathname === '/index.html')
-    ? Buffer.from(body.toString().replace('<head>', '<head>' + BOOT), 'utf8')
-    : new Uint8Array(body)
-  const total = payload.byteLength
-  const baseHeaders: Record<string, string> = {
-    'content-type': MIME[ext] ?? 'application/octet-stream',
-    'accept-ranges': 'bytes',
-    ...(ext === '.html'
-      ? { 'content-security-policy': APPLICATION_POLICY }
-      : ext === '.svg' ? { 'content-security-policy': SVG_POLICY } : {}),
+  const isHead = request.method === 'HEAD'
+  const rangeHeader = request.headers.get('range')
+  if (injectBootReady && (pathname === '/' || pathname === '/index.html')) {
+    let body: Buffer
+    try {
+      body = await readFile(resolved)
+    } catch (error) {
+      const status = errnoHttpStatus(error)
+      if (status !== null) return new Response(null, { status })
+      throw error
+    }
+    const injected = Buffer.from(body.toString('utf8').replace('<head>', '<head>' + BOOT), 'utf8')
+    return serveBufferedDocument(injected, injected.byteLength, baseHeaders, rangeHeader, isHead)
   }
-  const parsedRange = parseSingleByteRange(request.headers.get('range'), total)
-  if (parsedRange.kind === 'unsatisfiable') {
-    return new Response(null, {
-      status: 416,
-      headers: {
-        ...baseHeaders,
-        'content-range': `bytes */${String(total)}`,
-        'content-length': '0',
-      },
-    })
-  }
-  if (parsedRange.kind === 'range') {
-    const slice = payload.subarray(parsedRange.start, parsedRange.end + 1)
-    return new Response(request.method === 'HEAD' ? null : new Uint8Array(slice), {
-      status: 206,
-      headers: {
-        ...baseHeaders,
-        'content-length': String(slice.byteLength),
-        'content-range': `bytes ${String(parsedRange.start)}-${String(parsedRange.end)}/${String(total)}`,
-      },
-    })
-  }
-  return new Response(request.method === 'HEAD' ? null : new Uint8Array(payload), {
-    headers: {
-      ...baseHeaders,
-      'content-length': String(total),
-    },
-  })
+  return serveHandleDocument(resolved, baseHeaders, rangeHeader, isHead)
 }
 
 /** Cookie store operations used to remove legacy Host authentication cookies. */
@@ -194,11 +347,11 @@ export async function removeLegacyHostCookies(cookies: HostCookieStore, url: str
  * instead; the rest describe the Node `fetch` connection (its encoding, length,
  * and hop-by-hop transport), which Chromium never sees.
  */
-const WITHHELD_RESPONSE_HEADERS = [
+const WITHHELD_RESPONSE_HEADERS: ReadonlySet<string> = new Set([
   'set-cookie',
   'content-encoding', 'content-length',
   'transfer-encoding', 'connection', 'keep-alive', 'te', 'trailer', 'upgrade', 'proxy-authenticate', 'proxy-authorization',
-]
+])
 
 /** Host routes whose responses carry immutable cache headers keyed by a per-process revision. */
 const PLUGIN_BUNDLE_PATH = /^\/plugins\//u
@@ -225,8 +378,10 @@ export async function forwardWebRequest(request: Request, host: string, cookie: 
   headers.set('cookie', cookie)
   const init = { method: request.method, headers, body: request.body, signal: request.signal, duplex: 'half', redirect: 'manual' as const }
   const response = await fetch(target, init)
-  const outgoing = new Headers(response.headers)
-  for (const name of WITHHELD_RESPONSE_HEADERS) outgoing.delete(name)
+  const outgoing = new Headers()
+  for (const [name, value] of response.headers) {
+    if (!WITHHELD_RESPONSE_HEADERS.has(name)) outgoing.append(name, value)
+  }
   if (PLUGIN_BUNDLE_PATH.test(source.pathname)) outgoing.set('cache-control', 'no-store')
   return new Response(response.body, { status: response.status, headers: outgoing })
 }
