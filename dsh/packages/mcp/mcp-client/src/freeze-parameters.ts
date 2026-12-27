@@ -4,7 +4,7 @@
  */
 
 import { types } from 'node:util'
-import { deepFreeze } from '@deepseek-ai/dsh-util-values'
+import { deepFreeze, isDeepFrozen } from '@deepseek-ai/dsh-util-values'
 
 type DetachedContainer =
   | { kind: 'array'; source: unknown[]; target: unknown[] }
@@ -32,6 +32,10 @@ function isPlainArrayIndex(key: string, length: number): boolean {
  * @returns a detached, deeply frozen copy for plain graphs, or `inputSchema` untouched.
  */
 export function freezeDetachedParameters(inputSchema: Record<string, unknown>): Record<string, unknown> {
+  const candidate: unknown = inputSchema
+  if (typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate) && isDeepFrozen(candidate)) {
+    return inputSchema
+  }
   const clones = new Map<object, object>()
   const cloneContainer = (source: object): DetachedContainer | undefined => {
     if (types.isProxy(source)) return undefined

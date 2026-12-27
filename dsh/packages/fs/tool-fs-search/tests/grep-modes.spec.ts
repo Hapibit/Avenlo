@@ -35,8 +35,11 @@ import {
   parseGrepArgs,
   parseGrepCounts,
   parseGrepFiles,
+  parseGrepMatches,
   presentGrepResult,
 } from '../src/grep.ts'
+import { SearchError, retainGrepMatches } from '../src/search-core.ts'
+import type { GrepMatch } from '../src/search-core.ts'
 
 const testToolSignal = new AbortController().signal
 const PARTIAL_NOTE = '(Incomplete result: ripgrep reported an error for part of this search, so some results are missing.)'
@@ -349,5 +352,163 @@ describe('grep 3-mode execution, retention, spilling, and exit-2 incomplete hand
     expect(contextRes.isError).toBe(false)
     const contextText = textOf(contextRes)
     expect(contextText).toContain('Line 1- line 1\nLine 2: const regex = foo.bar(1)\nLine 3- line 3\n--\nLine 5- line 5\nLine 6: FOO.BAR(2)\nLine 7- line 7')
+  })
+
+  it('keeps render, presentationMeta, and spill consistent across cached retention with context_lines', async () => {
+    const { ctx, subprocess, spill } = await setupFake({ grepMaxMatches: 1, spill: true })
+    subprocess.handler = () => ({
+      outcome: { exitCode: 0, signal: null },
+      stdout: [
+        contextLine('a.ts', 1, 'before one\r\n'),
+        matchLine('a.ts', 2, 'hit one\r\n'),
+        contextLine('a.ts', 3, 'after one\r\n'),
+        contextLine('a.ts', 4, 'too far after one\r\n'),
+        contextLine('b.ts', 9, 'before two\n'),
+        matchLine('b.ts', 10, 'hit two\n'),
+        contextLine('b.ts', 11, 'after two\n'),
+      ].join('\n'),
+      stderr: '',
+    })
+
+    const result = await callGrep(ctx, { pattern: 'hit', context_lines: 1 })
+    expect(result.isError).toBe(false)
+    const output = textOf(result)
+    expect(output).toContain('Found 1 of 2 matches')
+    expect(output).toContain('Line 1- before one\nLine 2: hit one\nLine 3- after one')
+    expect(output).not.toContain('too far after one')
+    expect(output).not.toContain('hit two')
+    expect(output).toContain('Full grep result stored at: /spill/grep-results.txt')
+    expect(spill?.saves[0]?.content).toContain('hit two')
+    expect(presentGrepResult({ pattern: 'hit', context_lines: 1 }, result)).toEqual({
+      card: 'search',
+      shape: 'matches',
+      files: [{
+        path: 'a.ts',
+        matches: [
+          { lineNumber: 1, line: 'before one' },
+          { lineNumber: 2, line: 'hit one' },
+          { lineNumber: 3, line: 'after one' },
+        ],
+      }],
+      truncated: true,
+      total: 2,
+    })
+    await ctx.fiber.dispose()
+  })
+})
+
+describe('parseGrepMatches and retainGrepMatches context parity', () => {
+  it('parses CRLF, LF, bare CR, missing trailing newline, blank lines, and non-UTF-8 bytes identically', () => {
+    const raw = [
+      '',
+      JSON.stringify({ type: 'begin', data: { path: { text: 'a.ts' } } }),
+      matchLine('a.ts', 1, 'lf line\n'),
+      '',
+      matchLine('a.ts', 2, 'crlf line\r\n'),
+      matchLine('a.ts', 3, 'bare cr\r'),
+      matchLine('a.ts', 4, 'double newline\r\n\r\n'),
+      matchLine('a.ts', 5, 'no terminator'),
+      contextLine('a.ts', 6, 'ctx crlf\r\n'),
+      JSON.stringify({ type: 'match', data: { path: { text: 'bin.dat' }, lines: { bytes: 'AAEC' }, line_number: 7 } }),
+      JSON.stringify({ type: 'summary', data: {} }),
+    ].join('\n')
+
+    expect(parseGrepMatches(raw, false)).toEqual([
+      { path: 'a.ts', lineNumber: 1, line: 'lf line' },
+      { path: 'a.ts', lineNumber: 2, line: 'crlf line' },
+      { path: 'a.ts', lineNumber: 3, line: 'bare cr\r' },
+      { path: 'a.ts', lineNumber: 4, line: 'double newline\r\n' },
+      { path: 'a.ts', lineNumber: 5, line: 'no terminator' },
+      { path: 'bin.dat', lineNumber: 7, line: '(line is not valid UTF-8)' },
+    ])
+
+    expect(parseGrepMatches(`${matchLine('a.ts', 1, 'ok\r\n')}\r\n${contextLine('a.ts', 2, 'ctx\n')}`, true)).toEqual([
+      { path: 'a.ts', lineNumber: 1, line: 'ok' },
+      { path: 'a.ts', lineNumber: 2, line: 'ctx', isContext: true },
+    ])
+    expect(parseGrepMatches('')).toEqual([])
+    expect(parseGrepMatches('\n\n')).toEqual([])
+  })
+
+  it('throws SearchError SEARCH_FAILED on malformed JSON records regardless of trailing newline', () => {
+    for (const bad of [
+      'not-json',
+      `${matchLine('a.ts', 1, 'ok\n')}\n{broken`,
+      `${matchLine('a.ts', 1, 'ok\n')}\n42\n`,
+      JSON.stringify({ type: 'match', data: { path: { text: 'a.ts' }, lines: {}, line_number: 1 } }),
+      '\r\n',
+    ]) {
+      let caught: unknown
+      try {
+        parseGrepMatches(bad, true)
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(SearchError)
+      expect((caught as SearchError).code).toBe('SEARCH_FAILED')
+    }
+  })
+
+  it('retains context strictly around retained matches when seen > maxMatches with contextLines', () => {
+    const matches: GrepMatch[] = [
+      { path: 'a.ts', lineNumber: 1, line: 'far-before', isContext: true },
+      { path: 'a.ts', lineNumber: 2, line: 'near-before', isContext: true },
+      { path: 'a.ts', lineNumber: 3, line: 'match-1' },
+      { path: 'a.ts', lineNumber: 4, line: 'after-1', isContext: true },
+      { path: 'a.ts', lineNumber: 5, line: 'gap-mid-1', isContext: true },
+      { path: 'a.ts', lineNumber: 6, line: 'gap-mid-2', isContext: true },
+      { path: 'a.ts', lineNumber: 7, line: 'before-2', isContext: true },
+      { path: 'a.ts', lineNumber: 8, line: 'match-2' },
+      { path: 'a.ts', lineNumber: 9, line: 'after-2', isContext: true },
+      { path: 'a.ts', lineNumber: 10, line: 'too-far-after-2', isContext: true },
+      { path: 'b.ts', lineNumber: 10, line: 'other-file-ctx', isContext: true },
+      { path: 'b.ts', lineNumber: 11, line: 'dropped-match-3' },
+      { path: 'b.ts', lineNumber: 12, line: 'dropped-after-3', isContext: true },
+    ]
+
+    const bounded = retainGrepMatches(matches, 2, 2000, 1)
+    expect(bounded).toEqual({
+      items: [
+        { path: 'a.ts', lineNumber: 2, line: 'near-before', isContext: true },
+        { path: 'a.ts', lineNumber: 3, line: 'match-1' },
+        { path: 'a.ts', lineNumber: 4, line: 'after-1', isContext: true },
+        { path: 'a.ts', lineNumber: 7, line: 'before-2', isContext: true },
+        { path: 'a.ts', lineNumber: 8, line: 'match-2' },
+        { path: 'a.ts', lineNumber: 9, line: 'after-2', isContext: true },
+      ],
+      truncated: true,
+      seen: 3,
+      kept: 2,
+      omitted: { kind: 'exact', count: 1 },
+    })
+
+    // Without contextLines radius, contiguous context runs in the same file stay attached,
+    // while context in another file or after a dropped match stays excluded.
+    const unbounded = retainGrepMatches(matches, 2, 2000)
+    expect(unbounded.items.map(item => `${item.path}:${item.lineNumber}`)).toEqual([
+      'a.ts:1', 'a.ts:2', 'a.ts:3', 'a.ts:4', 'a.ts:5', 'a.ts:6', 'a.ts:7', 'a.ts:8', 'a.ts:9', 'a.ts:10',
+    ])
+    expect(unbounded.truncated).toBe(true)
+    expect(unbounded.seen).toBe(3)
+    expect(unbounded.kept).toBe(2)
+    expect(unbounded.omitted).toEqual({ kind: 'exact', count: 1 })
+
+    // seen <= maxMatches keeps every match and context line.
+    const allKept = retainGrepMatches(matches, 3, 2000, 1)
+    expect(allKept.truncated).toBe(false)
+    expect(allKept.seen).toBe(3)
+    expect(allKept.kept).toBe(3)
+    expect(allKept.omitted).toEqual({ kind: 'none' })
+    expect(allKept.items).toHaveLength(matches.length)
+
+    // maxMatches === 0 drops all matches and context cleanly.
+    const zeroKept = retainGrepMatches(matches, 0, 2000, 1)
+    expect(zeroKept).toEqual({
+      items: [],
+      truncated: true,
+      seen: 3,
+      kept: 0,
+      omitted: { kind: 'exact', count: 3 },
+    })
   })
 })

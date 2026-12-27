@@ -9,7 +9,7 @@
 
 import type * as nodeFs from 'node:fs/promises'
 import type * as nodePath from 'node:path'
-import type { BigIntStats } from 'node:fs'
+import type { BigIntStats, Dirent } from 'node:fs'
 import {
   FS_ERROR_CODES, FsError, FsTargetKey, FsVersion,
   type FileSystem, type FsDirEntry, type FsEditRequest, type FsErrorCode, type FsInfo, type FsTarget, type FsWriteIntent,
@@ -596,10 +596,12 @@ export async function fileOperation(
     const tokens = lowerText.match(/[a-z0-9_]+/gu)
     return new Set(tokens ?? [])
   }
-  const buildBigrams = (lowerText: string): Map<string, number> => {
-    const counts = new Map<string, number>()
+  const buildBigrams = (lowerText: string, filter?: Set<number>): Map<number, number> | null => {
+    let counts: Map<number, number> | null = null
     for (let i = 0; i < lowerText.length - 1; i += 1) {
-      const gram = lowerText.slice(i, i + 2)
+      const gram = (lowerText.charCodeAt(i) << 16) | lowerText.charCodeAt(i + 1)
+      if (filter !== undefined && !filter.has(gram)) continue
+      counts ??= new Map<number, number>()
       counts.set(gram, (counts.get(gram) ?? 0) + 1)
     }
     return counts
@@ -613,14 +615,19 @@ export async function fileOperation(
     const substantialAnchors = nonEmptyAnchors.filter(anchor => anchor.length >= 4)
     const anchors = substantialAnchors.length > 0 ? substantialAnchors : nonEmptyAnchors
     const uniqueAnchors = [...new Set(anchors)].sort((left, right) => right.length - left.length).slice(0, 3)
+    const anchorBigramKeys = new Set<number>()
     const preparedAnchors = uniqueAnchors.map((anchor) => {
       const lower = anchor.toLowerCase()
       const diceEligible = anchor.length <= MAX_DICE_LINE_LENGTH
+      const bigrams = diceEligible ? (buildBigrams(lower) ?? new Map<number, number>()) : undefined
+      if (bigrams !== undefined) {
+        for (const gram of bigrams.keys()) anchorBigramKeys.add(gram)
+      }
       return {
         raw: anchor,
         lower,
         tokens: diceEligible ? extractTokens(lower) : undefined,
-        bigrams: diceEligible ? buildBigrams(lower) : undefined,
+        bigrams,
         bigramTotal: Math.max(0, lower.length - 1),
       }
     })
@@ -628,6 +635,10 @@ export async function fileOperation(
     let bestScore = 0
     let bestLine = 0
     let bestRaw = ''
+    const canBeatBest = (upperBound: number): boolean =>
+      bestScore < NEAREST_LINE_SIMILARITY_THRESHOLD
+        ? upperBound >= NEAREST_LINE_SIMILARITY_THRESHOLD
+        : upperBound > bestScore
     for (let index = 0; index < contentLines.length; index += 1) {
       const rawLine = contentLines[index]
       if (rawLine === undefined) continue
@@ -636,8 +647,9 @@ export async function fileOperation(
       const canDiceLine = rawLine.length <= MAX_DICE_LINE_LENGTH && trimmed.length <= MAX_DICE_LINE_LENGTH
       const lowerActual = canDiceLine ? trimmed.toLowerCase() : ''
       let lineTokens: Set<string> | undefined
-      let lineBigrams: Map<string, number> | undefined
+      let lineBigrams: Map<number, number> | null | undefined
       const lineBigramTotal = Math.max(0, lowerActual.length - 1)
+      const maxLineTokens = (lowerActual.length + 1) >> 1
       for (const anchor of preparedAnchors) {
         let score = 0
         if (trimmed === anchor.raw) {
@@ -646,19 +658,39 @@ export async function fileOperation(
           if (anchor.lower.length >= 4 && lowerActual.includes(anchor.lower)) {
             score = Math.max(0.5, (2 * anchor.lower.length) / (lowerActual.length + anchor.lower.length))
           } else if (anchor.tokens !== undefined && anchor.bigrams !== undefined) {
-            lineTokens ??= extractTokens(lowerActual)
-            lineBigrams ??= buildBigrams(lowerActual)
-            let sharedTokens = 0
-            for (const token of anchor.tokens) {
-              if (lineTokens.has(token)) sharedTokens += 1
+            let tScore = 0
+            if (anchor.tokens.size > 0) {
+              const tokenUpper = maxLineTokens < anchor.tokens.size
+                ? diceCoefficient(maxLineTokens, anchor.tokens.size, maxLineTokens)
+                : 1
+              if (canBeatBest(tokenUpper)) {
+                lineTokens ??= extractTokens(lowerActual)
+                let sharedTokens = 0
+                for (const token of anchor.tokens) {
+                  if (lineTokens.has(token)) sharedTokens += 1
+                }
+                tScore = diceCoefficient(sharedTokens, anchor.tokens.size, lineTokens.size)
+              }
             }
-            const tScore = diceCoefficient(sharedTokens, anchor.tokens.size, lineTokens.size)
-            let sharedBigrams = 0
-            for (const [gram, anchorCount] of anchor.bigrams) {
-              const lineCount = lineBigrams.get(gram)
-              if (lineCount !== undefined) sharedBigrams += Math.min(anchorCount, lineCount)
+            let bScore = 0
+            const bigramUpper = diceCoefficient(
+              Math.min(anchor.bigramTotal, lineBigramTotal),
+              anchor.bigramTotal,
+              lineBigramTotal,
+            )
+            if (bigramUpper > tScore && canBeatBest(bigramUpper)) {
+              if (lineBigrams === undefined) {
+                lineBigrams = buildBigrams(lowerActual, anchorBigramKeys)
+              }
+              if (lineBigrams !== null) {
+                let sharedBigrams = 0
+                for (const [gram, anchorCount] of anchor.bigrams) {
+                  const lineCount = lineBigrams.get(gram)
+                  if (lineCount !== undefined) sharedBigrams += Math.min(anchorCount, lineCount)
+                }
+                bScore = diceCoefficient(sharedBigrams, anchor.bigramTotal, lineBigramTotal)
+              }
             }
-            const bScore = diceCoefficient(sharedBigrams, anchor.bigramTotal, lineBigramTotal)
             score = Math.max(tScore, bScore)
           }
         }
@@ -712,12 +744,20 @@ export async function fileOperation(
     const oldString = normalize(edit.oldString)
     if (oldString.length === 0) throw fail('FS_EDIT_NOT_FOUND', 'old_string must be a non-empty string')
     let matches = 0
-    for (let index = content.indexOf(oldString); index !== -1; index = content.indexOf(oldString, index + oldString.length)) matches++
+    let firstIndex = -1
+    for (let index = content.indexOf(oldString); index !== -1; index = content.indexOf(oldString, index + oldString.length)) {
+      if (matches === 0) firstIndex = index
+      matches += 1
+    }
     if (matches === 0) throw fail('FS_EDIT_NOT_FOUND', buildEditNotFoundMessage(content, edit.oldString, oldString, display, fileLineEndings))
     if (!edit.replaceAll && matches > 1) {
       throw fail('FS_AMBIGUOUS_EDIT', `old_string matched ${matches} times in "${display}"; provide a more specific old_string or set replace_all to true`)
     }
-    return content.split(oldString).join(normalize(edit.newString))
+    const replacement = normalize(edit.newString)
+    if (matches === 1) {
+      return content.slice(0, firstIndex) + replacement + content.slice(firstIndex + oldString.length)
+    }
+    return content.split(oldString).join(replacement)
   }
 
   // --- Publication ---
@@ -909,21 +949,97 @@ export async function fileOperation(
       }
       if (info === null) throw fail('FS_NOT_FOUND', `cannot list "${display}": not found`)
       if (!info.isDirectory()) throw fail('FS_NOT_DIRECTORY', `cannot list "${display}": not a directory`)
-      let names: string[]
+      let rawEntries: ReadonlyArray<Dirent | string>
       try {
-        names = await fs.readdir(path, { encoding: 'utf8' })
+        rawEntries = await fs.readdir(path, { encoding: 'utf8', withFileTypes: true })
       } catch (error) {
         /* v8 ignore next -- needs a permission or kernel failure from readdir after a successful directory stat. */
         throw classify('list', display, error)
       }
+      if (rawEntries.length === 0) {
+        checkAborted('list')
+        return result('list', [])
+      }
+      let parentReal: string
+      try {
+        parentReal = await fs.realpath(path)
+      } catch (error) {
+        if (absent(error)) parentReal = path
+        else throw classify('resolve', display, error)
+      }
+      const entryName = (entry: Dirent | string): string => typeof entry === 'string' ? entry : entry.name
+      const isDirectNonLink = (entry: Dirent | string): boolean => {
+        if (
+          typeof entry === 'string'
+          || typeof entry.isSymbolicLink !== 'function'
+          || typeof entry.isFile !== 'function'
+          || typeof entry.isDirectory !== 'function'
+          || entry.isSymbolicLink()
+          || (!entry.isFile() && !entry.isDirectory())
+        ) {
+          return false
+        }
+        const name = entry.name
+        return name.trim().length > 0 && !name.includes('/') && !name.includes('\\') && name !== '..' && name !== '.'
+      }
+      const sorted = [...rawEntries].sort((left, right) => entryName(left).localeCompare(entryName(right)))
+      checkAborted('list')
+      let effectiveCount = sorted.length
+      if (env.limits !== undefined) {
+        let minUnits = 0
+        for (let i = 0; i < sorted.length; i += 1) {
+          const raw = sorted[i]
+          if (raw === undefined) continue
+          const name = entryName(raw)
+          minUnits += name.length + displayPath(display, name).length + (isDirectNonLink(raw) ? P.join(parentReal, name).length : 0) + 96
+          if (!fits(minUnits)) {
+            effectiveCount = i + 1
+            break
+          }
+        }
+      }
+      type ListOutcome =
+        | { readonly ok: true; readonly entry: FileOperationResults['list'][number] }
+        | { readonly ok: false; readonly error: unknown }
+      const results: Array<ListOutcome | undefined> = Array.from({ length: effectiveCount })
+      let nextIndex = 0
+      let firstErrorIndex = effectiveCount
+      const concurrency = Math.min(32, effectiveCount)
+      const workers = Array.from({ length: concurrency }, async () => {
+        while (nextIndex < firstErrorIndex) {
+          if (env.signal?.aborted === true) return
+          const idx = nextIndex
+          nextIndex += 1
+          const raw = sorted[idx]
+          if (raw === undefined) continue
+          const name = entryName(raw)
+          try {
+            const real = isDirectNonLink(raw)
+              ? P.join(parentReal, name)
+              : (await resolveTarget(path, name)).real
+            const child = await probe(real)
+            results[idx] = {
+              ok: true,
+              entry: { name, display: displayPath(display, name), real, info: child === null ? null : describe(child) },
+            }
+          } catch (error) {
+            results[idx] = { ok: false, error }
+            if (idx < firstErrorIndex) firstErrorIndex = idx
+          }
+        }
+      })
+      await Promise.all(workers)
+      checkAborted('list')
       const entries: FileOperationResults['list'] = []
       let units = 0
-      for (const name of names.sort((left, right) => left.localeCompare(right))) {
-        checkAborted('list')
-        // A child that cannot be resolved or inspected fails the listing with its own resolution or metadata failure.
-        const { real } = await resolveTarget(path, name)
-        const child = await probe(real)
-        const entry = { name, display: displayPath(display, name), real, info: child === null ? null : describe(child) }
+      for (let idx = 0; idx < results.length; idx += 1) {
+        const outcome = results[idx]
+        if (outcome === undefined) {
+          checkAborted('list')
+          continue
+        }
+        if (!outcome.ok) throw outcome.error
+        const { entry } = outcome
         // The result carries each entry's name, display path and real path, plus its keys, type and version.
         units += entry.name.length + entry.display.length + entry.real.length + 96
         if (!fits(units)) throw tooLarge('list', display)

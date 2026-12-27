@@ -2,7 +2,6 @@
 import { abortReasonToError } from './qq-shared-utils.ts'
 import { buildAddCustomFacePayload } from './stickers-store.ts'
 import {
-  normalizeOneBotMessageEvent,
   normalizeOneBotPokeEvent,
   parseOneBotFriendList,
   parseOneBotGetMsgResult,
@@ -12,6 +11,15 @@ import {
   type OneBotGroupEntry,
 } from './qq-onebot-codec.ts'
 import {
+  normalizeOneBotEvent,
+  parseOneBotJsonFrame,
+  resolveWsCtor,
+  SILENT_BLOCKED_ACTIONS,
+  toOneBotWireId,
+  type OneBotActionData,
+  type WebSocketLike,
+} from './onebot-frame.ts'
+import {
   asSqlString,
   type InboundQqMessage,
   type InboundQqPokeEvent,
@@ -19,98 +27,13 @@ import {
 } from './types.ts'
 import { importDynamicModule } from './voice-dsp.ts'
 
-/** Minimal evented WebSocket interface compatible with `ws` and test doubles. */
-export interface WebSocketLike {
-  readonly readyState: number
-  send(data: string): void
-  close(): void
-  on(event: 'open', listener: () => void): void
-  on(event: 'close', listener: (code?: number, reason?: Buffer | string) => void): void
-  on(event: 'message', listener: (data: Buffer | string) => void): void
-  on(event: 'error', listener: (err: Error) => void): void
-}
-
-/** Standard OneBot v11 action reply payload (`{ message_id }` or `null`). */
-export type OneBotActionData = Record<string, unknown> | string | number | null
-
-type WsCtorLike = new (url: string, opts: { headers: Record<string, string> }) => WebSocketLike
-
-function isWsCtor(fn: unknown): fn is WsCtorLike {
-  return typeof fn === 'function'
-}
-
-function resolveWsCtor(mod: unknown): WsCtorLike {
-  if (isWsCtor(mod)) return mod
-  if (typeof mod === 'object' && mod !== null) {
-    if ('default' in mod && isWsCtor(mod.default)) return mod.default
-    if ('WebSocket' in mod && isWsCtor(mod.WebSocket)) return mod.WebSocket
-  }
-  throw new Error('ws module did not expose a WebSocket constructor')
-}
-
-/**
- * Convert a QQ user/group id to a safe JSON number when `<= MAX_SAFE_INTEGER`, preserving strings for 64-bit/OpenID ids.
- * @param rawId - Validated QQ user or group id string.
- * @returns Wire-safe OneBot v11 `user_id` / `group_id` value.
- */
-export function toOneBotWireId(rawId: string): number | string {
-  const s = rawId.trim()
-  if (!/^[1-9]\d{0,15}$/u.test(s)) return s
-  const n = Number(s)
-  return Number.isSafeInteger(n) && `${n}` === s ? n : s
-}
-
-const ID_JSON_KEYS: ReadonlySet<string> = new Set(['user_id', 'group_id', 'message_id', 'qq', 'self_id', 'target_id', 'sender_id'])
-
-const SILENT_BLOCKED_ACTIONS: ReadonlySet<string> = new Set([
-  'send_private_msg',
-  'send_group_msg',
-  'send_msg',
-  'send_group_forward_msg',
-  'send_private_forward_msg',
-  'send_forward_msg',
-  'send_like',
-  'send_poke',
-  'group_poke',
-  'friend_poke',
-  'send_group_poke',
-  'send_friend_poke',
-  'set_input_status',
-  'add_custom_face',
-])
-
-type JsonReviverContext = { readonly source?: string }
-
-function parseOneBotJsonFrame(text: string): Record<string, unknown> {
-  const reviver = (key: string, value: unknown, context?: JsonReviverContext): unknown => {
-    if (
-      typeof value === 'number'
-      && Number.isInteger(value)
-      && ID_JSON_KEYS.has(key)
-      && context?.source
-      && (/^-?\d{16,}$/u.test(context.source) || !Number.isSafeInteger(value))
-    ) {
-      return context.source
-    }
-    return value
-  }
-  return JSON.parse(text, reviver) as Record<string, unknown>
-}
-
-/**
- * Normalize a raw OneBot v11 JSON message frame into an `InboundQqMessage`, ignoring non-message or self frames.
- * @param raw - Parsed OneBot v11 JSON payload.
- * @param selfQqId - Bot's own QQ identifier.
- * @param nowMs - Local receipt timestamp in milliseconds (anchors coalescer timing against server clock skew).
- * @returns Normalized message or `null` when ignored.
- */
-export function normalizeOneBotEvent(
-  raw: Record<string, unknown>,
-  selfQqId: string,
-  nowMs = Date.now(),
-): InboundQqMessage | null {
-  return normalizeOneBotMessageEvent(raw, selfQqId, nowMs)
-}
+export {
+  normalizeOneBotEvent,
+  parseOneBotJsonFrame,
+  toOneBotWireId,
+  type OneBotActionData,
+  type WebSocketLike,
+} from './onebot-frame.ts'
 
 /** Configuration options for `QqOneBotClient`. */
 export interface QqOneBotClientOptions {
@@ -118,6 +41,11 @@ export interface QqOneBotClientOptions {
   readonly token?: string | null | undefined
   readonly selfQqId: string
   readonly reconnectDelayMs?: number | undefined
+  readonly reconnectJitterRatio?: number | undefined
+  readonly maxInFlight?: number | undefined
+  readonly maxQueued?: number | undefined
+  readonly stabilityWindowMs?: number | undefined
+  readonly heartbeatIntervalMs?: number | undefined
   readonly onMessage?: ((msg: InboundQqMessage) => void) | undefined
   readonly onPoke?: ((event: InboundQqPokeEvent) => void) | undefined
   readonly createSocket?: ((url: string, headers: Record<string, string>) => Promise<WebSocketLike>) | undefined
@@ -126,9 +54,38 @@ export interface QqOneBotClientOptions {
 
 const MAX_INGRESS_DEDUP_KEYS = 2_048
 const DEFAULT_RECONNECT_BASE_MS = 3_000
+const MIN_RECONNECT_DELAY_MS = 100
 const MAX_RECONNECT_DELAY_MS = 30_000
+const DEFAULT_MAX_IN_FLIGHT = 64
+const DEFAULT_MAX_QUEUED = 256
+const DEFAULT_STABILITY_WINDOW_MS = 10_000
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 0
+const QUEUE_COMPACT_THRESHOLD = 64
 const AUTH_FAILURE_CLOSE_CODES: ReadonlySet<number> = new Set([1008, 4001, 4003])
 const AUTH_FAILURE_HTTP_RE = /\b(?:401|403|unauthorized|forbidden|invalid\s+token|bad\s+token)\b/iu
+
+type RpcState = 'queued' | 'in_flight' | 'settled'
+
+interface RpcEntry {
+  readonly echo: string
+  readonly action: string
+  readonly params: Record<string, unknown>
+  state: RpcState
+  queueIndex: number
+  readonly resolve: (v: unknown) => void
+  readonly reject: (e: Error) => void
+  readonly timer: ReturnType<typeof setTimeout>
+  readonly cleanup: () => void
+}
+
+type RpcOutcome =
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false; readonly error: Error }
+
+function resolvePositiveIntOption(value: number | undefined, fallback: number, min: number): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback
+  return Math.max(min, Math.trunc(value))
+}
 
 /** Deduplicated OneBot v11 WebSocket JSON-RPC client with `< 10 ms` outbound panic-silent latch and ingress dedup. */
 export class QqOneBotClient {
@@ -138,22 +95,38 @@ export class QqOneBotClient {
   #disposed = false
   #silentLatch = false
   #reconnectAttempt = 0
+  #connectedAtMs: number | null = null
   #lastError: string | null = null
   #status: 'connected' | 'reconnecting' | 'disconnected' | 'disabled' = 'disconnected'
   #reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  #stabilityTimer: ReturnType<typeof setTimeout> | null = null
+  #heartbeatTimer: ReturnType<typeof setInterval> | null = null
+  #queue: Array<RpcEntry | undefined> = []
+  #queueHead = 0
+  #queuedCount = 0
+  #deadQueued = 0
+  #draining = false
+  readonly #maxInFlight: number
+  readonly #maxQueued: number
+  readonly #reconnectJitterRatio: number
+  readonly #stabilityWindowMs: number
+  readonly #heartbeatIntervalMs: number
   readonly #seenInboundKeys = new Set<string>()
-  readonly #pending = new Map<string, {
-    resolve: (v: unknown) => void
-    reject: (e: Error) => void
-    timer: ReturnType<typeof setTimeout>
-    cleanup?: (() => void) | undefined
-  }>()
+  readonly #pending = new Map<string, RpcEntry>()
   readonly #opts: QqOneBotClientOptions
   /** Create an OneBot v11 WebSocket client.
    * @param opts - Gateway endpoint, token, bot QQ id, and callbacks.
    */
   constructor(opts: QqOneBotClientOptions) {
     this.#opts = opts
+    this.#maxInFlight = resolvePositiveIntOption(opts.maxInFlight, DEFAULT_MAX_IN_FLIGHT, 1)
+    this.#maxQueued = resolvePositiveIntOption(opts.maxQueued, DEFAULT_MAX_QUEUED, 0)
+    const rawJitter = opts.reconnectJitterRatio
+    this.#reconnectJitterRatio = rawJitter !== undefined && Number.isFinite(rawJitter)
+      ? Math.min(0.5, Math.max(0, rawJitter))
+      : 0
+    this.#stabilityWindowMs = resolvePositiveIntOption(opts.stabilityWindowMs, DEFAULT_STABILITY_WINDOW_MS, 0)
+    this.#heartbeatIntervalMs = resolvePositiveIntOption(opts.heartbeatIntervalMs, DEFAULT_HEARTBEAT_INTERVAL_MS, 0)
   }
 
   /** Current WebSocket gateway lifecycle status. */
@@ -171,11 +144,32 @@ export class QqOneBotClient {
     return this.#silentLatch
   }
 
+  /** Number of OneBot JSON-RPC calls currently awaiting a socket reply. */
+  get inFlightCount(): number {
+    return this.#pending.size
+  }
+
+  /** Number of active OneBot JSON-RPC calls waiting in the bounded FIFO backpressure queue. */
+  get queuedCount(): number {
+    return this.#queuedCount
+  }
+
   /** Toggle the physical outbound message block latch (`< 10 ms` immediate cutoff).
    * @param silent - `true` to block outbound messages; `false` to re-enable.
    */
   setSilentLatch(silent: boolean): void {
     this.#silentLatch = silent
+    if (!silent || this.#queuedCount === 0) return
+    const blockedQueued: RpcEntry[] = []
+    for (let i = this.#queueHead; i < this.#queue.length; i += 1) {
+      const entry = this.#queue[i]
+      if (entry && entry.state === 'queued' && SILENT_BLOCKED_ACTIONS.has(entry.action)) {
+        blockedQueued.push(entry)
+      }
+    }
+    for (const entry of blockedQueued) {
+      this.#settleEntry(entry, { ok: false, error: new Error('PANIC_SILENT_ACTIVE') }, false)
+    }
   }
 
   /** Open or share an in-flight OneBot v11 WebSocket connection without leaking duplicate sockets.
@@ -190,11 +184,72 @@ export class QqOneBotClient {
     return this.#connectPromise
   }
 
+  #clearStabilityTimer(): void {
+    if (this.#stabilityTimer) {
+      clearTimeout(this.#stabilityTimer)
+      this.#stabilityTimer = null
+    }
+  }
+
+  #clearHeartbeatTimer(): void {
+    if (this.#heartbeatTimer) {
+      clearInterval(this.#heartbeatTimer)
+      this.#heartbeatTimer = null
+    }
+  }
+
+  #clearConnectionTimers(): void {
+    this.#clearStabilityTimer()
+    this.#clearHeartbeatTimer()
+  }
+
+  #startHeartbeat(ws: WebSocketLike): void {
+    this.#clearHeartbeatTimer()
+    if (this.#heartbeatIntervalMs <= 0 || typeof ws.ping !== 'function') return
+    this.#heartbeatTimer = setInterval(() => {
+      if (this.#ws !== ws || this.#disposed || ws.readyState !== 1) {
+        this.#clearHeartbeatTimer()
+        return
+      }
+      try {
+        ws.ping?.()
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        this.#opts.log?.warn?.(`[avenlo-qq] OneBot heartbeat ping warning: ${msg}`)
+      }
+    }, this.#heartbeatIntervalMs)
+    this.#heartbeatTimer.unref()
+  }
+
+  #handleSocketOpen(ws: WebSocketLike): void {
+    if (this.#ws !== ws || this.#disposed) return
+    const alreadyOpen = this.#connectedAtMs !== null
+    this.#status = 'connected'
+    this.#lastError = null
+    if (alreadyOpen) return
+    this.#connectedAtMs = Date.now()
+    if (this.#opts.reconnectDelayMs !== undefined || this.#stabilityWindowMs === 0) {
+      this.#reconnectAttempt = 0
+    } else {
+      this.#clearStabilityTimer()
+      this.#stabilityTimer = setTimeout(() => {
+        this.#stabilityTimer = null
+        if (this.#ws === ws && !this.#disposed && this.#status === 'connected') {
+          this.#reconnectAttempt = 0
+        }
+      }, this.#stabilityWindowMs)
+      this.#stabilityTimer.unref()
+    }
+    this.#startHeartbeat(ws)
+  }
+
   #markAuthFailure(detail: string): void {
     if (this.#reconnectTimer) {
       clearTimeout(this.#reconnectTimer)
       this.#reconnectTimer = null
     }
+    this.#clearConnectionTimers()
+    this.#connectedAtMs = null
     this.#reconnectAttempt = 0
     this.#lastError = `OneBot authentication failed (${detail}); reconnect paused until credentials are updated.`
     this.#status = 'disabled'
@@ -204,9 +259,20 @@ export class QqOneBotClient {
   #scheduleReconnect(): void {
     if (this.#disposed || this.#reconnectTimer || this.#status === 'disabled') return
     const explicitDelay = this.#opts.reconnectDelayMs
-    const delayMs = explicitDelay !== undefined
-      ? explicitDelay
-      : Math.min(MAX_RECONNECT_DELAY_MS, DEFAULT_RECONNECT_BASE_MS * (2 ** Math.min(this.#reconnectAttempt, 4)))
+    let delayMs: number
+    if (explicitDelay !== undefined) {
+      delayMs = explicitDelay
+    } else {
+      const baseDelay = Math.min(
+        MAX_RECONNECT_DELAY_MS,
+        DEFAULT_RECONNECT_BASE_MS * (2 ** Math.min(this.#reconnectAttempt, 4)),
+      )
+      const jitterRatio = this.#reconnectJitterRatio
+      const jittered = jitterRatio > 0
+        ? Math.round(baseDelay * (1 - jitterRatio + Math.random() * jitterRatio * 2))
+        : baseDelay
+      delayMs = Math.min(MAX_RECONNECT_DELAY_MS, Math.max(MIN_RECONNECT_DELAY_MS, jittered))
+    }
     this.#reconnectAttempt += 1
     this.#status = 'reconnecting'
     this.#reconnectTimer = setTimeout(() => {
@@ -246,6 +312,7 @@ export class QqOneBotClient {
       throw err
     }
     ws.on('error', (err) => {
+      if (this.#ws !== ws || this.#disposed) return
       this.#opts.log?.warn?.(`[avenlo-qq] OneBot socket error: ${err.message}`)
       if (AUTH_FAILURE_HTTP_RE.test(err.message)) {
         this.#markAuthFailure(err.message)
@@ -266,17 +333,14 @@ export class QqOneBotClient {
       const msg = err instanceof Error ? err.message : String(err)
       this.#opts.log?.warn?.(`[avenlo-qq] previous socket close warning: ${msg}`)
     }
+    this.#clearConnectionTimers()
+    this.#connectedAtMs = null
     this.#ws = ws
     if (ws.readyState === 1) {
-      this.#status = 'connected'
-      this.#reconnectAttempt = 0
-      this.#lastError = null
+      this.#handleSocketOpen(ws)
     }
     ws.on('open', () => {
-      if (this.#ws !== ws) return
-      this.#status = 'connected'
-      this.#reconnectAttempt = 0
-      this.#lastError = null
+      this.#handleSocketOpen(ws)
     })
     ws.on('message', (raw) => {
       if (this.#ws !== ws) return
@@ -285,13 +349,14 @@ export class QqOneBotClient {
         if (typeof frame.echo === 'string') {
           const hit = this.#pending.get(frame.echo)
           if (!hit) return
-          clearTimeout(hit.timer)
-          hit.cleanup?.()
-          this.#pending.delete(frame.echo)
           if (frame.status === 'failed' || (typeof frame.retcode === 'number' && frame.retcode !== 0)) {
-            hit.reject(new Error(`OneBot retcode ${asSqlString(frame.retcode, 'failed')}`))
+            this.#settleEntry(
+              hit,
+              { ok: false, error: new Error(`OneBot retcode ${asSqlString(frame.retcode, 'failed')}`) },
+              true,
+            )
           } else {
-            hit.resolve(frame.data)
+            this.#settleEntry(hit, { ok: true, value: frame.data }, true)
           }
           return
         }
@@ -323,6 +388,9 @@ export class QqOneBotClient {
     })
     ws.on('close', (code?: number, reason?: Buffer | string) => {
       if (this.#ws !== ws) return
+      const connectedAt = this.#connectedAtMs
+      this.#clearConnectionTimers()
+      this.#connectedAtMs = null
       this.#ws = null
       this.#rejectAll('OneBot socket closed')
       if (this.#disposed) {
@@ -335,8 +403,125 @@ export class QqOneBotClient {
         return
       }
       if (this.#status === 'disabled') return
+      if (
+        this.#opts.reconnectDelayMs === undefined
+        && connectedAt !== null
+        && Date.now() - connectedAt >= this.#stabilityWindowMs
+      ) {
+        this.#reconnectAttempt = 0
+      }
       this.#scheduleReconnect()
     })
+  }
+
+  #compactQueue(): void {
+    if (this.#queueHead >= this.#queue.length || this.#queuedCount === 0) {
+      this.#queue = []
+      this.#queueHead = 0
+      this.#deadQueued = 0
+      return
+    }
+    const deadCompactThreshold = Math.max(32, this.#maxQueued)
+    if (
+      this.#deadQueued >= deadCompactThreshold
+      || (this.#queueHead >= QUEUE_COMPACT_THRESHOLD && this.#queueHead * 2 >= this.#queue.length)
+    ) {
+      const live: Array<RpcEntry | undefined> = []
+      for (let i = this.#queueHead; i < this.#queue.length; i += 1) {
+        const entry = this.#queue[i]
+        if (entry && entry.state === 'queued') {
+          entry.queueIndex = live.length
+          live.push(entry)
+        }
+      }
+      this.#queue = live
+      this.#queueHead = 0
+      this.#deadQueued = 0
+    }
+  }
+
+  #pruneDeadQueueHead(): void {
+    while (this.#queueHead < this.#queue.length) {
+      const head = this.#queue[this.#queueHead]
+      if (head && head.state === 'queued') break
+      this.#queue[this.#queueHead] = undefined
+      this.#queueHead += 1
+      if (this.#deadQueued > 0) this.#deadQueued -= 1
+    }
+    this.#compactQueue()
+  }
+
+  #settleEntry(entry: RpcEntry, outcome: RpcOutcome, shouldDrain: boolean): void {
+    if (entry.state === 'settled') return
+    const prevState = entry.state
+    entry.state = 'settled'
+    clearTimeout(entry.timer)
+    entry.cleanup()
+    if (prevState === 'in_flight') {
+      this.#pending.delete(entry.echo)
+    } else {
+      this.#queuedCount -= 1
+      if (entry.queueIndex >= 0) {
+        if (this.#queue[entry.queueIndex] === entry) {
+          this.#queue[entry.queueIndex] = undefined
+          this.#deadQueued += 1
+        }
+        entry.queueIndex = -1
+      }
+      if (!this.#draining) {
+        this.#pruneDeadQueueHead()
+      }
+    }
+    if (outcome.ok) {
+      entry.resolve(outcome.value)
+    } else {
+      entry.reject(outcome.error)
+    }
+    if (prevState === 'in_flight' && shouldDrain) {
+      this.#drainQueue()
+    }
+  }
+
+  #dispatchInFlightEntry(entry: RpcEntry, ws: WebSocketLike): void {
+    this.#pending.set(entry.echo, entry)
+    try {
+      ws.send(JSON.stringify({ action: entry.action, params: entry.params, echo: entry.echo }))
+    } catch (err) {
+      this.#settleEntry(
+        entry,
+        { ok: false, error: err instanceof Error ? err : new Error(String(err)) },
+        true,
+      )
+    }
+  }
+
+  #drainQueue(): void {
+    if (this.#draining) return
+    this.#draining = true
+    try {
+      while (this.#pending.size < this.#maxInFlight && this.#queueHead < this.#queue.length) {
+        const ws = this.#ws
+        if (!ws || ws.readyState !== 1) break
+        const entry = this.#queue[this.#queueHead]
+        this.#queue[this.#queueHead] = undefined
+        this.#queueHead += 1
+        if (!entry || entry.state !== 'queued') {
+          if (this.#deadQueued > 0) this.#deadQueued -= 1
+          continue
+        }
+        entry.queueIndex = -1
+        if (this.#silentLatch && SILENT_BLOCKED_ACTIONS.has(entry.action)) {
+          this.#settleEntry(entry, { ok: false, error: new Error('PANIC_SILENT_ACTIVE') }, false)
+          continue
+        }
+        entry.state = 'in_flight'
+        this.#queuedCount -= 1
+        this.#dispatchInFlightEntry(entry, ws)
+      }
+      this.#compactQueue()
+    } finally {
+      this.#draining = false
+    }
   }
 
   /** Invoke an arbitrary OneBot v11 JSON-RPC action over the active WebSocket.
@@ -360,10 +545,13 @@ export class QqOneBotClient {
     }
     const ws = this.#ws
     if (!ws || ws.readyState !== 1) return Promise.reject(new Error('OneBot socket not connected'))
+    const shouldQueue = this.#pending.size >= this.#maxInFlight || this.#queuedCount > 0
+    if (shouldQueue && this.#queuedCount >= this.#maxQueued) {
+      return Promise.reject(new Error('ONEBOT_QUEUE_OVERFLOW'))
+    }
     const echo = `avenlo_${++this.#seq}`
     return new Promise<T>((resolve, reject) => {
       const resolveUnknown = resolve as (v: unknown) => void
-      let settled = false
       let onAbort: (() => void) | undefined
       const cleanup = (): void => {
         if (signal && onAbort) {
@@ -371,36 +559,32 @@ export class QqOneBotClient {
           onAbort = undefined
         }
       }
-      const finishReject = (err: Error): void => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        cleanup()
-        this.#pending.delete(echo)
-        reject(err)
-      }
-      const finishResolve = (v: unknown): void => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        cleanup()
-        this.#pending.delete(echo)
-        resolveUnknown(v)
-      }
       const timer = setTimeout(() => {
-        finishReject(new Error(`OneBot ${action} timeout`))
+        this.#settleEntry(entry, { ok: false, error: new Error(`OneBot ${action} timeout`) }, true)
       }, timeoutMs)
+      const entry: RpcEntry = {
+        echo,
+        action,
+        params,
+        state: shouldQueue ? 'queued' : 'in_flight',
+        queueIndex: -1,
+        resolve: resolveUnknown,
+        reject,
+        timer,
+        cleanup,
+      }
       if (signal) {
         onAbort = () => {
-          finishReject(abortReasonToError(signal))
+          this.#settleEntry(entry, { ok: false, error: abortReasonToError(signal) }, true)
         }
         signal.addEventListener('abort', onAbort, { once: true })
       }
-      this.#pending.set(echo, { resolve: finishResolve, reject: finishReject, timer, cleanup })
-      try {
-        ws.send(JSON.stringify({ action, params, echo }))
-      } catch (err) {
-        finishReject(err instanceof Error ? err : new Error(String(err)))
+      if (shouldQueue) {
+        entry.queueIndex = this.#queue.length
+        this.#queue.push(entry)
+        this.#queuedCount += 1
+      } else {
+        this.#dispatchInFlightEntry(entry, ws)
       }
     })
   }
@@ -560,6 +744,8 @@ export class QqOneBotClient {
       clearTimeout(this.#reconnectTimer)
       this.#reconnectTimer = null
     }
+    this.#clearConnectionTimers()
+    this.#connectedAtMs = null
     this.#rejectAll('OneBot client disposed')
     try {
       this.#ws?.close()
@@ -572,11 +758,28 @@ export class QqOneBotClient {
   }
 
   #rejectAll(reason: string): void {
-    for (const [k, item] of this.#pending) {
-      clearTimeout(item.timer)
-      item.cleanup?.()
-      item.reject(new Error(reason))
-      this.#pending.delete(k)
+    const pendingEntries = Array.from(this.#pending.values())
+    this.#pending.clear()
+    const queuedEntries = this.#queue.slice(this.#queueHead)
+    this.#queue = []
+    this.#queueHead = 0
+    this.#queuedCount = 0
+    this.#deadQueued = 0
+    for (const entry of pendingEntries) {
+      if (entry.state === 'settled') continue
+      entry.state = 'settled'
+      entry.queueIndex = -1
+      clearTimeout(entry.timer)
+      entry.cleanup()
+      entry.reject(new Error(reason))
+    }
+    for (const entry of queuedEntries) {
+      if (!entry || entry.state !== 'queued') continue
+      entry.state = 'settled'
+      entry.queueIndex = -1
+      clearTimeout(entry.timer)
+      entry.cleanup()
+      entry.reject(new Error(reason))
     }
   }
 }

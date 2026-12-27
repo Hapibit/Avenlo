@@ -215,7 +215,12 @@ function parseRecord(line: string, includeContext: boolean): GrepMatch | undefin
   const lines = data.lines as { text?: unknown; bytes?: unknown }
   let lineText: string
   if (typeof lines.text === 'string') {
-    lineText = lines.text.replace(/\r?\n$/, '')
+    const rawText = lines.text
+    if (rawText.endsWith('\n')) {
+      lineText = rawText.endsWith('\r\n') ? rawText.slice(0, -2) : rawText.slice(0, -1)
+    } else {
+      lineText = rawText
+    }
   } else if (typeof lines.bytes === 'string') {
     lineText = '(line is not valid UTF-8)'
   } else {
@@ -237,10 +242,17 @@ function parseRecord(line: string, includeContext: boolean): GrepMatch | undefin
  */
 export function parseGrepMatches(stdout: string, includeContext = false): GrepMatch[] {
   const matches: GrepMatch[] = []
-  for (const line of stdout.split('\n')) {
-    if (line.length === 0) continue
-    const match = parseRecord(line, includeContext)
-    if (match !== undefined) matches.push(match)
+  const len = stdout.length
+  let start = 0
+  while (start < len) {
+    const nl = stdout.indexOf('\n', start)
+    const end = nl === -1 ? len : nl
+    if (end > start) {
+      const match = parseRecord(stdout.slice(start, end), includeContext)
+      if (match !== undefined) matches.push(match)
+    }
+    if (nl === -1) break
+    start = nl + 1
   }
   return matches
 }
@@ -474,6 +486,35 @@ const INCOMPLETE_SCHEMA = {
 export function applyGrepTool(ctx: Context, caps: GrepToolCaps): void {
   const searchExecHost = createExecHostSearch(ctx)
   const contextLinesByExec = new WeakMap<ToolExecution, number>()
+  const retainedByMatches = new WeakMap<GrepMatch[], {
+    readonly maxMatches: number
+    readonly maxLineBytes: number
+    readonly contextLines: number | undefined
+    readonly length: number
+    readonly result: RetainedItems<GrepMatch>
+  }>()
+  const retainCached = (matches: GrepMatch[], contextLines: number | undefined): RetainedItems<GrepMatch> => {
+    const normalizedContext = contextLines !== undefined && contextLines > 0 ? contextLines : undefined
+    const cached = retainedByMatches.get(matches)
+    if (
+      cached !== undefined
+      && cached.maxMatches === caps.maxMatches
+      && cached.maxLineBytes === caps.maxLineBytes
+      && cached.contextLines === normalizedContext
+      && cached.length === matches.length
+    ) {
+      return cached.result
+    }
+    const result = retainGrepMatches(matches, caps.maxMatches, caps.maxLineBytes, normalizedContext)
+    retainedByMatches.set(matches, {
+      maxMatches: caps.maxMatches,
+      maxLineBytes: caps.maxLineBytes,
+      contextLines: normalizedContext,
+      length: matches.length,
+      result,
+    })
+    return result
+  }
   const tool = defineTool({
     name: 'grep',
     guidance: {
@@ -563,7 +604,7 @@ export function applyGrepTool(ctx: Context, caps: GrepToolCaps): void {
           return [{
             type: 'text',
             text: withPartialDiagnostics(
-              formatRetainedGrep(retainGrepMatches(value.matches, caps.maxMatches, caps.maxLineBytes, args.context_lines)),
+              formatRetainedGrep(retainCached(value.matches, args.context_lines)),
               value.incomplete,
             ),
           }]
@@ -588,7 +629,7 @@ export function applyGrepTool(ctx: Context, caps: GrepToolCaps): void {
       presentationMeta: (args, value) => {
         if ('matches' in value) {
           return grepSearchMeta(
-            retainGrepMatches(value.matches, caps.maxMatches, caps.maxLineBytes, args.context_lines),
+            retainCached(value.matches, args.context_lines),
             caps.maxMetaBytes,
           )
         }
@@ -654,7 +695,7 @@ export function applyGrepTool(ctx: Context, caps: GrepToolCaps): void {
 
     if ('matches' in value) {
       const matches = value.matches
-      const retained = retainGrepMatches(matches, caps.maxMatches, caps.maxLineBytes, contextLinesByExec.get(exec))
+      const retained = retainCached(matches, contextLinesByExec.get(exec))
       if (!retained.truncated) return decision
       // The spill artifact holds the COMPLETE result: preview each line, but keep
       // every match (no inline cap), so the recovery file is the full search.

@@ -6,12 +6,22 @@ export interface ScopeTurnContext {
   readonly isSuperseded: () => boolean
 }
 
+interface PendingTurn {
+  readonly gen: number
+  readonly run: (ctx: ScopeTurnContext) => Promise<unknown>
+  readonly onSupersededBeforeStart: () => unknown
+  readonly onCancelledBeforeStart: (() => unknown) | undefined
+  readonly resolve: (value: unknown) => void
+  readonly reject: (reason?: unknown) => void
+}
+
 interface ScopeLaneState {
   generation: number
   cancelledBeforeGen: number
-  tail: Promise<void>
+  active: boolean
   activeController: AbortController | null
   activeSuperseded: boolean
+  pending: PendingTurn | null
 }
 
 /**
@@ -58,73 +68,123 @@ export class ScopeTurnQueue {
       lane = {
         generation: 0,
         cancelledBeforeGen: 0,
-        tail: Promise.resolve(),
+        active: false,
         activeController: null,
         activeSuperseded: false,
+        pending: null,
       }
       this.#lanes.set(scopeKey, lane)
     }
 
     lane.generation += 1
     const myGen = lane.generation
+    const displaced = lane.pending
+    const { promise, resolve, reject } = Promise.withResolvers<T>()
+    lane.pending = {
+      gen: myGen,
+      run,
+      onSupersededBeforeStart,
+      onCancelledBeforeStart,
+      resolve: (value: unknown) => {
+        resolve(value as T | PromiseLike<T>)
+      },
+      reject,
+    }
+    if (displaced !== null) {
+      this.#settleSuperseded(displaced)
+    }
     if (lane.activeController && !lane.activeController.signal.aborted) {
       lane.activeSuperseded = true
       lane.activeController.abort(new Error('TURN_SUPERSEDED'))
     }
+    if (!lane.active) {
+      void this.#pumpLane(scopeKey, lane)
+    }
+    return promise
+  }
 
-    const activeLane = lane
-    const prevTail = activeLane.tail
-    const resultPromise = prevTail.then(async (): Promise<T> => {
-      if (this.#disposed) {
-        const disposedController = new AbortController()
-        disposedController.abort(new Error('ScopeTurnQueue disposed'))
-        return run({
-          scopeKey,
-          generation: myGen,
-          signal: disposedController.signal,
-          isSuperseded: () => false,
-        })
-      }
-      if (myGen <= activeLane.cancelledBeforeGen) {
-        if (onCancelledBeforeStart) return onCancelledBeforeStart()
-        const cancelledController = new AbortController()
-        cancelledController.abort(new Error('SCOPE_TURN_CANCELLED'))
-        return run({
-          scopeKey,
-          generation: myGen,
-          signal: cancelledController.signal,
-          isSuperseded: () => false,
-        })
-      }
-      if (activeLane.generation !== myGen) {
-        return onSupersededBeforeStart()
-      }
-      const controller = new AbortController()
-      activeLane.activeController = controller
-      activeLane.activeSuperseded = false
-      try {
-        return await run({
-          scopeKey,
-          generation: myGen,
-          signal: controller.signal,
-          isSuperseded: () => activeLane.generation !== myGen || activeLane.activeSuperseded,
-        })
-      } finally {
-        if (activeLane.activeController === controller) {
-          activeLane.activeController = null
-          activeLane.activeSuperseded = false
+  #settleSuperseded(turn: PendingTurn): void {
+    Promise.resolve()
+      .then(() => turn.onSupersededBeforeStart())
+      .then(turn.resolve, turn.reject)
+  }
+
+  #settleCancelled(scopeKey: string, turn: PendingTurn, reason: Error): void {
+    if (turn.onCancelledBeforeStart) {
+      const onCancelled = turn.onCancelledBeforeStart
+      Promise.resolve()
+        .then(() => onCancelled())
+        .then(turn.resolve, turn.reject)
+      return
+    }
+    const cancelledController = new AbortController()
+    cancelledController.abort(reason)
+    Promise.resolve()
+      .then(() => turn.run({
+        scopeKey,
+        generation: turn.gen,
+        signal: cancelledController.signal,
+        isSuperseded: () => false,
+      }))
+      .then(turn.resolve, turn.reject)
+  }
+
+  #cancelLane(scopeKey: string, lane: ScopeLaneState, reason: Error): void {
+    lane.cancelledBeforeGen = Math.max(lane.cancelledBeforeGen, lane.generation)
+    const cancelled = lane.pending
+    lane.pending = null
+    if (lane.activeController && !lane.activeController.signal.aborted) {
+      lane.activeController.abort(reason)
+    }
+    if (cancelled !== null) {
+      this.#settleCancelled(scopeKey, cancelled, reason)
+    }
+  }
+
+  async #pumpLane(scopeKey: string, lane: ScopeLaneState): Promise<void> {
+    lane.active = true
+    try {
+      while (lane.pending !== null) {
+        const next = lane.pending
+        lane.pending = null
+        if (this.#disposed) {
+          this.#settleCancelled(scopeKey, next, new Error('ScopeTurnQueue disposed'))
+          continue
+        }
+        if (next.gen <= lane.cancelledBeforeGen) {
+          this.#settleCancelled(scopeKey, next, new Error('SCOPE_TURN_CANCELLED'))
+          continue
+        }
+        if (lane.generation !== next.gen) {
+          this.#settleSuperseded(next)
+          continue
+        }
+        const controller = new AbortController()
+        lane.activeController = controller
+        lane.activeSuperseded = false
+        try {
+          const value = await next.run({
+            scopeKey,
+            generation: next.gen,
+            signal: controller.signal,
+            isSuperseded: () => lane.generation !== next.gen || lane.activeSuperseded,
+          })
+          next.resolve(value)
+        } catch (err) {
+          next.reject(err)
+        } finally {
+          if (lane.activeController === controller) {
+            lane.activeController = null
+            lane.activeSuperseded = false
+          }
         }
       }
-    })
-
-    const nextTail = resultPromise.then(() => undefined, () => undefined)
-    activeLane.tail = nextTail
-    void nextTail.then(() => {
-      if (this.#lanes.get(scopeKey) === activeLane && activeLane.tail === nextTail && activeLane.activeController === null) {
+    } finally {
+      lane.active = false
+      if (this.#lanes.get(scopeKey) === lane && lane.pending === null && lane.activeController === null) {
         this.#lanes.delete(scopeKey)
       }
-    })
-    return resultPromise
+    }
   }
 
   /** Abort active and cancel all currently queued turns in one specific `scopeKey`.
@@ -134,21 +194,15 @@ export class ScopeTurnQueue {
   cancelScope(scopeKey: string, reason = new Error('SCOPE_TURN_CANCELLED')): void {
     const lane = this.#lanes.get(scopeKey)
     if (!lane) return
-    lane.cancelledBeforeGen = Math.max(lane.cancelledBeforeGen, lane.generation)
-    if (lane.activeController && !lane.activeController.signal.aborted) {
-      lane.activeController.abort(reason)
-    }
+    this.#cancelLane(scopeKey, lane, reason)
   }
 
   /** Abort all active and cancel all currently queued turns across every scope (e.g., Panic Silent).
    * @param reason - Cancellation error reason.
    */
   cancelAll(reason = new Error('PANIC_SILENT_ACTIVE')): void {
-    for (const lane of this.#lanes.values()) {
-      lane.cancelledBeforeGen = Math.max(lane.cancelledBeforeGen, lane.generation)
-      if (lane.activeController && !lane.activeController.signal.aborted) {
-        lane.activeController.abort(reason)
-      }
+    for (const [scopeKey, lane] of Array.from(this.#lanes)) {
+      this.#cancelLane(scopeKey, lane, reason)
     }
   }
 

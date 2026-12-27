@@ -6,6 +6,7 @@ const DEFAULT_MIN_AMBIENT_SCORE = 0.65
 const CONVERSATIONAL_CUE_RE = /[?？]|(?:怎么|啥|为什么|有人知道|觉得呢|推荐|救命|离谱|太难了|怎么办|有办法)/u
 const ORGANIC_TENSION_FLOOR_MS = 30 * 60_000
 const ORGANIC_TENSION_FULL_MS = 180 * 60_000
+const MAX_TRACKED_GROUPS = 256
 
 /** `3.5s` quiet-pause / `8.0s` max-wait group batch coalescer with `@bot` fast-path flush. */
 export class GroupBatchCoalescer {
@@ -30,6 +31,10 @@ export class GroupBatchCoalescer {
     const cur = this.#batches.get(msg.groupId)
     if (!cur) {
       if (msg.isMentionBot || msg.isReplyToBot) return { ready: [msg], reason: 'direct_mention_fast_path' }
+      if (this.#batches.size >= MAX_TRACKED_GROUPS) {
+        const oldest = this.#batches.keys().next()
+        if (!oldest.done) this.#batches.delete(oldest.value)
+      }
       this.#batches.set(msg.groupId, { firstAtMs: msg.receivedAtMs, lastAtMs: msg.receivedAtMs, items: [msg] })
       return { ready: null, reason: 'coalescing' }
     }
@@ -91,11 +96,21 @@ function normalizeForSimilarity(text: string): string {
   return text.normalize('NFKC').replace(/[\s\p{P}\p{S}]/gu, '').toLowerCase()
 }
 
-function charBigrams(s: string): Set<string> {
+function charBigramsFromNormalized(norm: string): Set<string> {
   const out = new Set<string>()
-  for (let i = 0; i < s.length - 1; i += 1) out.add(s.slice(i, i + 2))
-  if (out.size === 0 && s.length > 0) out.add(s)
+  for (let i = 0; i < norm.length - 1; i += 1) out.add(norm.slice(i, i + 2))
+  if (out.size === 0 && norm.length > 0) out.add(norm)
   return out
+}
+
+function jaccardFromBigrams(setA: ReadonlySet<string>, setB: ReadonlySet<string>): number {
+  const [small, large] = setA.size <= setB.size ? [setA, setB] : [setB, setA]
+  let overlap = 0
+  for (const gram of small) {
+    if (large.has(gram)) overlap += 1
+  }
+  const union = setA.size + setB.size - overlap
+  return union > 0 ? overlap / union : 0
 }
 
 /** Compute character 2-gram Jaccard similarity `[0..1]` to guard against robotic duplicate replies.
@@ -108,14 +123,7 @@ export function replyTextSimilarity(a: string, b: string): number {
   const y = normalizeForSimilarity(b)
   if (!x || !y) return 0
   if (x === y) return 1
-  const setA = charBigrams(x)
-  const setB = charBigrams(y)
-  let overlap = 0
-  for (const gram of setA) {
-    if (setB.has(gram)) overlap += 1
-  }
-  const union = setA.size + setB.size - overlap
-  return union > 0 ? overlap / union : 0
+  return jaccardFromBigrams(charBigramsFromNormalized(x), charBigramsFromNormalized(y))
 }
 
 /** Check whether a candidate group reply is near-identical to any recent assistant reply in that group.
@@ -131,10 +139,19 @@ export function isNearDuplicateGroupReply(
 ): boolean {
   const norm = normalizeForSimilarity(candidate)
   if (norm.length < 6) return false
-  for (const prev of recentReplies.slice(0, 6)) {
+  let candidateBigrams: Set<string> | null = null
+  const limit = Math.min(recentReplies.length, 6)
+  for (let i = 0; i < limit; i += 1) {
+    const prev = recentReplies[i]
+    if (prev === undefined) continue
     const prevNorm = normalizeForSimilarity(prev)
     if (prevNorm.length < 6) continue
-    const sim = replyTextSimilarity(norm, prevNorm)
+    const sim = norm === prevNorm
+      ? 1
+      : jaccardFromBigrams(
+        (candidateBigrams ??= charBigramsFromNormalized(norm)),
+        charBigramsFromNormalized(prevNorm),
+      )
     if (sim >= threshold) return true
     if (norm.slice(0, 8) === prevNorm.slice(0, 8) && sim >= 0.45) return true
   }

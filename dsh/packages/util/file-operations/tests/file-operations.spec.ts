@@ -4,7 +4,7 @@
  * the module, machine answers a test host may not produce, such as a permission denial, a symbolic link or a FIFO,
  * and the result bound and write sandbox that an execution host's run supplies.
  */
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import * as fs from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import * as path from 'node:path'
@@ -151,6 +151,204 @@ describe('fileOperation', () => {
       .toMatchObject({ status: 'stream', display: file, real: realFile, info: { type: 'file', size: 5 } })
     expect(readSpy).not.toHaveBeenCalled()
   })
+
+  it('lists 320+ entries in sorted order with single-realpath fast path and symlink resolution', async (context) => {
+    const dir = await testDirectory(context)
+    const listed = path.join(dir, 'listed')
+    const external = path.join(dir, 'external-target')
+    await mkdir(listed)
+    await mkdir(external)
+    await writeFile(path.join(external, 'inside.txt'), 'ok')
+    await mkdir(path.join(listed, 'sub-b'))
+    await mkdir(path.join(listed, 'sub-a'))
+
+    const fileCount = 320
+    await Promise.all(Array.from({ length: fileCount }, (_, index) => {
+      const reversed = fileCount - 1 - index
+      const name = `file-${String(reversed).padStart(3, '0')}.txt`
+      return writeFile(path.join(listed, name), `body-${reversed}`)
+    }))
+    await symlink(external, path.join(listed, 'link-ext'), process.platform === 'win32' ? 'junction' : 'dir')
+
+    const realpathSpy = vi.fn(fs.realpath)
+    const machineFs = Object.assign({ ...fs }, { realpath: realpathSpy })
+    const entries = await fileOperation({ op: 'list', path: listed, display: listed }, { ...machine(dir), fs: machineFs })
+
+    const expectedNames = [
+      ...Array.from({ length: fileCount }, (_, i) => `file-${String(i).padStart(3, '0')}.txt`),
+      'link-ext',
+      'sub-a',
+      'sub-b',
+    ].sort((left, right) => left.localeCompare(right))
+    const listedReal = await realpath(listed)
+    const externalReal = await realpath(external)
+
+    expect(entries.map(entry => entry.name)).toEqual(expectedNames)
+    expect(entries).toHaveLength(fileCount + 3)
+    const firstFile = entries.find(entry => entry.name === 'file-000.txt')
+    expect(firstFile).toMatchObject({
+      name: 'file-000.txt',
+      display: path.join(listed, 'file-000.txt'),
+      real: path.join(listedReal, 'file-000.txt'),
+      info: { type: 'file', size: 6 },
+    })
+    const subEntry = entries.find(entry => entry.name === 'sub-a')
+    expect(subEntry).toMatchObject({
+      name: 'sub-a',
+      display: path.join(listed, 'sub-a'),
+      real: path.join(listedReal, 'sub-a'),
+      info: { type: 'directory' },
+    })
+    const linkEntry = entries.find(entry => entry.name === 'link-ext')
+    expect(linkEntry).toMatchObject({
+      name: 'link-ext',
+      display: path.join(listed, 'link-ext'),
+      real: externalReal,
+      info: { type: 'directory' },
+    })
+    // Parent directory realpath once + symlink entry fallback once (non-symlink files/dirs skip per-entry realpath).
+    expect(realpathSpy).toHaveBeenCalledTimes(2)
+  })
+
+  it('returns info null for a vanished child and supports legacy string-array readdir mocks', async (context) => {
+    const dir = await testDirectory(context)
+    const fileA = path.join(dir, 'a.txt')
+    const fileB = path.join(dir, 'b.txt')
+    await writeFile(fileA, 'aa')
+    await writeFile(fileB, 'bbb')
+    const dirReal = await realpath(dir)
+    const realA = path.join(dirReal, 'a.txt')
+
+    const statWithVanished = ((target: Parameters<typeof fs.stat>[0], opts?: Parameters<typeof fs.stat>[1]) => {
+      if (String(target) === realA) {
+        return Promise.reject(Object.assign(new Error('ENOENT: vanished'), { code: 'ENOENT' }))
+      }
+      return fs.stat(target, opts as never)
+    }) as typeof fs.stat
+    const vanishedEntries = await fileOperation(
+      { op: 'list', path: dir, display: dir },
+      { ...machine(dir), fs: Object.assign({ ...fs }, { stat: statWithVanished }) },
+    )
+    expect(vanishedEntries).toMatchObject([
+      { name: 'a.txt', display: fileA, real: realA, info: null },
+      { name: 'b.txt', display: fileB, real: path.join(dirReal, 'b.txt'), info: { type: 'file', size: 3 } },
+    ])
+
+    const stringReaddir = vi.fn().mockResolvedValue(['b.txt', 'a.txt']) as unknown as typeof fs.readdir
+    const legacyEntries = await fileOperation(
+      { op: 'list', path: dir, display: dir },
+      { ...machine(dir), fs: Object.assign({ ...fs }, { readdir: stringReaddir }) },
+    )
+    expect(legacyEntries).toMatchObject([
+      { name: 'a.txt', display: fileA, real: realA, info: { type: 'file', size: 2 } },
+      { name: 'b.txt', display: fileB, real: path.join(dirReal, 'b.txt'), info: { type: 'file', size: 3 } },
+    ])
+  })
+
+  it('reports the earliest error in sorted order deterministically under concurrent list', async (context) => {
+    const dir = await testDirectory(context)
+    await Promise.all(Array.from({ length: 40 }, (_, i) =>
+      writeFile(path.join(dir, `f-${String(i).padStart(2, '0')}.txt`), 'x'),
+    ))
+    const dirReal = await realpath(dir)
+    const slowEarly = path.join(dirReal, 'f-05.txt')
+    const fastLate = path.join(dirReal, 'f-20.txt')
+
+    const deterministicFaultStat = (async (target: Parameters<typeof fs.stat>[0], opts?: Parameters<typeof fs.stat>[1]) => {
+      const targetStr = String(target)
+      if (targetStr === slowEarly) {
+        await new Promise(resolve => setTimeout(resolve, 35))
+        throw Object.assign(new Error('EACCES: blocked'), { code: 'EACCES' })
+      }
+      if (targetStr === fastLate) {
+        throw Object.assign(new Error('EIO: disk read failed'), { code: 'EIO' })
+      }
+      return fs.stat(target, opts as never)
+    }) as typeof fs.stat
+
+    await expect(fileOperation(
+      { op: 'list', path: dir, display: dir },
+      { ...machine(dir), fs: Object.assign({ ...fs }, { stat: deterministicFaultStat }) },
+    )).rejects.toMatchObject({
+      code: 'FS_PERMISSION_DENIED',
+      message: `cannot stat "${slowEarly}": permission denied`,
+    })
+  })
+
+  it('cancels concurrent list with FS_ABORTED and stops claiming new entries', async (context) => {
+    const dir = await testDirectory(context)
+    const total = 100
+    await Promise.all(Array.from({ length: total }, (_, i) =>
+      writeFile(path.join(dir, `item-${String(i).padStart(3, '0')}.txt`), 'v'),
+    ))
+    const controller = new AbortController()
+    let childStats = 0
+    const abortingStat = (async (target: Parameters<typeof fs.stat>[0], opts?: Parameters<typeof fs.stat>[1]) => {
+      if (String(target) !== dir) {
+        childStats += 1
+        if (childStats === 8) controller.abort()
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+      return fs.stat(target, opts as never)
+    }) as typeof fs.stat
+
+    await expect(fileOperation(
+      { op: 'list', path: dir, display: dir },
+      { ...machine(dir), fs: Object.assign({ ...fs }, { stat: abortingStat }), signal: controller.signal },
+    )).rejects.toMatchObject({
+      code: 'FS_ABORTED',
+      message: 'list aborted',
+    })
+    expect(childStats).toBeLessThan(total)
+  })
+
+  it('preserves literalEdit single-match fast path, exact ambiguous count, and lossless nearest-line hints', async (context) => {
+    const dir = await testDirectory(context)
+    const file = path.join(dir, 'edit.ts')
+    await writeFile(file, 'alpha\ntarget_one\nomega\n')
+    const single = await fileOperation(
+      { op: 'edit', path: file, display: file, edit: { oldString: 'target_one', newString: '$$_$&_replaced', replaceAll: false }, expected: undefined },
+      machine(dir),
+    )
+    expect(single).toMatchObject({ before: 'alpha\ntarget_one\nomega\n', after: 'alpha\n$$_$&_replaced\nomega\n' })
+
+    await writeFile(file, 'dup\ndup\ndup\n')
+    await expect(fileOperation(
+      { op: 'edit', path: file, display: 'edit.ts', edit: { oldString: 'dup', newString: 'one', replaceAll: false }, expected: undefined },
+      machine(dir),
+    )).rejects.toMatchObject({
+      code: 'FS_AMBIGUOUS_EDIT',
+      message: 'old_string matched 3 times in "edit.ts"; provide a more specific old_string or set replace_all to true',
+    })
+    const replacedAll = await fileOperation(
+      { op: 'edit', path: file, display: 'edit.ts', edit: { oldString: 'dup', newString: 'ok', replaceAll: true }, expected: undefined },
+      machine(dir),
+    )
+    expect(replacedAll).toMatchObject({ after: 'ok\nok\nok\n' })
+
+    // Token-dominant match with large length ratio (bigram upper bound ~0.20 < 0.4, token Dice = 4/6 = 0.667)
+    const tokenFile = path.join(dir, 'token-hint.ts')
+    const longTokenLine = `alpha_tok beta_tok ${'z'.repeat(220)}`
+    await writeFile(tokenFile, `short\n${longTokenLine}\n`)
+    await expect(fileOperation(
+      { op: 'edit', path: tokenFile, display: 'token-hint.ts', edit: { oldString: 'alpha_tok beta_tok gamma_tok', newString: 'z', replaceAll: false }, expected: undefined },
+      machine(dir),
+    )).rejects.toMatchObject({
+      code: 'FS_EDIT_NOT_FOUND',
+      message: expect.stringContaining('Nearest similar content near line 2:') as string,
+    })
+
+    // Symbol-only anchor (zero alphanumeric tokens -> bigram-only Dice match)
+    const symbolFile = path.join(dir, 'symbol-hint.txt')
+    await writeFile(symbolFile, 'plain text line\n===---===---\n')
+    await expect(fileOperation(
+      { op: 'edit', path: symbolFile, display: 'symbol-hint.txt', edit: { oldString: '===---===---!', newString: 'z', replaceAll: false }, expected: undefined },
+      machine(dir),
+    )).rejects.toMatchObject({
+      code: 'FS_EDIT_NOT_FOUND',
+      message: 'old_string was not found in "symbol-hint.txt". Nearest similar content near line 2: "===---===---"',
+    })
+  })
 })
 
 describe('fileOperation with a result limit', () => {
@@ -174,6 +372,126 @@ describe('fileOperation with a result limit', () => {
     expect(await run({ op: 'edit', path: file, display: file, edit: { oldString: 'a', newString: 'bbbb', replaceAll: false }, expected: undefined }))
       .toMatchObject({ code: 'FS_TOO_LARGE' })
     expect(await readFile(file, 'utf8')).toBe('ab')
+  })
+
+  it('enforces maxMessageBytes across multi-entry concurrent listings', async (context) => {
+    const dir = await testDirectory(context)
+    await Promise.all(Array.from({ length: 50 }, (_, i) =>
+      writeFile(path.join(dir, `entry-${String(i).padStart(2, '0')}.txt`), 'x'),
+    ))
+    const tightEnv = { ...machine(dir), limits: { maxMessageBytes: 4096 + 2000 } }
+    await expect(fileOperation({ op: 'list', path: dir, display: dir }, tightEnv)).rejects.toMatchObject({
+      code: 'FS_TOO_LARGE',
+      message: `cannot list "${dir}": larger than the execution host connection carries`,
+    })
+    const generousEnv = { ...machine(dir), limits: { maxMessageBytes: 4096 + 200_000 } }
+    const listed = await fileOperation({ op: 'list', path: dir, display: dir }, generousEnv)
+    expect(listed).toHaveLength(50)
+  })
+
+  it('caps list stat work by lower-bound maxMessageBytes while preserving earlier error precedence and short-circuiting on faults', async (context) => {
+    const dir = await testDirectory(context)
+    const total = 600
+    await Promise.all(Array.from({ length: total }, (_, i) =>
+      writeFile(path.join(dir, `entry-${String(i).padStart(3, '0')}.txt`), 'x'),
+    ))
+    const dirReal = await realpath(dir)
+    const sampleName = 'entry-000.txt'
+    const sampleDisplay = path.join(dir, sampleName)
+    const sampleReal = path.join(dirReal, sampleName)
+    const perEntryUnits = sampleName.length + sampleDisplay.length + sampleReal.length + 96
+    // Exactly 20 entries fit; entry index 20 (the 21st entry) overflows maxMessageBytes.
+    const tightLimit = { maxMessageBytes: 4096 + 20 * perEntryUnits * 2 }
+
+    let tightChildStats = 0
+    const countingStat = ((target: Parameters<typeof fs.stat>[0], opts?: Parameters<typeof fs.stat>[1]) => {
+      if (String(target) !== dir) tightChildStats += 1
+      return fs.stat(target, opts as never)
+    }) as typeof fs.stat
+    await expect(fileOperation(
+      { op: 'list', path: dir, display: dir },
+      { ...machine(dir), fs: Object.assign({ ...fs }, { stat: countingStat }), limits: tightLimit },
+    )).rejects.toMatchObject({
+      code: 'FS_TOO_LARGE',
+      message: `cannot list "${dir}": larger than the execution host connection carries`,
+    })
+    expect(tightChildStats).toBeLessThan(50)
+    expect(tightChildStats).toBe(21)
+
+    // An error at index 0 must still win over FS_TOO_LARGE at index 20, even when index 0 fails slower.
+    let errorPrecedenceChildStats = 0
+    const entry0ErrorStat = (async (target: Parameters<typeof fs.stat>[0], opts?: Parameters<typeof fs.stat>[1]) => {
+      const targetStr = String(target)
+      if (targetStr !== dir) errorPrecedenceChildStats += 1
+      if (targetStr === sampleReal) {
+        await new Promise(resolve => setTimeout(resolve, 25))
+        throw Object.assign(new Error('EACCES: blocked'), { code: 'EACCES' })
+      }
+      return fs.stat(target, opts as never)
+    }) as typeof fs.stat
+    await expect(fileOperation(
+      { op: 'list', path: dir, display: dir },
+      { ...machine(dir), fs: Object.assign({ ...fs }, { stat: entry0ErrorStat }), limits: tightLimit },
+    )).rejects.toMatchObject({
+      code: 'FS_PERMISSION_DENIED',
+      message: `cannot stat "${sampleReal}": permission denied`,
+    })
+    expect(errorPrecedenceChildStats).toBeLessThan(50)
+
+    // Without limits, a fault at index 0 short-circuits workers so remaining entries are not claimed.
+    let shortCircuitChildStats = 0
+    const shortCircuitStat = (async (target: Parameters<typeof fs.stat>[0], opts?: Parameters<typeof fs.stat>[1]) => {
+      const targetStr = String(target)
+      if (targetStr !== dir) shortCircuitChildStats += 1
+      if (targetStr === sampleReal) {
+        throw Object.assign(new Error('EACCES: early'), { code: 'EACCES' })
+      }
+      if (targetStr !== dir) await new Promise(resolve => setTimeout(resolve, 15))
+      return fs.stat(target, opts as never)
+    }) as typeof fs.stat
+    await expect(fileOperation(
+      { op: 'list', path: dir, display: dir },
+      { ...machine(dir), fs: Object.assign({ ...fs }, { stat: shortCircuitStat }) },
+    )).rejects.toMatchObject({
+      code: 'FS_PERMISSION_DENIED',
+      message: `cannot stat "${sampleReal}": permission denied`,
+    })
+    expect(shortCircuitChildStats).toBeLessThan(50)
+  })
+
+  it('routes mocked traversal or separator dirent names through resolveTarget instead of the direct non-link fast path', async (context) => {
+    const dir = await testDirectory(context)
+    const sub = path.join(dir, 'sub')
+    await mkdir(sub)
+    await writeFile(path.join(dir, 'normal.txt'), 'ok')
+    await writeFile(path.join(sub, 'nested.txt'), 'nested')
+    const fakeDirent = (name: string) => ({
+      name,
+      isSymbolicLink: () => false,
+      isFile: () => true,
+      isDirectory: () => false,
+    })
+    const readdirMock = vi.fn().mockResolvedValue([
+      fakeDirent('normal.txt'),
+      fakeDirent('..'),
+      fakeDirent('.'),
+      fakeDirent('sub/nested.txt'),
+      fakeDirent('sub\\nested.txt'),
+    ]) as unknown as typeof fs.readdir
+    const realpathTargets: string[] = []
+    const realpathSpy = (async (target: Parameters<typeof fs.realpath>[0], opts?: Parameters<typeof fs.realpath>[1]) => {
+      realpathTargets.push(String(target))
+      return fs.realpath(target, opts as never)
+    }) as typeof fs.realpath
+
+    const entries = await fileOperation(
+      { op: 'list', path: dir, display: dir },
+      { ...machine(dir), fs: Object.assign({ ...fs }, { readdir: readdirMock, realpath: realpathSpy }) },
+    )
+    expect(entries.map(e => e.name)).toEqual(['.', '..', 'normal.txt', 'sub\\nested.txt', 'sub/nested.txt'].sort((a, b) => a.localeCompare(b)))
+    expect(realpathTargets).not.toContain(path.join(dir, 'normal.txt'))
+    // Parent directory realpath + at least one realpath call per traversal/separator name.
+    expect(realpathTargets.length).toBeGreaterThanOrEqual(5)
   })
 })
 

@@ -192,37 +192,48 @@ function topLevelSegment(path: string): string {
  * @returns the page grouped by top-level entry, with the shown/total top-level spread.
  */
 export function sampleAcrossTopLevel(paths: readonly string[], maxItems: number, root = '.'): GlobSample {
-  type ActiveGroup = { key: string; items: string[]; index: number; current: string }
-  const groups = new Map<string, string[]>()
-  let active: ActiveGroup[] = []
+  type ActiveGroup = { readonly items: string[]; index: number }
+  const groups = new Map<string, ActiveGroup>()
+  const active: ActiveGroup[] = []
   for (const path of paths) {
     const key = topLevelSegment(relativeToSearchRoot(path, root))
     const group = groups.get(key)
     if (group === undefined) {
-      const items = [path]
-      groups.set(key, items)
-      active.push({ key, items, index: 0, current: path })
+      const entry: ActiveGroup = { items: [path], index: 0 }
+      groups.set(key, entry)
+      active.push(entry)
     } else {
-      group.push(path)
+      group.items.push(path)
     }
   }
-  const taken = new Map<string, string[]>()
+  let activeLen = active.length
   let count = 0
-  while (active.length > 0 && count < maxItems) {
-    const nextActive: ActiveGroup[] = []
-    for (const { key, items, index, current } of active) {
+  while (activeLen > 0 && count < maxItems) {
+    let write = 0
+    for (let i = 0; i < activeLen; i += 1) {
       if (count >= maxItems) break
+      const entry = active[i]
+      if (entry === undefined) continue
       count += 1
-      const bucket = taken.get(key)
-      if (bucket === undefined) taken.set(key, [current])
-      else bucket.push(current)
-      const nextIndex = index + 1
-      const nextPath = items[nextIndex]
-      if (nextPath !== undefined) nextActive.push({ key, items, index: nextIndex, current: nextPath })
+      entry.index += 1
+      if (entry.index < entry.items.length) {
+        active[write] = entry
+        write += 1
+      }
     }
-    active = nextActive
+    activeLen = write
   }
-  return { items: [...taken.values()].flat(), shown: taken.size, total: groups.size }
+  const items: string[] = []
+  let shown = 0
+  for (const group of groups.values()) {
+    if (group.index === 0) break
+    shown += 1
+    for (let i = 0; i < group.index; i += 1) {
+      const path = group.items[i]
+      if (path !== undefined) items.push(path)
+    }
+  }
+  return { items, shown, total: groups.size }
 }
 
 /**

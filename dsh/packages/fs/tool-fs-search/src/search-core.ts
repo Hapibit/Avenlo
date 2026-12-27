@@ -301,7 +301,7 @@ export async function runRipgrep(
     // above and this call (or when the platform-package resolution rejects).
     // The static narrowing that proves this re-check "always false" cannot
     // see AbortSignal state changes.
-    // oxlint-disable-next-line typescript/no-unnecessary-condition
+    // oxlint-disable-next-line typescript/no-unnecessary-condition -- AbortSignal.aborted mutates across synchronous spawn throw
     if (exec.signal.aborted) {
       throw new SearchError(`${toolName} was aborted before completion (tool timeout or caller cancellation)`, 'SEARCH_ABORTED')
     }
@@ -364,6 +364,7 @@ export interface GrepMatch {
  * @returns the preview, suffixed with ` (line truncated)` when bytes were cut.
  */
 export function previewLine(line: string, maxBytes: number): string {
+  if (Number.isInteger(maxBytes) && line.length * 3 <= maxBytes) return line
   const retainer = new TextRetainer({ kind: 'head', maxBytes })
   retainer.push(line)
   const kept = retainer.finish()
@@ -392,34 +393,72 @@ export function retainGrepMatches(
   maxLineBytes: number,
   contextLines?: number,
 ): RetainedItems<GrepMatch> {
-  const hasContext = matches.some(match => match.isContext === true)
-  if (!hasContext) {
-    const retainer = new ItemRetainer<GrepMatch>({ kind: 'head', maxItems: maxMatches })
-    for (const match of matches) retainer.push({ ...match, line: previewLine(match.line, maxLineBytes) })
-    return retainer.finish()
+  if (!Number.isInteger(maxMatches) || maxMatches < 0) {
+    throw new Error('maxItems must be a non-negative integer')
   }
+  const total = matches.length
+  let hasContext = false
+  for (let i = 0; i < total; i += 1) {
+    if (matches[i]?.isContext === true) {
+      hasContext = true
+      break
+    }
+  }
+  if (!hasContext) {
+    const kept = Math.min(total, maxMatches)
+    const items: GrepMatch[] = []
+    for (let i = 0; i < kept; i += 1) {
+      const match = matches[i]
+      if (match === undefined) continue
+      items.push({ ...match, line: previewLine(match.line, maxLineBytes) })
+    }
+    const truncated = total > maxMatches
+    return {
+      items,
+      truncated,
+      seen: total,
+      kept: items.length,
+      omitted: truncated ? { kind: 'exact', count: total - items.length } : { kind: 'none' },
+    }
+  }
+  const flags = new Uint8Array(total)
   let seen = 0
-  const retainedMatchIndices = new Set<number>()
-  for (const [index, match] of matches.entries()) {
-    if (match.isContext !== true) {
+  let kept = 0
+  let lastRetainedIndex = -1
+  for (let i = 0; i < total; i += 1) {
+    const match = matches[i]
+    if (match !== undefined && match.isContext !== true) {
       seen += 1
-      if (retainedMatchIndices.size < maxMatches) retainedMatchIndices.add(index)
+      if (kept < maxMatches) {
+        flags[i] = 1
+        kept += 1
+        lastRetainedIndex = i
+      }
     }
   }
   if (seen <= maxMatches) {
+    const items: GrepMatch[] = []
+    for (let i = 0; i < total; i += 1) {
+      const match = matches[i]
+      if (match === undefined) continue
+      items.push({ ...match, line: previewLine(match.line, maxLineBytes) })
+    }
     return {
-      items: matches.map(match => ({ ...match, line: previewLine(match.line, maxLineBytes) })),
+      items,
       truncated: false,
       seen,
       kept: seen,
       omitted: { kind: 'none' },
     }
   }
-  const keepIndices = new Set<number>(retainedMatchIndices)
+  let maxKeptIndex = lastRetainedIndex
   let forwardAnchor: GrepMatch | undefined
   let prevLine = 0
-  for (const [index, curr] of matches.entries()) {
-    if (retainedMatchIndices.has(index)) {
+  for (let i = 0; i < total; i += 1) {
+    if (i > lastRetainedIndex && forwardAnchor === undefined) break
+    const curr = matches[i]
+    if (curr === undefined) continue
+    if (flags[i] === 1) {
       forwardAnchor = curr
       prevLine = curr.lineNumber
     } else if (
@@ -429,18 +468,19 @@ export function retainGrepMatches(
       && curr.lineNumber === prevLine + 1
       && (contextLines === undefined || curr.lineNumber - forwardAnchor.lineNumber <= contextLines)
     ) {
-      keepIndices.add(index)
+      flags[i] = 2
       prevLine = curr.lineNumber
+      if (i > maxKeptIndex) maxKeptIndex = i
     } else {
       forwardAnchor = undefined
     }
   }
   let backwardAnchor: GrepMatch | undefined
   let nextLine = 0
-  for (let i = matches.length - 1; i >= 0; i -= 1) {
+  for (let i = lastRetainedIndex; i >= 0; i -= 1) {
     const curr = matches[i]
     if (curr === undefined) continue
-    if (retainedMatchIndices.has(i)) {
+    if (flags[i] === 1) {
       backwardAnchor = curr
       nextLine = curr.lineNumber
     } else if (
@@ -450,19 +490,19 @@ export function retainGrepMatches(
       && curr.lineNumber === nextLine - 1
       && (contextLines === undefined || backwardAnchor.lineNumber - curr.lineNumber <= contextLines)
     ) {
-      keepIndices.add(i)
+      flags[i] = 2
       nextLine = curr.lineNumber
     } else {
       backwardAnchor = undefined
     }
   }
   const items: GrepMatch[] = []
-  for (const [index, match] of matches.entries()) {
-    if (keepIndices.has(index)) {
-      items.push({ ...match, line: previewLine(match.line, maxLineBytes) })
-    }
+  for (let i = 0; i <= maxKeptIndex; i += 1) {
+    if (flags[i] === 0) continue
+    const match = matches[i]
+    if (match === undefined) continue
+    items.push({ ...match, line: previewLine(match.line, maxLineBytes) })
   }
-  const kept = retainedMatchIndices.size
   return {
     items,
     truncated: true,

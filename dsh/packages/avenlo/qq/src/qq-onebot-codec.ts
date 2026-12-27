@@ -70,6 +70,7 @@ const OUTBOUND_TOKEN_RE = /(\[at:([1-9]\d{4,18}|[A-Za-z0-9_-]{6,64})\]|\[(?:旺�
 
 /** Unescape OneBot v11 CQ-code parameter entities (`&#91;`, `&#93;`, `&#44;`, `&amp;`). */
 export function unescapeCqValue(raw: string): string {
+  if (!raw.includes('&')) return raw
   return raw
     .replaceAll('&#44;', ',')
     .replaceAll('&#91;', '[')
@@ -234,6 +235,13 @@ export function normalizeOneBotSegments(message: unknown, rawFallback = ''): One
 
 /** Render a segment array into human-readable text, converting common QQ `face` segments to `[旺柴]` tokens. */
 export function renderSegmentsToText(segments: readonly OneBotSegment[]): string {
+  if (segments.length === 0) return ''
+  if (segments.length === 1) {
+    const first = segments[0]
+    if (first?.type === 'text') return first.data.text.trim()
+    if (first?.type === 'face') return formatQqFaceTag(first.data.id)
+    return ''
+  }
   const parts: string[] = []
   for (const seg of segments) {
     if (seg.type === 'text') {

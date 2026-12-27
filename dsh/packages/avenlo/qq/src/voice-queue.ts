@@ -78,30 +78,42 @@ export function isNativeSilkAvailable(): boolean {
   try {
     createRequire(import.meta.url).resolve('silk-wasm')
     return true
-  } catch (err) {
-    if (err instanceof Error && 'code' in err && (err.code === 'MODULE_NOT_FOUND' || err.code === 'ERR_MODULE_NOT_FOUND')) {
-      return false
-    }
+  } catch {
     return false
   }
 }
 
-async function tryLoadSilk(): Promise<SilkEncoderLike | null> {
-  try {
-    const mod = await importDynamicModule('silk-wasm')
-    return isSilkCodec(mod) ? mod : null
-  } catch (err) {
-    if (err instanceof Error && 'code' in err && (err.code === 'MODULE_NOT_FOUND' || err.code === 'ERR_MODULE_NOT_FOUND')) {
+interface EncodedAudio {
+  readonly silkBase64Uri: string
+  readonly durationMs: number
+  readonly audioFormat: 'silk' | 'wav'
+}
+
+interface PcmCacheEntry {
+  readonly pcm: Buffer
+  wavEncoded: EncodedAudio | null
+  silkEncodedByCodec: WeakMap<SilkEncoderLike, EncodedAudio> | null
+}
+
+let cachedSilkCodecPromise: Promise<SilkEncoderLike | null> | null = null
+
+function tryLoadSilk(): Promise<SilkEncoderLike | null> {
+  if (cachedSilkCodecPromise !== null) return cachedSilkCodecPromise
+  cachedSilkCodecPromise = (async (): Promise<SilkEncoderLike | null> => {
+    try {
+      const mod = await importDynamicModule('silk-wasm')
+      return isSilkCodec(mod) ? mod : null
+    } catch {
       return null
     }
-    return null
-  }
+  })()
+  return cachedSilkCodecPromise
 }
 
 async function encodePcmForQq(
   pcm: Buffer,
   codec: SilkEncoderLike | null,
-): Promise<{ readonly silkBase64Uri: string; readonly durationMs: number; readonly audioFormat: 'silk' | 'wav' }> {
+): Promise<EncodedAudio> {
   if (codec) {
     const enc = await codec.encode(pcm, TARGET_SILK_SAMPLE_RATE)
     return {
@@ -118,7 +130,25 @@ async function encodePcmForQq(
   }
 }
 
-type QueueJobOutcome = { readonly status: 'stale' } | { readonly status: 'ready'; readonly pcm: Buffer }
+async function encodeOrReadCached(
+  entry: PcmCacheEntry,
+  codec: SilkEncoderLike | null,
+): Promise<EncodedAudio> {
+  if (codec) {
+    const cached = entry.silkEncodedByCodec?.get(codec)
+    if (cached) return cached
+    const encoded = await encodePcmForQq(entry.pcm, codec)
+    entry.silkEncodedByCodec ??= new WeakMap<SilkEncoderLike, EncodedAudio>()
+    entry.silkEncodedByCodec.set(codec, encoded)
+    return encoded
+  }
+  if (entry.wavEncoded) return entry.wavEncoded
+  const encoded = await encodePcmForQq(entry.pcm, null)
+  entry.wavEncoded = encoded
+  return encoded
+}
+
+type QueueJobOutcome = { readonly status: 'stale' } | { readonly status: 'ready'; readonly entry: PcmCacheEntry }
 
 /**
  * Create a bounded 3-slot serial TTS + SILK/WAV encoding queue with voice-signature-scoped true LRU PCM caching.
@@ -137,7 +167,7 @@ export function createQqVoiceQueue(options: {
   const staleWaitMs = options.staleWaitMs ?? STALE_WAIT_MS
   const maxCache = options.maxCacheEntries ?? 32
   const now = options.now ?? Date.now
-  const pcmCache = new Map<string, Buffer>()
+  const pcmCache = new Map<string, PcmCacheEntry>()
   let queueUsed = 0
   let chain: Promise<void> = Promise.resolve()
 
@@ -157,7 +187,7 @@ export function createQqVoiceQueue(options: {
         pcmCache.delete(key)
         pcmCache.set(key, hit)
         try {
-          const encoded = await encodePcmForQq(hit, codec)
+          const encoded = await encodeOrReadCached(hit, codec)
           return { ok: true, ...encoded, cacheHit: true, ...base }
         } catch (err) {
           return { ok: false, reason: 'generate-error', message: err instanceof Error ? err.message : String(err), ...base }
@@ -179,18 +209,22 @@ export function createQqVoiceQueue(options: {
           bufs.push(b)
         }
         const merged = concatPcm24kSegments(bufs)
-        if (pcmCache.size >= maxCache) {
-          const oldest = pcmCache.keys().next().value
-          if (oldest !== undefined) pcmCache.delete(oldest)
+        const entry: PcmCacheEntry = { pcm: merged, wavEncoded: null, silkEncodedByCodec: null }
+        pcmCache.delete(key)
+        if (maxCache > 0) {
+          if (pcmCache.size >= maxCache) {
+            const oldest = pcmCache.keys().next().value
+            if (oldest !== undefined) pcmCache.delete(oldest)
+          }
+          pcmCache.set(key, entry)
         }
-        pcmCache.set(key, merged)
-        return { status: 'ready' as const, pcm: merged }
+        return { status: 'ready' as const, entry }
       })
       chain = run.then(() => undefined, () => undefined)
       try {
         const outcome = await run
         if (outcome.status === 'stale') return { ok: false, reason: 'voice-busy', message: 'queued too long, dropped', ...base }
-        const encoded = await encodePcmForQq(outcome.pcm, codec)
+        const encoded = await encodeOrReadCached(outcome.entry, codec)
         return { ok: true, ...encoded, cacheHit: false, ...base }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)

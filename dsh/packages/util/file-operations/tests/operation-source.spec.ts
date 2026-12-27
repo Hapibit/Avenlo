@@ -3,7 +3,7 @@
  * these evaluate its source in a fresh `node:vm` context holding only the globals a daemon supplies, and run hook-free
  * requests through it.
  */
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import * as fs from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import * as path from 'node:path'
@@ -206,5 +206,45 @@ describe('fileOperation source is self-contained', () => {
       message: 'old_string was not found in "kmp-adversarial.txt". Nearest similar content near line 1: "a"',
     })
     expect(performance.now() - kmpStart).toBeLessThan(500)
+  })
+
+  it('runs concurrent list with 320+ entries, symlinks, limits, and abort inside isolated VM and new Function scopes', async (context) => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'dsh-fs-operation-list-vm-'))
+    context.onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const listed = path.join(dir, 'listed')
+    const targetDir = path.join(dir, 'target-dir')
+    await mkdir(listed)
+    await mkdir(targetDir)
+    const count = 320
+    await Promise.all(Array.from({ length: count }, (_, i) =>
+      writeFile(path.join(listed, `f-${String(count - 1 - i).padStart(3, '0')}.txt`), 'ok'),
+    ))
+    await symlink(targetDir, path.join(listed, 'sym-dir'), process.platform === 'win32' ? 'junction' : 'dir')
+
+    const vmRemote = compile()
+    // oxlint-disable-next-line typescript/no-implied-eval -- explicit test proving zero external closure scope
+    const fnFactory = new Function('__name', `return (${fileOperation.toString()})`) as (nameHelper: <T>(value: T) => T) => RemoteFunction
+    const fnRemote = fnFactory(<T>(value: T): T => value)
+    const targetReal = await realpath(targetDir)
+
+    for (const remote of [vmRemote, fnRemote]) {
+      const env: FileOperationEnv = { fs, path, platform: process.platform, cwd: dir }
+      const entries = await remote({ op: 'list', path: listed, display: listed }, env) as Array<{ name: string; real: string; info: { type: string } | null }>
+      expect(entries).toHaveLength(count + 1)
+      expect(entries[0]?.name).toBe('f-000.txt')
+      expect(entries[count]?.name).toBe('sym-dir')
+      expect(entries[count]?.real).toBe(targetReal)
+      expect(entries[count]?.info?.type).toBe('directory')
+
+      await expect(remote(
+        { op: 'list', path: listed, display: listed },
+        { ...env, limits: { maxMessageBytes: 4096 + 512 } },
+      )).rejects.toMatchObject({ code: 'FS_TOO_LARGE' })
+
+      await expect(remote(
+        { op: 'list', path: listed, display: listed },
+        { ...env, signal: AbortSignal.abort() },
+      )).rejects.toMatchObject({ code: 'FS_ABORTED' })
+    }
   })
 })

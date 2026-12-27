@@ -7,8 +7,7 @@
 
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { specTypeSchemas, type Client, type JsonSchemaType, type Tool } from '@modelcontextprotocol/client'
-import { AjvJsonSchemaValidator } from '@modelcontextprotocol/client/validators/ajv'
+import { specTypeSchemas, type Client } from '@modelcontextprotocol/client'
 import type { Context } from '@deepseek-ai/cordis'
 import { isImageAdmissionError } from '@deepseek-ai/dsh-attachment'
 import type { AttachmentStore, ImageAttachmentRef, ImageMediaType, SaveImageAttachment } from '@deepseek-ai/dsh-attachment'
@@ -17,9 +16,9 @@ import type { ToolDefinition, ToolExecution, ToolExecutionResult } from '@deepse
 import { assertSupportedJsonSchema } from '@deepseek-ai/dsh-tools'
 import type { JsonSchemaNode } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import { describeError, McpLocalError, mcpRequestError, McpToolError } from './diagnostic.ts'
+import { McpLocalError, mcpRequestError, McpToolError } from './diagnostic.ts'
 import { freezeDetachedParameters } from './freeze-parameters.ts'
-import { compactToolInputSchema } from './schema-compact.ts'
+import { compactToolInputSchemaFrozenCached, compileOutputCheckCached, stableDigestValue } from './schema-cache.ts'
 import type { McpToolRegistrar } from './status.ts'
 import type { McpToolLoader } from './tool-loading.ts'
 
@@ -167,98 +166,6 @@ export function publicToolName(serverName: string, rawName: string): string {
   return `${normalized.slice(0, MAX_PUBLIC_NAME_LENGTH - HASH_LENGTH - 1)}_${hash}`
 }
 
-/** Maximum recursion depth for canonical schema digest serialization. */
-const MAX_SERIALIZE_DEPTH = 64
-
-interface SerializeState {
-  readonly ancestors: WeakSet<object>
-  readonly memo: WeakMap<object, string>
-  readonly depthMemo: WeakMap<object, Map<number, string>>
-}
-
-interface SerializeNodeResult {
-  readonly text: string
-  readonly hitCycle: boolean
-  readonly hitDepth: boolean
-}
-
-function stableSerializeNode(
-  value: unknown,
-  depth: number,
-  state: SerializeState,
-): SerializeNodeResult {
-  if (value === undefined) {
-    return { text: 'u:', hitCycle: false, hitDepth: false }
-  }
-  if (value === null || typeof value !== 'object') {
-    return { text: `p:${JSON.stringify(value)}`, hitCycle: false, hitDepth: false }
-  }
-  if (state.ancestors.has(value)) return { text: 'c:', hitCycle: true, hitDepth: false }
-  const cached = state.memo.get(value)
-  if (cached !== undefined) return { text: cached, hitCycle: false, hitDepth: false }
-  if (depth >= MAX_SERIALIZE_DEPTH) return { text: 'd:', hitCycle: false, hitDepth: true }
-  const cachedAtDepth = state.depthMemo.get(value)?.get(depth)
-  if (cachedAtDepth !== undefined) return { text: cachedAtDepth, hitCycle: false, hitDepth: true }
-
-  state.ancestors.add(value)
-  let hitCycle = false
-  let hitDepth = false
-  let serialized: string
-  if (Array.isArray(value)) {
-    const parts: string[] = []
-    for (const item of value) {
-      if (item === undefined) {
-        parts.push('p:null')
-      } else {
-        const child = stableSerializeNode(item, depth + 1, state)
-        if (child.hitCycle) hitCycle = true
-        if (child.hitDepth) hitDepth = true
-        parts.push(child.text)
-      }
-    }
-    serialized = `a:${createHash('sha256').update(JSON.stringify(parts)).digest('hex')}`
-  } else {
-    const entries = Object.entries(value)
-      .filter(([, entry]) => entry !== undefined)
-      .sort(([left], [right]) => {
-        if (left < right) return -1
-        if (left > right) return 1
-        return 0
-      })
-    const parts: string[] = []
-    for (const [key, entry] of entries) {
-      const child = stableSerializeNode(entry, depth + 1, state)
-      if (child.hitCycle) hitCycle = true
-      if (child.hitDepth) hitDepth = true
-      parts.push(key, child.text)
-    }
-    serialized = `o:${createHash('sha256').update(JSON.stringify(parts)).digest('hex')}`
-  }
-  state.ancestors.delete(value)
-
-  if (!hitCycle && !hitDepth) {
-    state.memo.set(value, serialized)
-  } else if (!hitCycle && hitDepth) {
-    let byDepth = state.depthMemo.get(value)
-    if (byDepth === undefined) {
-      byDepth = new Map()
-      state.depthMemo.set(value, byDepth)
-    }
-    byDepth.set(depth, serialized)
-  }
-  return { text: serialized, hitCycle, hitDepth }
-}
-
-/** Recursively serialize a JSON-like value with sorted object keys for deterministic digests. */
-function stableSerialize(value: unknown, ancestors: WeakSet<object> = new WeakSet()): string {
-  const state: SerializeState = {
-    ancestors,
-    memo: new WeakMap(),
-    depthMemo: new WeakMap(),
-  }
-  return stableSerializeNode(value, 0, state).text
-}
-
 /** Hash one tool's model-facing signature (name, description, schemas, task requirement). */
 function digestToolSignature(signature: {
   name: string
@@ -268,7 +175,7 @@ function digestToolSignature(signature: {
   outputSchema: JsonSchemaNode | undefined
   taskRequired: boolean
 }): string {
-  return createHash('sha256').update(stableSerialize(signature)).digest('hex')
+  return stableDigestValue(signature)
 }
 
 /** Describe tool-name or schema-digest drift between a frozen snapshot and a candidate generation. */
@@ -323,7 +230,7 @@ function describeSnapshotDrift(frozen: FrozenToolSnapshot, next: FrozenToolSnaps
  *   on-demand server's map holds only its loader's publication.
  */
 export async function syncTools(
-  client: Client,
+  client: Pick<Client, 'getServerCapabilities' | 'listTools' | 'callTool'>,
   ctx: Context,
   opts: ToolBridgeOptions,
   previous: ToolDisposers,
@@ -337,7 +244,6 @@ export async function syncTools(
   const response = client.getServerCapabilities()?.tools === undefined
     ? { tools: [] }
     : await client.listTools(undefined, { cacheMode: 'refresh', signal: opts.signal })
-  const outputValidators = new AjvJsonSchemaValidator()
   for (const tool of response.tools) {
     const publicName = publicToolName(opts.serverName, tool.name)
     if (definitions.has(publicName)) {
@@ -352,7 +258,7 @@ export async function syncTools(
     // The bridge checks structured output itself: the SDK reports its local check as a
     // ProtocolError indistinguishable from a server's JSON-RPC error.
     const { outputSchema: _outputSchema, ...callDefinition } = tool
-    const outputCheck = compileOutputCheck(outputValidators, tool)
+    const outputCheck = compileOutputCheckCached(tool)
     const invalidResult = (reason: string): McpToolError => {
       const message = `Tool "${tool.name}" returned an invalid MCP result: ${reason}`
       return new McpToolError(opts.redact === undefined ? message : opts.redact(message), 'MCP_INVALID_RESULT')
@@ -389,7 +295,7 @@ export async function syncTools(
     }
     sends.set(tool.name, send)
     const description = tool.description ?? ''
-    const inputSchema = shouldCompact ? compactToolInputSchema(tool.inputSchema) : tool.inputSchema
+    const inputSchema = shouldCompact ? compactToolInputSchemaFrozenCached(tool.inputSchema) : tool.inputSchema
     const taskRequired = tool.execution?.taskSupport === 'required'
     snapshot.set(publicName, digestToolSignature({
       name: publicName,
@@ -493,43 +399,6 @@ async function sendAgain(
   const send = sends?.get(rawName)
   if (send === undefined) throw refused
   return await send(args, execution)
-}
-
-/** A tool's compiled structured-output check, or why its advertised output schema cannot be compiled. */
-type OutputCheck = { compileError: string } | {
-  /**
-   * @param structured - `structuredContent` of a successful result.
-   * @returns why the value violates the advertised output schema, or undefined when it conforms.
-   */
-  check(structured: unknown): string | undefined
-}
-
-/**
- * Compile one tool's advertised output schema with the validator the SDK uses on Node.
- * @param validators - validator provider shared by one listing.
- * @param tool - listed tool; a tool without `outputSchema` needs no check.
- * @returns the check, a compile failure, or undefined without an output schema.
- */
-function compileOutputCheck(validators: AjvJsonSchemaValidator, tool: Tool): OutputCheck | undefined {
-  if (tool.outputSchema === undefined) return undefined
-  let validate: ReturnType<AjvJsonSchemaValidator['getValidator']>
-  try {
-    // The listed schema is the wire object the SDK passes to the same provider; only its optional `$schema` typing differs.
-    validate = validators.getValidator(tool.outputSchema as JsonSchemaType)
-  } catch (error) {
-    return { compileError: describeError(error) }
-  }
-  return {
-    check(structured) {
-      if (structured === undefined) return 'the tool has an output schema but returned no structured content'
-      try {
-        const result = validate(structured)
-        return result.valid ? undefined : `structured content does not match the output schema: ${result.errorMessage}`
-      } catch (error) {
-        return `structured content could not be validated: ${describeError(error)}`
-      }
-    },
-  }
 }
 
 /** Fields read from canonical content, including policy-owned value replacements. */
