@@ -655,7 +655,7 @@ describe('A4 [P1]: NapCatProvisioner start/stop serialization, exit-reconcile ow
     await stopP
     const r2 = await start2P
     expect(r2.ok).toBe(true)
-    expect(r2.pid).toBe(8102)
+    if (r2.ok) expect(r2.pid).toBe(8102)
     const startedAt2 = prov.startedAt
     expect(startedAt2).toBeGreaterThan(0)
 
@@ -734,7 +734,7 @@ describe('A4 [P1]: NapCatProvisioner start/stop serialization, exit-reconcile ow
     // Start succeeds on observedPort, then revert webui.json back to configuredPort while child wrapper exits
     const started = await prov.start({ waitMs: 3_000 })
     expect(started.ok).toBe(true)
-    expect(started.webuiPort).toBe(observedPort)
+    if (started.ok) expect(started.webuiPort).toBe(observedPort)
     // Overwrite both webui.json and manifest to configuredPort so ONLY childState.observedPort knows about observedPort
     writeFileSync(tokens.webui.file, JSON.stringify({ host: '127.0.0.1', port: configuredPort, token: tokens.webui.token }), 'utf8')
     writeFileSync(

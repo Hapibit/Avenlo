@@ -22,6 +22,7 @@ import {
   BILI_RISK_BACKOFF_MS,
   CompanionSurfLedger,
   NapCatProvisioner,
+  type NapCatStartResult,
   NapCatWebUI,
   QqChatService,
   QqLoginCoordinator,
@@ -245,14 +246,7 @@ describe('Bug 2 [P1]: QqLoginCoordinator qq_switch_account handles webui.logout(
   function setupManagedSwitchTest(opts: {
     readonly logoutFails?: boolean
     readonly stopImpl: () => Promise<{ readonly ok: boolean; readonly stopped: boolean; readonly error?: string }>
-    readonly startImpl: () => Promise<{
-      readonly ok: boolean
-      readonly cancelled?: boolean
-      readonly pid?: number
-      readonly webuiPort?: number
-      readonly onebotPort?: number
-      readonly error?: string
-    }>
+    readonly startImpl: () => Promise<NapCatStartResult>
   }) {
     const rawDb = new DatabaseSync(':memory:')
     closeCallbacks.push(() => { rawDb.close() })
@@ -350,7 +344,7 @@ describe('Bug 2 [P1]: QqLoginCoordinator qq_switch_account handles webui.logout(
     const harness = setupManagedSwitchTest({
       logoutFails: true,
       stopImpl: async () => ({ ok: true, stopped: true }),
-      startImpl: async () => ({ ok: true, pid: 9001, webuiPort: 6099, onebotPort: 3001 }),
+      startImpl: async () => ({ ok: true, alreadyRunning: false, pid: 9001, webuiPort: 6099, onebotPort: 3001, launcher: 'launcher-user.bat' }),
     })
 
     const initial = await harness.coord.performLoginAction({ action: 'qq_poll' })
@@ -377,7 +371,7 @@ describe('Bug 2 [P1]: QqLoginCoordinator qq_switch_account handles webui.logout(
     const failStop = setupManagedSwitchTest({
       logoutFails: true,
       stopImpl: async () => ({ ok: false, stopped: false, error: 'port busy' }),
-      startImpl: async () => ({ ok: true, pid: 9002, webuiPort: 6099, onebotPort: 3001 }),
+      startImpl: async () => ({ ok: true, alreadyRunning: false, pid: 9002, webuiPort: 6099, onebotPort: 3001, launcher: 'launcher-user.bat' }),
     })
     await failStop.coord.performLoginAction({ action: 'qq_poll' })
     const resStopFail = await failStop.coord.performLoginAction({ action: 'qq_switch_account' })
@@ -387,10 +381,10 @@ describe('Bug 2 [P1]: QqLoginCoordinator qq_switch_account handles webui.logout(
     expect(stAfterStopFail.login.phase).toBe('idle')
     expect(stAfterStopFail.login.maskedUin).toBe('11****33')
 
-    // 2. start() returns cancelled:true
+    // 2. start() returns cancelled
     const cancelledStart = setupManagedSwitchTest({
       stopImpl: async () => ({ ok: true, stopped: true }),
-      startImpl: async () => ({ ok: false, cancelled: true, error: '已取消启动 NapCat' }),
+      startImpl: async () => ({ ok: false, reason: 'cancelled', error: '已取消启动 NapCat' }),
     })
     await cancelledStart.coord.performLoginAction({ action: 'qq_poll' })
     const resCancelled = await cancelledStart.coord.performLoginAction({ action: 'qq_switch_account' })
@@ -402,7 +396,7 @@ describe('Bug 2 [P1]: QqLoginCoordinator qq_switch_account handles webui.logout(
     // 3. stop() throws unexpectedly
     const throwingStop = setupManagedSwitchTest({
       stopImpl: async () => { throw new Error('unexpected taskkill crash') },
-      startImpl: async () => ({ ok: true, pid: 9003, webuiPort: 6099, onebotPort: 3001 }),
+      startImpl: async () => ({ ok: true, alreadyRunning: false, pid: 9003, webuiPort: 6099, onebotPort: 3001, launcher: 'launcher-user.bat' }),
     })
     await throwingStop.coord.performLoginAction({ action: 'qq_poll' })
     const resThrow = await throwingStop.coord.performLoginAction({ action: 'qq_switch_account' })
@@ -567,7 +561,7 @@ describe('Bug 4 [P1] & Bug 5 [P2]: NapCatProvisioner observedPort persistence an
 
     const started = await prov.start({ waitMs: 3_000 })
     expect(started.ok).toBe(true)
-    expect(started.webuiPort).toBe(observedPort)
+    if (started.ok) expect(started.webuiPort).toBe(observedPort)
 
     // 1. Managed webui.json on disk was atomically updated to observedPort
     const diskWebui = JSON.parse(readFileSync(webuiFile, 'utf8')) as { port: number; token: string }

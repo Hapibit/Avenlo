@@ -259,7 +259,10 @@ export class SkydiveInputVerificationService {
         } else {
           sharedSettlePromise = waitWithAbortSignal(Math.ceil(remaining), signal)
         }
-        void sharedSettlePromise.catch(() => undefined)
+        void sharedSettlePromise.catch((error: unknown) => {
+          if (signal.aborted || isAbortOrTimeoutError(error)) return
+          this.deps.ctx.logger.warn('skydive-input-verify: settle wait failed (%s)', sanitizeSecurityError(error))
+        })
       }
       return sharedSettlePromise
     }

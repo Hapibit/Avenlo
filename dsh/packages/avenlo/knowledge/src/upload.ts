@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { constants as fsConstants, type BigIntStats } from 'node:fs'
 import { link, lstat, mkdir, open, rm, unlink, type FileHandle } from 'node:fs/promises'
 import { join } from 'node:path'
+import { cancelKnowledgeStream } from './events.ts'
 import type { KnowledgeUploadErrorCode, KnowledgeUploadResult } from './types.ts'
 
 /** Owner-only streaming endpoint on the Connection Fetch registry. */
@@ -176,7 +177,7 @@ async function* uploadChunks(
 ): AsyncIterable<Uint8Array> {
   if (body === null) return
   const reader = body.getReader()
-  const cancel = () => { void reader.cancel().catch(() => undefined) }
+  const cancel = () => { cancelKnowledgeStream(reader, 'knowledge-upload-reader-cancel', signal) }
   signal.addEventListener('abort', cancel, { once: true })
   let complete = false
   try {

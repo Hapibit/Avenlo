@@ -3,6 +3,7 @@
  * @module @deepseek-ai/dsh-avenlo-knowledge/src/rerank
  */
 
+import { cancelKnowledgeStream } from './events.ts'
 import { isPlainRecord } from './shared/utils.ts'
 import {
   BAILIAN_EMBEDDING_REGIONS,
@@ -132,6 +133,7 @@ export function createLocalRerankProvider(config: LocalRerankSettings): Knowledg
       if (documents.length === 0) return []
       const boundedTopN = Math.min(documents.length, Math.max(1, Math.trunc(topN)))
       const timeout = AbortSignal.timeout(RERANK_TIMEOUT_MS)
+      const requestSignal = signal === undefined ? timeout : AbortSignal.any([signal, timeout])
       const response = await fetch(endpoint, {
         method: 'POST',
         redirect: 'error',
@@ -142,10 +144,10 @@ export function createLocalRerankProvider(config: LocalRerankSettings): Knowledg
           documents: documents.map(clampRerankDocument),
           top_n: boundedTopN,
         }),
-        signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
+        signal: requestSignal,
       })
       if (!response.ok) {
-        void response.body?.cancel().catch(() => undefined)
+        cancelKnowledgeStream(response.body, 'local-rerank-body-cancel', requestSignal)
         throw new Error(`knowledge: 本地精排服务返回 HTTP ${response.status}。`)
       }
       const content: unknown = await response.json()
@@ -191,6 +193,7 @@ export function createBailianRerankProvider(
         ? { model, query, documents: boundedDocs, top_n: boundedTopN }
         : { model, input: { query, documents: boundedDocs }, parameters: { top_n: boundedTopN, return_documents: false } }
       const timeout = AbortSignal.timeout(RERANK_TIMEOUT_MS)
+      const requestSignal = signal === undefined ? timeout : AbortSignal.any([signal, timeout])
       const response = await fetch(url, {
         method: 'POST',
         redirect: 'error',
@@ -199,10 +202,10 @@ export function createBailianRerankProvider(
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(body),
-        signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
+        signal: requestSignal,
       })
       if (!response.ok) {
-        void response.body?.cancel().catch(() => undefined)
+        cancelKnowledgeStream(response.body, 'bailian-rerank-body-cancel', requestSignal)
         throw new Error(`knowledge: 百炼精排服务返回 HTTP ${response.status}。`)
       }
       const content: unknown = await response.json()

@@ -13,7 +13,7 @@ import { rescaleLocalOcrResult, rescaleOcrLinesToGeometry } from './capture-geom
 import type { ObservationCaptureStore } from './capture-store.ts'
 import { normalizeObservationTarget, type ObservationConsentManager } from './consent.ts'
 import { listRootAgents } from './agent-utils.ts'
-import { pickDefined, runWithAbortSignal } from './internal-utils.ts'
+import { isAbortOrTimeoutError, pickDefined, runWithAbortSignal, sanitizeSecurityError } from './internal-utils.ts'
 import {
   recordInspectionSecurityGuards,
   resolveSecurityWindowIdentity,
@@ -186,7 +186,11 @@ export async function captureSkydiveInitialFrame(
   const existingFlight = warmCache.getInFlight(sessionId)
   if (existingFlight !== undefined) {
     const shared = callerSignal !== undefined
-      ? await runWithAbortSignal(callerSignal, () => existingFlight).catch(() => undefined)
+      ? await runWithAbortSignal(callerSignal, () => existingFlight).catch((error: unknown) => {
+        if (callerSignal.aborted || deps.signal.aborted || isAbortOrTimeoutError(error)) return undefined
+        deps.ctx.logger.warn('skydive-initial-frame: shared in-flight capture failed (%s)', sanitizeSecurityError(error))
+        return undefined
+      })
       : await existingFlight
     if (shared !== undefined) {
       return { ...shared, captureMs: Math.round(performance.now() - startedAt) }

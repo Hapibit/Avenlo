@@ -331,8 +331,10 @@ describe('false running status regression & zombie child cleanup', () => {
     //    - returns actionable Shell-injection incompatibility hint
     const firstStart = await prov.start({ waitMs: 60, allowQqRunning: true })
     expect(firstStart.ok).toBe(false)
-    expect(firstStart.error).toContain('本机 QQ 已拉起但 NapCat 注入未生效')
-    expect(firstStart.error).toContain('免注入独立版')
+    if (!firstStart.ok) {
+      expect(firstStart.error).toContain('本机 QQ 已拉起但 NapCat 注入未生效')
+      expect(firstStart.error).toContain('免注入独立版')
+    }
     expect(killedPids).toContain('7101')
     expect(prov.startedAt).toBe(0)
     expect(prov.hasOwnedProcess()).toBe(false)
@@ -346,7 +348,7 @@ describe('false running status regression & zombie child cleanup', () => {
     // 3. Subsequent start() does NOT return alreadyRunning: true; spawns fresh (7102) and cleans it up on timeout too
     const secondStart = await prov.start({ waitMs: 60, allowQqRunning: true })
     expect(secondStart.ok).toBe(false)
-    expect(secondStart.alreadyRunning).toBeUndefined()
+    expect('alreadyRunning' in secondStart).toBe(false)
     expect(spawnCount).toBe(2)
     expect(killedPids).toContain('7102')
 
@@ -365,14 +367,19 @@ describe('false running status regression & zombie child cleanup', () => {
       )
       const thirdStart = await prov.start({ waitMs: 2_000, allowQqRunning: true })
       expect(thirdStart.ok).toBe(true)
-      expect(thirdStart.pid).toBe(7103)
+      if (thirdStart.ok) {
+        expect(thirdStart.alreadyRunning).toBe(false)
+        expect(thirdStart.pid).toBe(7103)
+      }
 
       const liveDetect = await prov.detectManaged({ force: true })
       expect(liveDetect.running).toBe(true)
 
       const alreadyRes = await prov.start({ waitMs: 500, allowQqRunning: true })
       expect(alreadyRes.ok).toBe(true)
-      expect(alreadyRes.alreadyRunning).toBe(true)
+      if (alreadyRes.ok) {
+        expect(alreadyRes.alreadyRunning).toBe(true)
+      }
       expect(spawnCount).toBe(3)
 
       // Now close the WebUI port while child 7103 remains alive (zombie!)
@@ -384,7 +391,7 @@ describe('false running status regression & zombie child cleanup', () => {
       // Next start() MUST kill zombie 7103 via taskkill and spawn fresh 7104 (NEVER alreadyRunning!)
       const respawnRes = await prov.start({ waitMs: 60, allowQqRunning: true })
       expect(respawnRes.ok).toBe(false)
-      expect(respawnRes.alreadyRunning).toBeUndefined()
+      expect('alreadyRunning' in respawnRes).toBe(false)
       expect(spawnCount).toBe(4)
       expect(killedPids).toContain('7103')
       expect(killedPids).toContain('7104')
@@ -463,7 +470,7 @@ describe('QqLoginCoordinator forceReinstall switch to standalone Node edition', 
     }
     prov.start = async () => {
       events.push('start')
-      return { ok: false, error: 'stub-stop-after-start' }
+      return { ok: false, reason: 'start-failed', error: 'stub-stop-after-start' }
     }
 
     const coord = new QqLoginCoordinator({
@@ -760,7 +767,7 @@ describe('startup cancellation, 30s default timeout, and WebUI warmup retries (B
     const cancelledRes = await startP1
     expect(Date.now() - t0).toBeLessThan(2_000)
     expect(cancelledRes.ok).toBe(false)
-    expect(cancelledRes.cancelled).toBe(true)
+    if (!cancelledRes.ok) expect(cancelledRes.reason).toBe('cancelled')
     expect(killedPids).toContain('9201')
     expect(prov.hasOwnedProcess()).toBe(false)
     expect(prov.lastError).toBe('')
@@ -774,7 +781,7 @@ describe('startup cancellation, 30s default timeout, and WebUI warmup retries (B
     const cancelledRes2 = await startP2
     expect(stopRes).toEqual({ ok: true, stopped: true })
     expect(cancelledRes2.ok).toBe(false)
-    expect(cancelledRes2.cancelled).toBe(true)
+    if (!cancelledRes2.ok) expect(cancelledRes2.reason).toBe('cancelled')
     expect(killedPids).toContain('9202')
     prov.dispose()
 
@@ -806,7 +813,10 @@ describe('startup cancellation, 30s default timeout, and WebUI warmup retries (B
     fakeClock += 1_500
     const timeoutRes = await defaultStartP
     expect(timeoutRes.ok).toBe(false)
-    expect(timeoutRes.error).toContain('超时')
+    if (!timeoutRes.ok) {
+      expect(timeoutRes.reason).toBe('start-failed')
+      expect(timeoutRes.error).toContain('超时')
+    }
     timedProv.dispose()
   })
 
@@ -852,7 +862,7 @@ describe('startup cancellation, 30s default timeout, and WebUI warmup retries (B
     prov.start = async () => {
       startCalled += 1
       await new Promise<void>((resolve) => { startGate.release = resolve })
-      return { ok: true, pid: 9401, webuiPort: 6099, onebotPort: 3001, launcher: 'napcat.bat' }
+      return { ok: true, alreadyRunning: false, pid: 9401, webuiPort: 6099, onebotPort: 3001, launcher: 'napcat.bat' }
     }
     prov.stop = async () => {
       stopCalled += 1
@@ -956,7 +966,7 @@ describe('startup cancellation, 30s default timeout, and WebUI warmup retries (B
       qrAttempt = 0
       observedQr = 'https://ssl.ptlogin2.qq.com/stdout-fallback-immediate'
       startGate.release = null
-      prov.start = async () => ({ ok: true, pid: 9402, webuiPort: 6099, onebotPort: 3001, launcher: 'napcat.bat' })
+      prov.start = async () => ({ ok: true, alreadyRunning: false, pid: 9402, webuiPort: 6099, onebotPort: 3001, launcher: 'napcat.bat' })
       const fallbackRes = await coord.performLoginAction({ action: 'qq_start' })
       expect(fallbackRes.ok).toBe(true)
       if (fallbackRes.ok) {
@@ -970,7 +980,7 @@ describe('startup cancellation, 30s default timeout, and WebUI warmup retries (B
       startGate.release = null
       prov.start = async () => {
         await new Promise<void>((resolve) => { startGate.release = resolve })
-        return { ok: false, cancelled: true, error: '已取消启动 NapCat' }
+        return { ok: false, reason: 'cancelled', error: '已取消启动 NapCat' }
       }
       const pendingStart = coord.performLoginAction({ action: 'qq_start' })
       while (!startGate.release) await new Promise(r => setTimeout(r, 5))
@@ -1028,7 +1038,7 @@ describe('startup cancellation, 30s default timeout, and WebUI warmup retries (B
         running: false, launcher: 'napcat.bat', asset: 'NapCat.Shell.Windows.Node.zip', assetKind: 'node',
       }
     }
-    prov.start = async () => ({ ok: false, error: 'stub-stop' })
+    prov.start = async () => ({ ok: false, reason: 'start-failed', error: 'stub-stop' })
     const coord = new QqLoginCoordinator({
       stateDir,
       sql: db,
@@ -1135,9 +1145,9 @@ describe('startup cancellation, 30s default timeout, and WebUI warmup retries (B
       taskkillGate.release()
       const [res1, res2] = await Promise.all([start1, start2])
       expect(res1.ok).toBe(false)
-      expect(res1.cancelled).toBe(true)
+      if (!res1.ok) expect(res1.reason).toBe('cancelled')
       expect(res2.ok).toBe(true)
-      expect(res2.pid).toBe(5002)
+      if (res2.ok) expect(res2.pid).toBe(5002)
       expect(spawnedPids).toEqual([5001, 5002])
       expect(prov.hasOwnedProcess()).toBe(true)
     } finally {

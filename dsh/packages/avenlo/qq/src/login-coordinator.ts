@@ -684,11 +684,11 @@ export class QqLoginCoordinator implements QqLoginController {
     const isAborted = (): boolean => startCtrl.signal.aborted || this.disposed || this.startEpoch !== epoch
     try {
       const res = await this.provisioner.start({ allowQqRunning })
-      if (isAborted() || res.cancelled) { this.resetGeneratingPhaseIfCurrent(epoch); return }
+      if (isAborted() || (!res.ok && res.reason === 'cancelled')) { this.resetGeneratingPhaseIfCurrent(epoch); return }
       if (!res.ok) {
-        this.napcatLastError = res.error ?? '启动 NapCat 失败'
+        this.napcatLastError = res.error || '启动 NapCat 失败'
         this.napcatLastErrorCode = classifyStartFailureCode(res)
-        this.loginPhase = res.needsInstall ? 'need_provision' : 'idle'
+        this.loginPhase = res.reason === 'needs-install' ? 'need_provision' : 'idle'
         return
       }
       let webui: NapCatWebUI | null = null

@@ -18,6 +18,7 @@ import {
   assertSafeWarehouseRealPath,
   atomicSafeMoveFile,
   isUncOrDevicePath,
+  lstatOptional,
   pathDedupKey,
   resolveSafeParentBackedSourcePath,
   resolveSafeSourceRealPath,
@@ -377,10 +378,8 @@ export async function evaluateOrganizeCandidate(
     return skipCandidate(candidate, 'excluded-by-rule', `已匹配排除白名单规则「${matchedExclusion}」`, `已匹配排除白名单规则「${matchedExclusion}」，跳过整理`)
   }
 
-  let initialStat: Awaited<ReturnType<typeof lstat>>
-  try {
-    initialStat = await lstat(candidate)
-  } catch {
+  const initialStat = await lstatOptional(candidate, 'organizer-initial-stat')
+  if (initialStat === undefined) {
     return skipCandidate(candidate, 'missing', '文件不存在或无法读取')
   }
   if (!initialStat.isFile() || initialStat.isSymbolicLink()) {
@@ -443,7 +442,7 @@ export async function evaluateOrganizeCandidate(
     return skipCandidate(candidate, 'missing', '读取文件摘要失败')
   }
 
-  const latestStat = await lstat(candidate).catch(() => undefined)
+  const latestStat = await lstatOptional(candidate, 'organizer-evaluate-stat')
   if (latestStat === undefined || !latestStat.isFile() || latestStat.isSymbolicLink()) {
     return skipCandidate(candidate, 'transient', '文件在识别过程中已消失或类型变更')
   }
@@ -798,7 +797,7 @@ export class PetFileOrganizer {
           continue
         }
 
-        const finalStat = await lstat(destPath).catch(() => evaluated.latestStat)
+        const finalStat = (await lstatOptional(destPath, 'organizer-final-stat')) ?? evaluated.latestStat
         const finalId = captureIdentity(finalStat)
         const now = Date.now()
         const entry: PetOrganizedEntry = {
@@ -886,7 +885,7 @@ export class PetFileOrganizer {
       )
       if (row === undefined) throw new Error('pet: 未找到该归档记录')
       if (row.status === 'undone') return options.onUndone(row)
-      const currentStat = await lstat(row.dest_path).catch(() => undefined)
+      const currentStat = await lstatOptional(row.dest_path, 'organizer-relocate-stat')
       if (currentStat === undefined || !currentStat.isFile() || currentStat.isSymbolicLink()) {
         throw new Error(options.missingFileError)
       }
@@ -1006,7 +1005,7 @@ export class PetFileOrganizer {
         undefined,
       )
       if (row === undefined) throw new Error('pet: 未找到该归档记录')
-      const currentStat = await lstat(row.dest_path).catch(() => undefined)
+      const currentStat = await lstatOptional(row.dest_path, 'organizer-explorer-stat')
       if (currentStat === undefined || !currentStat.isFile()) {
         throw new Error('pet: 目标文件已不存在，无法打开定位')
       }

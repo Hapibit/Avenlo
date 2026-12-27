@@ -66,34 +66,5 @@
     "scripts/eval-compaction-probes.ts": 919,
     "scripts/eval-memory-sota.ts": 1747
   },
-  "legacySilentPromiseCatchCeilings": {
-    "apps/desktop/src/startup-bootstrap.ts": 2,
-    "packages/avenlo/graph/src/shared.ts": 2,
-    "packages/avenlo/knowledge/src/bailian-embedding.ts": 1,
-    "packages/avenlo/knowledge/src/embedding-cache.ts": 1,
-    "packages/avenlo/knowledge/src/embedding-probe.ts": 2,
-    "packages/avenlo/knowledge/src/local-embedding-discovery.ts": 2,
-    "packages/avenlo/knowledge/src/local-embedding.ts": 1,
-    "packages/avenlo/knowledge/src/ragflow.ts": 2,
-    "packages/avenlo/knowledge/src/ragflow/store.ts": 1,
-    "packages/avenlo/knowledge/src/raglite/multi-access.ts": 2,
-    "packages/avenlo/knowledge/src/rerank.ts": 2,
-    "packages/avenlo/knowledge/src/upload.ts": 1,
-    "packages/avenlo/memory/src/llm-index.ts": 1,
-    "packages/avenlo/memory/src/semantic.ts": 2,
-    "packages/avenlo/observation/src/backend-cua-worker.ts": 1,
-    "packages/avenlo/observation/src/backend-macos.ts": 1,
-    "packages/avenlo/observation/src/skydive-fast-act.ts": 1,
-    "packages/avenlo/observation/src/skydive-initial-frame.ts": 1,
-    "packages/avenlo/observation/src/skydive-input-verify.ts": 1,
-    "packages/avenlo/observation/src/tools-capture.ts": 1,
-    "packages/avenlo/pet/src/desktop-watcher.ts": 4,
-    "packages/avenlo/pet/src/file-organizer-security.ts": 2,
-    "packages/avenlo/pet/src/file-organizer.ts": 3,
-    "packages/avenlo/voice/src/client/capture-prepare.ts": 1,
-    "packages/avenlo/voice/src/local-voice-discovery.ts": 1,
-    "packages/avenlo/voice/src/provider/aliyun-asr-tts.ts": 1,
-    "packages/avenlo/voice/src/settings.ts": 1,
-    "packages/client/ui-avenlo-pet/src/client/pet-asr-stream.ts": 3
-  }
+  "legacySilentPromiseCatchCeilings": {}
 }

@@ -63,7 +63,10 @@ export function prepareAliyunCapture(
     return stream
   })
   // Prevent unhandled rejection while startLiveCall runs concurrently; consumeStream rethrows on active dial.
-  void streamTask.catch(() => undefined)
+  void streamTask.catch((error: unknown) => {
+    if (disposed || signal.aborted) return
+    logAudioFallback('microphone prewarm failed', error)
+  })
   return {
     workletReady,
     consumeStream() {

@@ -249,7 +249,10 @@ export class CuaWorkerClient {
     this.ensureSubprocess()
     this.scheduleIdleTimer()
     if (!alreadyRunning) {
-      void this.health(true).catch(() => undefined)
+      void this.health(true).catch((error: unknown) => {
+        if (this.disposed) return
+        console.warn('[avenlo-observation] cua worker warmup health failed:', error)
+      })
     }
   }
 

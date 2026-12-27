@@ -22,7 +22,7 @@
 | Opt R6 | 工具展示 UI 全面重塑（6 路 UI 资源调研与现成 MIT 组件复用 + `ui-critic` 盲审）、React 19 渲染性能、`@xyflow/react` 图谱与前端瘦身 | 已完成（`opt/r6-green`，6–0 PASS，均分 9.58/10） | `opt/r5-green` | KaTeX 704.3 KB；入口 gz 786.2 KB（原始 4.50 MB）；图谱 0.864 ms；台账 157.891 ms；待办 INP 1,011.974 ms | KaTeX 353.7 KB；入口 gz 431.5 KB（原始 2.76 MB）；图谱 0.580 ms；台账 53.758 ms；待办 INP 13.109 ms | KaTeX **1.99x**、入口 gzip **1.82x**（原始 **1.63x**）、图谱高亮 **1.49x**、台账 **2.94x**、待办 INP **77.20x**（+50/50 工具卡与语音 400 根因修复） |
 | Opt R7 | 工具执行层、大仓检索编辑、MCP LRU 与 QQ 并发吞吐 | 已完成（`opt/r7-green`，6–0 PASS，均分 9.97/10） | `opt/r6-green` | 目录枚举 55.407 ms；检索 16.189 ms；MCP 同步 74.484 ms；QQ OneBot 4.283 ms；QQ 队列/语音 22.245 ms | 目录枚举 4.429 ms；检索 2.178 ms；MCP 同步 11.143 ms；QQ OneBot 1.944 ms；QQ 队列/语音 2.819 ms | 目录枚举 **12.51x**、检索 **7.43x**、MCP 同步 **6.68x**、QQ OneBot **2.20x**、QQ 队列/语音 **7.89x** |
 | Opt R8 | Poteto 深度代码园艺 `gardener` 大扫除（死代码、`Comment Sicko`、30s 阅读负担） | 已完成（`opt/r8-green`，6–0 PASS，均分 9.77/10） | `opt/r7-green` | 93,353 棘轮行（73 文件）；最大 2,544 行；61 静默 catch；14 园艺目标 | 70,964 棘轮行（62 文件）；最大 1,748 行；44 静默 catch；1 目标（0 死代码） | 棘轮行 **1.32x**（-23.98%）、文件数 **1.18x**、最大文件 **1.46x**、静默 catch **1.39x**、死代码目标 **14.00x** |
-| Opt R9 | 类型安全、边界契约与 7 层结构化 AST/Lint/属性测试门禁 | 待开始 | `release/dsh-0.4-avenlo` | 待填充 | 待填充 | 待填充 |
+| Opt R9 | 类型安全、边界契约与 7 层结构化 AST/Lint/属性测试门禁 | 已完成（`opt/r9-green`，6–0 PASS，均分 9.78/10） | `opt/r8-green` | 44 静默 catch（28 文件）；4 测试 `as unknown as`；8 未固化错题门禁；9 边界/布尔袋隐患 | 0 静默 catch（0 文件）；0 测试 `as unknown as`；0 未固化门禁（8/8 锁死）；0 边界隐患 | **全 5 项 -100%**（+8 项永久 AST/产物门禁与 `backend-macos` 真 Bug 根治） |
 | Opt R10 | 全栈极限长稳压测、Windows 打包终审与 `release/dsh-0.4-avenlo-opt10` 签发 | 待开始 | `release/dsh-0.4-avenlo` | 待填充 | 待填充 | 待填充 |
 
 ## Opt Round 1 基线与结果
@@ -181,3 +181,21 @@ Opt Round 8 基线数据在 `win32`（`x64`）与 Node `v24.24.0` 环境下，�
 | `r8.max_avenlo_file_lines` | 1 | 2,544 lines | 2,544 lines | 1,748 lines | 1,748 lines | **1.455x** (-31.29%) |
 | `r8.silent_catch_ceiling_sum` | 1 | 61 count | 61 count | 44 count | 44 count | **1.386x** (-27.87%) |
 | `r8.dead_garden_targets_count` | 1 | 14 count | 14 count | 1 count | 1 count | **14.000x** (-92.86%) |
+
+## Opt Round 9 基线与结果
+
+Opt Round 9 基线数据在 `win32`（`x64`）与 Node `v24.24.0` 环境下，基于 `opt/r8-green` 锚点使用完全一致的 `scripts/bench-avenlo-opt.ts --round=9`（`scripts/bench-avenlo-opt-r9.ts`）确定性 AST 与清单扫描同口径采集 `before` 与 `after`。Opt Round 9 对[Avenlo 基础改造台账](avenlo-base-modifications.zh.md)治理范围内的上游共享文件零修改，全部类型安全加固、静默 catch 清除、判别联合改造与 7 层结构化门禁均位于 Avenlo 自有包、`apps/desktop` Avenlo 自有文件与 `scripts/` 内。
+
+**根因归因（`Explain the Number`）与 7 层防错结构化封死（`Encode Lessons in Structure`）**：
+- `r9.silent_promise_catch_ceilings`（`44 -> 0`，`-100.00%`）与 `r9.silent_promise_catch_files`（`28 -> 0`，`-100.00%`）：彻底清除全仓剩余 28 份文件全部 44 处历史 `.catch(() => undefined | null | void 0)`，覆盖 `knowledge`（15 处，统一收口至 `nameOnly=true` 的 `cancelKnowledgeStream`/`ignoreKnowledgeFallbackError`）、`pet` + `ui-avenlo-pet`（12 处，统一 `lstatOptional`、`Promise.allSettled` 与中止感知日志）、`voice` + `memory` + `graph`（9 处）、`observation`（6 处，顺带根治 `packages/avenlo/observation/src/backend-macos.ts` 在 `openMacOSScreenRecordingSettings()` 失败时仍返回 `openedSettings: true` 的潜伏真 Bug）与 `apps/desktop/src/startup-bootstrap.ts`（2 处）。`scripts/avenlo-file-size-ratchet.json` 现已执行 `"legacySilentPromiseCatchCeilings": {}`（全仓零容忍）。
+- `r9.avenlo_test_unknown_casts`（`4 -> 0`，`-100.00%`）：清除 Avenlo 测试套件中全部 4 处残留 `as unknown as` 双重强转（`voice/tests/webserver-peer-admission.spec.ts`、`ui-avenlo-explain/tests/readonly-ptc-toolcard.client.spec.tsx`、`ui-avenlo-knowledge/tests/knowledge-toolviews.client.spec.tsx`、`ui-avenlo-observation/tests/observation-toolviews.client.spec.tsx`），改用类型安全助手与真实 `PartialArguments.fromObject`/`PartialArguments.EMPTY`，并通过 `no-unknown-casts-in-avenlo-tests` 永久零容忍锁死。
+- `r9.unencoded_historical_bug_gates`（`8 -> 0`，`-100.00%`）：新增 `scripts/avenlo-gates/historical-regressions.ts`（含 `historical-regressions-helpers.ts`）并接入 `scripts/verify-avenlo-invariants.ts`，将 Wave 0–3 与 Opt R1–R8 期间发现的 8 类真实历史缺陷永久下沉为第 2/3 层 AST 与产物门禁（`no-webserver-re-admit`、`no-static-t-in-toolview-inject`、`no-remote-http-in-preview-url-prefix`、`no-tool-call-images-slot-collision`、`no-runtime-tool-deferral-in-avenlo`、`no-non-null-assertion-in-avenlo`、`no-unknown-casts-in-avenlo-tests`、`no-non-client-chunk-files`），全面封堵同文件助手间接调用、对象展开、反斜杠协议相对 URL（`/\evil.example`）、`slots`/`defineTool` 别名与 `satisfies`/`!` 强转包裹绕过，配套 `scripts/tests/historical-regressions.spec.ts` 逐条实证每项规则在真实历史坏代码上必然失败拦截、在全仓 1,148 份干净源码上零误报通过。
+- `r9.targeted_boolean_bag_and_boundary_smells`（`9 -> 0`，`-100.00%`）：将 `NapCatStartResult`（`packages/avenlo/qq/src/napcat-provisioner.ts`）及 4 个视觉扩展结果类型（`DualLayerOcrResult`、`BrowserLaneResult`、`VisionGrounderResult`、`L1ConnectorResult`，位于 `packages/avenlo/observation/src/types-extensions.ts`）由宽松 `ok: boolean` 布尔袋改造为严格判别联合以消灭非法状态；在 `packages/avenlo/plugin-state` 收窄 `avenlo/companion-updated` 为 `AvenloCompanionUpdatedKind`、增加运行期类型守卫过滤与入口校验并移除不可达 `ancestorIds.size > 0`（同步对齐 `packages/avenlo/companion/src/{events,tools}.ts`）；清除 `packages/avenlo/voice/src/index.ts` 内部冗余 `typeof ctx.on`/`inject`/`agents.list` 判空。
+
+| 指标 | 样本数 | 优化前中位数 | 优化前 p95 | 优化后中位数 | 优化后 p95 | 变化 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `r9.silent_promise_catch_ceilings` | 1 | 44 count | 44 count | 0 count | 0 count | **-100.00%** (44 -> 0) |
+| `r9.silent_promise_catch_files` | 1 | 28 count | 28 count | 0 count | 0 count | **-100.00%** (28 -> 0) |
+| `r9.avenlo_test_unknown_casts` | 1 | 4 count | 4 count | 0 count | 0 count | **-100.00%** (4 -> 0) |
+| `r9.unencoded_historical_bug_gates` | 1 | 8 count | 8 count | 0 count | 0 count | **-100.00%** (8 -> 0) |
+| `r9.targeted_boolean_bag_and_boundary_smells` | 1 | 9 count | 9 count | 0 count | 0 count | **-100.00%** (9 -> 0) |

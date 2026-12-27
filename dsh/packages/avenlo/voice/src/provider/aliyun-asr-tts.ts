@@ -210,7 +210,9 @@ export class AliyunSessionVoiceProvider implements VoiceProvider {
     }
 
     const trackRetiringAsr = (instance: ReturnType<typeof createAliyunAsr>): void => {
-      const pending = instance.close().catch(() => undefined)
+      const pending = instance.close().catch((error: unknown) => {
+        console.warn('[avenlo-voice] retiring ASR close failed:', briefErrorMessage(error))
+      })
       retiringAsrCloses.add(pending)
       void pending.finally(() => { retiringAsrCloses.delete(pending) })
     }

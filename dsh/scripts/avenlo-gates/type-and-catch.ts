@@ -118,15 +118,32 @@ function isTypeCastNode(node: ts.Node): node is ts.AsExpression | ts.TypeAsserti
   return ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)
 }
 
+function unwrapCastIntermediates(expr: ts.Expression): ts.Expression {
+  let cur = unwrapParens(expr)
+  while (ts.isSatisfiesExpression(cur) || ts.isNonNullExpression(cur)) {
+    cur = unwrapParens(cur.expression)
+  }
+  return cur
+}
+
+function unwrapParenType(typeNode: ts.TypeNode): ts.TypeNode {
+  let cur = typeNode
+  while (ts.isParenthesizedTypeNode(cur)) {
+    cur = cur.type
+  }
+  return cur
+}
+
 /**
- * Permanently block `as unknown as T` AND angle-bracket `<T><unknown>x` double casts.
+ * Permanently block `as unknown as T` AND angle-bracket `<T><unknown>x` double casts,
+ * including `satisfies` / `!` / parenthesized wrappers between the outer and inner casts.
  */
 export function findUnknownCastViolationsFromAst(norm: string, sf: ts.SourceFile): AvenloInvariantViolation[] {
   const violations: AvenloInvariantViolation[] = []
   const visit = (node: ts.Node): void => {
     if (isTypeCastNode(node)) {
-      const inner = unwrapParens(node.expression)
-      if (isTypeCastNode(inner) && inner.type.kind === ts.SyntaxKind.UnknownKeyword) {
+      const inner = unwrapCastIntermediates(node.expression)
+      if (isTypeCastNode(inner) && unwrapParenType(inner.type).kind === ts.SyntaxKind.UnknownKeyword) {
         violations.push({
           file: norm,
           line: lineOf(sf, node),

@@ -2129,7 +2129,7 @@ describe('QqLoginCard QR & Managed NapCat wizard', () => {
 })
 
 describe('QqStickersPanel consumer gallery & upload UX', () => {
-  it('renders <img> thumbnails from safe previewDataUrl and muted fallback when missing or unsafe SVG', async () => {
+  it('renders <img> thumbnails from safe previewDataUrl and muted fallback when missing or unsafe SVG/protocol-relative URL', async () => {
     const zhT = createQqTranslator('zh')
     const mixedStickers: QqStickerRecord[] = [
       { ...makeStickers()[0]!, previewDataUrl: SAMPLE_PNG_DATA_URL },
@@ -2145,22 +2145,46 @@ describe('QqStickersPanel consumer gallery & upload UX', () => {
         updatedAtMs: 3000,
         previewDataUrl: SAMPLE_QR_SVG,
       },
+      {
+        id: '4',
+        caption: '协议相对外链',
+        tags: ['无语'],
+        noRandom: false,
+        pinManual: false,
+        sizeBytes: 512,
+        usageCount: 0,
+        updatedAtMs: 3001,
+        previewDataUrl: '//evil.example/a.png',
+      },
+      {
+        id: '5',
+        caption: '反斜杠协议相对外链',
+        tags: ['无语'],
+        noRandom: false,
+        pinManual: false,
+        sizeBytes: 512,
+        usageCount: 0,
+        updatedAtMs: 3002,
+        previewDataUrl: '/\\evil.example/a.png',
+      },
     ]
     const remote = makeRemote({
       listStickers: vi.fn(async () => ({ ok: true as const, value: mixedStickers })),
     })
 
     render(<QqCompanionPane remote={remote} active sampleTabLabel="QQ 分身" />)
-    await waitFor(() => { expect(screen.getByRole('tab', { name: zhT.tabStickers(3) })).toBeTruthy() })
-    fireEvent.click(screen.getByRole('tab', { name: zhT.tabStickers(3) }))
+    await waitFor(() => { expect(screen.getByRole('tab', { name: zhT.tabStickers(5) })).toBeTruthy() })
+    fireEvent.click(screen.getByRole('tab', { name: zhT.tabStickers(5) }))
 
     const img = screen.getByRole('img', { name: '开心点头' })
     expect(img.getAttribute('src')).toBe(SAMPLE_PNG_DATA_URL)
 
-    // Sticker 2 (no previewDataUrl) and Sticker 3 (unsafe svg+xml) both render safe fallback without <img>.
+    // Stickers 2..5 (missing, svg+xml, //evil.example, /\evil.example) all render safe fallback without <img>.
     expect(screen.queryByRole('img', { name: '卖萌眨眼' })).toBeNull()
     expect(screen.queryByRole('img', { name: '可疑矢量图' })).toBeNull()
-    expect(screen.getAllByText(zhT.stickers.noPreviewLabel)).toHaveLength(2)
+    expect(screen.queryByRole('img', { name: '协议相对外链' })).toBeNull()
+    expect(screen.queryByRole('img', { name: '反斜杠协议相对外链' })).toBeNull()
+    expect(screen.getAllByText(zhT.stickers.noPreviewLabel)).toHaveLength(4)
   })
 
   it('uploads sticker files via picker with optional preset tags, shows uploading state, and upserts without losing active filter', async () => {

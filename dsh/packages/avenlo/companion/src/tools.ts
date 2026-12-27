@@ -10,6 +10,7 @@ import { checkGrowthRetention, growthCandidate } from './growth-retention.ts'
 import { registerLifestyleTools } from './lifestyle-tools.ts'
 import { registerPersonalTodoTool } from './personal-todo-tool.ts'
 import type { CompanionGenerationBridge } from './generation.ts'
+import type { AvenloCompanionUpdatedKind } from '@deepseek-ai/dsh-plugin-state'
 import { emitCompanionUpdated } from './events.ts'
 import { isPersonalHistoryIsolatedLens, readMemorySessionLens } from './index-runtime-helpers.ts'
 import { inspectCompanionSession } from './session-evidence.ts'
@@ -276,7 +277,7 @@ export function registerCompanionTools(
   publish: (changed?: boolean, options?: { readonly forcePluginState?: boolean }) => void,
   lifetime: AbortSignal,
   generation?: CompanionGenerationBridge,
-  onUpdated: (kind: string) => void = (kind) => { emitCompanionUpdated(owner, kind) },
+  onUpdated: (kind: AvenloCompanionUpdatedKind) => void = (kind) => { emitCompanionUpdated(owner, kind) },
 ): void {
   const host = new CompanionHost(store, (request) => {
     const questions = owner.get('userQuestions')

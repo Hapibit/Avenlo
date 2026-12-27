@@ -6,6 +6,7 @@
 
 import { addAbortListener } from 'node:events'
 import { toAbortError } from './abort-error.ts'
+import { reportKnowledgeUnexpectedFallback } from './events.ts'
 import { isKnowledgeVector } from './local-embedding.ts'
 
 /** Default maximum number of query embeddings retained per cache instance. */
@@ -165,7 +166,10 @@ export class QueryEmbeddingCache {
         }
       })()
       // Prevent unhandled rejection warnings when all waiters abort before upstream settles.
-      void promise.catch(() => undefined)
+      void promise.catch((error: unknown) => {
+        if (created.waiters > 0 || controller.signal.aborted) return
+        reportKnowledgeUnexpectedFallback('embedding-cache-inflight', error, undefined, true)
+      })
       created.promise = promise
       flight = created
       this.inFlight.set(key, flight)

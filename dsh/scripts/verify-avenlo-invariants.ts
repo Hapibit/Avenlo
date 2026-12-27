@@ -16,6 +16,7 @@
  * - `type-and-catch.ts`: comment hygiene, type-escape blocking, silent catches, dual-cap ratchet
  * - `boundaries.ts`: alias-aware service guards, dominance-checked `planMode`, tool contracts
  * - `skydive-parity.ts`: frame atomicity, fast-action parity, destructive reflex key ban
+ * - `historical-regressions.ts`: 8 permanent structural regression gates (Wave 0-3 & Opt R1-R8)
  * - `repo-wiring.ts`: fail-closed upstream lock, 3-end YAML privacy locks, static tool-freeze, Freefall license
  * - `portability-lock.ts`: fail-closed core/ui-primitives/tsdown/deep-src portability freezes
  *
@@ -70,6 +71,27 @@ import {
   PROTECTED_STRICT_PREFIXES,
   type ProtectedChangeOptions,
 } from './avenlo-gates/corpus.ts'
+import {
+  ALLOWED_CLIENT_CHUNK_RE,
+  findAvenloTestUnknownCastViolations,
+  findAvenloTestUnknownCastViolationsForSource,
+  findAvenloTestUnknownCastViolationsFromAst,
+  findNonClientChunkFileViolations,
+  findNonNullAssertionViolations,
+  findNonNullAssertionViolationsFromAst,
+  findRemoteHttpInPreviewUrlPrefixViolations,
+  findRemoteHttpInPreviewUrlPrefixViolationsFromAst,
+  findRuntimeToolDeferralViolations,
+  findRuntimeToolDeferralViolationsFromAst,
+  findStaticTInToolViewInjectViolations,
+  findStaticTInToolViewInjectViolationsFromAst,
+  findToolCallImagesSlotCollisionViolations,
+  findToolCallImagesSlotCollisionViolationsFromAst,
+  findWebServerReAdmitViolations,
+  findWebServerReAdmitViolationsFromAst,
+  FORBIDDEN_PREVIEW_URL_PROBES,
+  TOOL_DEFERRAL_HELPER_FILES,
+} from './avenlo-gates/historical-regressions.ts'
 import {
   findCoreAvenloCouplingViolations,
   findDeepSrcImportViolations,
@@ -153,11 +175,15 @@ import {
 import { findPresetPromptSyncViolations } from './sync-preset-prompts.ts'
 
 export {
+  ALLOWED_CLIENT_CHUNK_RE,
   ALLOWED_PLUGIN_STATE_DOMAINS,
   AVENLO_OWNED_DESKTOP_DIR_PREFIXES,
   AVENLO_OWNED_DESKTOP_EXACT_PATHS,
   BASE_MOD_LEDGER_REL_PATH,
   classifyAvenloFile,
+  findAvenloTestUnknownCastViolations,
+  findAvenloTestUnknownCastViolationsForSource,
+  findAvenloTestUnknownCastViolationsFromAst,
   findBaseModLedgerViolations,
   findBundlePrivacyLockViolationsFromYaml,
   findBundleWiringViolations,
@@ -175,6 +201,9 @@ export {
   findIncompleteWindowsDeviceRegexViolations,
   findLocalLeakViolations,
   findNestedDshGitViolations,
+  findNonClientChunkFileViolations,
+  findNonNullAssertionViolations,
+  findNonNullAssertionViolationsFromAst,
   findObservationFrameAtomicityViolations,
   findOuterMarkdownLinkViolations,
   findPluginStateViolations,
@@ -185,6 +214,10 @@ export {
   findProtectedContextViolations,
   findReflectAndToolArgViolations,
   findRemoteAuthViolations,
+  findRemoteHttpInPreviewUrlPrefixViolations,
+  findRemoteHttpInPreviewUrlPrefixViolationsFromAst,
+  findRuntimeToolDeferralViolations,
+  findRuntimeToolDeferralViolationsFromAst,
   findSkydiveDangerousBrowserUriViolations,
   findSkydiveDangerousBrowserUriViolationsForSource,
   findSkydiveDangerousBrowserUriViolationsFromAst,
@@ -192,6 +225,10 @@ export {
   findSkydiveFastActionParityViolationsFromSources,
   findSkydiveReflexSafetyViolations,
   findSkydiveReflexSafetyViolationsForRoot,
+  findStaticTInToolViewInjectViolations,
+  findStaticTInToolViewInjectViolationsFromAst,
+  findToolCallImagesSlotCollisionViolations,
+  findToolCallImagesSlotCollisionViolationsFromAst,
   findToolContractViolations,
   findTsdownClientAvenloViolations,
   findUiPrimitivesAvenloCouplingViolations,
@@ -201,8 +238,11 @@ export {
   findUnknownCastViolationsFromAst,
   findUnsafeTypeEscapeViolations,
   findUnsafeTypeEscapeViolationsFromAst,
+  findWebServerReAdmitViolations,
+  findWebServerReAdmitViolationsFromAst,
   findWorkaroundCommentViolations,
   findWorkaroundCommentViolationsFromAst,
+  FORBIDDEN_PREVIEW_URL_PROBES,
   GOVERNED_BASE_MOD_EXACT_PATHS,
   GOVERNED_BASE_MOD_PREFIXES,
   isAvenloGovernedScript,
@@ -240,6 +280,7 @@ export {
   REQUIRED_WEB_APP_HOST_PACKAGES,
   REQUIRED_WEB_APP_UI_PACKAGES,
   SKYDIVE_REFLEX_REL_PATH,
+  TOOL_DEFERRAL_HELPER_FILES,
 }
 export type {
   AvenloInvariantViolation,
@@ -407,6 +448,10 @@ export function scanRepository(
     violations.push(...findToolContractViolationsFromAst(file, sf, pkgConstants, seenAvenloToolNames))
     violations.push(...findPotetoBoundaryViolationsFromAst(file, sf))
     violations.push(...findObservationFrameAtomicityViolationsFromAst(file, sf))
+    violations.push(...findWebServerReAdmitViolationsFromAst(file, sf))
+    violations.push(...findRemoteHttpInPreviewUrlPrefixViolationsFromAst(file, sf))
+    violations.push(...findRuntimeToolDeferralViolationsFromAst(file, sf, pkgConstants))
+    violations.push(...findNonNullAssertionViolationsFromAst(file, sf))
     if (wave < 3) {
       violations.push(...findSkydiveReflexSafetyViolationsFromAst(file, sf))
     }
@@ -446,6 +491,10 @@ export function scanRepository(
     }))
     violations.push(...findUnsafeTypeEscapeViolationsFromAst(file, sf, src))
     violations.push(...findReflectAndToolArgViolationsFromAst(file, sf))
+    violations.push(...findStaticTInToolViewInjectViolationsFromAst(file, sf))
+    violations.push(...findRemoteHttpInPreviewUrlPrefixViolationsFromAst(file, sf))
+    violations.push(...findToolCallImagesSlotCollisionViolationsFromAst(file, sf))
+    violations.push(...findNonNullAssertionViolationsFromAst(file, sf))
     violations.push(...findFileSizeRatchetViolations(file, src, sizeRatchet, sf))
   }
 
@@ -469,6 +518,7 @@ export function scanRepository(
     }))
     violations.push(...findUnsafeTypeEscapeViolationsFromAst(file, sf, src))
     violations.push(...findReflectAndToolArgViolationsFromAst(file, sf))
+    violations.push(...findNonNullAssertionViolationsFromAst(file, sf))
     violations.push(...findFileSizeRatchetViolations(file, src, sizeRatchet, sf))
   }
 
@@ -486,6 +536,7 @@ export function scanRepository(
     }))
     violations.push(...findUnsafeTypeEscapeViolationsFromAst(file, sf, src))
     violations.push(...findReflectAndToolArgViolationsFromAst(file, sf))
+    violations.push(...findNonNullAssertionViolationsFromAst(file, sf))
     violations.push(...findFileSizeRatchetViolations(file, src, sizeRatchet, sf))
   }
 
@@ -496,6 +547,8 @@ export function scanRepository(
   }))
   violations.push(...findPortabilityLockViolations(dshRoot, { wave }))
   violations.push(...findBundleWiringViolations(dshRoot, { wave }))
+  violations.push(...findAvenloTestUnknownCastViolations(dshRoot))
+  violations.push(...findNonClientChunkFileViolations(dshRoot))
 
   if (wave >= 2) {
     violations.push(...findPresetPromptSyncViolations(dshRoot))

@@ -552,10 +552,10 @@ export async function routeL1OrFallback<TGui>(
     if (!connector.supports(action)) continue
     const res = await connector.execute(action, signal)
     assertSignalNotAborted(signal)
-    if (res.handled && res.ok) {
+    if (res.ok) {
       return { lane: 'l1', connectorId: connector.id, result: res }
     }
-    fallbackReason = res.error ?? 'l1_connector_declined'
+    fallbackReason = res.error || 'l1_connector_declined'
   }
 
   const guiResult = await guiFallback(fallbackReason, signal)

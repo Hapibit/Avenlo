@@ -101,9 +101,18 @@ export async function tryReadRegularFileBytes(
   maxBytes: number,
   signal?: AbortSignal,
 ): Promise<Buffer | undefined> {
-  const info = await lstat(absPath).catch(() => undefined)
+  const info = await lstatOptional(absPath)
   if (info === undefined || info.isSymbolicLink() || !info.isFile() || info.size > maxBytes) return undefined
-  const bytes = await readFile(absPath, signal === undefined ? undefined : { signal }).catch(() => undefined)
+  const bytes = await readFile(absPath, signal === undefined ? undefined : { signal }).catch((error: unknown) => {
+    if (signal?.aborted === true || (error instanceof Error && error.name === 'AbortError') || (isErrnoException(error) && error.code === 'ABORT_ERR')) {
+      return undefined
+    }
+    if (isErrnoException(error) && (error.code === 'ENOENT' || error.code === 'EISDIR' || error.code === 'EACCES' || error.code === 'ENOTDIR')) {
+      return undefined
+    }
+    console.warn('[avenlo-graph] regular file read failed:', error instanceof Error ? error.message : String(error))
+    return undefined
+  })
   return bytes !== undefined && bytes.byteLength <= maxBytes ? bytes : undefined
 }
 

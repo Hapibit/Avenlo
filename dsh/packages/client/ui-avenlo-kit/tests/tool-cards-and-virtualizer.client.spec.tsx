@@ -98,6 +98,8 @@ describe('tool-card pure helpers', () => {
     expect(isSafeVisualImageUrl('https://')).toBe(false)
     expect(isSafeVisualImageUrl('//evil.example/x.png')).toBe(false)
     expect(isSafeVisualImageUrl('/\\evil.example/x.png')).toBe(false)
+    expect(isSafeVisualImageUrl('/\\evil.example/a.png')).toBe(false)
+    expect(isSafeVisualImageUrl('\\\\evil.example/a.png')).toBe(false)
     expect(isSafeVisualImageUrl('javascript:alert(1)')).toBe(false)
     expect(isSafeVisualImageUrl('data:image/svg+xml;base64,PHN2Zz4=')).toBe(false)
     expect(isSafeVisualImageUrl('file:///etc/passwd')).toBe(false)

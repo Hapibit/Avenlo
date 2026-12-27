@@ -388,7 +388,7 @@ describe('napcat-provisioner safety, tokens, PNG fallback, and UIN config priori
 
     const startRes = await provisioner.start()
     expect(startRes.ok).toBe(false)
-    expect(startRes.needsQqStop).toBe(true)
+    if (!startRes.ok) expect(startRes.reason).toBe('needs-qq-stop')
     expect(killedPids).toEqual([])
 
     const killRes = await provisioner.killQQForNapcat()
@@ -1777,10 +1777,13 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
       const elapsed = Date.now() - t0
       expect(res.ok).toBe(false)
       expect(elapsed).toBeLessThan(1000)
-      expect(res.error).toMatch(/code=1/)
-      // Stdout QR parsed in memory and scrubbed from logTail
-      expect(prov.getObservedQrUrl()).toBe('https://ssl.ptlogin2.qq.com/stdout-qr-secret-1')
-      expect((res.logTail ?? []).join('\n')).not.toContain('stdout-qr-secret-1')
+      if (!res.ok) {
+        expect(res.error).toMatch(/code=1/)
+        // Stdout QR parsed in memory and scrubbed from logTail
+        expect(prov.getObservedQrUrl()).toBe('https://ssl.ptlogin2.qq.com/stdout-qr-secret-1')
+        const tail = res.reason === 'start-failed' || res.reason === 'needs-uac' ? (res.logTail ?? []) : []
+        expect(tail.join('\n')).not.toContain('stdout-qr-secret-1')
+      }
       prov.dispose()
     }
 
@@ -1802,7 +1805,7 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
       const elapsed = Date.now() - t0
       expect(res.ok).toBe(false)
       expect(elapsed).toBeLessThan(1000)
-      expect(res.error).toMatch(/ENOENT/)
+      if (!res.ok) expect(res.error).toMatch(/ENOENT/)
       prov.dispose()
     }
     {
@@ -1825,7 +1828,7 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
       const elapsed = Date.now() - t0
       expect(res.ok).toBe(false)
       expect(elapsed).toBeLessThan(1000)
-      expect(res.error).toMatch(/未找到 QQ/)
+      if (!res.ok) expect(res.error).toMatch(/未找到 QQ/)
       prov.dispose()
     }
 
@@ -1867,7 +1870,7 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
         })
         const res = await prov.start({ waitMs: 5_000, allowQqRunning: true })
         expect(res.ok).toBe(true)
-        expect(res.webuiPort).toBe(detachedPort)
+        if (res.ok) expect(res.webuiPort).toBe(detachedPort)
         expect(prov.startedAt).toBeGreaterThan(0)
         expect(prov.hasOwnedProcess()).toBe(true)
         prov.dispose()
@@ -2047,7 +2050,7 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
       })
       prov.stop = async () => { stopped += 1; loggedIn = false; return { ok: true, stopped: true } }
       prov.clearStaleQr = async () => { clearedQr += 1 }
-      prov.start = async () => { started += 1; return { ok: true, pid: 8001, webuiPort: 6099, onebotPort: 3001 } }
+      prov.start = async () => { started += 1; return { ok: true, alreadyRunning: false, pid: 8001, webuiPort: 6099, onebotPort: 3001, launcher: 'launcher-user.bat' } }
 
       const coord = new QqLoginCoordinator({
         stateDir,

@@ -103,21 +103,20 @@ export interface DetectedManagedNapcat {
 /** Default WebUI port-readiness timeout for `NapCatProvisioner.start()` in milliseconds. */
 export const DEFAULT_NAPCAT_START_WAIT_MS = 30_000 as const
 
-/** Result returned by `NapCatProvisioner.start()`. */
-export interface NapCatStartResult {
-  readonly ok: boolean
-  readonly alreadyRunning?: boolean | undefined
-  readonly cancelled?: boolean | undefined
-  readonly needsInstall?: boolean | undefined
-  readonly needsQqStop?: boolean | undefined
-  readonly needsUac?: boolean | undefined
-  readonly pid?: number | undefined
-  readonly webuiPort?: number | undefined
-  readonly onebotPort?: number | undefined
-  readonly launcher?: string | undefined
-  readonly error?: string | undefined
-  readonly logTail?: readonly string[] | undefined
-}
+/** Failure outcome returned by `NapCatProvisioner.start()`, discriminated by `reason`. */
+export type NapCatStartFailure =
+  | { readonly ok: false; readonly reason: 'cancelled'; readonly error: string; readonly pid?: number; readonly webuiPort?: number }
+  | { readonly ok: false; readonly reason: 'needs-install'; readonly error: string }
+  | { readonly ok: false; readonly reason: 'needs-qq-stop'; readonly error: string; readonly launcher: string }
+  | ({ readonly ok: false; readonly reason: 'needs-uac' | 'start-failed'; readonly error: string }
+    & { readonly launcher?: string; readonly pid?: number; readonly webuiPort?: number; readonly logTail?: readonly string[] })
+
+/** Strict discriminated union returned by `NapCatProvisioner.start()`. */
+export type NapCatStartResult =
+  | { readonly ok: true; readonly alreadyRunning: true; readonly pid: number; readonly webuiPort: number; readonly launcher: string }
+  | ({ readonly ok: true; readonly alreadyRunning: false; readonly pid: number; readonly webuiPort: number }
+    & { readonly onebotPort: number; readonly launcher: string })
+  | NapCatStartFailure
 
 /** Callback signature compatible with `node:child_process.execFile`. */
 export type ExecFileLike = (
@@ -592,26 +591,24 @@ export class NapCatProvisioner {
     this.resetChildState()
     this.verifiedRunning = false
     this.lastStartTerminateFailed = false
-    if (this.platform !== 'win32') return { ok: false, error: '托管启动仅支持 Windows' }
+    if (this.platform !== 'win32') return { ok: false, reason: 'start-failed', error: '托管启动仅支持 Windows' }
     const managed = await this.detectManaged({ force: true })
-    if (isAborted()) return { ok: false, cancelled: true, error: '已取消启动 NapCat' }
-    if (!managed.installed) return { ok: false, needsInstall: true, error: '尚未安装 NapCat' }
+    if (isAborted()) return { ok: false, reason: 'cancelled', error: '已取消启动 NapCat' }
+    if (!managed.installed) return { ok: false, reason: 'needs-install', error: '尚未安装 NapCat' }
     const launcher = pickLauncher(managed.dir)
-    if (!launcher) return { ok: false, error: 'NapCat 目录缺少启动器脚本，请重新安装' }
+    if (!launcher) return { ok: false, reason: 'start-failed', error: 'NapCat 目录缺少启动器脚本，请重新安装' }
     const qq = await this.detectQQ({ force: true })
-    if (isAborted()) return { ok: false, cancelled: true, error: '已取消启动 NapCat' }
+    if (isAborted()) return { ok: false, reason: 'cancelled', error: '已取消启动 NapCat' }
     if (managed.assetKind !== 'node' && qq.running === true && options.allowQqRunning !== true) {
       return {
-        ok: false,
-        needsQqStop: true,
-        launcher: launcher.name,
+        ok: false, reason: 'needs-qq-stop', launcher: launcher.name,
         error: '检测到本机桌面 QQ 正在运行：同一账号不能同时登录桌面 QQ 与 NapCat，请先关闭 QQ 后继续',
       }
     }
     if (this.child && this.child.exitCode === null) {
       const portListening = asValidPort(managed.webuiPort) !== null
         && await isPortOpen(managed.webuiPort, { timeoutMs: 400 })
-      if (isAborted()) return { ok: false, cancelled: true, error: '已取消启动 NapCat' }
+      if (isAborted()) return { ok: false, reason: 'cancelled', error: '已取消启动 NapCat' }
       if (portListening) {
         return { ok: true, alreadyRunning: true, pid: this.childPid, webuiPort: managed.webuiPort, launcher: launcher.name }
       }
@@ -624,7 +621,7 @@ export class NapCatProvisioner {
     let { webuiPort, webuiToken, onebotPort, onebotToken } = managed
     if (asValidPort(webuiPort) === null || !webuiToken) {
       const tokens = await ensureNapcatTokens(managed.dir)
-      if (isAborted()) return { ok: false, cancelled: true, error: '已取消启动 NapCat' }
+      if (isAborted()) return { ok: false, reason: 'cancelled', error: '已取消启动 NapCat' }
       webuiPort = tokens.webui.port
       webuiToken = tokens.webui.token
       onebotPort = tokens.onebot.port
@@ -646,7 +643,7 @@ export class NapCatProvisioner {
     } catch (err) {
       const msg = `NapCat 启动失败：${errorMessageOf(err)}`
       this.lastError = msg
-      return { ok: false, error: msg, launcher: launcher.name, needsUac: launcher.needsUac }
+      return { ok: false, reason: launcher.needsUac ? 'needs-uac' : 'start-failed', error: msg, launcher: launcher.name }
     }
     const launchTimestamp = this.now()
     this.child = child
@@ -706,11 +703,14 @@ export class NapCatProvisioner {
       this.managedCache = null
       if (cancelled) {
         this.lastError = ''
-        return { ok: false, cancelled: true, error: '已取消启动 NapCat', webuiPort, pid: failedPid }
+        return { ok: false, reason: 'cancelled', error: '已取消启动 NapCat', webuiPort, pid: failedPid }
       }
       const msg = formatNapcatStartFailure(this.childState, webuiPort, managed.assetKind)
       this.lastError = msg
-      return { ok: false, error: msg, needsUac: launcher.needsUac, webuiPort, pid: failedPid, logTail: this.logTail.slice(-20) }
+      return {
+        ok: false, reason: launcher.needsUac ? 'needs-uac' : 'start-failed',
+        error: msg, webuiPort, pid: failedPid, logTail: this.logTail.slice(-20),
+      }
     }
     this.startedAt = launchTimestamp
     this.verifiedRunning = true
@@ -725,7 +725,7 @@ export class NapCatProvisioner {
       lastStartedAt: this.now(),
     })
     this.managedCache = null
-    return { ok: true, pid: this.childPid, webuiPort: actualPort, onebotPort, launcher: launcher.name, needsUac: false }
+    return { ok: true, alreadyRunning: false, pid: this.childPid, webuiPort: actualPort, onebotPort, launcher: launcher.name }
   }
 
   private async reconcileOwnedProcessAfterExit(child: ChildProcess, port: number, managedDir: string): Promise<void> {

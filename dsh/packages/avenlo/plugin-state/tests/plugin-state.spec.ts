@@ -5,7 +5,12 @@ import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt, { renderPrompt, renderContextSnapshot } from '@deepseek-ai/dsh-system-prompt'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { logicalContext } from './support.ts'
-import PluginState from '../src/index.ts'
+import PluginState, {
+  subscribeAvenloMemoryChanged,
+  subscribeAvenloMemoryUpdated,
+  type AvenloMemoryChangedEvent,
+  type AvenloMemoryUpdatedEvent,
+} from '../src/index.ts'
 import type { DomainHandle, DomainOptions } from '../src/types.ts'
 
 async function harness(includeRuntimeContext = true) {
@@ -281,5 +286,34 @@ it('escapes angle brackets in serialized domain values to prevent XML tag breako
     expect(JSON.parse(snap.slice(start, end))).toEqual([
       { domain: 'untrusted', scope: { kind: 'session', id }, value: { note: payload } },
     ])
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('trims domain identifiers, rejects non-object options, and guards dynamic memory event subscriptions', async () => {
+  const ctx = await harness()
+  try {
+    const padded = await register(ctx, '  trimmed-domain  ')
+    expect(padded.owner.pluginState.register('trimmed-domain')).toBe(padded.handle)
+    expect(() => ctx.pluginState.register('   ')).toThrow(TypeError)
+    const rawRegister = Reflect.get(ctx.pluginState, 'register') as (domain: string, options: unknown) => DomainHandle
+    expect(() => rawRegister.call(ctx.pluginState, 'alpha', null)).toThrow(TypeError)
+    expect(() => rawRegister.call(ctx.pluginState, 'alpha', [])).toThrow(TypeError)
+    expect(() => rawRegister.call(ctx.pluginState, 'alpha', 'bad')).toThrow(TypeError)
+
+    const changed: AvenloMemoryChangedEvent[] = []
+    const updated: AvenloMemoryUpdatedEvent[] = []
+    const offChanged = subscribeAvenloMemoryChanged(ctx, (detail) => { changed.push(detail) })
+    const offUpdated = subscribeAvenloMemoryUpdated(ctx, (detail) => { updated.push(detail) })
+    const emitDynamic = Reflect.get(ctx, 'emit') as (event: string, payload: unknown) => void
+    emitDynamic.call(ctx, 'avenlo/memory-changed', { kind: 'invalid' })
+    emitDynamic.call(ctx, 'avenlo/memory-changed', { kind: 'forget', affectedIds: [123] })
+    emitDynamic.call(ctx, 'avenlo/memory-changed', { kind: 'forget', affectedIds: ['mem-1'] })
+    emitDynamic.call(ctx, 'avenlo/memory-updated', null)
+    emitDynamic.call(ctx, 'avenlo/memory-updated', { kind: 'other' })
+    emitDynamic.call(ctx, 'avenlo/memory-updated', { kind: 'remember' })
+    offChanged()
+    offUpdated()
+    expect(changed).toEqual([{ kind: 'forget', affectedIds: ['mem-1'] }])
+    expect(updated).toEqual([{ kind: 'remember' }])
   } finally { await ctx.fiber.dispose() }
 })

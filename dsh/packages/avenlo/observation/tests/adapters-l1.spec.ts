@@ -586,6 +586,41 @@ describe('Milestone M4a: macOS ObservationBackend Adapter & TCC Guard', () => {
     await expect(deniedBackend.listWindows(signal)).rejects.toMatchObject({ code: 'OBSERVE_DENIED' })
     expect(openSettings).toHaveBeenCalledTimes(1)
 
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const openSettingsFailed = vi.fn(async () => { throw new Error('launchservices_unavailable') })
+      const failedTcc = await checkMacOsTccPermissions({
+        platform: 'darwin',
+        openScreenRecordingSettingsOnDeny: true,
+        loadElectronTcc: async () => ({
+          hasRequiredMacOSPermissions: s => s.accessibility && s.screenRecording,
+          requestMacOSPermissions: () => ({ accessibility: true, screenRecording: false }),
+          openMacOSScreenRecordingSettings: openSettingsFailed,
+        }),
+      })
+      expect(openSettingsFailed).toHaveBeenCalledTimes(1)
+      expect(failedTcc.granted).toBe(false)
+      expect(failedTcc.openedSettings).toBe(false)
+      expect(warnSpy).toHaveBeenCalledWith(
+        '[avenlo-observation] failed to open macOS Screen Recording settings:',
+        expect.objectContaining({ message: 'launchservices_unavailable' }),
+      )
+
+      const succeededTcc = await checkMacOsTccPermissions({
+        platform: 'darwin',
+        openScreenRecordingSettingsOnDeny: true,
+        loadElectronTcc: async () => ({
+          hasRequiredMacOSPermissions: s => s.accessibility && s.screenRecording,
+          requestMacOSPermissions: () => ({ accessibility: true, screenRecording: false }),
+          openMacOSScreenRecordingSettings: async () => {},
+        }),
+      })
+      expect(succeededTcc.granted).toBe(false)
+      expect(succeededTcc.openedSettings).toBe(true)
+    } finally {
+      warnSpy.mockRestore()
+    }
+
     const largeCgWindowId = 9007199254740993n // > Number.MAX_SAFE_INTEGER
     const actions: Array<{ kind: string; payload: unknown }> = []
     const grantedBackend = createMacOsObservationBackend({

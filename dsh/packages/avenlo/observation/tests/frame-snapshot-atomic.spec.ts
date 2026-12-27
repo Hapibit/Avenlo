@@ -84,7 +84,7 @@ describe('Atomic frame snapshots & live Win32/PP-OCRv5 smoke', () => {
     expect(attachFrameOcr(store, sid, shot1280, {
       fullText: 'stale',
       lines: [],
-      provider: { id: 'test-ocr', recognizePng: async () => ({ ok: false, elapsedMs: 0, fullText: '', lines: [] }) },
+      provider: { id: 'test-ocr', recognizePng: async () => ({ ok: false, elapsedMs: 0, fullText: '', lines: [], reason: 'test_unavailable' }) },
     })).toBe(false)
     expect(store.getLastScreenshot(sid)?.localOcr).toBeUndefined()
     expect(patchFrameSha256(store, sid, shot1280, 'stale-sha')).toBe(false)
@@ -98,7 +98,7 @@ describe('Atomic frame snapshots & live Win32/PP-OCRv5 smoke', () => {
     expect(attachFrameOcr(store, sid, shot896, {
       fullText: 'late-ocr-ok',
       lines: [],
-      provider: { id: 'test-ocr', recognizePng: async () => ({ ok: false, elapsedMs: 0, fullText: '', lines: [] }) },
+      provider: { id: 'test-ocr', recognizePng: async () => ({ ok: false, elapsedMs: 0, fullText: '', lines: [], reason: 'test_unavailable' }) },
     })).toBe(true)
     expect(store.getLastScreenshot(sid)?.localOcr?.fullText).toBe('late-ocr-ok')
     // Refreshing geometry capturedAt with identical bytes/bounds must keep warm frame checks valid.
@@ -158,6 +158,7 @@ describe('Atomic frame snapshots & live Win32/PP-OCRv5 smoke', () => {
           expect(png.byteLength).toBeGreaterThan(64 * 1024)
           const ocr = await ocrService.recognizePng(png, sig)
           expect(ocr.ok).toBe(true)
+          if (!ocr.ok) throw new Error('expected ok OCR result')
           expect(ocr.engine).toBe('paddle_ocr_v5_onnx')
           expect(ocr.lines.length).toBeGreaterThan(0)
         }

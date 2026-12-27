@@ -2867,15 +2867,15 @@ Source: [`packages/avenlo/plugin-state/src/avenlo-events.ts`](../../packages/ave
 
 #### `avenlo/companion-updated` — emit
 
-Broadcast after committed companion persona, mood, growth, vibe, vitals, or learning updates.
+Broadcast after committed companion persona, mood, growth, vibe, vitals, learning, life, or teaching-style updates.
 
 ```ts cordis-catalog
 /**
- * Broadcast after committed companion persona, mood, growth, vibe, vitals, or learning updates.
- * @param detail - Updated domain kind (`persona` | `mood` | `growth` | `vibe` | `vitals` | `learning`).
+ * Broadcast after committed companion persona, mood, growth, vibe, vitals, learning, life, or teaching-style updates.
+ * @param detail - Updated domain kind (`persona` | `mood` | `growth` | `vibe` | `vitals` | `learning` | `life` | `teaching-style`).
  * @mode emit
  */
-'avenlo/companion-updated'(detail: { readonly kind: string }): void
+'avenlo/companion-updated'(detail: { readonly kind: AvenloCompanionUpdatedKind }): void
 ```
 
 Source: [`packages/avenlo/plugin-state/src/avenlo-events.ts`](../../packages/avenlo/plugin-state/src/avenlo-events.ts)
@@ -3014,7 +3014,7 @@ The first foreground input in a Skydive tool call was acknowledged by the backen
  * @param payload - In-process correlation only. No coordinates, text or window data.
  * @mode emit
  */
-'avenlo/skydive-input-ack'(payload: { readonly sessionId: string readonly callId: string readonly requestId?: string readonly source?: 'voice-reflex' | 'omni' | 'model-tool' readonly at: number readonly timings?: { readonly fast_dispatch_received_at: number readonly capability_check_start_at: number readonly capability_check_end_at: number readonly native_dispatch_start_at?: number readonly native_input_ack_at?: number verification_start_at?: number verification_done_at?: number } }): void
+'avenlo/skydive-input-ack'(payload: AvenloSkydiveInputAckEvent): void
 ```
 
 Source: [`packages/avenlo/plugin-state/src/avenlo-events.ts`](../../packages/avenlo/plugin-state/src/avenlo-events.ts)
@@ -3031,7 +3031,7 @@ Structured desensitized Skydive trace event shared across `avenlo-observation` a
  * @param payload - Desensitized lifecycle timing, route, focus, and verification metadata.
  * @mode emit
  */
-'avenlo/skydive-trace'(payload: { readonly traceId: string readonly sessionId?: string readonly callId?: string readonly turn?: number readonly stage: | 'speech_stopped' | 'asr_final' | 'route' | 'model_request' | 'model_first_token' | 'tool_call' | 'input_dispatch' | 'input_ack' | 'fg_before' | 'fg_after' | 'verify_result' | 'turn_end' readonly ts: number readonly route?: 'local_reflex' | 'agent' readonly reason?: string readonly action?: string readonly durationMs?: number readonly captureMs?: number readonly pid?: number readonly hwnd?: string readonly exe?: string readonly fgChanged?: boolean readonly outcome?: 'succeeded' | 'interrupted' | 'failed' | 'focus_lost' | 'paused' readonly verifyStatus?: 'changed' | 'unchanged' | 'unknown' readonly detail?: string }): void
+'avenlo/skydive-trace'(payload: AvenloSkydiveTraceEvent): void
 ```
 
 Source: [`packages/avenlo/plugin-state/src/avenlo-events.ts`](../../packages/avenlo/plugin-state/src/avenlo-events.ts)

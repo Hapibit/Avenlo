@@ -115,8 +115,13 @@ export async function checkMacOsTccPermissions(
 
   const granted = tcc.hasRequiredMacOSPermissions(status)
   if (!granted && !status.screenRecording && options.openScreenRecordingSettingsOnDeny === true) {
-    await tcc.openMacOSScreenRecordingSettings().catch(() => undefined)
-    openedSettings = true
+    try {
+      await tcc.openMacOSScreenRecordingSettings()
+      openedSettings = true
+    } catch (error: unknown) {
+      openedSettings = false
+      console.warn('[avenlo-observation] failed to open macOS Screen Recording settings:', error)
+    }
   }
 
   return {

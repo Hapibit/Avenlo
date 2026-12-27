@@ -270,7 +270,7 @@ export function createPetAssetServer<L extends PetAppearanceLease>(
     if (parts.length !== 5 || parts[0] !== '' || parts[1] !== 'assets') return empty(404)
     const [rawPetId = '', rawGeneration = '', rawDigest = ''] = [parts[2], parts[3], parts[4]]
     let petId: string
-    try { petId = decodeURIComponent(rawPetId); text(petId, 'petId') } catch { return empty(400) /* Reject invalid percent-encoding or petId format. */ }
+    try { petId = decodeURIComponent(rawPetId); text(petId, 'petId') } catch { return empty(400) }
     if (!/^[1-9][0-9]{0,15}$/u.test(rawGeneration) || !SHA256_HEX.test(rawDigest)) return empty(400)
     const requestedGeneration = Number(rawGeneration)
     if (!Number.isSafeInteger(requestedGeneration)) return empty(400)

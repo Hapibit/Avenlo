@@ -4,6 +4,7 @@
  * @module @deepseek-ai/dsh-avenlo-knowledge/src/local-embedding-discovery
  */
 
+import { cancelKnowledgeStream, reportKnowledgeUnexpectedFallback } from './events.ts'
 import { resolveLocalEmbeddingConfig } from './local-embedding.ts'
 import { CONTROL_CHAR_PATTERN, hasCanonicalLoopbackAuthority, isPlainRecord } from './shared/utils.ts'
 import type {
@@ -302,7 +303,7 @@ async function probeTarget(
       signal,
     })
     if (!response.ok) {
-      void response.body?.cancel().catch(() => undefined)
+      cancelKnowledgeStream(response.body, 'local-embedding-discovery-body-cancel', signal)
       return {
         status: 'unreachable',
         runtime: target.runtime,
@@ -350,7 +351,11 @@ async function probeTarget(
     }
   })()
 
-  void probePromise.catch(() => undefined)
+  let raceSettled = false
+  void probePromise.catch((error: unknown) => {
+    if (!raceSettled || signal.aborted) return
+    reportKnowledgeUnexpectedFallback('local-embedding-discovery-detached', error, undefined, true)
+  })
 
   try {
     return await Promise.race([probePromise, abortRace])
@@ -373,6 +378,7 @@ async function probeTarget(
       reason: formatProbeErrorReason(error),
     }
   } finally {
+    raceSettled = true
     if (timer !== undefined) clearTimeout(timer)
     if (callerSignal !== undefined && onCallerAbort !== undefined) {
       callerSignal.removeEventListener('abort', onCallerAbort)

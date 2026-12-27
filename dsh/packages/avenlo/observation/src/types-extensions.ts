@@ -32,20 +32,31 @@ export interface OcrTextLine {
 }
 
 /** Result returned by {@link OcrProvider.recognizePng}. */
-export interface DualLayerOcrResult {
-  /** `true` when an OCR layer ran and produced valid output. */
-  readonly ok: boolean
-  /** Engine that satisfied the recognition request. */
-  readonly engine?: OcrEngineKind
-  /** Elapsed recognition wall-clock time in milliseconds. */
-  readonly elapsedMs: number
-  /** Full recognized text joined across lines. */
-  readonly fullText: string
-  /** Individual recognized lines with bounding geometry. */
-  readonly lines: readonly OcrTextLine[]
-  /** Diagnostic reason when `ok` is `false`. */
-  readonly reason?: string
-}
+export type DualLayerOcrResult =
+  | {
+    /** `true` when an OCR layer ran and produced valid output. */
+    readonly ok: true
+    /** Engine that satisfied the recognition request. */
+    readonly engine: OcrEngineKind
+    /** Elapsed recognition wall-clock time in milliseconds. */
+    readonly elapsedMs: number
+    /** Full recognized text joined across lines. */
+    readonly fullText: string
+    /** Individual recognized lines with bounding geometry. */
+    readonly lines: readonly OcrTextLine[]
+  }
+  | {
+    /** `false` when no OCR layer produced valid output. */
+    readonly ok: false
+    /** Elapsed recognition wall-clock time in milliseconds. */
+    readonly elapsedMs: number
+    /** Empty recognized text on failure. */
+    readonly fullText: string
+    /** Empty recognized line list on failure. */
+    readonly lines: readonly OcrTextLine[]
+    /** Diagnostic reason when `ok` is `false`. */
+    readonly reason: string
+  }
 
 /** Pluggable dual-layer local OCR provider mounted via {@link ObservationExtensionRegistry}. */
 export interface OcrProvider {
@@ -73,13 +84,19 @@ export interface BrowserLaneRequest {
 }
 
 /** Structured response emitted by {@link BrowserLaneProvider.execute}. */
-export interface BrowserLaneResult {
-  readonly ok: boolean
-  readonly text?: string
-  readonly data?: Readonly<Record<string, unknown>>
-  readonly requiresProfileConsent?: boolean
-  readonly error?: string
-}
+export type BrowserLaneResult =
+  | {
+    readonly ok: true
+    readonly text?: string
+    readonly data?: Readonly<Record<string, unknown>>
+  }
+  | {
+    readonly ok: false
+    readonly error: string
+    readonly text?: string
+    readonly data?: Readonly<Record<string, unknown>>
+    readonly requiresProfileConsent?: boolean
+  }
 
 /** Pluggable CDP browser-lane provider mounted via {@link ObservationExtensionRegistry}. */
 export interface BrowserLaneProvider {
@@ -106,19 +123,23 @@ export interface VisionGrounderRequest {
 }
 
 /** Coordinate localization result returned by {@link VisionGrounderProvider.locate}. */
-export interface VisionGrounderResult {
-  readonly ok: boolean
-  readonly x?: number
-  readonly y?: number
-  readonly confidence?: number
-  readonly fromZoom?: {
+export type VisionGrounderResult =
+  | {
+    readonly ok: true
     readonly x: number
     readonly y: number
-    readonly w: number
-    readonly h: number
+    readonly confidence?: number
+    readonly fromZoom?: {
+      readonly x: number
+      readonly y: number
+      readonly w: number
+      readonly h: number
+    }
   }
-  readonly reason?: string
-}
+  | {
+    readonly ok: false
+    readonly reason: string
+  }
 
 /** Pluggable Vision Grounder sidecar mounted via {@link ObservationExtensionRegistry}. */
 export interface VisionGrounderProvider {
@@ -136,12 +157,18 @@ export interface L1ConnectorAction {
 }
 
 /** Result returned by {@link L1ConnectorProvider.execute}. */
-export interface L1ConnectorResult {
-  readonly ok: boolean
-  readonly handled: boolean
-  readonly data?: Readonly<Record<string, unknown>>
-  readonly error?: string
-}
+export type L1ConnectorResult =
+  | {
+    readonly ok: true
+    readonly handled: true
+    readonly data?: Readonly<Record<string, unknown>>
+  }
+  | {
+    readonly ok: false
+    readonly handled: boolean
+    readonly data?: Readonly<Record<string, unknown>>
+    readonly error: string
+  }
 
 /** Pluggable L1 OS/office connector mounted via {@link ObservationExtensionRegistry}. */
 export interface L1ConnectorProvider {

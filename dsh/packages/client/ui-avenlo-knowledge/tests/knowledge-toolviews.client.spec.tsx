@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import knowledgeRemote from '@deepseek-ai/dsh-avenlo-knowledge/remote'
 import type { KnowledgeFileDiagnostic, KnowledgeIndexedFile } from '@deepseek-ai/dsh-avenlo-knowledge/types'
 import type { PreparingToolCall, StartedToolCall, ToolArgs, ToolResultNode, UseDisclosure } from '@deepseek-ai/dsh-client-ui-chat/client'
+import { PartialArguments } from '@deepseek-ai/dsh-util-values'
 import {
   KNOWLEDGE_TOOLVIEW_ENTRIES,
   KNOWLEDGE_TOOLVIEW_NS,
@@ -41,13 +42,7 @@ const tZh = makeTranslator(knowledgeToolviewZh)
 const tEn = makeTranslator(knowledgeToolviewEn)
 
 function makePartialArgs(values: Readonly<Record<string, string>> = {}): ToolArgs {
-  return {
-    text: (key: string) => values[key],
-    prefix: (key: string, maxChars: number) => values[key]?.slice(0, maxChars),
-    length: (key: string) => values[key]?.length,
-    isComplete: (key: string) => key in values,
-    has: (key: string) => key in values,
-  } as unknown as ToolArgs
+  return Object.keys(values).length === 0 ? PartialArguments.EMPTY : PartialArguments.fromObject(values)
 }
 
 function makePreparing(name: string, partialValues: Readonly<Record<string, string>> = {}): PreparingToolCall {

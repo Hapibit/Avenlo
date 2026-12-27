@@ -9,6 +9,7 @@ import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline'
 import { isAbortFailure, reportPetUnexpectedFallback } from './ephemeral-chat.ts'
+import { lstatOptional } from './file-organizer-security.ts'
 import { classifySniffedFile, isRestrictedOrganizerPath, sniffFilenameOnly, sniffLocalFile } from './file-organizer.ts'
 import { addBoundedSet, pickDefined } from './shared.ts'
 import type { PetFileSniffResult } from './types.ts'
@@ -235,9 +236,14 @@ type SnapshotReadResult =
   | { readonly kind: 'timeout' }
   | { readonly kind: 'error' }
 
+function handleAbortedRaceRejection(error: unknown, signal: AbortSignal): void {
+  if ((error instanceof Error && error.name === 'AbortError') || error === signal.reason) return
+  reportPetUnexpectedFallback('desktop-watcher-abort-race', error)
+}
+
 /**
  * Race `promise` against an optional `AbortSignal`, returning `abortedValue` on cancellation
- * while attaching a noop rejection handler to the losing promise so late rejections never escape.
+ * while attaching a rejection handler to the losing promise so late rejections never escape unhandled.
  * @param promise - Underlying asynchronous operation to race.
  * @param signal - Optional cancellation signal.
  * @param abortedValue - Fallback value returned when cancelled.
@@ -250,13 +256,13 @@ export async function raceWithAbort<T>(
 ): Promise<T> {
   if (signal === undefined) return promise
   if (signal.aborted) {
-    void promise.catch(() => undefined)
+    void promise.catch((error: unknown) => { handleAbortedRaceRejection(error, signal) })
     return abortedValue
   }
   let onAbort: (() => void) | undefined
   const abortPromise = new Promise<T>((resolve) => {
     onAbort = () => {
-      void promise.catch(() => undefined)
+      void promise.catch((error: unknown) => { handleAbortedRaceRejection(error, signal) })
       resolve(abortedValue)
     }
     signal.addEventListener('abort', onAbort, { once: true })
@@ -643,7 +649,14 @@ export class DesktopFileWatcher {
   ): Promise<{ readonly x: number; readonly y: number } | undefined> {
     const task = this.locateQueue.then(async () => {
       if (!this.isActive(epoch) || signal.aborted) return undefined
-      return this.locateIcon(name, signal).catch(() => undefined)
+      try {
+        return await this.locateIcon(name, signal)
+      } catch (error: unknown) {
+        if (!isAbortFailure(error, signal)) {
+          reportPetUnexpectedFallback('desktop-watcher-locate-icon', error)
+        }
+        return undefined
+      }
     })
     this.locateQueue = task.then(() => undefined, () => undefined)
     return task
@@ -805,7 +818,7 @@ export class DesktopFileWatcher {
         }
       }
       if (!this.isActive(epoch)) return
-      const settledStat = await lstat(fullPath).catch(() => undefined)
+      const settledStat = await lstatOptional(fullPath, 'desktop-watcher-settle-stat')
       if (settledStat === undefined || !settledStat.isFile() || settledStat.isSymbolicLink()) {
         this.ignoreCandidate(name)
         return

@@ -3,6 +3,7 @@ import { unlink } from 'node:fs/promises'
 import { extname, join } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import type { KnowledgeSearchOptions, KnowledgeSyncOptions, WorkspaceKnowledgeAccess } from '../access.ts'
+import { cancelKnowledgeStream } from '../events.ts'
 import type {
   KnowledgeFileDetail, KnowledgeFileFormat, KnowledgeFilePage, KnowledgeSearchResponse, KnowledgeStatus,
   KnowledgeSyncSummary, KnowledgeUploadReceipt, RagflowKnowledgeReadResult, RagflowKnowledgeStatus, RagflowSource,
@@ -299,7 +300,9 @@ export class RagflowWorkspaceStore implements WorkspaceKnowledgeAccess {
       }), { signal }) ?? null
       const { path, size, sha256, created } = await publishKnowledgeOriginal(this.workspaceRoot, this.maxFileBytes, { ...upload, body })
         .finally(() => {
-          if (body !== null && !body.locked) void body.cancel().catch(() => undefined)
+          if (body !== null && !body.locked) {
+            cancelKnowledgeStream(body, 'ragflow-upload-body-cancel', signal)
+          }
         })
       const rollbackCreatedOriginal = async (): Promise<void> => {
         if (!created) return

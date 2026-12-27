@@ -9250,10 +9250,10 @@ export const EVENT_API: readonly EventApiEntry[] = [
   {
     name: 'avenlo/companion-updated',
     mode: 'emit',
-    signature: '\'avenlo/companion-updated\'(detail: { readonly kind: string }): void',
-    summary: 'Broadcast after committed companion persona, mood, growth, vibe, vitals, or learning updates.',
-    description: 'Broadcast after committed companion persona, mood, growth, vibe, vitals, or learning updates.',
-    parameters: [{ name: 'detail', description: 'Updated domain kind (`persona` | `mood` | `growth` | `vibe` | `vitals` | `learning`).' }],
+    signature: '\'avenlo/companion-updated\'(detail: { readonly kind: AvenloCompanionUpdatedKind }): void',
+    summary: 'Broadcast after committed companion persona, mood, growth, vibe, vitals, learning, life, or teaching-style updates.',
+    description: 'Broadcast after committed companion persona, mood, growth, vibe, vitals, learning, life, or teaching-style updates.',
+    parameters: [{ name: 'detail', description: 'Updated domain kind (`persona` | `mood` | `growth` | `vibe` | `vitals` | `learning` | `life` | `teaching-style`).' }],
   },
   {
     name: 'avenlo/knowledge-revision-changed',
@@ -9314,7 +9314,7 @@ export const EVENT_API: readonly EventApiEntry[] = [
   {
     name: 'avenlo/skydive-input-ack',
     mode: 'emit',
-    signature: '\'avenlo/skydive-input-ack\'(payload: { readonly sessionId: string readonly callId: string readonly requestId?: string readonly source?: \'voice-reflex\' | \'omni\' | \'model-tool\' readonly at: number readonly timings?: { readonly fast_dispatch_received_at: number readonly capability_check_start_at: number readonly capability_check_end_at: number readonly native_dispatch_start_at?: number readonly native_input_ack_at?: number verification_start_at?: number verification_done_at?: number } }): void',
+    signature: '\'avenlo/skydive-input-ack\'(payload: AvenloSkydiveInputAckEvent): void',
     summary: 'The first foreground input in a Skydive tool call was acknowledged by the backend.',
     description: 'The first foreground input in a Skydive tool call was acknowledged by the backend.',
     parameters: [{ name: 'payload', description: 'In-process correlation only. No coordinates, text or window data.' }],
@@ -9322,7 +9322,7 @@ export const EVENT_API: readonly EventApiEntry[] = [
   {
     name: 'avenlo/skydive-trace',
     mode: 'emit',
-    signature: '\'avenlo/skydive-trace\'(payload: { readonly traceId: string readonly sessionId?: string readonly callId?: string readonly turn?: number readonly stage: | \'speech_stopped\' | \'asr_final\' | \'route\' | \'model_request\' | \'model_first_token\' | \'tool_call\' | \'input_dispatch\' | \'input_ack\' | \'fg_before\' | \'fg_after\' | \'verify_result\' | \'turn_end\' readonly ts: number readonly route?: \'local_reflex\' | \'agent\' readonly reason?: string readonly action?: string readonly durationMs?: number readonly captureMs?: number readonly pid?: number readonly hwnd?: string readonly exe?: string readonly fgChanged?: boolean readonly outcome?: \'succeeded\' | \'interrupted\' | \'failed\' | \'focus_lost\' | \'paused\' readonly verifyStatus?: \'changed\' | \'unchanged\' | \'unknown\' readonly detail?: string }): void',
+    signature: '\'avenlo/skydive-trace\'(payload: AvenloSkydiveTraceEvent): void',
     summary: 'Structured desensitized Skydive trace event shared across `avenlo-observation` and `avenlo-voice`.',
     description: 'Structured desensitized Skydive trace event shared across `avenlo-observation` and `avenlo-voice`.',
     parameters: [{ name: 'payload', description: 'Desensitized lifecycle timing, route, focus, and verification metadata.' }],
@@ -10548,6 +10548,26 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface AuxiliaryTaskPreference {\n    model?: {\n        provider: string;\n        model: string;\n    } | \'auxiliary\' | \'primary\' | undefined;\n    reasoningEffort?: string | undefined;\n}',
   },
   {
+    name: 'AvenloCompanionUpdatedKind',
+    declaration: 'export type AvenloCompanionUpdatedKind = \'persona\' | \'mood\' | \'growth\' | \'vibe\' | \'vitals\' | \'learning\' | \'life\' | \'teaching-style\';',
+  },
+  {
+    name: 'AvenloSkydiveDispatchTimings',
+    declaration: 'export interface AvenloSkydiveDispatchTimings {\n    readonly fast_dispatch_received_at: number;\n    readonly capability_check_start_at: number;\n    readonly capability_check_end_at: number;\n    readonly native_dispatch_start_at?: number;\n    readonly native_input_ack_at?: number;\n    verification_start_at?: number;\n    verification_done_at?: number;\n}',
+  },
+  {
+    name: 'AvenloSkydiveInputAckEvent',
+    declaration: 'export interface AvenloSkydiveInputAckEvent {\n    readonly sessionId: string;\n    readonly callId: string;\n    readonly requestId?: string;\n    readonly source?: \'voice-reflex\' | \'omni\' | \'model-tool\';\n    readonly at: number;\n    readonly timings?: AvenloSkydiveDispatchTimings;\n}',
+  },
+  {
+    name: 'AvenloSkydiveTraceEvent',
+    declaration: 'export interface AvenloSkydiveTraceEvent {\n    readonly traceId: string;\n    readonly sessionId?: string;\n    readonly callId?: string;\n    readonly turn?: number;\n    readonly stage: AvenloSkydiveTraceStage;\n    readonly ts: number;\n    readonly route?: \'local_reflex\' | \'agent\';\n    readonly reason?: string;\n    readonly action?: string;\n    readonly durationMs?: number;\n    readonly captureMs?: number;\n    readonly pid?: number;\n    readonly hwnd?: string;\n    readonly exe?: string;\n    readonly fgChanged?: boolean;\n    readonly outcome?: \'succeeded\' | \'interrupted\' | \'failed\' | \'focus_lost\' | \'paused\';\n    readonly verifyStatus?: \'changed\' | \'unchanged\' | \'unknown\';\n    readonly detail?: string;\n}',
+  },
+  {
+    name: 'AvenloSkydiveTraceStage',
+    declaration: 'export type AvenloSkydiveTraceStage = \'speech_stopped\' | \'asr_final\' | \'route\' | \'model_request\' | \'model_first_token\' | \'tool_call\' | \'input_dispatch\' | \'input_ack\' | \'fg_before\' | \'fg_after\' | \'verify_result\' | \'turn_end\';',
+  },
+  {
     name: 'BackendRegistry',
     declaration: 'export class BackendRegistry {\n    register(name: string, backend: StorageBackend): () => void;\n    get(name: string): StorageBackend;\n    names(): string[];\n}',
   },
@@ -10661,7 +10681,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'BrowserLaneResult',
-    declaration: 'export interface BrowserLaneResult {\n    readonly ok: boolean;\n    readonly text?: string;\n    readonly data?: Readonly<Record<string, unknown>>;\n    readonly requiresProfileConsent?: boolean;\n    readonly error?: string;\n}',
+    declaration: 'export type BrowserLaneResult = {\n    readonly ok: true;\n    readonly text?: string;\n    readonly data?: Readonly<Record<string, unknown>>;\n} | {\n    readonly ok: false;\n    readonly error: string;\n    readonly text?: string;\n    readonly data?: Readonly<Record<string, unknown>>;\n    readonly requiresProfileConsent?: boolean;\n};',
   },
   {
     name: 'BrowserUseProviderName',
@@ -11837,7 +11857,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'DualLayerOcrResult',
-    declaration: 'export interface DualLayerOcrResult {\n    readonly ok: boolean;\n    readonly engine?: OcrEngineKind;\n    readonly elapsedMs: number;\n    readonly fullText: string;\n    readonly lines: readonly OcrTextLine[];\n    readonly reason?: string;\n}',
+    declaration: 'export type DualLayerOcrResult = {\n    readonly ok: true;\n    readonly engine: OcrEngineKind;\n    readonly elapsedMs: number;\n    readonly fullText: string;\n    readonly lines: readonly OcrTextLine[];\n} | {\n    readonly ok: false;\n    readonly elapsedMs: number;\n    readonly fullText: string;\n    readonly lines: readonly OcrTextLine[];\n    readonly reason: string;\n};',
   },
   {
     name: 'DuplicatePruneOptions',
@@ -13525,7 +13545,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'L1ConnectorResult',
-    declaration: 'export interface L1ConnectorResult {\n    readonly ok: boolean;\n    readonly handled: boolean;\n    readonly data?: Readonly<Record<string, unknown>>;\n    readonly error?: string;\n}',
+    declaration: 'export type L1ConnectorResult = {\n    readonly ok: true;\n    readonly handled: true;\n    readonly data?: Readonly<Record<string, unknown>>;\n} | {\n    readonly ok: false;\n    readonly handled: boolean;\n    readonly data?: Readonly<Record<string, unknown>>;\n    readonly error: string;\n};',
   },
   {
     name: 'Layer1SavingsByPass',
@@ -18301,7 +18321,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'VisionGrounderResult',
-    declaration: 'export interface VisionGrounderResult {\n    readonly ok: boolean;\n    readonly x?: number;\n    readonly y?: number;\n    readonly confidence?: number;\n    readonly fromZoom?: {\n        readonly x: number;\n        readonly y: number;\n        readonly w: number;\n        readonly h: number;\n    };\n    readonly reason?: string;\n}',
+    declaration: 'export type VisionGrounderResult = {\n    readonly ok: true;\n    readonly x: number;\n    readonly y: number;\n    readonly confidence?: number;\n    readonly fromZoom?: {\n        readonly x: number;\n        readonly y: number;\n        readonly w: number;\n        readonly h: number;\n    };\n} | {\n    readonly ok: false;\n    readonly reason: string;\n};',
   },
   {
     name: 'VitalsDimension',

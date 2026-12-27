@@ -1747,6 +1747,9 @@ export const TYPE_LINK_EXEMPTIONS: Readonly<Record<string, string>> = {
   QqTestPushReceipt: 'QQ test push delivery receipt is owned by packages/avenlo/qq/README.md',
   QqVoiceAuditionInput: 'QQ cloud TTS audition input is owned by packages/avenlo/qq/README.md',
   RpcResult: 'QQ remote RPC discriminated result wrapper is owned by packages/avenlo/qq/README.md',
+  AvenloCompanionUpdatedKind: 'Companion update event kind union is owned by packages/avenlo/plugin-state/README.md',
+  AvenloSkydiveInputAckEvent: 'Skydive input-ack event payload is owned by packages/avenlo/plugin-state/README.md',
+  AvenloSkydiveTraceEvent: 'Skydive trace event payload is owned by packages/avenlo/plugin-state/README.md',
 }
 
 /** Repository data policy consumed by the Cordis catalog projector. */

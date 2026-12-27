@@ -1,5 +1,7 @@
 /** Optional workspace knowledge embeddings from an explicitly configured local endpoint. */
 
+import { cancelKnowledgeStream } from './events.ts'
+
 /** Explicit Host-side embedding provider. */
 export interface KnowledgeEmbeddingProvider {
   readonly modelKey: string
@@ -43,15 +45,16 @@ export function createLocalEmbeddingProvider(config: LocalEmbeddingConfig): Know
     modelKey: JSON.stringify([endpoint, model]),
     async embed(texts, signal) {
       const timeout = AbortSignal.timeout(10_000)
+      const requestSignal = signal === undefined ? timeout : AbortSignal.any([signal, timeout])
       const response = await fetch(endpoint, {
         method: 'POST',
         redirect: 'error',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ model, input: texts }),
-        signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
+        signal: requestSignal,
       })
       if (!response.ok) {
-        void response.body?.cancel().catch(() => undefined)
+        cancelKnowledgeStream(response.body, 'local-embedding-body-cancel', requestSignal)
         throw new Error(`knowledge: 本地词向量服务返回 HTTP ${response.status}。`)
       }
       const content: unknown = await response.json()

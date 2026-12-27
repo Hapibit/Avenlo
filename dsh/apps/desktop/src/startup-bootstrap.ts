@@ -121,6 +121,11 @@ function sanitizeDurationMs(durationMs: number): number {
   return Math.round(durationMs)
 }
 
+function isAbortError(error: unknown): boolean {
+  return (error instanceof Error || (typeof DOMException !== 'undefined' && error instanceof DOMException))
+    && error.name === 'AbortError'
+}
+
 function toAbortError(signal: AbortSignal): Error {
   const reason: unknown = signal.reason
   if (reason instanceof Error) return reason
@@ -251,8 +256,13 @@ export async function runConcurrentStartupChecks<TWelcome>(
       if (input.readLocalePreference !== undefined) {
         const readLocale = input.readLocalePreference
         localePromise = timer.measure('locale', () => readLocale(welcome, signal))
-        // Suppress unhandledRejection if a fatal sibling check or abort settles first.
-        void localePromise.catch(() => undefined)
+        void localePromise.catch((error: unknown) => {
+          if (state.stopped || signal?.aborted === true || isAbortError(error)) return
+          console.warn(
+            '[desktop/startup] locale preference probe rejected:',
+            error instanceof Error ? error.name : typeof error,
+          )
+        })
       }
 
       if (localePromise !== undefined && awaitLocale) {
@@ -271,7 +281,13 @@ export async function runConcurrentStartupChecks<TWelcome>(
   })
 
   const work = Promise.all([authPromise, welcomeChain])
-  void work.catch(() => undefined)
+  void work.catch((error: unknown) => {
+    if (state.stopped || signal?.aborted === true || isAbortError(error)) return
+    console.warn(
+      '[desktop/startup] concurrent startup checks rejected:',
+      error instanceof Error ? error.name : typeof error,
+    )
+  })
 
   let onAbort: (() => void) | undefined
   try {

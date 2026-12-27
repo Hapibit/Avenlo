@@ -4,7 +4,7 @@
  * @module @deepseek-ai/dsh-avenlo-knowledge/src/embedding-probe
  */
 
-import { reportKnowledgeUnexpectedFallback } from './events.ts'
+import { cancelKnowledgeStream, reportKnowledgeUnexpectedFallback } from './events.ts'
 import { CONTROL_CHAR_PATTERN, hasCanonicalLoopbackAuthority, isPlainRecord } from './shared/utils.ts'
 import type {
   EmbeddingProbeRequest,
@@ -280,7 +280,7 @@ export async function testEmbeddingConnection(
           reportKnowledgeUnexpectedFallback('embedding-probe-error-body', error, undefined, true)
         }
       } else {
-        void response.body?.cancel().catch(() => undefined)
+        cancelKnowledgeStream(response.body, 'embedding-probe-body-cancel', signal)
       }
       const redactedDetail = detail.length > 0 ? redactEmbeddingProbeSecrets(detail, apiKey) : ''
       return {
@@ -309,7 +309,11 @@ export async function testEmbeddingConnection(
     }
   })()
 
-  void probePromise.catch(() => undefined)
+  let raceSettled = false
+  void probePromise.catch((error: unknown) => {
+    if (!raceSettled || signal.aborted) return
+    reportKnowledgeUnexpectedFallback('embedding-probe-detached', error, undefined, true)
+  })
 
   try {
     return await Promise.race([probePromise, abortRace])
@@ -332,6 +336,7 @@ export async function testEmbeddingConnection(
       error: redacted.length > 0 ? redacted : '连接失败',
     }
   } finally {
+    raceSettled = true
     if (timer !== undefined) clearTimeout(timer)
     if (callerSignal !== undefined && onCallerAbort !== undefined) {
       callerSignal.removeEventListener('abort', onCallerAbort)

@@ -1,6 +1,7 @@
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { DEFAULT_MAX_FILE_BYTES, type WorkspaceKnowledgeAccessManager } from './access.ts'
+import { ignoreKnowledgeFallbackError } from './events.ts'
 import { EMPTY_ISOLATED_KNOWLEDGE_STORE } from './memory-lens.ts'
 import { registerWorkspaceKnowledge } from './mount.ts'
 import { normalizeRagflowEndpoint, RagflowApi } from './ragflow/api.ts'
@@ -83,7 +84,10 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     signal?.throwIfAborted()
     validate()
     if (!endpoint) throw new RagflowWorkspaceUnavailable({ state: 'unconfigured', message: '请先配置 RAGFlow 服务地址。' })
-    const key = await readRagflowKey(ctx, endpoint).catch(() => undefined)
+    const key = await readRagflowKey(ctx, endpoint).catch((error: unknown) => {
+      ignoreKnowledgeFallbackError('ragflow-read-key', error, signal?.aborted ? signal : lifetime.signal)
+      return undefined
+    })
     signal?.throwIfAborted()
     validate()
     if (key === undefined) {
@@ -142,7 +146,12 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   await registerWorkspaceKnowledge(ctx, manager, lifetime.signal, {
     async connection() {
       const { endpoint, validate } = capture()
-      const key = endpoint === '' ? undefined : await readRagflowKey(ctx, endpoint).catch(() => undefined)
+      const key = endpoint === ''
+        ? undefined
+        : await readRagflowKey(ctx, endpoint).catch((error: unknown) => {
+          ignoreKnowledgeFallbackError('ragflow-connection-read-key', error, lifetime.signal)
+          return undefined
+        })
       validate()
       return { active: true, endpoint, keyConfigured: key !== undefined }
     },

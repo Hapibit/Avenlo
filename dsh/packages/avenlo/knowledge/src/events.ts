@@ -60,6 +60,11 @@ function formatKnowledgeError(error: unknown, nameOnly = false): string {
   return error instanceof Error ? `${error.name}: ${error.message}` : String(error)
 }
 
+function isAbortLikeError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted === true) return true
+  return (error instanceof DOMException || error instanceof Error) && error.name === 'AbortError'
+}
+
 /**
  * Emit optional diagnostic telemetry through Cordis `ctx.logger.debug` when available,
  * falling back to stderr `console.warn` only when no logger is attached.
@@ -97,4 +102,39 @@ export function reportKnowledgeUnexpectedFallback(
     : undefined
   if (code !== undefined && allowedCodes?.has(code) === true) return
   console.warn(`knowledge: unexpected ${scope} fallback (${formatKnowledgeError(error, nameOnly)})`)
+}
+
+/**
+ * Report an unexpected promise rejection via `reportKnowledgeUnexpectedFallback` with `nameOnly = true`
+ * while ignoring expected abort signals.
+ * @param scope - Short diagnostic scope identifier.
+ * @param error - Rejection reason caught from a promise chain.
+ * @param signal - Optional abort signal whose active abort makes the rejection expected.
+ */
+export function ignoreKnowledgeFallbackError(
+  scope: string,
+  error: unknown,
+  signal?: AbortSignal,
+): void {
+  if (isAbortLikeError(error, signal)) return
+  reportKnowledgeUnexpectedFallback(scope, error, undefined, true)
+}
+
+/**
+ * Cancel an optional `ReadableStream` or reader without propagating teardown failures,
+ * reporting non-abort errors via `reportKnowledgeUnexpectedFallback` with `nameOnly = true`.
+ * @param stream - Optional stream or stream reader to cancel.
+ * @param scope - Short diagnostic scope identifier.
+ * @param signal - Optional abort signal whose active abort suppresses teardown warnings.
+ */
+export function cancelKnowledgeStream(
+  stream: { cancel(): Promise<unknown> } | null | undefined,
+  scope: string,
+  signal?: AbortSignal,
+): void {
+  if (stream === null || stream === undefined) return
+  void stream.cancel().catch((error: unknown) => {
+    if (isAbortLikeError(error, signal)) return
+    reportKnowledgeUnexpectedFallback(scope, error, undefined, true)
+  })
 }

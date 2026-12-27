@@ -10,7 +10,11 @@ import type {
   WorkspaceKnowledgeAccess,
 } from '../access.ts'
 import { disposeKnowledgeWorker } from '../shared/sqlite-worker.ts'
-import { debugKnowledgeOptionalError, reportKnowledgeUnexpectedFallback } from '../events.ts'
+import {
+  debugKnowledgeOptionalError,
+  ignoreKnowledgeFallbackError,
+  reportKnowledgeUnexpectedFallback,
+} from '../events.ts'
 import { EMPTY_ISOLATED_KNOWLEDGE_STORE, type SessionMemoryLens } from '../memory-lens.ts'
 import type { DocumentSliceRequest } from '../parsers.ts'
 import type { BoundedWorkspaceStores } from '../store-lru.ts'
@@ -746,10 +750,14 @@ export function createRagliteLibraryManager(
       }
       const cached = stores.values().find(item => item.workspaceHash === libraryId)
       if (cached !== undefined) {
-        await cached.close().catch(() => undefined)
+        await cached.close().catch((error: unknown) => {
+          ignoreKnowledgeFallbackError('raglite-delete-store-close', error, signal)
+        })
       }
       stores.evict(libraryId)
-      await disposeKnowledgeWorker(join(removed.storageDirectory, 'raglite-sqlite-v1.sqlite')).catch(() => undefined)
+      await disposeKnowledgeWorker(join(removed.storageDirectory, 'raglite-sqlite-v1.sqlite')).catch((error: unknown) => {
+        ignoreKnowledgeFallbackError('raglite-delete-worker-dispose', error, signal)
+      })
       await registry.deleteStorageDirectory(removed.storageDirectory)
     },
     workspaceLibraries(workspaceId, workspaceRoot, workspaceTitle, signal) {

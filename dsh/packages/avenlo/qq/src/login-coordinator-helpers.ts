@@ -11,6 +11,7 @@ import {
   type DetectedManagedNapcat,
   type DetectedQqInfo,
   type NapCatProvisioner,
+  type NapCatStartFailure,
 } from './napcat-provisioner.ts'
 import { NapCatWebUIError, normalizeLoopbackWebuiUrl, type NapCatWebUI } from './napcat-webui.ts'
 import {
@@ -158,15 +159,15 @@ export function resolvePolledLoginPhase(status: {
 }
 
 /** Map a failed `NapCatProvisioner.start()` result to the coordinator's error-code string. */
-export function classifyStartFailureCode(res: {
-  readonly needsQqStop?: boolean | undefined
-  readonly needsUac?: boolean | undefined
-  readonly needsInstall?: boolean | undefined
-}): string {
-  if (res.needsQqStop) return 'qq-running'
-  if (res.needsUac) return 'uac-required'
-  if (res.needsInstall) return 'need-provision'
-  return 'start-failed'
+export function classifyStartFailureCode(res: NapCatStartFailure): string {
+  switch (res.reason) {
+    case 'needs-qq-stop': return 'qq-running'
+    case 'needs-uac': return 'uac-required'
+    case 'needs-install': return 'need-provision'
+    case 'cancelled':
+    case 'start-failed':
+      return 'start-failed'
+  }
 }
 
 /** Extract QQ UIN digits and nickname from a NapCat `GetLoginInfo` response record. */

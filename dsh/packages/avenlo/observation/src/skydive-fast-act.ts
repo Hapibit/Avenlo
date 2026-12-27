@@ -18,7 +18,7 @@ import {
   rescaleOcrLinesToGeometry,
   type EncodedImageDimensions,
 } from './capture-geometry-utils.ts'
-import { clampInt, pickDefined, runWithAbortSignal } from './internal-utils.ts'
+import { clampInt, isAbortOrTimeoutError, pickDefined, runWithAbortSignal, sanitizeSecurityError } from './internal-utils.ts'
 import { parseScreenScope } from './screen-target.ts'
 import {
   recordInspectionSecurityGuards,
@@ -336,8 +336,21 @@ export async function captureFusedPostActionScreenshot(options: {
       ocrBudgetMs,
       logger: ctx.logger,
     })
+  const logFusedOcrFailure = (stage: string, error: unknown): void => {
+    if (signal.aborted || isAbortOrTimeoutError(error)) return
+    ctx.logger.warn('skydive-fast-act: %s failed (%s)', stage, sanitizeSecurityError(error))
+  }
   // Prevent unhandledRejection if encodeFrame/saveImage aborts before ocrPromise is awaited.
-  void ocrPromise?.then((res) => { void res.pendingOcrPromise?.catch(() => undefined) }, () => undefined)
+  void ocrPromise?.then(
+    (res) => {
+      void res.pendingOcrPromise?.catch((error: unknown) => {
+        logFusedOcrFailure('pending background OCR', error)
+      })
+    },
+    (error: unknown) => {
+      logFusedOcrFailure('background OCR fusion', error)
+    },
+  )
   const encoded = reused
     ? undefined
     : await runWithAbortSignal(signal, () => encodeBudgetFrame(attachments, rawBytes, rawDimensions?.width, rawDimensions?.height, signal))

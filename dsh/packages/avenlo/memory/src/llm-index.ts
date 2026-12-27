@@ -422,7 +422,10 @@ async function tryBailianRerank(params: {
       signal: AbortSignal.any([signal, timeout]),
     })
     if (!response.ok) {
-      void response.body?.cancel().catch(() => undefined)
+      void response.body?.cancel().catch((error: unknown) => {
+        if (signal.aborted || timeout.aborted || isAbortError(error)) return
+        console.warn('[avenlo-memory] bailian rerank response body cancel failed:', error instanceof Error ? error.message : String(error))
+      })
       return { diagnostic: 'error' }
     }
     const body: unknown = await response.json()

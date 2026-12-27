@@ -9,6 +9,7 @@ import type {
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { RemoteResult, RemoteStreamHandle, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
+import { PartialArguments } from '@deepseek-ai/dsh-util-values'
 import { act, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -46,11 +47,7 @@ const tZh = makeTranslator(zh)
 const tEn = makeTranslator(en)
 
 function makePartialArgs(values: Readonly<Record<string, string>> = {}): PreparingToolCall['args'] {
-  return {
-    text(key: string): string | undefined {
-      return values[key]
-    },
-  } as unknown as PreparingToolCall['args']
+  return Object.keys(values).length === 0 ? PartialArguments.EMPTY : PartialArguments.fromObject(values)
 }
 
 function makeAttachmentBlock(id: string, name: string, width = 1280, height = 720) {

@@ -96,15 +96,19 @@ describe('voice routes with real WebServer and HostConnectionService peer admiss
     expect(authenticate).toHaveBeenCalledTimes(2)
   })
 
+  function createNonOwnerPeer(ctx: Context, kind: string): ReturnType<Context['connection']['createPeer']> {
+    const peer = ctx.connection.createPeer({ principal: { kind: 'owner' } })
+    Object.defineProperty(peer, 'principal', { value: Object.freeze({ kind }), enumerable: true })
+    return peer
+  }
+
   it('rejects unauthenticated requests with 401 and non-owner peers with 403', async () => {
     const { ctx, origin } = await mountRealVoiceHost()
 
     const unauth = await fetch(`${origin}${LIVE_SETTINGS_PATH}`)
     expect(unauth.status).toBe(401)
 
-    const guestPeer = ctx.connection.createPeer({
-      principal: { kind: 'guest' } as unknown as { kind: 'owner' },
-    })
+    const guestPeer = createNonOwnerPeer(ctx, 'guest')
     ctx.connection.authentication.register({ authenticate: () => guestPeer })
     const forbidden = await fetch(`${origin}${LIVE_SETTINGS_PATH}`)
     expect(forbidden.status).toBe(403)

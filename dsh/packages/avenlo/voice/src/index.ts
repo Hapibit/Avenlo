@@ -691,14 +691,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     installedHangupTools.delete(agent)
     dispose()
   }
-  const agentsRegistry = ctx.agents as { list?: () => readonly Agent[] } | undefined
-  if (typeof agentsRegistry?.list === 'function') {
-    for (const agent of agentsRegistry.list()) installStaticHangupTool(agent)
-  }
-  if (typeof ctx.on === 'function') {
-    ctx.on('agent/created', ({ agent }) => { installStaticHangupTool(agent) })
-    ctx.on('agent/disposed', ({ agent }) => { disposeStaticHangupTool(agent) })
-  }
+  for (const agent of ctx.agents.list()) installStaticHangupTool(agent)
+  ctx.on('agent/created', ({ agent }) => { installStaticHangupTool(agent) })
+  ctx.on('agent/disposed', ({ agent }) => { disposeStaticHangupTool(agent) })
   ctx.effect(() => () => {
     for (const dispose of installedHangupTools.values()) dispose()
     installedHangupTools.clear()
@@ -719,8 +714,8 @@ export function apply(ctx: Context, config: Config = {}): void {
   subscribeAvenloMemoryChanged(ctx, onRefreshMemory, { global: true })
   subscribeAvenloMemoryUpdated(ctx, onRefreshMemory, { global: true })
   ctx.on('avenlo/companion-life-generated', onRefreshMemory, { global: true })
-  ctx.on('avenlo/companion-updated', (detail?: { readonly kind?: string }) => {
-    if (detail?.kind !== 'mood' && detail?.kind !== 'vitals') onRefreshMemory()
+  ctx.on('avenlo/companion-updated', (detail) => {
+    if (detail.kind !== 'mood' && detail.kind !== 'vitals') onRefreshMemory()
   }, { global: true })
   ctx.on('session/disposed', (session) => {
     recentCache.delete(session.id)
@@ -740,18 +735,16 @@ export function apply(ctx: Context, config: Config = {}): void {
     clearBroadcastCache: () => { broadcastCacheInstance?.clear() },
   })
   registerAsrStreamRoute(ctx)
-  if (typeof ctx.inject === 'function') {
-    ctx.inject(['llm'], (llmCtx) => {
-      const adapter = createSkydiveOmniLlmAdapter({
-        resolveConfig: () => resolveAliyunConfigFor(llmCtx),
-        resolveAttachments: () => (typeof llmCtx.get === 'function' ? llmCtx.get('attachments') : undefined),
-      })
-      llmCtx.effect(
-        () => llmCtx.llm.registerAdapter([SKYDIVE_OMNI_LLM_PROVIDER], adapter),
-        'avenlo-voice: skydive omni llm adapter',
-      )
+  ctx.inject(['llm'], (llmCtx) => {
+    const adapter = createSkydiveOmniLlmAdapter({
+      resolveConfig: () => resolveAliyunConfigFor(llmCtx),
+      resolveAttachments: () => llmCtx.get('attachments'),
     })
-  }
+    llmCtx.effect(
+      () => llmCtx.llm.registerAdapter([SKYDIVE_OMNI_LLM_PROVIDER], adapter),
+      'avenlo-voice: skydive omni llm adapter',
+    )
+  })
   ctx.effect(() => ctx.commands.register({
     name: 'live',
     description: LIVE_COMMAND_DESCRIPTION,

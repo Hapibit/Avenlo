@@ -224,7 +224,7 @@ async function runAbortably<T>(work: (signal: AbortSignal) => Promise<T>, signal
   signal.addEventListener('abort', onAbort, { once: true })
   try {
     const pending = (async () => { signal.throwIfAborted(); return work(signal) })()
-    void pending.catch(() => undefined)
+    void pending.catch((error: unknown) => { if (!signal.aborted && !isAbortError(error)) console.warn('[avenlo-memory] semantic embedding task failed:', error instanceof Error ? error.name : typeof error) })
     return await Promise.race([pending, cancelled.promise])
   } finally {
     signal.removeEventListener('abort', onAbort)
@@ -368,7 +368,7 @@ export class SemanticIndex {
           }
         }
       })()
-      void promise.catch(() => undefined)
+      void promise.catch((error: unknown) => { if (!controller.signal.aborted && !isAbortError(error)) console.warn('[avenlo-memory] semantic query vectorization failed:', error instanceof Error ? error.name : typeof error) })
       created.promise = promise
       flight = created
       this.inFlightQueries.set(cacheKey, flight)

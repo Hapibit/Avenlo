@@ -268,6 +268,34 @@ describe('verify-avenlo-invariants', () => {
     expect(clean).toEqual([])
   })
 
+  it('blocks satisfies and non-null assertion wrappers around double-unknown casts', () => {
+    const bad = findUnknownCastViolations(
+      'packages/avenlo/explain/src/wrapper-bypass.ts',
+      [
+        'const a = (raw as unknown satisfies unknown) as Target',
+        'const b = (raw as unknown)! as Target',
+        'const c = ((raw as unknown)! satisfies unknown)! as Target',
+        'const d = <Target>((<unknown>raw) satisfies unknown)',
+      ].join('\n'),
+    )
+    expect(bad.map(v => ({ line: v.line, rule: v.rule }))).toEqual([
+      { line: 1, rule: 'no-unknown-casts-in-avenlo' },
+      { line: 2, rule: 'no-unknown-casts-in-avenlo' },
+      { line: 3, rule: 'no-unknown-casts-in-avenlo' },
+      { line: 4, rule: 'no-unknown-casts-in-avenlo' },
+    ])
+
+    const clean = findUnknownCastViolations(
+      'packages/avenlo/explain/src/wrapper-clean.ts',
+      [
+        'const okSatisfies = (raw satisfies unknown) as Target',
+        'const okNonNull = raw! as Target',
+        'const okSingleUnknown = (raw as unknown)!',
+      ].join('\n'),
+    )
+    expect(clean).toEqual([])
+  })
+
   it('permanently blocks empty catch blocks and empty .catch(() => {}) handlers', () => {
     const bad = findEmptyCatchViolations(
       'packages/avenlo/voice/src/example.ts',

@@ -5,6 +5,7 @@ import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { GlobalStandardProps, SessionStandardProps } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
+import { PartialArguments } from '@deepseek-ai/dsh-util-values'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as explainUi from '../src/client/index.ts'
@@ -52,10 +53,9 @@ const baseStandardProps: GlobalStandardProps & SessionStandardProps = {
 
 const loadImageStub = Object.assign(async () => '', {})
 
-function makeArgs(values: Readonly<Record<string, string | undefined>>) {
-  return {
-    text: (key: string) => values[key],
-  } as unknown as ReadonlyPtcToolCardProps['block']['args']
+function makeArgs(values: Readonly<Record<string, string | undefined>>): ReadonlyPtcToolCardProps['block']['args'] {
+  const entries = Object.entries(values).filter((entry): entry is [string, string] => entry[1] !== undefined)
+  return entries.length === 0 ? PartialArguments.EMPTY : PartialArguments.fromObject(Object.fromEntries(entries))
 }
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never

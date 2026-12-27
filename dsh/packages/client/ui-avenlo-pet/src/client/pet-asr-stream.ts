@@ -429,6 +429,10 @@ export async function startPetAsrStreamRecorder(
     autoTriggered: false,
   }
   const isCancelled = (): boolean => state.cancelled
+  const reportStreamOptionalFailure = (scope: string, error: unknown): void => {
+    if (state.cancelled || (error instanceof Error && error.name === 'AbortError')) return
+    reportOptionalBridgeFailure(scope, error, abortSignal)
+  }
   const queuedFrames: ArrayBuffer[] = []
   let serverDoneText: string | undefined
   let serverError: Error | undefined
@@ -448,7 +452,9 @@ export async function startPetAsrStreamRecorder(
     disconnectQuietly(sinkNode)
     stopTracks(stream)
     if (audioCtx !== undefined && audioCtx.state !== 'closed') {
-      void Promise.resolve(audioCtx.close()).catch(() => undefined)
+      void Promise.resolve(audioCtx.close()).catch((error: unknown) => {
+        reportStreamOptionalFailure('asr-stream AudioContext close skipped', error)
+      })
     }
   }
 
@@ -514,7 +520,10 @@ export async function startPetAsrStreamRecorder(
       settleReady?.(new AsrStreamUnavailableError('ASR stream ready handshake timed out'))
     }, HANDSHAKE_TIMEOUT_MS)
   })
-  void readyPromise.catch(() => undefined)
+  void readyPromise.catch((error: unknown) => {
+    if (error instanceof AsrStreamUnavailableError) return
+    reportStreamOptionalFailure('asr-stream ready handshake rejected', error)
+  })
 
   try {
     socket = new WebSocket(wsUrl)
@@ -721,7 +730,9 @@ export async function startPetAsrStreamRecorder(
   } catch (error) {
     abortSignal?.removeEventListener('abort', onAbort)
     cancel()
-    void streamPromise?.catch(() => undefined)
+    void streamPromise?.catch((streamError: unknown) => {
+      reportStreamOptionalFailure('asr-stream microphone capture rejected after startup failure', streamError)
+    })
     throw error
   }
 

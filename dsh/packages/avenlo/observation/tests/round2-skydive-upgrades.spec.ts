@@ -411,6 +411,7 @@ describe('Round 2 P0/P1 Skydive zero-popup upgrades (observation)', () => {
       new AbortController().signal,
     )
     expect(blocked.ok).toBe(false)
+    if (blocked.ok) throw new Error('expected Chrome 136+ block failure')
     expect(blocked.error).toContain('Chrome 136+')
   })
 

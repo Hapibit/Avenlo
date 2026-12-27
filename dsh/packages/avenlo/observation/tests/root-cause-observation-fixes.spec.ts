@@ -262,7 +262,7 @@ describe('Root-cause Observation & OCR fixes (P0-2, P0-3, P1-1, P1-3)', () => {
     expect(pendingShot.fused).toBeUndefined()
     store.invalidateSessionScreenshotOcr(sid)
     expect(attachFrameOcr(store, sid, pendingShot, {
-      provider: { id: 'p', recognizePng: async () => ({ ok: false, elapsedMs: 0, fullText: '', lines: [] }) },
+      provider: { id: 'p', recognizePng: async () => ({ ok: false, elapsedMs: 0, fullText: '', lines: [], reason: 'test_unavailable' }) },
       lines: [],
       fullText: 'stale',
     })).toBe(false)

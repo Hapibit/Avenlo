@@ -1,6 +1,6 @@
 /** Host adapter for the registered workspace's explicitly enabled Bailian embedding model. */
 import { credentialKey, credentialRef, type CredentialProvider } from '@deepseek-ai/dsh-credentials'
-import { reportKnowledgeUnexpectedFallback } from './events.ts'
+import { cancelKnowledgeStream, reportKnowledgeUnexpectedFallback } from './events.ts'
 import { isKnowledgeVector, type KnowledgeEmbeddingProvider } from './local-embedding.ts'
 import { BAILIAN_EMBEDDING_MODELS, BAILIAN_EMBEDDING_REGIONS, type BailianEmbeddingSettings } from './types.ts'
 
@@ -97,15 +97,16 @@ export function createBailianEmbeddingProvider(
         if (key === undefined) throw new Error('knowledge: 请先在模型或语音通话设置中保存百炼 API 密钥。')
         const input = texts.slice(offset, offset + limit)
         const timeout = AbortSignal.timeout(10_000)
+        const requestSignal = signal === undefined ? timeout : AbortSignal.any([signal, timeout])
         const response = await fetch(ENDPOINTS[region], {
           method: 'POST',
           redirect: 'error',
           headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ model, input, dimensions: DIMENSIONS, encoding_format: 'float' }),
-          signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
+          signal: requestSignal,
         })
         if (!response.ok) {
-          void response.body?.cancel().catch(() => undefined)
+          cancelKnowledgeStream(response.body, 'bailian-embedding-body-cancel', requestSignal)
           throw new Error(`knowledge: 百炼词向量服务返回 HTTP ${response.status}。`)
         }
         vectors.push(...readBatch(await response.json(), model, input.length))

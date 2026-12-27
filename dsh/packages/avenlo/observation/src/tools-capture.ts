@@ -40,7 +40,7 @@ import {
   isSameFrameEntry,
 } from './frame-snapshot.ts'
 import { fuseOcrWithUiTree } from './ocr-fusion.ts'
-import { pickDefined, runWithAbortSignal, setBoundedMapEntry } from './internal-utils.ts'
+import { isAbortOrTimeoutError, pickDefined, runWithAbortSignal, sanitizeSecurityError, setBoundedMapEntry } from './internal-utils.ts'
 import { parseScreenScope } from './screen-target.ts'
 import type { ObservationStateRegistry } from './state.ts'
 import type { ScreenshotDetail } from './tools-schemas.ts'
@@ -853,18 +853,8 @@ export async function processZoomMedia(options: {
   readonly activeGeometry?: CaptureGeometry
 }> {
   const {
-    ctx,
-    agent,
-    states,
-    captureStore,
-    sessionId,
-    expectedGeneration,
-    input,
-    screenshotPng,
-    captureGeometry,
-    grounderProvider,
-    ocrProvider,
-    signal,
+    ctx, agent, states, captureStore, sessionId, expectedGeneration, input,
+    screenshotPng, captureGeometry, grounderProvider, ocrProvider, signal,
   } = options
 
   let screenshotRef: ImageAttachmentRef | undefined
@@ -916,7 +906,12 @@ export async function processZoomMedia(options: {
         encodedBytes = outcome.encodedBytes
       }
     } else if (ocrProvider !== undefined) {
-      const ocrOut = await ocrProvider.recognizePng(screenshotPng, signal).catch(() => undefined)
+      const ocrOut = await ocrProvider.recognizePng(screenshotPng, signal).catch((error: unknown) => {
+        if (!signal.aborted && !isAbortOrTimeoutError(error)) {
+          ctx.logger.warn('observation: zoom fallback OCR failed: %s', sanitizeSecurityError(error))
+        }
+        return undefined
+      })
       if (ocrOut?.ok) ocrLines = ocrOut.lines
     }
     assertSignalNotAborted(signal)

@@ -463,7 +463,10 @@ async function probeTarget(
       },
     }
   })()
-  void probePromise.catch(() => undefined)
+  void probePromise.catch((error: unknown) => {
+    if (callerSignal?.aborted || timeoutController.signal.aborted || (error instanceof Error && error.name === 'AbortError')) return
+    console.warn('[avenlo-voice] local voice discovery probe failed (%s): %s', target.baseUrl, formatProbeErrorReason(error))
+  })
   try {
     return await Promise.race([probePromise, abortRace])
   } catch (error) {

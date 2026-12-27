@@ -113,6 +113,7 @@ describe('DualLayerOcrService & RAM-only OCR pipeline (M2b)', () => {
 
     const res = await service.recognizePng(MINIMAL_VALID_PNG, new AbortController().signal)
     expect(res.ok).toBe(true)
+    if (!res.ok) throw new Error('expected ok OCR result')
     expect(res.engine).toBe('windows_media_ocr')
     expect(res.fullText).toBe('提交审批\n取消')
     expect(res.lines).toEqual([
@@ -150,6 +151,7 @@ describe('DualLayerOcrService & RAM-only OCR pipeline (M2b)', () => {
 
     const res = await service.recognizePng(MINIMAL_VALID_PNG, new AbortController().signal)
     expect(res.ok).toBe(true)
+    if (!res.ok) throw new Error('expected ok OCR result')
     expect(res.engine).toBe('paddle_ocr_v5_onnx')
     expect(res.lines).toHaveLength(1)
     expect(res.lines[0]).toMatchObject({
@@ -181,12 +183,14 @@ describe('DualLayerOcrService & RAM-only OCR pipeline (M2b)', () => {
 
     const primary = await service.recognizePng(MINIMAL_VALID_PNG, new AbortController().signal)
     expect(primary.ok).toBe(true)
+    if (!primary.ok) throw new Error('expected ok primary OCR result')
     expect(primary.engine).toBe('paddle_ocr_v5_onnx')
     expect(winRtSpy).not.toHaveBeenCalled()
 
     paddleOk = false
     const fallback = await service.recognizePng(MINIMAL_VALID_PNG, new AbortController().signal)
     expect(fallback.ok).toBe(true)
+    if (!fallback.ok) throw new Error('expected ok fallback OCR result')
     expect(fallback.engine).toBe('windows_media_ocr')
     expect(fallback.fullText).toBe('微信搜索')
     expect(fallback.lines[0]?.text).toBe('微信搜索')
@@ -227,6 +231,7 @@ describe('DualLayerOcrService & RAM-only OCR pipeline (M2b)', () => {
 
     const res = await service.recognizePng(MINIMAL_VALID_PNG, new AbortController().signal)
     expect(res.ok).toBe(false)
+    if (res.ok) throw new Error('expected failed OCR result')
     expect(res.reason).toBe('ocr_runtime_missing')
     expect(res.fullText).toBe('')
     expect(res.lines).toEqual([])
@@ -247,6 +252,7 @@ describe('DualLayerOcrService & RAM-only OCR pipeline (M2b)', () => {
 
     const res = await service.recognizePng(new Uint8Array([1, 2, 3, 4]), new AbortController().signal)
     expect(res.ok).toBe(false)
+    if (res.ok) throw new Error('expected invalid_png OCR failure')
     expect(res.reason).toBe('invalid_png')
     expect(layer1Spy).not.toHaveBeenCalled()
   })
@@ -376,6 +382,7 @@ describe('DualLayerOcrService & RAM-only OCR pipeline (M2b)', () => {
 
     const res = await service.recognizePng(MINIMAL_VALID_PNG, new AbortController().signal)
     expect(res.ok).toBe(false)
+    if (res.ok) throw new Error('expected ocr_runtime_missing failure')
     expect(res.reason).toBe('ocr_runtime_missing')
 
     expect(await readdir(isolatedTmp)).toEqual([])
@@ -423,11 +430,13 @@ describe('DualLayerOcrService & RAM-only OCR pipeline (M2b)', () => {
     // Cold call warms the persistent WinRT helper; assert Windows.Media.Ocr succeeds unconditionally on win32.
     const cold = await service.recognizePng(pngBytes, new AbortController().signal)
     expect(cold.ok).toBe(true)
+    if (!cold.ok) throw new Error('expected ok cold OCR result')
     expect(cold.engine).toBe('windows_media_ocr')
     expect(cold.fullText).toContain('Confirm')
     expect(cold.lines.length).toBeGreaterThan(0)
     const warm = await service.recognizePng(pngBytes, new AbortController().signal)
     expect(warm.ok).toBe(true)
+    if (!warm.ok) throw new Error('expected ok warm OCR result')
     expect(warm.engine).toBe('windows_media_ocr')
     expect(warm.lines.length).toBeGreaterThan(0)
     expect(warm.elapsedMs).toBeLessThan(40)

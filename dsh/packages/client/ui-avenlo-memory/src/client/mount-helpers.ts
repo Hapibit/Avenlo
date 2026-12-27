@@ -49,7 +49,7 @@ export function nonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined
 }
 
-export function isAbortError(error: unknown): boolean {
+function isAbortError(error: unknown): boolean {
   return (error instanceof Error || (typeof DOMException !== 'undefined' && error instanceof DOMException))
     && error.name === 'AbortError'
 }

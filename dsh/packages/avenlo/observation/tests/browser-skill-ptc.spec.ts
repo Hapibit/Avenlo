@@ -264,6 +264,7 @@ describe('M3b: BrowserLane, VisionGrounder, PTC GUI Bridge, DesktopSkillStore & 
     })
     const errOut = await failingGrounder.locate({ pngBytes, instruction: 'button' }, sig)
     expect(errOut.ok).toBe(false)
+    if (errOut.ok) throw new Error('expected failing grounder result')
     expect(errOut.reason).not.toContain(secretApiKey)
   })
 
@@ -1358,11 +1359,12 @@ describe('M3b: BrowserLane, VisionGrounder, PTC GUI Bridge, DesktopSkillStore & 
       description: '提交按钮',
     }, sig)
     expect(zoomOut.grounded).toMatchObject({ ok: true, x: 24, y: 18 })
+    if (zoomOut.grounded?.ok !== true) throw new Error('expected ok grounded zoom result')
     const l4Ok = await controller.performControlAction(agent, {
       target: 'WeChat',
       action: 'click',
-      x: zoomOut.grounded!.x!,
-      y: zoomOut.grounded!.y!,
+      x: zoomOut.grounded.x,
+      y: zoomOut.grounded.y,
       from_zoom: true,
       coordinate_space: 'image',
       name: '提交',

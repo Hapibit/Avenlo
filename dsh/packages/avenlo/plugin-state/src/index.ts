@@ -11,6 +11,7 @@ export type { DomainHandle, DomainOptions, DomainScope, PluginStateApi } from '.
 export {
   subscribeAvenloMemoryChanged,
   subscribeAvenloMemoryUpdated,
+  type AvenloCompanionUpdatedKind,
   type AvenloMemoryChangedEvent,
   type AvenloMemoryUpdatedEvent,
   type AvenloSkydiveDispatchTimings,
@@ -31,6 +32,11 @@ const COMPANION_DOMAIN = 'avenlo-companion'
 
 /** 根会话共享的空祖先 ID 集合，避免每次 MODEL_CONTEXT 调用分配新 Set。 */
 const EMPTY_SESSION_IDS: ReadonlySet<SessionId> = new Set()
+
+/** 判断运行期传入值是否为非空非数组的普通对象。 */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
 
 /** 将运行期传入的作用域值收窄为合法的 {@link DomainScope}，避免类型断言。 */
 function isDomainScope(value: unknown): value is DomainScope {
@@ -83,8 +89,16 @@ export class PluginState extends Service implements PluginStateApi {
     if (owner.uid === null || this.live.provider.uid === null) {
       throw /* plain-error: lifecycle misuse on disposed fiber */ new Error('plugin-state: owner or provider disposed')
     }
-    if (typeof domain !== 'string' || domain.trim().length === 0 || Buffer.byteLength(domain) > 128) {
+    if (typeof domain !== 'string') {
       throw /* plain-error: invalid argument contract */ new TypeError('plugin-state: domain must contain 1 to 128 UTF-8 bytes')
+    }
+    const normalizedDomain = domain.trim()
+    if (normalizedDomain.length === 0 || Buffer.byteLength(normalizedDomain) > 128) {
+      throw /* plain-error: invalid argument contract */ new TypeError('plugin-state: domain must contain 1 to 128 UTF-8 bytes')
+    }
+    const rawOptions: unknown = options
+    if (!isPlainObject(rawOptions)) {
+      throw /* plain-error: invalid argument contract */ new TypeError('plugin-state: options must be a plain object')
     }
     const rawScope: unknown = options.scope ?? { kind: 'global' }
     if (!isDomainScope(rawScope)) {
@@ -109,7 +123,7 @@ export class PluginState extends Service implements PluginStateApi {
     if (!Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_DOMAIN_BYTES) {
       throw /* plain-error: invalid range contract */ new RangeError(`plugin-state: maxBytes must be between 1 and ${MAX_DOMAIN_BYTES}`)
     }
-    const key = JSON.stringify([domain, scope.kind === 'global' ? null : scope.id])
+    const key = JSON.stringify([normalizedDomain, scope.kind === 'global' ? null : scope.id])
     const domains = this.live.domains
     const existing = domains.get(key)
     if (existing !== undefined) {
@@ -140,7 +154,7 @@ export class PluginState extends Service implements PluginStateApi {
         if (snapshot === undefined) {
           throw /* plain-error: invalid argument contract */ new TypeError('plugin-state: value must be lossless JSON')
         }
-        const bytes = Buffer.byteLength(JSON.stringify({ domain, scope: fixedScope, value: snapshot }))
+        const bytes = Buffer.byteLength(JSON.stringify({ domain: normalizedDomain, scope: fixedScope, value: snapshot }))
         if (bytes > maxBytes) {
           throw /* plain-error: payload exceeds byte limit */ new RangeError(`plugin-state: domain exceeds ${maxBytes} bytes (${bytes})`)
         }
@@ -150,19 +164,19 @@ export class PluginState extends Service implements PluginStateApi {
       clear() { assertLive(); registration.value = undefined },
     })
     const registration: Registration = {
-      owner, domain, scope: fixedScope, maxBytes, inheritToSubagents, rootsOnly, handle, value: undefined,
+      owner, domain: normalizedDomain, scope: fixedScope, maxBytes, inheritToSubagents, rootsOnly, handle, value: undefined,
     }
     this.ctx.effect(() => {
       domains.set(key, registration)
       return () => { if (domains.get(key) === registration) domains.delete(key) }
-    }, `plugin state ${domain}`)
+    }, `plugin state ${normalizedDomain}`)
     return handle
   }
 
   /** 内核 provider 专用完整视图；不在 Context.pluginState 的公开 API 中。 */
   [MODEL_CONTEXT](agent: Agent): string {
     const ancestorIds = this.resolveAncestorSessionIds(agent)
-    const isSubagent = ancestorIds.size > 0 || agent.session.header.origin === 'subagent'
+    const isSubagent = agent.session.header.origin === 'subagent'
     const isChatPreset = agent.session.header.agentPreset === 'chat'
     const entries = [...this.live.domains.entries()]
       .filter(([, entry]) => entry.value !== undefined

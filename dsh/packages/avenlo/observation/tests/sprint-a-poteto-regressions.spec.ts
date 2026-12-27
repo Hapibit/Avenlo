@@ -474,7 +474,7 @@ describe('Sprint A Poteto Regressions (P0-1 + P1-O1..O7)', () => {
       captureLeft: 0, captureTop: 0, cropWidth: 1920, cropHeight: 1080,
       outputWidth: 854, outputHeight: 480, capturedAt: '2026-12-18T12:00:00.000Z',
     }
-    const fakeProvider = { id: 'test-ocr', name: 'test-ocr', recognizePng: async () => ({ ok: true as const, lines: [], fullText: '', elapsedMs: 1 }) }
+    const fakeProvider = { id: 'test-ocr', name: 'test-ocr', recognizePng: async () => ({ ok: true as const, engine: 'windows_media_ocr' as const, lines: [], fullText: '', elapsedMs: 1 }) }
     const freshOcr = {
       provider: fakeProvider,
       fullText: 'Password',

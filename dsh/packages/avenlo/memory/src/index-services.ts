@@ -35,7 +35,7 @@ export type SubagentProjection = {
 }
 
 /** 单会话可见序号集合的弱引用缓存条目。 */
-export type VisibleSeqsCacheEntry = {
+type VisibleSeqsCacheEntry = {
   readonly nodesRef: readonly number[]
   readonly length: number
   readonly lastSeq: number | undefined

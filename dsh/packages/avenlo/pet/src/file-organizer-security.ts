@@ -3,7 +3,7 @@
  * and atomic non-overwriting file movement primitives for `PetFileOrganizer`.
  */
 import { randomUUID } from 'node:crypto'
-import { constants } from 'node:fs'
+import { constants, type Stats } from 'node:fs'
 import { copyFile, link, lstat, mkdir, open, realpath, stat, unlink } from 'node:fs/promises'
 import { basename, dirname, extname, isAbsolute, join, normalize, parse, relative, sep } from 'node:path'
 import { reportPetUnexpectedFallback } from './ephemeral-chat.ts'
@@ -12,7 +12,27 @@ import { errnoCode, hasAsciiControl } from './shared.ts'
 const SAFE_MOVE_FALLBACK_CODES = new Set(['EXDEV', 'ENOTSUP', 'EPERM', 'EACCES', 'EMLINK', 'ENOSYS'])
 const DATASYNC_FALLBACK_CODES = new Set(['EINVAL', 'ENOSYS', 'ENOTSUP', 'EPERM', 'EACCES'])
 const UNLINK_ENOENT_CODES = new Set(['ENOENT'])
+const LSTAT_OPTIONAL_CODES = new Set(['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'])
 const COPY_CHUNK_BYTES = 262_144
+
+/**
+ * Probe a path with `lstat`, returning `undefined` on expected missing/inaccessible filesystem
+ * errors (`ENOENT`, `ENOTDIR`, `EACCES`, `EPERM`) and warning via `console.warn` on unexpected failures.
+ * @param targetPath - Filesystem path to inspect without following symlinks.
+ * @param scope - Diagnostic scope label reported when an unexpected `lstat` error occurs.
+ * @returns The `Stats` object if the path exists and is readable, otherwise `undefined`.
+ */
+export async function lstatOptional(
+  targetPath: string,
+  scope: string,
+): Promise<Stats | undefined> {
+  try {
+    return await lstat(targetPath)
+  } catch (error: unknown) {
+    reportPetUnexpectedFallback(scope, error, LSTAT_OPTIONAL_CODES)
+    return undefined
+  }
+}
 
 const targetDirMutexTails = new Map<string, Promise<void>>()
 
@@ -259,7 +279,7 @@ export async function resolveSafeSourceRealPath(
   if (kind === 'transient') {
     return { ok: false, reason: 'transient', detail: '下载中或临时锁文件，跳过整理' }
   }
-  const realStat = await lstat(resolved).catch(() => undefined)
+  const realStat = await lstatOptional(resolved, 'organizer-source-real-stat')
   if (realStat === undefined || !realStat.isFile() || realStat.isSymbolicLink()) {
     return { ok: false, reason: 'not-a-file', detail: '仅支持普通本地文件，不直接移动文件夹或符号链接' }
   }
@@ -273,7 +293,7 @@ async function withTargetDirMutex<T>(destDir: string, action: () => Promise<T>):
   const currentGate = new Promise<void>((resolve) => { releaseCurrent = resolve })
   const nextTail = previous.then(() => currentGate, () => currentGate)
   targetDirMutexTails.set(key, nextTail)
-  await previous.catch(() => undefined)
+  await Promise.allSettled([previous])
   try {
     return await action()
   } finally {

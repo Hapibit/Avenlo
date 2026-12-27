@@ -490,7 +490,11 @@ async function takeOverExitedConfigLock(lockPath: string): Promise<boolean> {
     throw error
   }
   try {
-    const current = await readFile(lockPath, 'utf8').catch(() => undefined)
+    const current = await readFile(lockPath, 'utf8').catch((error: unknown) => {
+      const code = errorCode(error)
+      if (code === 'ENOENT' || code === 'EPERM') return undefined
+      throw error
+    })
     if (current !== record || !lockHolderExited(record)) return false
     try { await rm(lockPath, { force: true }); return true } catch { return false }
   } finally {
