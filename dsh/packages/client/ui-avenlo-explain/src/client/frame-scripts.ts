@@ -89,6 +89,7 @@ const FRAME_PREAMBLE_STATIC = [
   '    var rawMsg = event && typeof event.message === "string" && event.message.length > 0',
   '      ? event.message',
   '      : (errObj && typeof errObj.message === "string" ? errObj.message : "Script error");',
+  '    if (errObj == null && typeof rawMsg === "string" && /^ResizeObserver loop (?:completed with undelivered notifications|limit exceeded)\\.?$/i.test(rawMsg.trim())) return;',
   '    var rawStack = errObj && typeof errObj.stack === "string" ? errObj.stack : undefined;',
   '    postRuntimeError("error", rawMsg, event && event.lineno, event && event.colno, rawStack);',
   '  });',
