@@ -9,13 +9,10 @@ import type {
   TokenUsageOverview,
   TokenUsageOverviewQuery,
 } from '@deepseek-ai/dsh-avenlo-companion/types'
-import { TOKEN_USAGE_NS, en, zh } from './locales.ts'
+import { LazyTokenUsagePage } from '../memory-lazy-panels.tsx'
+import { TOKEN_USAGE_NS, TOKEN_USAGE_PANEL_ID, en, zh } from './locales.ts'
 import { TokenUsageIcon } from './TokenUsageIcon.tsx'
-import {
-  TOKEN_USAGE_PANEL_ID,
-  TokenUsagePage,
-  type TokenUsagePageInjected,
-} from './TokenUsagePage.tsx'
+import type { TokenUsagePageInjected } from './TokenUsagePage.tsx'
 
 interface TokenUsageRemoteClient {
   getOverview(
@@ -112,7 +109,7 @@ export function registerTokenUsageUi(ctx: Context): void {
     key: TOKEN_USAGE_PANEL_ID,
     locale: TOKEN_USAGE_NS,
     inject: (): TokenUsagePageInjected => createTokenUsageInjected(ctx),
-  }, TokenUsagePage))
+  }, LazyTokenUsagePage))
 
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
     name: 'sidebar.panellist',

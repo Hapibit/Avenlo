@@ -63,7 +63,7 @@ const FILE_FORMAT_OPTIONS: readonly KnowledgeFileFormat[] = [
   'text',
 ]
 
-function citation(hit: KnowledgeSearchHit, t: PropsLocale<typeof NS>['t']): string {
+function citation(hit: KnowledgeSearchHit, ordinal: number, t: PropsLocale<typeof NS>['t']): string {
   const location = [hit.section]
   if (hit.page !== undefined) location.push(t('resultPage', {
     page: hit.endPage !== undefined && hit.endPage > hit.page ? `${hit.page}–${hit.endPage}` : hit.page,
@@ -74,7 +74,7 @@ function citation(hit: KnowledgeSearchHit, t: PropsLocale<typeof NS>['t']): stri
       : `${hit.startLine}–${hit.endLine}`
     location.push(t('resultLines', { range }))
   }
-  if (hit.source !== undefined && location.filter(Boolean).length === 0) location.push(t('ragflowCitation', { id: hit.source.chunkId }))
+  if (hit.source !== undefined && location.filter(Boolean).length === 0) location.push(t('ragflowCitation', { index: ordinal }))
   return location.filter(Boolean).join(' · ')
 }
 
@@ -152,6 +152,20 @@ export function KnowledgeIndexSearch({
   const highlightedSegmentsByHit = useMemo(
     () => visibleHits.map(hit => tokenizeSearchHighlight(hit.snippet, activeQuery)),
     [visibleHits, activeQuery],
+  )
+  const expandedExcerptSegments = useMemo(() => {
+    if (expandedHitKey === null) return null
+    const hit = visibleHits.find(
+      (item, index) => `${item.path}:${item.page ?? ''}:${item.startLine ?? ''}:${index}` === expandedHitKey,
+    )
+    if (hit === undefined) return null
+    return tokenizeSearchHighlight(hit.snippet.replace(/\r\n?/gu, '\n').trim(), activeQuery)
+  }, [visibleHits, expandedHitKey, activeQuery])
+  const verifiedCitations = useMemo(
+    () => (renderOriginal === undefined
+      ? []
+      : verifiedPdfCitations(result, citationWorkspaceId ?? targetId, targetLibraryId)),
+    [renderOriginal, result, citationWorkspaceId, targetId, targetLibraryId],
   )
 
   const clearCopyFeedback = (): void => {
@@ -544,7 +558,7 @@ export function KnowledgeIndexSearch({
           <ol className={css.searchHits}>
             {visibleHits.map((hit, index) => {
               const hitKey = `${hit.path}:${hit.page ?? ''}:${hit.startLine ?? ''}:${index}`
-              const locationText = citation(hit, t)
+              const locationText = citation(hit, index + 1, t)
               const relevance = describeRelevanceScore(hit.score)
               const relevanceLabel = relevance === null
                 ? null
@@ -559,10 +573,14 @@ export function KnowledgeIndexSearch({
               const isExpanded = expandedHitKey === hitKey
               const isAskApplied = draftAppliedHitKey === `${hitKey}:ask`
               const isNoteApplied = draftAppliedHitKey === `${hitKey}:note`
-              const excerptLines = hit.snippet.replace(/\r\n?/gu, '\n').trim()
+              const drawerSegments = expandedExcerptSegments ?? segments
               const codePreview = isCodeLikePath(hit.path)
               return (
-                <li key={hitKey} className={css.ocrItem}>
+                <li
+                  key={hitKey}
+                  className={css.ocrItem}
+                  {...(hit.source === undefined ? {} : { 'data-chunk-id': hit.source.chunkId })}
+                >
                   <div className={css.searchHitHeader}>
                     <code className={css.searchHitPath}>{hit.path}</code>
                     <div className={css.searchHitControls}>
@@ -667,7 +685,7 @@ export function KnowledgeIndexSearch({
                       {codePreview ? (
                         <pre className={css.excerptCode}>
                           <code>
-                            {tokenizeSearchHighlight(excerptLines, activeQuery).map((segment, segIndex) => (
+                            {drawerSegments.map((segment, segIndex) => (
                               segment.matched
                                 ? <mark key={segIndex} className={css.searchMark}>{segment.text}</mark>
                                 : <Fragment key={segIndex}>{segment.text}</Fragment>
@@ -676,7 +694,7 @@ export function KnowledgeIndexSearch({
                         </pre>
                       ) : (
                         <div className={css.excerptProse}>
-                          {tokenizeSearchHighlight(excerptLines, activeQuery).map((segment, segIndex) => (
+                          {drawerSegments.map((segment, segIndex) => (
                             segment.matched
                               ? <mark key={segIndex} className={css.searchMark}>{segment.text}</mark>
                               : <Fragment key={segIndex}>{segment.text}</Fragment>
@@ -723,7 +741,7 @@ export function KnowledgeIndexSearch({
         </>)}
       {renderOriginal !== undefined && (
         <KnowledgeCitations
-          citations={verifiedPdfCitations(result, citationWorkspaceId ?? targetId, targetLibraryId)}
+          citations={verifiedCitations}
           renderOriginal={renderOriginal}
           {...(prefillDraft === undefined ? {} : { prefillDraft })}
           {...(onAskCurrentPage === undefined ? {} : { onAskCurrentPage })}

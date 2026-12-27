@@ -1,5 +1,5 @@
 /** Sidebar launcher for Settings, API key setup, Help, Feedback, and About Avenlo. */
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useMemo, useRef, useState, type ChangeEvent } from 'react'
 import {
   Button,
   Checkbox,
@@ -188,9 +188,42 @@ export function SupportMenu({
     }
   }, [openSettings])
 
-  const diagnosticsPreview = activeModal === 'feedback' && includeDiagnostics
-    ? buildDiagnosticsBlock(t, activeLocale)
-    : ''
+  const diagnosticsPreview = useMemo(
+    () => (activeModal === 'feedback' && includeDiagnostics ? buildDiagnosticsBlock(t, activeLocale) : ''),
+    [activeLocale, activeModal, includeDiagnostics, t],
+  )
+
+  const menuItems = useMemo(() => [
+    {
+      id: 'settings',
+      label: t('settings'),
+      icon: <IconSettingsOutlineMedium size={16} />,
+      ...(settingsShortcut === undefined ? {} : { shortcut: settingsShortcut }),
+    },
+    {
+      id: 'help',
+      label: t('help'),
+      icon: <IconQuestionOutlineMedium size={16} />,
+    },
+    {
+      id: 'feedback',
+      label: t('feedback'),
+      icon: <IconPaperPlaneOutlineMedium size={16} />,
+    },
+    {
+      id: 'about',
+      label: t('about'),
+      icon: <IconInfoOutlineMedium size={16} />,
+    },
+  ], [settingsShortcut, t])
+
+  const handleToggleMenu = useCallback((): void => {
+    setMenuOpen(value => !value)
+  }, [])
+
+  const handleFeedbackChange = useCallback((event: ChangeEvent<HTMLTextAreaElement>): void => {
+    setFeedbackDraft(event.target.value)
+  }, [])
 
   return (
     <div className={css.root}>
@@ -220,35 +253,13 @@ export function SupportMenu({
             aria-label={t('trigger')}
             aria-haspopup="menu"
             aria-expanded={menuOpen}
-            onClick={() => { setMenuOpen(value => !value) }}
+            onClick={handleToggleMenu}
           >
             <IconSettingsOutlineMedium size={16} />
             {wide && <span className={css.label}>{t('trigger')}</span>}
           </button>
         )}
-        items={[
-          {
-            id: 'settings',
-            label: t('settings'),
-            icon: <IconSettingsOutlineMedium size={16} />,
-            ...(settingsShortcut === undefined ? {} : { shortcut: settingsShortcut }),
-          },
-          {
-            id: 'help',
-            label: t('help'),
-            icon: <IconQuestionOutlineMedium size={16} />,
-          },
-          {
-            id: 'feedback',
-            label: t('feedback'),
-            icon: <IconPaperPlaneOutlineMedium size={16} />,
-          },
-          {
-            id: 'about',
-            label: t('about'),
-            icon: <IconInfoOutlineMedium size={16} />,
-          },
-        ]}
+        items={menuItems}
         onClose={handleMenuClose}
         onSelect={handleMenuSelect}
       />
@@ -316,7 +327,7 @@ export function SupportMenu({
             aria-label={t('feedbackTextareaAria')}
             placeholder={t('feedbackPlaceholder')}
             value={feedbackDraft}
-            onChange={(event) => { setFeedbackDraft(event.target.value) }}
+            onChange={handleFeedbackChange}
           />
           <Checkbox
             checked={includeDiagnostics}

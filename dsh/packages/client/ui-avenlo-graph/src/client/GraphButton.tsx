@@ -4,7 +4,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type * as React from 'react'
 import type { GraphKey } from './locales.ts'
 import { GraphIcon } from './GraphIcon.tsx'
-import css from './GraphTab.module.css'
+import css from './GraphTrigger.module.css'
 
 export interface GraphButtonInjected {
   openGraph: () => void

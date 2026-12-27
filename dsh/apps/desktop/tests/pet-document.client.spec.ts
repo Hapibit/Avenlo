@@ -6520,3 +6520,36 @@ it('P1/P2: syncs live locale (zh -> en -> zh) to mounted pet-todo & pet-bubble-h
     document.documentElement.lang = prevLang
   }
 })
+
+it('OPT-R6: syncs data-menu-open/data-panel-open on #pet-root, keeps pet.css selectors keyed, and defines --avenlo-card-shadow in design-platform.css', async () => {
+  const petCss = readFileSync(new FileURL('../src/client/pet.css', import.meta.url), 'utf8')
+  expect(petCss).not.toMatch(/^\*\s*\{/mu)
+  expect(petCss).not.toContain(':has(')
+  expect(petCss).toContain('#pet-root[data-menu-open="true"] .pet-dock')
+  expect(petCss).toContain('#pet-root[data-panel-open="true"] .pet-dock')
+
+  const themeCss = readFileSync(new FileURL('../../../packages/client/ui-theme/src/styles/design-platform.css', import.meta.url), 'utf8')
+  expect(themeCss).toContain('--avenlo-card-shadow: 0 2px 8px rgba(20, 30, 45, 0.045);')
+  expect(themeCss).toContain('--avenlo-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);')
+
+  const { container, dispatch } = await activated()
+  expect(container.dataset.menuOpen).toBeUndefined()
+  expect(container.dataset.panelOpen).toBeUndefined()
+
+  openMenu(container)
+  expect(container.dataset.menuOpen).toBe('true')
+  expect(container.dataset.panelOpen).toBeUndefined()
+
+  clickMenu(container, '[data-pet-chat-item]')
+  expect(container.dataset.menuOpen).toBeUndefined()
+  expect(container.dataset.panelOpen).toBe('true')
+
+  container.querySelector<HTMLButtonElement>('[data-pet-chat]')!.click()
+  expect(container.dataset.panelOpen).toBeUndefined()
+
+  container.querySelector<HTMLButtonElement>('[data-pet-call]')!.click()
+  expect(container.dataset.panelOpen).toBe('true')
+
+  dispatch({ type: 'notice', generation: 1, text: '通话已结束', call: 'ended' })
+  expect(container.dataset.panelOpen).toBeUndefined()
+})

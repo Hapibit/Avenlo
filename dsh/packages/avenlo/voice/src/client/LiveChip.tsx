@@ -1,5 +1,5 @@
 import type * as React from 'react'
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { memo, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { isLiveFailureKind } from '../kinds.js'
@@ -35,6 +35,58 @@ export interface LiveChipBaseProps extends PropsLocale<'liveVoice'> {
 const noopSubscribe = (): (() => void) => () => {}
 const falseSnapshot = (): boolean => false
 
+interface LiveChipDiscreteState {
+  readonly phase: LiveClientState['phase']
+  readonly muted: boolean
+  readonly silent: boolean | undefined
+  readonly stage: string | undefined
+  readonly replyTextOnly: boolean | undefined
+  readonly mediaWarning: string | undefined
+  readonly error: string | undefined
+  readonly errorKind: LiveClientState['errorKind']
+  readonly errorCode: LiveClientState['errorCode']
+  readonly errorOwner: LiveClientState['errorOwner']
+  readonly microphoneBlocked: boolean | undefined
+  readonly provider: LiveClientState['provider']
+  readonly status: LiveClientState['status']
+}
+
+function selectDiscreteChipState(raw: LiveClientState, prev: LiveChipDiscreteState | null): LiveChipDiscreteState {
+  if (
+    prev !== null
+    && prev.phase === raw.phase
+    && prev.muted === raw.muted
+    && prev.silent === raw.silent
+    && prev.stage === raw.stage
+    && prev.replyTextOnly === raw.replyTextOnly
+    && prev.mediaWarning === raw.mediaWarning
+    && prev.error === raw.error
+    && prev.errorKind === raw.errorKind
+    && prev.errorCode === raw.errorCode
+    && prev.errorOwner === raw.errorOwner
+    && prev.microphoneBlocked === raw.microphoneBlocked
+    && prev.provider === raw.provider
+    && prev.status === raw.status
+  ) {
+    return prev
+  }
+  return {
+    phase: raw.phase,
+    muted: raw.muted,
+    silent: raw.silent,
+    stage: raw.stage,
+    replyTextOnly: raw.replyTextOnly,
+    mediaWarning: raw.mediaWarning,
+    error: raw.error,
+    errorKind: raw.errorKind,
+    errorCode: raw.errorCode,
+    errorOwner: raw.errorOwner,
+    microphoneBlocked: raw.microphoneBlocked,
+    provider: raw.provider,
+    status: raw.status,
+  }
+}
+
 /**
  * Renders call actions and status for the Session owning the Composer.
  * @param props - Owning Session, its voice provider, and localized labels.
@@ -48,8 +100,13 @@ export function LiveChip({
   t,
 }: LiveChipBaseProps): React.JSX.Element {
   const live = liveOf(sessionId)
+  const discreteSnapshotRef = useRef<LiveChipDiscreteState | null>(null)
   const subscribe = useCallback((listener: () => void) => live.subscribe(listener), [live])
-  const getSnapshot = useCallback(() => live.snapshot, [live])
+  const getSnapshot = useCallback((): LiveChipDiscreteState => {
+    const next = selectDiscreteChipState(live.snapshot, discreteSnapshotRef.current)
+    discreteSnapshotRef.current = next
+    return next
+  }, [live])
   const state = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
   const globalSkydiveActive = useSyncExternalStore(
     subscribeActivity ?? noopSubscribe,
@@ -175,18 +232,13 @@ export function LiveChip({
           aria-keyshortcuts={active ? 'Escape' : undefined}
           onClick={() => { void (active ? live.stop() : startCall(live)) }}
         >
-          {active ? <CallOrb phase={state.phase} energy={state.phase === 'speaking' ? state.outputLevel : state.inputLevel} /> : <IdleGlyph />}
+          {active ? <LiveChipOrb live={live} phase={state.phase} /> : <IdleGlyph />}
         </button>
       </Tooltip>
 
       <span className={css.announcedStatus} role="status">{active && error === undefined ? status : ''}</span>
       {textOnlyNotice !== undefined && error === undefined && (
         <span className={css.replyNoticeMessage} aria-hidden="true">{textOnlyNotice}</span>
-      )}
-      {error !== undefined && (
-        <Tooltip label={error} side="top" portal>
-          <span className={css.errorNoticeMessage} role="alert">{error}</span>
-        </Tooltip>
       )}
       {active && (
         <Tooltip label={muteLabel} side="top" portal>
@@ -223,39 +275,62 @@ export function LiveChip({
           {t('action.resumeAudio')}
         </button>
       )}
-      {!active && error !== undefined && (
-        <>
-          <button type="button" className={css.callAction} disabled={retryingStop} onClick={() => { void onRetry() }}>
-            {t('action.retry')}
-          </button>
-          <button
-            type="button"
-            className={css.callAction}
-            onClick={() => { setRetryStopError(undefined); live.dismissError() }}
-          >
-            {t('action.dismiss')}
-          </button>
-        </>
-      )}
-      {error !== undefined && state.microphoneBlocked && (
-        <details className={css.microphoneDetails}>
-          <summary className={css.callAction} tabIndex={0}>{t('recovery.help')}</summary>
-          <MicrophoneRecovery hostIssue={state.status?.microphone} t={t} />
-        </details>
+      {error !== undefined && (
+        <div className={css.errorPopover} data-live-voice-error-popover="">
+          <div className={css.errorPopoverBody}>
+            <span className={css.errorDot} aria-hidden="true" />
+            <span className={css.errorNoticeMessage} role="alert">{error}</span>
+          </div>
+          {!active && (
+            <div className={css.errorPopoverActions}>
+              <button type="button" className={css.callAction} disabled={retryingStop} onClick={() => { void onRetry() }}>
+                {t('action.retry')}
+              </button>
+              <button
+                type="button"
+                className={css.callAction}
+                onClick={() => {
+                  setRetryStopError(undefined)
+                  live.dismissError()
+                }}
+              >
+                {t('action.dismiss')}
+              </button>
+            </div>
+          )}
+          {state.microphoneBlocked && (
+            <details className={css.microphoneDetails}>
+              <summary className={css.callAction} tabIndex={0}>{t('recovery.help')}</summary>
+              <MicrophoneRecovery hostIssue={state.status?.microphone} t={t} />
+            </details>
+          )}
+        </div>
       )}
     </div>
   )
 }
 
-function CallOrb({ phase, energy: rawEnergy }: { phase: LiveClientState['phase']; energy: number }): React.JSX.Element {
-  const energy = Math.min(1, Math.max(0, Number.isFinite(rawEnergy) ? rawEnergy : 0))
+const LiveChipOrb = memo(function LiveChipOrb({
+  live,
+  phase,
+}: {
+  readonly live: LiveChipSession
+  readonly phase: LiveClientState['phase']
+}): React.JSX.Element {
+  const subscribe = useCallback((listener: () => void) => live.subscribe(listener), [live])
+  const getEnergy = useCallback((): number => {
+    const snap = live.snapshot
+    const raw = snap.phase === 'speaking' ? snap.outputLevel : snap.inputLevel
+    return Math.min(1, Math.max(0, Number.isFinite(raw) ? raw : 0))
+  }, [live])
+  const energy = useSyncExternalStore(subscribe, getEnergy, getEnergy)
   const style: React.CSSProperties & { '--orb-energy': string } = { '--orb-energy': energy.toFixed(3) }
   return (
     <span className={css.inlineOrb} data-live-voice-orb="" data-phase={phase} aria-hidden="true" style={style}>
       <FluidVoiceOrb phase={phase} energy={energy} size={20} />
     </span>
   )
-}
+})
 
 function IdleGlyph(): React.JSX.Element {
   return (
@@ -285,7 +360,10 @@ const ERROR_MESSAGE_PATTERNS: readonly (readonly [RegExp, LiveVoiceKey])[] = [
   [/microphone|audio|media/i, 'error.friendly.media'],
 ]
 
-function errorLine(state: LiveClientState, t: LiveChipBaseProps['t']): string {
+function errorLine(
+  state: Pick<LiveClientState, 'error' | 'errorKind' | 'errorCode' | 'provider' | 'status'>,
+  t: LiveChipBaseProps['t'],
+): string {
   const message = state.error ?? ''
   const provider = state.provider ?? state.status?.provider?.kind
   if (state.errorCode !== undefined) {

@@ -346,14 +346,18 @@ body {
   --dsw-specific-sidebar-nav-item-hover: rgba(25, 37, 54, 0.035);
   --dsw-specific-tip: rgb(248, 249, 251);
   /* Settings cards and wells share the workspace surface scale. */
+  --dsw-alias-settings-canvas-fill: var(--dsw-alias-bg-document-preview);
   --dsw-alias-settings-card-fill: var(--dsw-alias-bg-layer-1);
   --dsw-alias-settings-card-stroke: var(--dsw-alias-border-l1);
+  --dsw-alias-settings-well-fill: rgb(240, 242, 245);
   --dsw-alias-settings-input-fill: rgb(255, 255, 255);
   --dsw-alias-settings-input-stroke: rgba(20, 30, 45, 0.13);
   --dsw-alias-switch-track-off: rgb(209, 209, 214);
   --dsw-alias-switch-track-on: rgb(0, 113, 227);
   --dsw-alias-switch-thumb-off: rgb(255, 255, 255);
   --dsw-alias-switch-thumb-on: rgb(255, 255, 255);
+  --avenlo-meter-track: rgb(232, 235, 240);
+  --avenlo-card-shadow: 0 2px 8px rgba(20, 30, 45, 0.045);
   --avenlo-outline-button-shadow:
     inset 0 0.5px 0 rgba(255, 255, 255, 0.72),
     0 1px 2px rgba(0, 0, 0, 0.055),
@@ -520,8 +524,10 @@ body[data-ds-dark-theme] {
   --dsw-specific-sidebar-nav-item-active: rgb(46, 48, 54);
   --dsw-specific-sidebar-nav-item-hover: rgba(255, 255, 255, 0.06);
   --dsw-specific-tip: var(--dsw-alias-bg-layer-3);
+  --dsw-alias-settings-canvas-fill: var(--dsw-alias-bg-document-preview);
   --dsw-alias-settings-card-fill: var(--dsw-alias-bg-layer-1);
   --dsw-alias-settings-card-stroke: var(--dsw-alias-border-l1);
+  --dsw-alias-settings-well-fill: rgb(32, 33, 36);
   --dsw-alias-settings-input-fill: rgb(40, 41, 45);
   --dsw-alias-settings-input-stroke: rgba(255, 255, 255, 0.14);
   --dsw-alias-switch-track-off: rgb(62, 62, 66);
@@ -540,6 +546,8 @@ body[data-ds-dark-theme] {
   --avenlo-hue-copper: rgb(220, 153, 113);
   --avenlo-hue-slate: rgb(157, 174, 214);
   --avenlo-hue-tangerine: rgb(255, 152, 82);
+  --avenlo-meter-track: rgb(62, 63, 67);
+  --avenlo-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
   --avenlo-outline-button-shadow:
     inset 0 0.5px 0 rgba(255, 255, 255, 0.08),
     0 1px 3px rgba(0, 0, 0, 0.32);

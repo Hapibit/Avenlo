@@ -47,6 +47,69 @@ function destinationFolder(entry: PetOrganizedEntry): string {
   return folders.at(-1) || entry.category
 }
 
+let shortSameYearFmt: Intl.DateTimeFormat | null | undefined
+let shortOtherYearFmt: Intl.DateTimeFormat | null | undefined
+let fullFmt: Intl.DateTimeFormat | null | undefined
+let cachedCurrentYear = -1
+let cachedCurrentYearStart = 0
+let cachedCurrentYearEnd = 0
+
+function getCurrentYear(): number {
+  const now = Date.now()
+  if (now < cachedCurrentYearStart || now >= cachedCurrentYearEnd) {
+    const current = new Date(now)
+    cachedCurrentYear = current.getFullYear()
+    cachedCurrentYearStart = new Date(cachedCurrentYear, 0, 1).getTime()
+    cachedCurrentYearEnd = new Date(cachedCurrentYear + 1, 0, 1).getTime()
+  }
+  return cachedCurrentYear
+}
+
+function getLedgerFormatters(): {
+  readonly shortSameYear: Intl.DateTimeFormat
+  readonly shortOtherYear: Intl.DateTimeFormat
+  readonly full: Intl.DateTimeFormat
+} | null {
+  if (shortSameYearFmt === undefined) {
+    try {
+      shortSameYearFmt = new Intl.DateTimeFormat(undefined, {
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      })
+      shortOtherYearFmt = new Intl.DateTimeFormat(undefined, {
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      })
+      fullFmt = new Intl.DateTimeFormat(undefined, {
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      })
+    } catch {
+      shortSameYearFmt = null
+      shortOtherYearFmt = null
+      fullFmt = null
+    }
+  }
+  if (!shortSameYearFmt || !shortOtherYearFmt || !fullFmt) return null
+  return {
+    shortSameYear: shortSameYearFmt,
+    shortOtherYear: shortOtherYearFmt,
+    full: fullFmt,
+  }
+}
+
 function formatLedgerTimestamp(timestamp: number): {
   readonly iso: string
   readonly short: string
@@ -56,26 +119,14 @@ function formatLedgerTimestamp(timestamp: number): {
   const date = new Date(timestamp)
   if (Number.isNaN(date.getTime())) return null
   const iso = date.toISOString()
-  const nowYear = new Date().getFullYear()
-  const includeYear = date.getFullYear() !== nowYear
+  const includeYear = date.getFullYear() !== getCurrentYear()
+  const formatters = getLedgerFormatters()
+  if (formatters === null) {
+    return { iso, short: iso.slice(0, 16).replace('T', ' '), full: iso }
+  }
   try {
-    const short = new Intl.DateTimeFormat(undefined, {
-      ...(includeYear ? { year: 'numeric' } : {}),
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    }).format(date)
-    const full = new Intl.DateTimeFormat(undefined, {
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: false,
-    }).format(date)
+    const short = (includeYear ? formatters.shortOtherYear : formatters.shortSameYear).format(date)
+    const full = formatters.full.format(date)
     return { iso, short, full }
   } catch {
     return { iso, short: iso.slice(0, 16).replace('T', ' '), full: iso }

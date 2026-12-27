@@ -1,4 +1,4 @@
-/* Appearance cards share one row or stack together, based on row width. */
+/* Appearance segmented selector: stays 3-column across desktop and compact widths. */
 
 .group {
   container: appearance / inline-size;
@@ -20,13 +20,10 @@
 .cubeRow {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-}
-
-@container appearance (max-width: 359px) {
-  .cubeRow {
-    grid-template-columns: minmax(0, 1fr);
-  }
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-settings-well-fill);
 }
 
 .themeCube {
@@ -37,24 +34,52 @@
   align-items: center;
   justify-content: center;
   gap: 4px;
-  padding: 20px 12px;
+  padding: 16px 12px;
   border: 0.5px solid transparent;
-  border-radius: var(--dsw-radius-xl);
-  background: var(--dsw-alias-bg-module-platform);
+  border-radius: var(--dsw-radius-md);
+  background: transparent;
   font: inherit;
   font-size: 14px;
   line-height: 22px;
-  color: var(--dsw-alias-label-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  color: var(--dsw-alias-label-secondary);
   cursor: pointer;
 }
 
 @media (hover: hover) {
   .themeCube:hover:not(.selected) {
     background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
   }
 }
 
+.themeCube:focus-visible {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -2px;
+}
+
 .selected {
-  background: var(--dsw-alias-appearance-selected-fill);
-  border-color: var(--dsw-alias-appearance-selected-border);
+  background: var(--dsw-alias-bg-layer-3);
+  border-color: var(--dsw-alias-border-l2);
+  box-shadow: var(--avenlo-card-shadow);
+  color: var(--dsw-alias-label-primary);
+  font-weight: 500;
+}
+
+@container appearance (max-width: 359px) {
+  .cubeRow {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
+    padding: 3px;
+    border-radius: var(--dsw-radius-md);
+  }
+
+  .themeCube {
+    min-height: 58px;
+    padding: 10px 6px;
+    border-radius: var(--dsw-radius-sm);
+    font-size: 12px;
+    line-height: 16px;
+  }
 }

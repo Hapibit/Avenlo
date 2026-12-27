@@ -6,8 +6,25 @@ import { mountKnowledgeUi } from './mount.ts'
 export { inject, mountKnowledgeUi } from './mount.ts'
 export { KnowledgeEntry, summarizeWorkspacePath } from './KnowledgeEntry.tsx'
 export type { KnowledgeEntryProps } from './KnowledgeEntry.tsx'
-export { KnowledgeSettings } from './KnowledgeSettingsPage.tsx'
-export type { KnowledgeSettingsProps } from './KnowledgeSettingsPage.tsx'
+export { KnowledgeFileRows } from './KnowledgeFileRows.tsx'
+export type { KnowledgeFileRowsProps } from './KnowledgeFileRows.tsx'
+export {
+  KNOWLEDGE_TOOLVIEW_ENTRIES,
+  KnowledgeOutlineToolView,
+  KnowledgeReadToolView,
+  KnowledgeSearchToolView,
+  KnowledgeStatusToolView,
+  KnowledgeSyncToolView,
+} from './knowledge-toolviews.tsx'
+export type { KnowledgeToolViewProps } from './knowledge-toolviews.tsx'
+export {
+  KNOWLEDGE_TOOLVIEW_NS,
+  knowledgeToolviewEn,
+  knowledgeToolviewZh,
+} from './knowledge-toolview-locales.ts'
+export type { KnowledgeToolviewKey } from './knowledge-toolview-locales.ts'
+export { KnowledgeSettings } from './KnowledgeSettingsLazy.tsx'
+export type { KnowledgeSettingsProps } from './KnowledgeSettingsLazy.tsx'
 export { NS, en, zh } from './locales.ts'
 export type { KnowledgeUiKey } from './locales.ts'
 export {

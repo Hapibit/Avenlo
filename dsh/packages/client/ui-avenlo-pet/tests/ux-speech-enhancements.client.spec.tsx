@@ -5,7 +5,7 @@ import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts
 import type { PetDesktopEvent } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { isAutoplayBlockedError, splitSpeechSegments } from '../src/client/desktop-bridge-speech.ts'
-import { clampWebSize } from '../src/client/web-pet-carrier-layout.ts'
+import { clampWebSize, resolveBubblePlacement } from '../src/client/web-pet-carrier-layout.ts'
 import { createBrowserPetCarrier, type BrowserPetCarrier } from '../src/client/web-pet-carrier.ts'
 import { NS, zh } from '../src/client/locales.ts'
 import { PetPage } from '../src/client/PetPage.tsx'
@@ -156,11 +156,32 @@ describe('UX enhancements: speech chunking, autoplay detection, web carrier ergo
       }))
       const replayBtn = bubble.querySelector<HTMLButtonElement>('[data-pet-speech-replay]')
       expect(replayBtn).not.toBeNull()
+      expect(replayBtn?.textContent).toBe(zh.webSpeechReplay)
       replayBtn?.click()
       expect(events).toContainEqual(expect.objectContaining({
         type: 'bubble-action',
         actionId: 'replay-speech',
       }))
+
+      // Autoplay-blocked interactive notice with replay-speech action never renders a duplicate replay bar button
+      await carrier.notice({
+        petId: 'avenlo-pet',
+        generation: 1,
+        text: '早安呀，点我听语音！',
+        priority: 'interactive',
+        actions: [{ id: 'replay-speech', label: zh.webSpeechClickToPlay, primary: true }],
+        ownerToken,
+      })
+      window.dispatchEvent(new CustomEvent('avenlo:pet-speech-phase', {
+        detail: { petId: 'avenlo-pet', generation: 1, phase: 'idle', canReplay: true },
+      }))
+      expect(bubble.querySelectorAll('[data-pet-bubble-action="replay-speech"]')).toHaveLength(1)
+      expect(bubble.querySelector('[data-pet-speech-replay]')).toBeNull()
+
+      const styleSheet = document.getElementById('avenlo-web-pet-styles')?.textContent ?? ''
+      expect(styleSheet).toContain('padding: 12px 36px 12px 14px;')
+      expect(styleSheet).toMatch(/\.avenlo-web-pet-bubble-speech-status\s*\{[^}]*font-size:\s*12px;/u)
+      expect(styleSheet).toMatch(/\.avenlo-web-pet-btn\.avenlo-web-pet-bubble-speech-btn\s*\{[^}]*font-size:\s*12px;/u)
 
       // Close button dismisses bubble cleanly
       bubble.querySelector<HTMLButtonElement>('[data-pet-bubble-close]')?.click()
@@ -262,6 +283,49 @@ describe('UX enhancements: speech chunking, autoplay detection, web carrier ergo
     }
   })
 
+  it('anchors side-left bubbles tightly to the visible sprite edge and falls back to above when side-left crowds the composer', () => {
+    const mkRect = (left: number, top: number, width: number, height: number): DOMRect => ({
+      x: left,
+      y: top,
+      left,
+      top,
+      right: left + width,
+      bottom: top + height,
+      width,
+      height,
+      toJSON: () => ({}),
+    })
+    // Root wrapper is 260px wide, visible sprite hitbox sits inset inside it (54px from root left edge)
+    const rootRect = mkRect(996, 530, 260, 226)
+    const spriteRect = mkRect(1050, 544, 152, 168)
+    // Composer sits above the pet's above-bubble area, leaving clean clearance to the left of the sprite
+    const composerAbove = mkRect(280, 380, 720, 140)
+    const sideChoice = resolveBubblePlacement({
+      rootRect,
+      spriteRect,
+      composerRect: composerAbove,
+      bubbleWidth: 240,
+      bubbleHeight: 96,
+      viewportWidth: 1280,
+    })
+    expect(sideChoice.placement).toBe('side-left')
+    // Right edge of bubble sits 14px left of spriteRect.left (1050), i.e. rootRect.right - 1050 + 14 = 220px
+    expect(sideChoice.sideRightPx).toBe(220)
+
+    // Composer extends downward so side-left would crowd within the 16px buffer -> falls back to above (undefined)
+    const composerCrowdingSide = mkRect(280, 520, 740, 160)
+    const aboveFallback = resolveBubblePlacement({
+      rootRect: mkRect(996, 560, 260, 196),
+      spriteRect: mkRect(1050, 574, 152, 150),
+      composerRect: composerCrowdingSide,
+      bubbleWidth: 240,
+      bubbleHeight: 96,
+      viewportWidth: 1280,
+    })
+    expect(aboveFallback.placement).toBeUndefined()
+    expect(aboveFallback.sideRightPx).toBeUndefined()
+  })
+
   it('displays Desktop-only badges on desktop interaction and global notification cards in Web carrier mode', () => {
     const view = petFixture()
     const props = createTestPetPageProps(view, {
@@ -271,5 +335,10 @@ describe('UX enhancements: speech chunking, autoplay detection, web carrier ergo
     })
     render(<PetPage {...props} />)
     expect(screen.getAllByText(zh.webDesktopOnlyBadge).length).toBeGreaterThanOrEqual(2)
+    expect(screen.getByText('px')).toBeTruthy()
+    expect(screen.getByRole('switch', { name: zh.proactiveChatFeature })).toBeTruthy()
+    expect(screen.getByRole('switch', { name: zh.proactiveVoiceEnabled })).toBeTruthy()
+    expect(screen.getByRole('switch', { name: zh.whisperFeature })).toBeTruthy()
+    expect(screen.getByRole('switch', { name: zh.voiceBroadcast })).toBeTruthy()
   })
 })

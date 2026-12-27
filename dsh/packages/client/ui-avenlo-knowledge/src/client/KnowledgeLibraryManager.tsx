@@ -1,5 +1,5 @@
 /** Independent named library shelf & multi-library workspace binding controls for RAGLite settings. */
-import { useCallback, useEffect, useRef, useState, type JSX } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from 'react'
 import type { KnowledgeLibrarySummary, WorkspaceLibraryBinding } from '@deepseek-ai/dsh-avenlo-knowledge/types'
 import { SelectMenu, isImeComposing, type SelectMenuOption } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives/client'
@@ -251,22 +251,36 @@ export function KnowledgeLibraryManager({
     })
   }, [libraries, reload, runAction])
 
-  const displayLibraryName = (name: string): string =>
-    name === 'default-workspace' ? t('libraryDefaultName') : name
+  const displayLibraryName = useCallback(
+    (name: string): string => (name === 'default-workspace' ? t('libraryDefaultName') : name),
+    [t],
+  )
 
-  const attachedIds = new Set(binding?.attachedLibraryIds ?? [])
-  const defaultSelectOptions: readonly SelectMenuOption[] = (binding?.attachedLibraryIds ?? [])
-    .map((id) => {
-      const lib = catalog.find(item => item.id === id)
-      return lib === undefined ? null : { value: lib.id, label: displayLibraryName(lib.name) }
-    })
-    .filter((item): item is SelectMenuOption => item !== null)
+  const attachedIds = useMemo(
+    () => new Set(binding?.attachedLibraryIds ?? []),
+    [binding?.attachedLibraryIds],
+  )
+  const catalogById = useMemo(
+    () => new Map(catalog.map(item => [item.id, item])),
+    [catalog],
+  )
+  const defaultSelectOptions = useMemo<readonly SelectMenuOption[]>(() => {
+    const ids = binding?.attachedLibraryIds ?? []
+    const options: SelectMenuOption[] = []
+    for (const id of ids) {
+      const lib = catalogById.get(id)
+      if (lib !== undefined) {
+        options.push({ value: lib.id, label: displayLibraryName(lib.name) })
+      }
+    }
+    return options
+  }, [binding?.attachedLibraryIds, catalogById, displayLibraryName])
 
-  const manageOptions: readonly SelectMenuOption[] = catalog.map(lib => ({
-    value: lib.id,
-    label: displayLibraryName(lib.name),
-  }))
-  const inspected = catalog.find(item => item.id === selectedLibraryId) ?? null
+  const manageOptions = useMemo<readonly SelectMenuOption[]>(
+    () => catalog.map(lib => ({ value: lib.id, label: displayLibraryName(lib.name) })),
+    [catalog, displayLibraryName],
+  )
+  const inspected = selectedLibraryId === null ? null : (catalogById.get(selectedLibraryId) ?? null)
 
   const handleManageSelect = useCallback((nextId: string) => {
     setRenamingId(null)

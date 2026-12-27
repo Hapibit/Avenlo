@@ -13,6 +13,7 @@ import type { PetActionMeta } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { PetKey } from './locales.ts'
 import { chooseEvent, chooseExplainReactionAction } from './schedule.ts'
 import { randomUUID } from './uuid.ts'
+import { resolveBubblePlacement } from './web-pet-carrier-layout.ts'
 
 /** Localized copy dictionary keyed by `PetKey`. */
 export type PetCopy = Record<PetKey, string>
@@ -114,6 +115,7 @@ export interface WebPetBubbleController {
   hideSpeechCaption(captionId: string): void
   setSpeechPhase(phase: 'preparing' | 'speaking' | 'idle', text?: string, canReplay?: boolean): void
   showWork(state: ActiveWorkState, task: string | null): void
+  syncPlacement(): void
   hide(): void
   hideIfKind(kind: string): void
   clearPendingTodoConfirms(): void
@@ -161,71 +163,32 @@ export function createPetBubbleController(host: WebPetBubbleHost): WebPetBubbleC
   const syncBubblePlacement = (): void => {
     const parent = bubble.parentElement
     if (parent === null) return
-    const rect = parent.getBoundingClientRect()
-    delete bubble.dataset.align
-    if (rect.height <= 0 || rect.width <= 0) {
-      delete bubble.dataset.placement
-      return
-    }
-    const vw = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1280
-    const bubbleW = bubble.offsetWidth > 0 ? bubble.offsetWidth : 280
-    const bubbleH = bubble.offsetHeight > 0 ? bubble.offsetHeight : 108
-    if (rect.top < 120) {
-      bubble.dataset.placement = 'below'
+    const spriteEl = parent.querySelector<HTMLElement>('.avenlo-web-pet-hitbox')
+      ?? parent.querySelector<HTMLElement>('.avenlo-web-pet-stage')
+    const composer = typeof document !== 'undefined'
+      ? document.querySelector<HTMLElement>('[data-composer-card]')
+      : null
+    const resolved = resolveBubblePlacement({
+      rootRect: parent.getBoundingClientRect(),
+      spriteRect: spriteEl?.getBoundingClientRect(),
+      composerRect: composer?.getBoundingClientRect(),
+      bubbleWidth: bubble.offsetWidth > 0 ? bubble.offsetWidth : 280,
+      bubbleHeight: bubble.offsetHeight > 0 ? bubble.offsetHeight : 108,
+      viewportWidth: typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1280,
+    })
+    if (resolved.placement !== undefined) bubble.dataset.placement = resolved.placement
+    else delete bubble.dataset.placement
+    if (resolved.align !== undefined) bubble.dataset.align = resolved.align
+    else delete bubble.dataset.align
+    if (resolved.sideRightPx !== undefined) {
+      bubble.style.setProperty('--avenlo-bubble-side-right', `${String(resolved.sideRightPx)}px`)
     } else {
-      let placeSide: 'side-left' | 'side-right' | undefined
-      if (vw > 640 && typeof document !== 'undefined') {
-        const composer = document.querySelector<HTMLElement>('[data-composer-card]')
-        if (composer !== null) {
-          const cRect = composer.getBoundingClientRect()
-          if (cRect.width > 0 && cRect.height > 0) {
-            const centerX = rect.left + rect.width / 2
-            const aboveLeft = centerX - bubbleW / 2
-            const aboveRight = centerX + bubbleW / 2
-            const aboveBottom = rect.top - 10
-            const aboveTop = aboveBottom - bubbleH
-            const hitsComposerAbove = aboveLeft < cRect.right + 10
-              && aboveRight > cRect.left - 10
-              && aboveTop < cRect.bottom + 10
-              && aboveBottom > cRect.top - 10
-            if (hitsComposerAbove) {
-              const sideTop = rect.top + 12
-              const sideBottom = sideTop + bubbleH
-              const roomLeft = rect.left - bubbleW - 14 >= 12
-              const roomRight = vw - rect.right - bubbleW - 14 >= 12
-              const leftHitsComposer = (rect.left - 10) > cRect.left - 8
-                && (rect.left - 10 - bubbleW) < cRect.right + 8
-                && sideTop < cRect.bottom + 8
-                && sideBottom > cRect.top - 8
-              const rightHitsComposer = (rect.right + 10 + bubbleW) > cRect.left - 8
-                && (rect.right + 10) < cRect.right + 8
-                && sideTop < cRect.bottom + 8
-                && sideBottom > cRect.top - 8
-              const preferLeft = centerX >= vw / 2
-              if (preferLeft && roomLeft && !leftHitsComposer) {
-                placeSide = 'side-left'
-              } else if (!preferLeft && roomRight && !rightHitsComposer) {
-                placeSide = 'side-right'
-              } else if (roomLeft && !leftHitsComposer) {
-                placeSide = 'side-left'
-              } else if (roomRight && !rightHitsComposer) {
-                placeSide = 'side-right'
-              }
-            }
-          }
-        }
-      }
-      if (placeSide !== undefined) {
-        bubble.dataset.placement = placeSide
-        return
-      }
-      delete bubble.dataset.placement
+      bubble.style.removeProperty('--avenlo-bubble-side-right')
     }
-    const centerX = rect.left + rect.width / 2
-    if (centerX + bubbleW / 2 > vw - 12) {
-      bubble.dataset.align = 'right'
-    } else if (centerX - bubbleW / 2 < 12) {
-      bubble.dataset.align = 'left'
+    if (resolved.sideLeftPx !== undefined) {
+      bubble.style.setProperty('--avenlo-bubble-side-left', `${String(resolved.sideLeftPx)}px`)
+    } else {
+      bubble.style.removeProperty('--avenlo-bubble-side-left')
     }
   }
 
@@ -278,7 +241,12 @@ export function createPetBubbleController(host: WebPetBubbleHost): WebPetBubbleC
   const renderSpeechBar = (phase: 'preparing' | 'speaking' | 'idle', canReplay: boolean): void => {
     removeSpeechBar()
     if (bubble.dataset.visible !== 'true') return
-    if (phase === 'idle' && (!canReplay || bubble.dataset.kind === 'call' || bubble.dataset.kind === 'work')) return
+    if (phase === 'idle' && (
+      !canReplay
+      || bubble.dataset.kind === 'call'
+      || bubble.dataset.kind === 'work'
+      || bubble.querySelector('[data-pet-bubble-action="replay-speech"]') !== null
+    )) return
     const bar = document.createElement('div')
     bar.className = 'avenlo-web-pet-bubble-speechbar'
     bar.dataset.petSpeechBar = phase
@@ -371,6 +339,8 @@ export function createPetBubbleController(host: WebPetBubbleHost): WebPetBubbleC
     delete bubble.dataset.workState
     delete bubble.dataset.placement
     delete bubble.dataset.align
+    bubble.style.removeProperty('--avenlo-bubble-side-right')
+    bubble.style.removeProperty('--avenlo-bubble-side-left')
   }
 
   const armBubbleTimer = (durationMs: number): void => {
@@ -994,6 +964,7 @@ export function createPetBubbleController(host: WebPetBubbleHost): WebPetBubbleC
       }
     },
     showWork,
+    syncPlacement: syncBubblePlacement,
     hide,
     hideIfKind(kind) {
       if (bubble.dataset.kind === kind) hide()

@@ -205,6 +205,7 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
       if (disposed) return
       for (const slot of slots.values()) {
         if (!slot.dragging && slot.motionKind === 'idle') layout.syncSlotLayout(slot)
+        if (slot.bubbleCtrl.element.dataset.visible === 'true') slot.bubbleCtrl.syncPlacement()
       }
     },
   )
@@ -302,7 +303,12 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
 
   const onWindowResize = (): void => {
     layout.syncRightbarObservers()
-    if (!disposed) for (const slot of slots.values()) layout.syncSlotLayout(slot)
+    if (!disposed) {
+      for (const slot of slots.values()) {
+        layout.syncSlotLayout(slot)
+        if (slot.bubbleCtrl.element.dataset.visible === 'true') slot.bubbleCtrl.syncPlacement()
+      }
+    }
   }
   window.addEventListener('resize', onWindowResize)
 

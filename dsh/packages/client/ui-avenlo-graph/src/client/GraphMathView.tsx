@@ -9,12 +9,21 @@ import {
   type MathPlotSpec,
 } from './math-plot-core.ts'
 import { MathInlineText } from './MathInlineText.tsx'
-import { zh } from './locales.ts'
+import { getMathViewLabels } from './view-labels.ts'
 import css from './GraphMathView.module.css'
 
 const VIEW_W = 284
 const VIEW_H = 186
 const DEFAULT_PALETTE = ['var(--math-curve-a)', 'var(--math-curve-b)', 'var(--math-curve-c)', 'var(--math-curve-d)']
+
+function parseRgbLuminance(cssColor: string): number | undefined {
+  const match = /rgba?\(\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)/u.exec(cssColor)
+  if (match === null) return undefined
+  const r = Number(match[1]) / 255
+  const g = Number(match[2]) / 255
+  const b = Number(match[3]) / 255
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b
+}
 
 function toSvgCoords(x: number, y: number, xRange: readonly [number, number], yRange: readonly [number, number]): [number, number] {
   const [xMin, xMax] = xRange
@@ -58,6 +67,15 @@ function Surface3DCanvas({
     const ctx = canvas.getContext('2d')
     if (ctx === null) return
     ctx.clearRect(0, 0, VIEW_W, VIEW_H)
+    const computed = typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+      ? window.getComputedStyle(canvas)
+      : undefined
+    const bgLuminance = computed !== undefined ? parseRgbLuminance(computed.backgroundColor) : undefined
+    const isDarkSurface = bgLuminance !== undefined && bgLuminance < 0.45
+    const facetLightness = isDarkSurface ? 58 : 48
+    const wireStroke = computed !== undefined && computed.color !== ''
+      ? computed.color
+      : 'rgba(128, 128, 128, 0.28)'
     for (const quad of projected.quads) {
       const [p0, p1, p2, p3] = quad.points
       if (!p0 || !p1 || !p2 || !p3) continue
@@ -68,15 +86,16 @@ function Surface3DCanvas({
       ctx.lineTo(p2.x, p2.y)
       ctx.lineTo(p3.x, p3.y)
       ctx.closePath()
-      ctx.fillStyle = `hsla(${String(hue)}, 78%, 54%, 0.78)`
+      ctx.fillStyle = `hsla(${String(hue)}, 74%, ${String(facetLightness)}%, 0.78)`
       ctx.fill()
-      ctx.strokeStyle = 'rgba(255,255,255,0.22)'
+      ctx.strokeStyle = wireStroke
       ctx.lineWidth = 0.6
       ctx.stroke()
     }
   }, [projected])
 
-  const zRangeText = zh.mathSurfaceZRange
+  const mathLabels = getMathViewLabels()
+  const zRangeText = mathLabels.surfaceZRange()
     .replace('{min}', projected.zMin.toFixed(2))
     .replace('{max}', projected.zMax.toFixed(2))
   return (
@@ -110,7 +129,7 @@ function Surface3DCanvas({
       />
       <div className={css.metaRow}>
         <span className={css.badge}>{zRangeText}</span>
-        <span className={css.badge}>{zh.dragOrbit3d}</span>
+        <span className={css.badge}>{mathLabels.dragOrbit3d()}</span>
       </div>
     </div>
   )
@@ -215,6 +234,7 @@ export function GraphMathView({ spec }: { readonly spec: MathPlotSpec }): React.
     return pts.join(' ')
   }, [spec.integral, xRange, yRange, yMin, yMax, sliderValues])
 
+  const mathLabels = getMathViewLabels()
   return (
     <div className={`nodrag nopan ${css.root}`} data-avenlo-math-plot={spec.mode}>
       {spec.formula !== undefined && (
@@ -231,7 +251,7 @@ export function GraphMathView({ spec }: { readonly spec: MathPlotSpec }): React.
             viewBox={`0 0 ${String(VIEW_W)} ${String(VIEW_H)}`}
             className={css.svgCanvas}
             role="img"
-            aria-label={spec.title ?? spec.formula ?? zh.mathPlotAria}
+            aria-label={spec.title ?? spec.formula ?? mathLabels.plotAria()}
           >
             {/* Ghost & warped 2x2 matrix grid */}
             {spec.matrix2d !== undefined && (() => {
@@ -420,7 +440,7 @@ export function GraphMathView({ spec }: { readonly spec: MathPlotSpec }): React.
 
       {(tangentStats !== undefined || integralArea !== undefined || distributionOut !== undefined) && (() => {
         const tangentText = tangentStats !== undefined && Number.isFinite(tangentStats.slope)
-          ? zh.mathTangentReadout
+          ? mathLabels.tangentReadout()
             .replace('{x0}', tangentX0.toFixed(2))
             .replace('{slope}', tangentStats.slope.toFixed(2))
           : undefined
@@ -428,7 +448,7 @@ export function GraphMathView({ spec }: { readonly spec: MathPlotSpec }): React.
           ? `∫=${integralArea.toFixed(3)}`
           : undefined
         const probText = distributionOut !== undefined
-          ? zh.mathProbReadout.replace('{pct}', (distributionOut.shadedArea * 100).toFixed(1))
+          ? mathLabels.probReadout().replace('{pct}', (distributionOut.shadedArea * 100).toFixed(1))
           : undefined
         return (
           <div className={css.metaRow}>
@@ -443,7 +463,7 @@ export function GraphMathView({ spec }: { readonly spec: MathPlotSpec }): React.
         <div className={css.sliders}>
           {spec.tangent !== undefined && (
             <label className={css.sliderRow}>
-              <span className={css.sliderLabel}>{zh.mathTangentVar}</span>
+              <span className={css.sliderLabel}>{mathLabels.tangentVar()}</span>
               <input
                 type="range"
                 className={css.sliderInput}

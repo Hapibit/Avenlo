@@ -13,7 +13,6 @@ import {
   IconTrashOutlineRegular,
   Input,
   Modal,
-  Tag,
   Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { ActionMenu } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
@@ -474,40 +473,45 @@ export function LifePane({
       }
     })
   }, [autoDirty, autoEnabled, lifeSettingsDirty, onConfigureAutoSchedule, onLife, onRefresh, run, selectedSessionId, settingsDraft, t])
+  const achievedMilestoneCount = useMemo(
+    () => resolvedMilestones.filter(item => item.achieved).length,
+    [resolvedMilestones],
+  )
+  const candidateSessions = useMemo<readonly CompanionRootSessionOption[]>(() => {
+    const seenIds = new Set<string>()
+    const rawCandidates: { id: string; label: string }[] = []
+    const shortTemplate = t('lifeAutoScheduleShortSession')
+    const addCandidate = (id: string | undefined, label: string): void => {
+      const trimmed = typeof id === 'string' ? id.trim() : ''
+      if (trimmed.length === 0 || seenIds.has(trimmed)) return
+      seenIds.add(trimmed)
+      rawCandidates.push({ id: trimmed, label })
+    }
+    for (const item of sessionOptions ?? []) {
+      if (item.live !== false) {
+        addCandidate(item.id, formatFriendlySessionLabel(item.id, item.label, shortTemplate))
+      }
+    }
+    if (actionIsLive) {
+      addCandidate(trimmedAction, t('lifeAutoScheduleCurrentSession').replace('{id}', () => shortSessionTag(trimmedAction)))
+    }
+    if (committedSessionId.length > 0) {
+      addCandidate(committedSessionId, t('lifeAutoScheduleBoundSession').replace('{id}', () => shortSessionTag(committedSessionId)))
+    }
+    const labelCounts = new Map<string, number>()
+    for (const item of rawCandidates) {
+      labelCounts.set(item.label, (labelCounts.get(item.label) ?? 0) + 1)
+    }
+    return rawCandidates.map(item => (
+      (labelCounts.get(item.label) ?? 0) > 1
+        ? { id: item.id, label: `${item.label} · #${shortSessionTag(item.id)}` }
+        : item
+    ))
+  }, [actionIsLive, committedSessionId, sessionOptions, t, trimmedAction])
   if (!life) return null
   const settings = { ...life.settings, ...settingsDraft }
   const generationDisabled = disabled || !canGenerate || !date
-  const achievedMilestoneCount = resolvedMilestones.filter(item => item.achieved).length
   const selectId = `${autoControlId}-auto-schedule-session`
-  const seenIds = new Set<string>()
-  const rawCandidates: { id: string; label: string }[] = []
-  const shortTemplate = t('lifeAutoScheduleShortSession')
-  const addCandidate = (id: string | undefined, label: string): void => {
-    const trimmed = typeof id === 'string' ? id.trim() : ''
-    if (trimmed.length === 0 || seenIds.has(trimmed)) return
-    seenIds.add(trimmed)
-    rawCandidates.push({ id: trimmed, label })
-  }
-  for (const item of sessionOptions ?? []) {
-    if (item.live !== false) {
-      addCandidate(item.id, formatFriendlySessionLabel(item.id, item.label, shortTemplate))
-    }
-  }
-  if (actionIsLive) {
-    addCandidate(trimmedAction, t('lifeAutoScheduleCurrentSession').replace('{id}', () => shortSessionTag(trimmedAction)))
-  }
-  if (committedSessionId.length > 0) {
-    addCandidate(committedSessionId, t('lifeAutoScheduleBoundSession').replace('{id}', () => shortSessionTag(committedSessionId)))
-  }
-  const labelCounts = new Map<string, number>()
-  for (const item of rawCandidates) {
-    labelCounts.set(item.label, (labelCounts.get(item.label) ?? 0) + 1)
-  }
-  const candidateSessions: CompanionRootSessionOption[] = rawCandidates.map(item => (
-    (labelCounts.get(item.label) ?? 0) > 1
-      ? { id: item.id, label: `${item.label} · #${shortSessionTag(item.id)}` }
-      : item
-  ))
   const editing = Boolean(diary || review)
   const filterLabel = translateDiary(diaryLocale, 'diaryFilterLabel')
   const searchVisible = searchOpen && diaryEntries.length > 0
@@ -623,7 +627,7 @@ export function LifePane({
       {shownDiaries.length > 0 && <ol className={css.journalList} aria-label={t('lifeJournalDiariesSection')}>
         {shownDiaries.map(entry => <li key={entry.id}>
           <article>
-            <header className={css.journalHead}>
+            <header className={css.journalHead} data-has-tools={inlineTools ? 'true' : undefined}>
               <div className={css.entryTitle}>
                 <time dateTime={entry.date}>{readableDate(entry.date)}</time>
                 {entry.moodLabel && <h3>{entry.moodLabel}</h3>}
@@ -697,9 +701,9 @@ export function LifePane({
           {life.promises.map(item => (
             <li key={item.id} className={css.promiseRow} data-status={item.status}>
               <div className={css.promiseMain}>
-                <Tag tone={item.status === 'done' ? 'success' : item.status === 'missed' ? 'warning' : 'neutral'}>
+                <span className={css.promiseStatusReadout} data-status={item.status}>
                   {t(item.status === 'pending' ? 'lifePending' : item.status === 'done' ? 'lifeDone' : 'lifeMissed')}
-                </Tag>
+                </span>
                 <span>{item.text}</span>
                 {item.dueAt > 0 && (
                   <span className={css.note}>{t('lifePromiseDueAt').replace('{time}', () => new Date(item.dueAt).toLocaleString())}</span>
@@ -728,7 +732,7 @@ export function LifePane({
     </HomeCard>
     {resolvedMilestones.length > 0 && <HomeCard
       title={t('lifeMilestonesTitle')}
-      extra={<Tag tone="neutral">{achievedMilestoneCount} / {resolvedMilestones.length}</Tag>}
+      extra={<span className={css.inlineStatusReadout}>{achievedMilestoneCount} / {resolvedMilestones.length}</span>}
     >
       <ol className={css.milestoneGrid}>
         {resolvedMilestones.map(milestone => (
@@ -761,9 +765,9 @@ export function LifePane({
       title={t('lifeSettingsTitle')}
       unsaved={anySettingsDirty ? t('lifeUnsavedChanges') : undefined}
       status={
-        <Tag tone={committedAutoEnabled ? 'success' : 'neutral'}>
+        <span className={css.inlineStatusReadout} data-status={committedAutoEnabled ? 'active' : 'manual'}>
           {t(committedAutoEnabled ? 'lifeAutoScheduleActiveBadge' : 'lifeManualOnly')}
-        </Tag>
+        </span>
       }
     >
       <div className={css.toggleGrid}>
@@ -819,7 +823,7 @@ export function LifePane({
           {t(hasScheduler ? 'lifeAutoSchedulePausedHint' : 'lifeNoSchedulerHint')}
         </p>
       )}
-      <section className={css.editor} aria-label={t('lifeAutoScheduleTitle')}>
+      <section className={css.settingsSubSection} aria-label={t('lifeAutoScheduleTitle')}>
         <div className={css.sectionHead}>
           <h3>{t('lifeAutoScheduleTitle')}</h3>
         </div>

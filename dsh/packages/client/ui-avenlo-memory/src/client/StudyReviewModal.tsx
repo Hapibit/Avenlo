@@ -76,7 +76,7 @@ export function StudyReviewModal({
   onClose,
   onCompleted,
 }: StudyReviewModalProps): React.JSX.Element {
-  const [queue, setQueue] = useState<readonly MemoryDueStudyReviewItem[]>([])
+  const [queue, setQueue] = useState<readonly MemoryDueStudyReviewItem[]>(() => (open ? items : []))
   const [currentIndex, setCurrentIndex] = useState(0)
   const [revealed, setRevealed] = useState(false)
   const [submitting, setSubmitting] = useState(false)
@@ -85,7 +85,7 @@ export function StudyReviewModal({
   const [finished, setFinished] = useState(false)
   const [errorDetail, setErrorDetail] = useState<string | null>(null)
   const opControllerRef = useRef<AbortController | null>(null)
-  const wasOpenRef = useRef(false)
+  const wasOpenRef = useRef(open)
 
   useEffect(() => {
     if (open && !wasOpenRef.current) {

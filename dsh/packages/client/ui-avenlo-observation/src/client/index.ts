@@ -22,8 +22,12 @@ export type {
 } from './ObservationSettingsPage.tsx'
 export { ObservationSkillsPanel } from './ObservationSkillsPanel.tsx'
 export type { ObservationSkillsPanelProps } from './ObservationSkillsPanel.tsx'
+export { OBSERVATION_TOOLVIEW_NAMES, ObservationToolView } from './observation-toolviews.tsx'
+export type { ObservationToolName, ObservationToolUseDisclosure, ObservationToolViewProps } from './observation-toolviews.tsx'
 export { NS, en, zh } from './locales.ts'
 export type { ObservationUiKey } from './locales.ts'
+export { toolViewEn, toolViewZh } from './observation-toolview-locales.ts'
+export type { ObservationToolViewKey } from './observation-toolview-locales.ts'
 export { unwrapObservationRemote } from './remote.ts'
 export type {
   ObservationCapsuleInjected,

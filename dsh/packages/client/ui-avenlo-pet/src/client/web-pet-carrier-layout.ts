@@ -9,6 +9,109 @@ export const DOCK_FOOTPRINT_WIDTH = 260
 
 const RIGHTBAR_AVOID_GAP = 12
 const LEFTBAR_AVOID_GAP = 16
+const COMPOSER_AVOID_MARGIN = 16
+const SIDE_BUBBLE_GAP = 14
+
+/** Resolved bubble placement relative to the pet wrapper and visible sprite bounds. */
+export interface BubblePlacementResult {
+  readonly placement: 'below' | 'side-left' | 'side-right' | undefined
+  readonly align: 'left' | 'right' | undefined
+  readonly sideRightPx: number | undefined
+  readonly sideLeftPx: number | undefined
+}
+
+/**
+ * Compute bubble placement (`above` default, `below` near top edge, or `side-left`/`side-right`
+ * anchored tightly to the visible pet sprite edge) while keeping a 16px buffer from the composer.
+ * @param params Measured wrapper, visible sprite, optional composer, bubble, and viewport bounds.
+ * @returns Placement, horizontal alignment, and sprite-anchored side offsets in CSS pixels.
+ */
+export function resolveBubblePlacement(params: {
+  readonly rootRect: DOMRect
+  readonly spriteRect: DOMRect | undefined
+  readonly composerRect: DOMRect | undefined
+  readonly bubbleWidth: number
+  readonly bubbleHeight: number
+  readonly viewportWidth: number
+}): BubblePlacementResult {
+  const { rootRect, spriteRect, composerRect, bubbleWidth, bubbleHeight, viewportWidth } = params
+  if (rootRect.height <= 0 || rootRect.width <= 0) {
+    return { placement: undefined, align: undefined, sideRightPx: undefined, sideLeftPx: undefined }
+  }
+  const anchorRect = spriteRect !== undefined && spriteRect.width > 0 && spriteRect.height > 0
+    ? spriteRect
+    : rootRect
+  const centerX = rootRect.left + rootRect.width / 2
+  let align: 'left' | 'right' | undefined
+  if (centerX + bubbleWidth / 2 > viewportWidth - 12) {
+    align = 'right'
+  } else if (centerX - bubbleWidth / 2 < 12) {
+    align = 'left'
+  }
+  if (rootRect.top < 120) {
+    return { placement: 'below', align, sideRightPx: undefined, sideLeftPx: undefined }
+  }
+  if (viewportWidth > 640 && composerRect !== undefined && composerRect.width > 0 && composerRect.height > 0) {
+    const aboveLeft = align === 'right'
+      ? rootRect.right - bubbleWidth
+      : align === 'left'
+        ? rootRect.left
+        : centerX - bubbleWidth / 2
+    const aboveRight = aboveLeft + bubbleWidth
+    const aboveBottom = rootRect.top - 10
+    const aboveTop = aboveBottom - bubbleHeight
+    const hitsComposerAbove = aboveLeft < composerRect.right + COMPOSER_AVOID_MARGIN
+      && aboveRight > composerRect.left - COMPOSER_AVOID_MARGIN
+      && aboveTop < composerRect.bottom + COMPOSER_AVOID_MARGIN
+      && aboveBottom > composerRect.top - COMPOSER_AVOID_MARGIN
+    if (hitsComposerAbove) {
+      const sideTop = rootRect.top + 12
+      const sideBottom = sideTop + bubbleHeight
+      const sideLeftRightEdge = anchorRect.left - SIDE_BUBBLE_GAP
+      const sideLeftLeftEdge = sideLeftRightEdge - bubbleWidth
+      const sideRightLeftEdge = anchorRect.right + SIDE_BUBBLE_GAP
+      const sideRightRightEdge = sideRightLeftEdge + bubbleWidth
+      const roomLeft = sideLeftLeftEdge >= 12
+      const roomRight = sideRightRightEdge <= viewportWidth - 12
+      const leftHitsComposer = sideLeftRightEdge > composerRect.left - COMPOSER_AVOID_MARGIN
+        && sideLeftLeftEdge < composerRect.right + COMPOSER_AVOID_MARGIN
+        && sideTop < composerRect.bottom + COMPOSER_AVOID_MARGIN
+        && sideBottom > composerRect.top - COMPOSER_AVOID_MARGIN
+      const rightHitsComposer = sideRightRightEdge > composerRect.left - COMPOSER_AVOID_MARGIN
+        && sideRightLeftEdge < composerRect.right + COMPOSER_AVOID_MARGIN
+        && sideTop < composerRect.bottom + COMPOSER_AVOID_MARGIN
+        && sideBottom > composerRect.top - COMPOSER_AVOID_MARGIN
+      const preferLeft = centerX >= viewportWidth / 2
+      let sidePlacement: 'side-left' | 'side-right' | undefined
+      if (preferLeft && roomLeft && !leftHitsComposer) {
+        sidePlacement = 'side-left'
+      } else if (!preferLeft && roomRight && !rightHitsComposer) {
+        sidePlacement = 'side-right'
+      } else if (roomLeft && !leftHitsComposer) {
+        sidePlacement = 'side-left'
+      } else if (roomRight && !rightHitsComposer) {
+        sidePlacement = 'side-right'
+      }
+      if (sidePlacement === 'side-left') {
+        return {
+          placement: 'side-left',
+          align: undefined,
+          sideRightPx: Math.max(0, Math.round(rootRect.right - anchorRect.left + SIDE_BUBBLE_GAP)),
+          sideLeftPx: undefined,
+        }
+      }
+      if (sidePlacement === 'side-right') {
+        return {
+          placement: 'side-right',
+          align: undefined,
+          sideRightPx: undefined,
+          sideLeftPx: Math.max(0, Math.round(anchorRect.right - rootRect.left + SIDE_BUBBLE_GAP)),
+        }
+      }
+    }
+  }
+  return { placement: undefined, align, sideRightPx: undefined, sideLeftPx: undefined }
+}
 
 /**
  * Whether the current window viewport matches compact mobile layout rules.
@@ -320,10 +423,10 @@ export function createWebPetLayoutController(
     const footprintH = size + 44
     const petLeft = isLeft ? anchorXOffset : vw - anchorXOffset - footprintW
     const petRight = petLeft + footprintW
-    if (petRight <= rect.left - 8 || petLeft >= rect.right + 8) return baseBottom
+    if (petRight <= rect.left - COMPOSER_AVOID_MARGIN || petLeft >= rect.right + COMPOSER_AVOID_MARGIN) return baseBottom
     const baseTop = vh - footprintH - baseBottom
     const baseBottomEdge = vh - baseBottom
-    if (baseBottomEdge <= rect.top - 8 || baseTop >= rect.bottom + 8) return baseBottom
+    if (baseBottomEdge <= rect.top - COMPOSER_AVOID_MARGIN || baseTop >= rect.bottom + COMPOSER_AVOID_MARGIN) return baseBottom
     if (rect.bottom < vh - 120) {
       const belowStageFit = Math.floor(vh - rect.bottom - size - 12)
       if (belowStageFit >= 16) return Math.min(baseBottom, belowStageFit)
@@ -358,8 +461,8 @@ export function createWebPetLayoutController(
           const footprintW = isCompactMobileViewport() ? size : Math.max(size, DOCK_FOOTPRINT_WIDTH)
           const petLeft = window.innerWidth - effectiveRight - footprintW
           const petRight = petLeft + footprintW
-          const overlapsComposer = petLeft < rect.right + 8 && petRight > rect.left - 8
-          const canRelocateLeftCleanly = leftSidebarWidth <= 0 || effectiveLeft + footprintW <= rect.left - 8
+          const overlapsComposer = petLeft < rect.right + COMPOSER_AVOID_MARGIN && petRight > rect.left - COMPOSER_AVOID_MARGIN
+          const canRelocateLeftCleanly = leftSidebarWidth <= 0 || effectiveLeft + footprintW <= rect.left - COMPOSER_AVOID_MARGIN
           if (overlapsComposer && canRelocateLeftCleanly) {
             squeezedByRightbar = true
           } else if (overlapsComposer) {

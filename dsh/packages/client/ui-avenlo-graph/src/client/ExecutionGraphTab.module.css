@@ -482,11 +482,92 @@
   min-width: 0;
 }
 
+.drawerBlockHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
 .drawerBlockLabel {
   color: var(--dsw-alias-label-secondary);
   font-size: 12px;
   font-weight: 600;
   line-height: 16px;
+}
+
+.drawerCopyBtn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  min-block-size: 24px;
+  padding: 2px 7px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-xs);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.drawerCopyBtn[data-copied='true'] {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 45%, var(--dsw-alias-border-l2));
+  color: var(--exec-ink-success);
+}
+
+.drawerFold {
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-layer-2);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.drawerFoldSummary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  cursor: pointer;
+  list-style: none;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 16px;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.drawerFoldPreview {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-primary);
+  font-family: var(--ds-font-family-code);
+  font-size: 12px;
+}
+
+.drawerFoldHint {
+  flex: none;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.drawerFold .drawerCode {
+  max-height: 220px;
+  border: 0;
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+  border-radius: 0;
 }
 
 .drawerCode {
@@ -522,7 +603,9 @@
 .nodeCard:focus-visible,
 .capsuleCard:focus-visible,
 .segmentFoldBtn:focus-visible,
-.drawerCloseBtn:focus-visible {
+.drawerCloseBtn:focus-visible,
+.drawerCopyBtn:focus-visible,
+.drawerFoldSummary:focus-visible {
   outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: -2px;
 }
@@ -530,14 +613,17 @@
 .foldAllBtn:focus-visible,
 .capsuleCard:focus-visible,
 .segmentFoldBtn:focus-visible,
-.drawerCloseBtn:focus-visible {
+.drawerCloseBtn:focus-visible,
+.drawerCopyBtn:focus-visible {
   outline-offset: 2px;
 }
 
 @media (hover: hover) and (pointer: fine) {
   .foldAllBtn:hover:not(:disabled),
   .segmentFoldBtn:hover,
-  .drawerCloseBtn:hover {
+  .drawerCloseBtn:hover,
+  .drawerCopyBtn:hover,
+  .drawerFoldSummary:hover {
     background: var(--dsw-alias-interactive-bg-hover);
     color: var(--dsw-alias-label-primary);
   }
@@ -554,6 +640,10 @@
     min-block-size: 40px;
   }
 
+  .drawerCopyBtn {
+    min-block-size: 40px;
+  }
+
   .drawerCloseBtn {
     min-inline-size: 40px;
     min-block-size: 40px;
@@ -565,7 +655,9 @@
   .capsuleCard,
   .foldAllBtn,
   .segmentFoldBtn,
-  .drawer {
+  .drawer,
+  .drawerCopyBtn,
+  .drawerFold {
     border: 1px solid CanvasText;
   }
 
@@ -580,7 +672,9 @@
   .nodeCard,
   .capsuleCard,
   .segmentFoldBtn,
-  .drawerCloseBtn {
+  .drawerCloseBtn,
+  .drawerCopyBtn,
+  .drawerFoldSummary {
     transition: background-color 120ms ease, color 120ms ease;
   }
 }

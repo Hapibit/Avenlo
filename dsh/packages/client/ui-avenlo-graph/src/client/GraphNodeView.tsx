@@ -4,45 +4,23 @@ import { memo, useCallback, useContext } from 'react'
 import type * as React from 'react'
 import { GraphCanvasActions } from './canvas-actions.ts'
 import {
+  nodeFlowHighlightClassOf,
+  useNodeFlowHighlightState,
+  type NodeFlowHighlightState,
+} from './flow-highlight-store.ts'
+import {
   formatSourceRef, linkedGraphOfData,
   type GraphNode, type GraphSourceRef, type NodeCertainty,
 } from './graph.ts'
-import { zh } from './locales.ts'
 import { useZoomTier } from './useZoomTier.ts'
+import { getNodeViewLabels, setNodeViewLabels, type NodeViewLabels } from './view-labels.ts'
 import { firstClauseOf, firstSentenceOf, ZoomText } from './ZoomText.tsx'
 import { SequenceView } from './SequenceView.tsx'
 import { GraphMathView } from './GraphMathView.tsx'
 import { MathInlineText } from './MathInlineText.tsx'
 import css from './GraphNodeView.module.css'
 
-/** Localized badge getters installed at plugin startup. */
-export interface NodeViewLabels {
-  verified: () => string
-  inferred: () => string
-  uncertain: () => string
-  sourcesCount: () => string
-  collapse: () => string
-  expand: () => string
-  subgraphBadge: () => string
-  openSubgraph: () => string
-}
-
-let nodeLabels: NodeViewLabels = {
-  verified: () => zh.certaintyVerified,
-  inferred: () => zh.certaintyInferred,
-  uncertain: () => zh.certaintyUncertain,
-  sourcesCount: () => zh.sourcesCountBadge,
-  collapse: () => zh.collapse,
-  expand: () => zh.expand,
-  subgraphBadge: () => zh.subgraphBadge,
-  openSubgraph: () => zh.openLinkedGraph,
-}
-
-/**
- * Install localized copy getters for certainty and source-citation badges.
- * @param next - Locale-bound getter map.
- */
-export function setNodeViewLabels(next: NodeViewLabels): void { nodeLabels = next }
+export { setNodeViewLabels, type NodeViewLabels }
 
 const GRAPHEME_SEGMENTER = typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
   ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
@@ -111,6 +89,7 @@ interface ShapeProps extends NodeMetaFields {
   label: string
   selected: boolean
   dragging: boolean
+  flowState: NodeFlowHighlightState
 }
 
 /** Centered shapes may carry a 12px second line. */
@@ -140,6 +119,7 @@ interface MemberRowsProps {
 }
 
 function certaintyText(certainty: NodeCertainty): string {
+  const nodeLabels = getNodeViewLabels()
   switch (certainty) {
     case 'verified': return nodeLabels.verified()
     case 'inferred': return nodeLabels.inferred()
@@ -183,6 +163,7 @@ function NodeMetaStrip({
 }: NodeMetaFields & { floating?: boolean }): React.JSX.Element | null {
   const count = sources?.length ?? 0
   if (count === 0 && certainty === undefined && childGraph === undefined) return null
+  const nodeLabels = getNodeViewLabels()
   const sourcesTooltip = count > 0
     ? (sources ?? []).map(item => `${item.label} (${formatSourceRef(item)})`).join('\n')
     : undefined
@@ -267,6 +248,7 @@ interface NodeFrameProps {
   className: string
   label: string
   dragging: boolean
+  flowState: NodeFlowHighlightState
   bodyClassName?: string | undefined
   beforeBody?: React.ReactNode
   leftHandleStyle?: React.CSSProperties | undefined
@@ -281,6 +263,7 @@ function NodeFrame({
   className,
   label,
   dragging,
+  flowState,
   bodyClassName,
   beforeBody,
   leftHandleStyle,
@@ -291,7 +274,11 @@ function NodeFrame({
   children,
 }: NodeFrameProps): React.JSX.Element {
   return (
-    <div className={className} data-graph-node={label}>
+    <div
+      className={`${className}${nodeFlowHighlightClassOf(flowState)}`}
+      data-graph-node={label}
+      data-flow-highlight={flowState}
+    >
       <Handle type="target" position={Position.Left} className={css.targetHandle ?? ''} style={leftHandleStyle} />
       {beforeBody}
       {bodyClassName === undefined ? (
@@ -385,13 +372,13 @@ function standardNodeClass(baseClass: string, certainty: NodeCertainty | undefin
 
 /** Process step, state bubble and start/end capsule: one centered label body. */
 function LabelledShape({
-  nodeId, shape, label, description, selected, dragging, sources, certainty, childGraph, onOpenChildGraph,
+  nodeId, shape, label, description, selected, dragging, flowState, sources, certainty, childGraph, onOpenChildGraph,
 }: LabelledShapeProps): React.JSX.Element {
   const showDescription = shape !== 'startend' && description !== ''
   const cls = standardNodeClass(`${css.shapeNode} ${CENTERED_SHAPE_CLASS[shape]}`, certainty, selected)
   const meta = { nodeId, sources, certainty, childGraph, onOpenChildGraph }
   return (
-    <NodeFrame className={cls} label={label} dragging={dragging} bodyClassName={css.shapeBody ?? ''} meta={meta}>
+    <NodeFrame className={cls} label={label} dragging={dragging} flowState={flowState} bodyClassName={css.shapeBody ?? ''} meta={meta}>
       <div className={css.shapeTitle} title={label}>{label}</div>
       {showDescription && <div className={css.shapeDescription} title={description}>{description}</div>}
     </NodeFrame>
@@ -400,7 +387,7 @@ function LabelledShape({
 
 /** Decision diamond: two clip-path layers draw the accent edge; the label stays upright. */
 function DecisionNode({
-  nodeId, label, selected, dragging, sources, certainty, childGraph, onOpenChildGraph,
+  nodeId, label, selected, dragging, flowState, sources, certainty, childGraph, onOpenChildGraph,
 }: ShapeProps): React.JSX.Element {
   const cls = `${css.decisionNode}${selected ? ` ${css.decisionSelected}` : ''}`
   const meta = { nodeId, sources, certainty, childGraph, onOpenChildGraph }
@@ -409,6 +396,7 @@ function DecisionNode({
       className={cls}
       label={label}
       dragging={dragging}
+      flowState={flowState}
       bodyClassName={css.decisionBody ?? ''}
       beforeBody={(
         <>
@@ -425,14 +413,14 @@ function DecisionNode({
 
 /** UML class card: tinted header, attribute section and method section. */
 function ClassNode({
-  nodeId, label, description, attributes, methods, selected, dragging, sources, certainty, childGraph, onOpenChildGraph,
+  nodeId, label, description, attributes, methods, selected, dragging, flowState, sources, certainty, childGraph, onOpenChildGraph,
 }: ClassShapeProps): React.JSX.Element {
   const attributeRows = memberRows(attributes)
   const methodRows = memberRows(methods)
   const cls = standardNodeClass(`${css.shapeNode} ${css.shapeClass}`, certainty, selected)
   const meta = { nodeId, sources, certainty, childGraph, onOpenChildGraph }
   return (
-    <NodeFrame className={cls} label={label} dragging={dragging} bodyClassName={css.memberBody ?? ''}>
+    <NodeFrame className={cls} label={label} dragging={dragging} flowState={flowState} bodyClassName={css.memberBody ?? ''}>
       <MemberClassHeader label={label} description={description} meta={meta} />
       {attributeRows.length > 0 && (
         <div className={css.classSection}>
@@ -450,13 +438,13 @@ function ClassNode({
 
 /** ER entity card: tinted header over monospace attribute rows. */
 function EntityNode({
-  nodeId, label, description, attributes, selected, dragging, sources, certainty, childGraph, onOpenChildGraph,
+  nodeId, label, description, attributes, selected, dragging, flowState, sources, certainty, childGraph, onOpenChildGraph,
 }: MemberShapeProps): React.JSX.Element {
   const rows = memberRows(attributes)
   const cls = standardNodeClass(`${css.shapeNode} ${css.shapeEntity}`, certainty, selected)
   const meta = { nodeId, sources, certainty, childGraph, onOpenChildGraph }
   return (
-    <NodeFrame className={cls} label={label} dragging={dragging} bodyClassName={css.memberBody ?? ''}>
+    <NodeFrame className={cls} label={label} dragging={dragging} flowState={flowState} bodyClassName={css.memberBody ?? ''}>
       <MemberClassHeader label={label} description={description} meta={meta} />
       {rows.length > 0 && <MemberRows members={rows} rowClassName={css.entityRow ?? ''} />}
     </NodeFrame>
@@ -465,7 +453,7 @@ function EntityNode({
 
 /** Use-case actor: a stick figure over its label, with no card chrome at all. */
 function ActorNode({
-  nodeId, label, selected, dragging, sources, certainty, childGraph, onOpenChildGraph,
+  nodeId, label, selected, dragging, flowState, sources, certainty, childGraph, onOpenChildGraph,
 }: ShapeProps): React.JSX.Element {
   const cls = `${css.actorNode}${selected ? ` ${css.actorSelected}` : ''}`
   const meta = { nodeId, sources, certainty, childGraph, onOpenChildGraph }
@@ -474,6 +462,7 @@ function ActorNode({
       className={cls}
       label={label}
       dragging={dragging}
+      flowState={flowState}
       bodyClassName={css.actorBody ?? ''}
       leftHandleStyle={{ left: '33%', top: '45%' }}
       rightHandleStyle={{ right: '33%', top: '45%' }}
@@ -505,13 +494,13 @@ function ActorNode({
 
 /** UML component: neutral card, top-right component icon and attribute rows. */
 function ComponentNode({
-  nodeId, label, description, attributes, selected, dragging, sources, certainty, childGraph, onOpenChildGraph,
+  nodeId, label, description, attributes, selected, dragging, flowState, sources, certainty, childGraph, onOpenChildGraph,
 }: MemberShapeProps): React.JSX.Element {
   const rows = memberRows(attributes)
   const cls = standardNodeClass(css.shapeComponent ?? '', certainty, selected)
   const meta = { nodeId, sources, certainty, childGraph, onOpenChildGraph }
   return (
-    <NodeFrame className={cls} label={label} dragging={dragging} bodyClassName={css.componentBody ?? ''} meta={meta}>
+    <NodeFrame className={cls} label={label} dragging={dragging} flowState={flowState} bodyClassName={css.componentBody ?? ''} meta={meta}>
       <div className={css.componentHeader}>
         <div className={css.componentTitle} title={label}>{label}</div>
         <svg
@@ -537,7 +526,7 @@ function ComponentNode({
 
 /** Database cylinder: full top lid ellipse over straight sides and a convex bottom arc. */
 function DatabaseNode({
-  nodeId, label, description, attributes, selected, dragging, sources, certainty, childGraph, onOpenChildGraph,
+  nodeId, label, description, attributes, selected, dragging, flowState, sources, certainty, childGraph, onOpenChildGraph,
 }: MemberShapeProps): React.JSX.Element {
   const rows = memberRows(attributes)
   const cls = `${css.databaseNode}${selected ? ` ${css.databaseSelected}` : ''}`
@@ -547,6 +536,7 @@ function DatabaseNode({
       className={cls}
       label={label}
       dragging={dragging}
+      flowState={flowState}
       bodyClassName={css.databaseBody ?? ''}
       leftHandleStyle={{ left: '2%', top: '52%' }}
       rightHandleStyle={{ right: '2%', top: '52%' }}
@@ -580,13 +570,13 @@ function DatabaseNode({
 
 /** Deployment server: crisp rack-mount chassis with top bezel vents and dual status LEDs. */
 function ServerNode({
-  nodeId, label, description, attributes, selected, dragging, sources, certainty, childGraph, onOpenChildGraph,
+  nodeId, label, description, attributes, selected, dragging, flowState, sources, certainty, childGraph, onOpenChildGraph,
 }: MemberShapeProps): React.JSX.Element {
   const rows = memberRows(attributes)
   const cls = standardNodeClass(`${css.shapeNode} ${css.serverNode}`, certainty, selected)
   const meta = { nodeId, sources, certainty, childGraph, onOpenChildGraph }
   return (
-    <NodeFrame className={cls} label={label} dragging={dragging} bodyClassName={css.serverBody ?? ''}>
+    <NodeFrame className={cls} label={label} dragging={dragging} flowState={flowState} bodyClassName={css.serverBody ?? ''}>
       <div className={css.serverTop} aria-hidden="true">
         <div className={css.serverVents}>
           <span className={css.serverVent} />
@@ -615,7 +605,7 @@ function ServerNode({
 
 /** Deployment cloud: rounded three-arc outline holding the centered label. */
 function CloudNode({
-  nodeId, label, description, attributes, selected, dragging, sources, certainty, childGraph, onOpenChildGraph,
+  nodeId, label, description, attributes, selected, dragging, flowState, sources, certainty, childGraph, onOpenChildGraph,
 }: MemberShapeProps): React.JSX.Element {
   const rows = memberRows(attributes)
   const cls = `${css.cloudNode}${selected ? ` ${css.cloudSelected}` : ''}`
@@ -625,6 +615,7 @@ function CloudNode({
       className={cls}
       label={label}
       dragging={dragging}
+      flowState={flowState}
       bodyClassName={css.cloudBody ?? ''}
       leftHandleStyle={{ left: '16%', top: '52%' }}
       rightHandleStyle={{ right: '14%', top: '52%' }}
@@ -652,7 +643,9 @@ function CloudNode({
 /** Display-only node card; data, selection and drag state arrive as props. */
 export const GraphNodeView = memo(function GraphNodeView({ id, data, selected, dragging }: NodeProps<GraphNode>): React.JSX.Element {
   const actions = useContext(GraphCanvasActions)
+  const flowState = useNodeFlowHighlightState(id)
   const tier = useZoomTier()
+  const nodeLabels = getNodeViewLabels()
   const collapsed = data.collapsed === true
   const collapseLabel = collapsed ? nodeLabels.expand() : nodeLabels.collapse()
   const description = data.description?.trim() ?? ''
@@ -691,6 +684,7 @@ export const GraphNodeView = memo(function GraphNodeView({ id, data, selected, d
         className={css.glyphShell ?? ''}
         label={label}
         dragging={dragging}
+        flowState={flowState}
         bodyClassName={css.glyphFrame ?? ''}
         leftHandleStyle={{ top: '50%', left: 'calc(50% - 56px)' }}
         rightHandleStyle={{ top: '50%', left: 'calc(50% + 56px)', right: 'auto' }}
@@ -709,7 +703,7 @@ export const GraphNodeView = memo(function GraphNodeView({ id, data, selected, d
     const plaqueShape = shape === 'card' ? '' : ` ${MAP_SHAPE_CLASS[shape] ?? ''}`
     const mapCls = standardNodeClass(`${css.mapNode}${plaqueShape}`, certainty, selected)
     return (
-      <NodeFrame className={mapCls} label={label} dragging={dragging} bodyClassName={css.mapBody ?? ''} meta={meta}>
+      <NodeFrame className={mapCls} label={label} dragging={dragging} flowState={flowState} bodyClassName={css.mapBody ?? ''} meta={meta}>
         {shape === 'decision' || badge !== undefined ? (
           <div className={css.mapHeading}>
             {shape === 'decision' ? <span className={css.mapDiamond} aria-hidden="true" /> : null}
@@ -725,7 +719,7 @@ export const GraphNodeView = memo(function GraphNodeView({ id, data, selected, d
   }
 
   if (shape !== 'card') {
-    const sharedShapeProps: ShapeProps = { ...meta, label, selected, dragging }
+    const sharedShapeProps: ShapeProps = { ...meta, label, selected, dragging, flowState }
     if (shape === 'process' || shape === 'state' || shape === 'startend' || shape === 'usecase') {
       return <LabelledShape {...sharedShapeProps} shape={shape} description={description} />
     }
@@ -744,7 +738,7 @@ export const GraphNodeView = memo(function GraphNodeView({ id, data, selected, d
   if (shape === 'sequence') {
     const seqCls = standardNodeClass(css.shapeSequence ?? '', certainty, selected)
     return (
-      <NodeFrame className={seqCls} label={label} dragging={dragging} bodyClassName={css.sequenceBody ?? ''} meta={meta}>
+      <NodeFrame className={seqCls} label={label} dragging={dragging} flowState={flowState} bodyClassName={css.sequenceBody ?? ''} meta={meta}>
         <div className={css.sequenceTitle} title={label}><MathInlineText text={label} /></div>
         <SequenceView participants={data.participants ?? []} messages={data.messages ?? []} />
       </NodeFrame>
@@ -760,7 +754,7 @@ export const GraphNodeView = memo(function GraphNodeView({ id, data, selected, d
   const cardCls = `${css.node}${compactCard ? ` ${css.nodeCompact}` : ''}${certaintySurfaceClass(certainty)}${selected ? ` ${css.selected}` : ''}`
 
   return (
-    <NodeFrame className={cardCls} label={label} dragging={dragging}>
+    <NodeFrame className={cardCls} label={label} dragging={dragging} flowState={flowState}>
       {compactCard ? (
         <div className={`drag-handle ${css.compactHeader}${dragging ? ` ${css.dragging}` : ''}`}>
           <span className={`${css.statusDot ?? ''}${certaintyDotClass(certainty)}`} aria-hidden="true" />

@@ -40,6 +40,7 @@ import {
 import { isAutoplayBlockedError } from './desktop-bridge-speech.ts'
 import type { ReminderLease, ReminderVersion } from '@deepseek-ai/dsh-avenlo-pet/types'
 import { PetPage, PET_PANEL_ID } from './PetPage.tsx'
+import { registerPetToolViews } from './pet-toolviews.tsx'
 import { NS, zh, en } from './locales.ts'
 import { inferChatAffectFromText, inferCompanionMoodAffect } from './schedule.ts'
 import {
@@ -1738,6 +1739,7 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
       },
     }),
   }, PetPage))
+  registerPetToolViews(ctx)
 }
 
 /**

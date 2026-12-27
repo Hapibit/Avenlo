@@ -8,12 +8,15 @@ import {
 import { LIVE_LOCAL_DISCOVERY_ROUTE, LIVE_VOICES_PREVIEW_ROUTE } from '../ids.js'
 import {
   fetchWithTimeout,
+  inferRegion,
   parseJsonRecord,
   parseLocalVoiceCandidates,
   SettingsTimeoutError,
   type AliyunRegion,
   type CustomVoiceEntry,
+  type LiveProviderSettings,
   type LocalVoiceDiscoveryCandidate,
+  type VoiceTranslateFn,
 } from './LiveSettingsConnectionSection.js'
 
 /** 语音设置槽位组件属性类型。 */
@@ -62,6 +65,51 @@ export const OPENAI_SUBMITTED_KEYS: readonly (keyof ConnectionDraft)[] = [
   'openaiTtsModel',
   'openaiTtsVoice',
 ]
+
+/** 判断连接配置草稿（除业务空间 ID 外）是否与已保存快照存在未提交差异。 */
+export function hasUnsavedConnectionDraft(
+  draft: ConnectionDraft,
+  saved: LiveProviderSettings | undefined,
+  apiKey: string,
+  openaiApiKey: string,
+): boolean {
+  if (saved === undefined) return false
+  if (draft.provider !== saved.provider) return true
+  if (draft.provider === 'aliyun') {
+    return apiKey.trim().length > 0
+      || draft.baseUrl !== saved.baseUrl
+      || draft.region !== inferRegion(saved)
+  }
+  const asrModel = draft.openaiAsrModel.trim() || DEFAULT_OPENAI_ASR_MODEL
+  const ttsModel = draft.openaiTtsModel.trim() || DEFAULT_OPENAI_TTS_MODEL
+  const ttsVoice = draft.openaiTtsVoice.trim() || DEFAULT_OPENAI_TTS_VOICE
+  return openaiApiKey.trim().length > 0
+    || draft.openaiBaseUrl.trim() !== (saved.openaiBaseUrl ?? '').trim()
+    || asrModel !== (saved.openaiAsrModel ?? DEFAULT_OPENAI_ASR_MODEL)
+    || ttsModel !== (saved.openaiTtsModel ?? DEFAULT_OPENAI_TTS_MODEL)
+    || ttsVoice !== (saved.openaiTtsVoice ?? DEFAULT_OPENAI_TTS_VOICE)
+}
+
+/** 结合保存态、报错态与草稿差异计算连接区域的状态提示文案。 */
+export function resolveConnectionNotice(input: {
+  readonly t: VoiceTranslateFn
+  readonly workspacePending: boolean
+  readonly connectionDraftPending: boolean
+  readonly savingProvider: boolean
+  readonly providerError: string
+  readonly providerNotice: string
+}): string {
+  if (input.workspacePending) {
+    return input.savingProvider || input.providerError.length > 0
+      ? ''
+      : input.t('settings.connection.workspacePending')
+  }
+  if (input.providerNotice.length > 0) return input.providerNotice
+  if (input.connectionDraftPending && !input.savingProvider && input.providerError.length === 0) {
+    return input.t('settings.connection.unsavedChanges')
+  }
+  return ''
+}
 
 /** 合并服务端返回的自定义音色与尚未保存的本地重命名草稿。 */
 export function mergeCustomVoiceDrafts(

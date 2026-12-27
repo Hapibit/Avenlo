@@ -976,7 +976,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     state.skydivePassive = false; delete container.dataset.petSkydivePassive
     edgePeekCtrl.setEnabled(false); dom.stage.style.transform = ''; dom.stage.style.transformOrigin = ''
     state.rendererIdentity = identity; state.generation = next
-    state.callRequested = false; dom.callPanel.hidden = true
+    state.callRequested = false; dom.callPanel.hidden = true; delete container.dataset.panelOpen
     if (layout) layoutCtrl.applyLayout(layout)
     if (state.current) {
       clearShapeTimers(state.current)

@@ -1,14 +1,87 @@
-/** Session-storage draft persistence helpers for companion identity and style editors. */
-import type { GrowthId } from '@deepseek-ai/dsh-avenlo-companion/types'
+/** Session-storage draft persistence and pure persona comparison helpers for companion editors. */
+import type { CompanionStyle, GrowthId, UserAddressEntry } from '@deepseek-ai/dsh-avenlo-companion/types'
 import { isPlainRecord } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import { isCompanionStyle } from './companion-card.ts'
-import { samePersonaIdentity, samePersonaStyle } from './CompanionSettings.tsx'
 import type {
   CompanionEditDrafts,
   CompanionIdentityDraft,
   CompanionPersonaBase,
   CompanionStyleDraft,
 } from './types.ts'
+
+/**
+ * Resolve playfulness (0..100), falling back from legacy sass (0|1|2 -> 15|50|85).
+ * @param style - Style record or legacy partial style.
+ * @returns Playfulness integer in 0..100.
+ */
+export function normalizePlayfulness(style: Pick<CompanionStyle, 'sass'> & { playfulness?: number }): number {
+  return typeof style.playfulness === 'number' && Number.isInteger(style.playfulness)
+    ? style.playfulness
+    : style.sass === 0 ? 15 : style.sass === 2 ? 85 : 50
+}
+
+/**
+ * Resolve proactivity (0..100), defaulting to 50 independently of playfulness.
+ * @param style - Style record or legacy partial style.
+ * @returns Proactivity integer in 0..100.
+ */
+export function normalizeProactivity(style: { proactivity?: number }): number {
+  return typeof style.proactivity === 'number' && Number.isInteger(style.proactivity) ? style.proactivity : 50
+}
+
+/** Copy the committed base so drafts never retain a Host object reference. */
+export function personaBaseOf(persona: CompanionPersonaBase): CompanionPersonaBase {
+  return structuredClone({ name: persona.name, description: persona.description, style: persona.style })
+}
+
+/** Whether the identity card's own committed fields still match the current base. */
+export function samePersonaIdentity(left: CompanionPersonaBase, right: CompanionPersonaBase): boolean {
+  return left.name === right.name && left.description === right.description
+}
+
+/** Normalize user-address entries by trimming names and omitting default scene markers. */
+export function normalizeAddressList(entries: readonly UserAddressEntry[] | undefined): readonly UserAddressEntry[] {
+  if (entries === undefined || entries.length === 0) return []
+  return entries
+    .map(entry => ({
+      name: entry.name.trim(),
+      ...(entry.scene === undefined || entry.scene === 'default' ? {} : { scene: entry.scene }),
+    }))
+    .filter(entry => entry.name.length > 0)
+}
+
+/** Whether two user-address entry lists normalize to identical entries. */
+export function sameUserAddresses(left: readonly UserAddressEntry[] | undefined, right: readonly UserAddressEntry[] | undefined): boolean {
+  const a = normalizeAddressList(left)
+  const b = normalizeAddressList(right)
+  return a.length === b.length && a.every((entry, idx) => {
+    const other = b[idx]
+    return other !== undefined && entry.name === other.name && entry.scene === other.scene
+  })
+}
+
+/** Deep value comparison for the expression card; the Host always returns every style field. */
+export function sameCompanionStyle(left: CompanionStyle, right: CompanionStyle): boolean {
+  return left.length === right.length
+    && left.sass === right.sass
+    && normalizePlayfulness(left) === normalizePlayfulness(right)
+    && normalizeProactivity(left) === normalizeProactivity(right)
+    && left.cute === right.cute && left.action === right.action
+    && left.swearLevel === right.swearLevel && left.filler === right.filler
+    && left.selfMock === right.selfMock && left.custom === right.custom
+    && left.swearWords.length === right.swearWords.length && left.swearWords.every((word, index) => word === right.swearWords[index])
+    && sameUserAddresses(left.userAddresses, right.userAddresses)
+}
+
+/** Whether the expression card's own committed fields still match the current base. */
+export function samePersonaStyle(left: CompanionPersonaBase, right: CompanionPersonaBase): boolean {
+  return sameCompanionStyle(left.style, right.style)
+}
+
+/** Whether both cards still rest on the same committed base. */
+export function samePersonaBase(left: CompanionPersonaBase, right: CompanionPersonaBase): boolean {
+  return samePersonaIdentity(left, right) && samePersonaStyle(left, right)
+}
 
 const COMPANION_DRAFT_STORAGE_KEY = 'avenlo.companion.persona-drafts.v1'
 

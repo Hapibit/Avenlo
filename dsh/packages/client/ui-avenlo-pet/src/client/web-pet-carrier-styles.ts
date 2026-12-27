@@ -71,7 +71,7 @@ const WEB_PET_CARRIER_CSS = `
       min-width: 192px;
       max-width: 296px;
       margin-bottom: 0;
-      padding: 11px 30px 10px 13px;
+      padding: 12px 36px 12px 14px;
       border: 0.5px solid var(--dsw-alias-border-l2);
       border-radius: var(--dsw-radius-xl, 16px);
       background: var(--dsw-alias-bg-layer-1);
@@ -107,13 +107,13 @@ const WEB_PET_CARRIER_CSS = `
     }
     .avenlo-web-pet-bubble[data-placement="side-left"] {
       left: auto;
-      right: calc(100% + 10px);
+      right: var(--avenlo-bubble-side-right, calc(50% + var(--avenlo-pet-size, 196px) * 0.38 + 14px));
       top: 12px;
       bottom: auto;
       transform: translateX(6px);
     }
     .avenlo-web-pet-bubble[data-placement="side-right"] {
-      left: calc(100% + 10px);
+      left: var(--avenlo-bubble-side-left, calc(50% + var(--avenlo-pet-size, 196px) * 0.38 + 14px));
       right: auto;
       top: 12px;
       bottom: auto;
@@ -191,16 +191,16 @@ const WEB_PET_CARRIER_CSS = `
       gap: 10px;
       margin-top: 9px;
       padding-top: 8px;
-      margin-right: -17px;
+      margin-right: -22px;
       border-top: 0.5px solid var(--dsw-alias-border-l2);
     }
     .avenlo-web-pet-bubble-speech-status {
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      font-size: 11.5px;
+      font-size: 12px;
       font-weight: 500;
-      line-height: 16px;
+      line-height: 18px;
       color: var(--dsw-alias-label-secondary);
       white-space: nowrap;
     }
@@ -285,7 +285,7 @@ const WEB_PET_CARRIER_CSS = `
       justify-content: flex-start;
       gap: 6px;
       margin-top: 9px;
-      margin-right: -17px;
+      margin-right: -22px;
     }
     .avenlo-web-pet-stage {
       position: relative;
@@ -831,12 +831,12 @@ ${PET_HIDDEN_PARTS_SELECTOR} {
     }
     .avenlo-web-pet-btn.avenlo-web-pet-bubble-speech-btn {
       gap: 5px;
-      min-height: 22px;
-      padding: 1px 9px;
+      min-height: 24px;
+      padding: 2px 10px;
       margin-left: auto;
       color: var(--dsw-alias-label-secondary);
-      font-size: 11px;
-      line-height: 16px;
+      font-size: 12px;
+      line-height: 18px;
     }
     .avenlo-web-pet-btn-active,
     .avenlo-web-pet-btn[data-active="true"],
@@ -855,7 +855,7 @@ ${PET_HIDDEN_PARTS_SELECTOR} {
     }
     .avenlo-web-pet-btn-danger {
       background: var(--dsw-alias-state-error-primary, #e11d48);
-      color: var(--dsw-static-neutral-00, #ffffff);
+      color: var(--dsw-alias-label-primary-foreground, #ffffff);
     }
     @media (hover: hover) and (pointer: fine) {
       .avenlo-web-pet-root:hover .avenlo-web-pet-dock {
@@ -890,7 +890,7 @@ ${PET_HIDDEN_PARTS_SELECTOR} {
       }
       .avenlo-web-pet-btn-danger:hover:not(:disabled) {
         background: var(--dsw-alias-state-error-primary, #be123c);
-        color: var(--dsw-static-neutral-00, #ffffff);
+        color: var(--dsw-alias-label-primary-foreground, #ffffff);
         opacity: 0.92;
       }
     }
@@ -1082,7 +1082,7 @@ ${PET_HIDDEN_PARTS_SELECTOR} {
       }
       .avenlo-web-pet-bubble {
         max-width: min(216px, calc(100vw - 32px));
-        padding: 6px 24px 6px 10px;
+        padding: 8px 32px 8px 12px;
         font-size: 12px;
       }
       .avenlo-web-pet-root[data-anchor-x="right"] .avenlo-web-pet-bubble {

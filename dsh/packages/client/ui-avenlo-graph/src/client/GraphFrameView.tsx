@@ -5,8 +5,10 @@ import type * as React from 'react'
 import { GraphCanvasActions } from './canvas-actions.ts'
 import { FRAME_COLORS, linkedGraphOfData, type FrameColor, type GraphFrameData, type GraphFrameNode } from './graph.ts'
 import { TrashIcon } from './icons.tsx'
-import { zh } from './locales.ts'
+import { getFrameViewLabels, setFrameViewLabels, type FrameViewLabels } from './view-labels.ts'
 import css from './GraphFrameView.module.css'
+
+export { setFrameViewLabels, type FrameViewLabels }
 
 /** Fixed palette classes: color is wayfinding, never decoration, so the set is closed. */
 const COLOR_CLASS: Record<FrameColor, string> = {
@@ -17,46 +19,6 @@ const COLOR_CLASS: Record<FrameColor, string> = {
   sky: css.frameSky ?? '',
   rose: css.frameRose ?? '',
 }
-
-/** Localized getters installed once by the owning plugin. */
-export interface FrameViewLabels {
-  placeholder: () => string
-  carryOn: () => string
-  carryOff: () => string
-  collapse: () => string
-  expand: () => string
-  hiddenCount: () => string
-  delete: () => string
-  subgraphBadge: () => string
-  openSubgraph: () => string
-  colors: Record<FrameColor, () => string>
-}
-
-let frameLabels: FrameViewLabels = {
-  placeholder: () => zh.frameTitlePlaceholder,
-  carryOn: () => zh.frameCarryOn,
-  carryOff: () => zh.frameCarryOff,
-  collapse: () => zh.frameCollapse,
-  expand: () => zh.frameExpand,
-  hiddenCount: () => zh.frameHiddenCount,
-  delete: () => zh.frameDelete,
-  subgraphBadge: () => zh.subgraphBadge,
-  openSubgraph: () => zh.openLinkedGraph,
-  colors: {
-    gray: () => zh.colorGray,
-    violet: () => zh.colorViolet,
-    amber: () => zh.colorAmber,
-    green: () => zh.colorGreen,
-    sky: () => zh.colorSky,
-    rose: () => zh.colorRose,
-  },
-}
-
-/**
- * Install the localized copy getters once at plugin apply time.
- * @param next - Locale-bound getter map.
- */
-export function setFrameViewLabels(next: FrameViewLabels): void { frameLabels = next }
 
 type FramePatch = Partial<Pick<GraphFrameData, 'label' | 'color' | 'carry' | 'collapsed'>>
 
@@ -146,6 +108,7 @@ export const GraphFrameView = memo(function GraphFrameView({ id, data, selected 
     actions?.resizeFrame(id, 'end')
   }, [actions, id])
 
+  const frameLabels = getFrameViewLabels()
   const placeholderCopy = frameLabels.placeholder()
   const foldCopy = collapsed ? frameLabels.expand() : frameLabels.collapse()
   const carryCopy = carry ? frameLabels.carryOn() : frameLabels.carryOff()

@@ -1,6 +1,7 @@
 import type React from 'react'
-import { useCallback, useEffect, useRef, useState, type ChangeEvent, type DragEvent, type KeyboardEvent, type SyntheticEvent } from 'react'
-import { Button, Input, Pill } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type KeyboardEvent } from 'react'
+import { Button, Pill } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { useAvenloVirtualizer } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import { HomeCard } from '../HomeCard.tsx'
 import lifeCss from '../LifestylePanels.module.css'
 import {
@@ -12,6 +13,7 @@ import {
 import type { QqCompanionUiRemote, QqStickerFilter, QqStickerRecord } from './qq-contract.ts'
 import { stickerMatchesFilter } from './qq-ui-controller.ts'
 import qqCss from './QqCompanionPane.module.css'
+import { QqStickerCard, StickerPlaceholderIcon } from './QqStickerCard.tsx'
 import stCss from './QqStickersPanel.module.css'
 
 /** Client-side maximum upload file size (8 MiB), matching consumer gallery guardrails. */
@@ -31,6 +33,18 @@ const SAFE_PREVIEW_PREFIX_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp);base64,/i
 const INVALID_BASE64_CHAR_RE = /[^A-Za-z0-9+/=\s]/u
 
 const UPLOAD_PRESET_CHIPS = QQ_STICKER_TAG_CHIPS.filter(chip => chip.filterValue !== '')
+const STICKER_VIRTUALIZE_ITEM_THRESHOLD = 36
+const STICKER_VIRTUALIZE_ROW_THRESHOLD = 12
+const STICKER_VIRTUAL_ROW_ESTIMATE_PX = 232
+const STICKER_VIRTUAL_VIEWPORT_HEIGHT_PX = 560
+const STICKER_DEFAULT_COLUMNS = 3
+const STICKER_CARD_MIN_WIDTH_PX = 224
+const STICKER_GRID_GAP_PX = 12
+
+function computeStickerColumnCount(containerWidth: number): number {
+  if (!Number.isFinite(containerWidth) || containerWidth <= 0) return STICKER_DEFAULT_COLUMNS
+  return Math.max(1, Math.floor((containerWidth + STICKER_GRID_GAP_PX) / (STICKER_CARD_MIN_WIDTH_PX + STICKER_GRID_GAP_PX)))
+}
 
 function parseInlineTagsInput(raw: string): string[] {
   const out: string[] = []
@@ -97,26 +111,6 @@ function readFileAsBase64Payload(file: File): Promise<string> {
     }
     reader.readAsDataURL(file)
   })
-}
-
-function StickerPlaceholderIcon({ size }: { readonly size: number }): React.JSX.Element {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <rect x="3" y="4" width="18" height="16" rx="2.5" />
-      <circle cx="9" cy="10" r="1.5" />
-      <path d="M21 15.5l-4.5-4.5-5.5 5.5-2.5-2.5L3 19" />
-    </svg>
-  )
 }
 
 function DisclosureChevron(): React.JSX.Element {
@@ -194,9 +188,15 @@ export function QqStickersPanel(props: QqStickersPanelProps): React.JSX.Element 
   const [editTagsText, setEditTagsText] = useState('')
   const [savingEdit, setSavingEdit] = useState(false)
   const [editError, setEditError] = useState<string | null>(null)
+  const [columnCount, setColumnCount] = useState(STICKER_DEFAULT_COLUMNS)
 
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const stickerScrollRef = useRef<HTMLDivElement | null>(null)
   const editCaptionInputRef = useRef<HTMLInputElement | null>(null)
+  const editCaptionRef = useRef(editCaption)
+  editCaptionRef.current = editCaption
+  const editTagsTextRef = useRef(editTagsText)
+  editTagsTextRef.current = editTagsText
   const dragDepthRef = useRef(0)
   const uploadingRef = useRef(false)
   const savingEditRef = useRef(false)
@@ -218,13 +218,67 @@ export function QqStickersPanel(props: QqStickersPanelProps): React.JSX.Element 
     || Boolean(stickerFilter.query?.trim())
     || Boolean(stickerFilter.onlyPinned)
     || Boolean(stickerFilter.onlyNoRandom)
-  const pinnedCount = stickers.filter(s => s.pinManual).length
+  const pinnedCount = useMemo(() => stickers.filter(s => s.pinManual).length, [stickers])
   const activeTagChip = QQ_STICKER_TAG_CHIPS.find(c => c.filterValue === activeTag)
   const activeTagDisplay = activeTagChip ? t.stickerChip(activeTagChip) : activeTag
-  const selectedTagDisplays = selectedUploadTags.map((tag) => {
+  const selectedTagDisplays = useMemo(() => selectedUploadTags.map((tag) => {
     const chip = UPLOAD_PRESET_CHIPS.find(c => c.filterValue === tag)
     return chip ? t.stickerChip(chip) : tag
+  }), [selectedUploadTags, t])
+
+  const shouldVirtualizeStickers = stickers.length > STICKER_VIRTUALIZE_ITEM_THRESHOLD
+
+  const stickerRows = useMemo<readonly (readonly QqStickerRecord[])[]>(() => {
+    if (!shouldVirtualizeStickers) return []
+    const cols = Math.max(1, columnCount)
+    const rows: (readonly QqStickerRecord[])[] = []
+    for (let idx = 0; idx < stickers.length; idx += cols) {
+      rows.push(stickers.slice(idx, idx + cols))
+    }
+    return rows
+  }, [columnCount, shouldVirtualizeStickers, stickers])
+
+  const editingStickerRowIndices = useMemo<readonly number[]>(() => {
+    if (!shouldVirtualizeStickers || editingStickerId === null) return []
+    const idx = stickers.findIndex(item => item.id === editingStickerId)
+    if (idx < 0) return []
+    return [Math.floor(idx / Math.max(1, columnCount))]
+  }, [columnCount, editingStickerId, shouldVirtualizeStickers, stickers])
+
+  const getStickerScrollElement = useCallback(() => stickerScrollRef.current, [])
+  const estimateStickerRowSize = useCallback(() => STICKER_VIRTUAL_ROW_ESTIMATE_PX, [])
+  const stickerVirtualizer = useAvenloVirtualizer({
+    count: shouldVirtualizeStickers ? stickerRows.length : 0,
+    getScrollElement: getStickerScrollElement,
+    estimateSize: estimateStickerRowSize,
+    threshold: STICKER_VIRTUALIZE_ROW_THRESHOLD,
+    overscan: 3,
+    initialViewportHeight: STICKER_VIRTUAL_VIEWPORT_HEIGHT_PX,
+    keepMountedIndices: editingStickerRowIndices,
   })
+
+  useEffect(() => {
+    if (!shouldVirtualizeStickers || !stickerVirtualizer.enabled) return
+    const scrollEl = stickerScrollRef.current
+    if (scrollEl === null) return
+    const syncColumns = (width: number): void => {
+      const next = computeStickerColumnCount(width)
+      setColumnCount(prev => (prev === next ? prev : next))
+    }
+    syncColumns(scrollEl.getBoundingClientRect().width)
+    if (typeof ResizeObserver !== 'function') return
+    const observer = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width ?? scrollEl.getBoundingClientRect().width
+      syncColumns(width)
+    })
+    observer.observe(scrollEl)
+    return () => { observer.disconnect() }
+  }, [shouldVirtualizeStickers, stickerVirtualizer.enabled])
+  const rawMeasureStickerRow = stickerVirtualizer.measureElement
+  const measureStickerRow = useCallback((node: Element | null): void => {
+    if (node !== null && node.getBoundingClientRect().height <= 0) return
+    rawMeasureStickerRow(node)
+  }, [rawMeasureStickerRow])
 
   const openFilePicker = useCallback((): void => {
     if (uploadingRef.current || !remote) return
@@ -337,14 +391,14 @@ export function QqStickersPanel(props: QqStickersPanelProps): React.JSX.Element 
     if (dropped.length > 0) void handleFiles(dropped)
   }
 
-  const markPreviewBroken = (url: string): void => {
+  const markPreviewBroken = useCallback((url: string): void => {
     setBrokenPreviewUrls((prev) => {
       if (prev.has(url)) return prev
       const next = new Set(prev)
       next.add(url)
       return next
     })
-  }
+  }, [])
 
   const startEditSticker = useCallback((sticker: QqStickerRecord): void => {
     if (savingEditRef.current) return
@@ -362,46 +416,43 @@ export function QqStickersPanel(props: QqStickersPanelProps): React.JSX.Element 
     setEditError(null)
   }, [])
 
-  const submitEditSticker = async (sticker: QqStickerRecord): Promise<void> => {
+  const submitEditSticker = useCallback((sticker: QqStickerRecord): void => {
     if (!remote || savingEditRef.current) return
-    const trimmedCaption = editCaption.trim()
+    const trimmedCaption = editCaptionRef.current.trim()
     if (!trimmedCaption) {
       setEditError(translateQqErrorCode('qq.err.sticker_caption_required', locale))
       return
     }
-    const nextTags = parseInlineTagsInput(editTagsText)
+    const nextTags = parseInlineTagsInput(editTagsTextRef.current)
     savingEditRef.current = true
     setSavingEdit(true)
     setEditError(null)
-    try {
-      const res = await remote.updateSticker(sticker.id, {
-        caption: trimmedCaption,
-        tags: nextTags,
-      })
-      if (!mountedRef.current) return
-      if (res.ok) {
-        onStickerUpdated(res.value)
-        setEditingStickerId(null)
-        setEditCaption('')
-        setEditTagsText('')
-        setEditError(null)
-      } else {
-        setEditError(translateQqErrorCode(res.message || res.code, locale))
+    void (async () => {
+      try {
+        const res = await remote.updateSticker(sticker.id, {
+          caption: trimmedCaption,
+          tags: nextTags,
+        })
+        if (!mountedRef.current) return
+        if (res.ok) {
+          onStickerUpdated(res.value)
+          setEditingStickerId(null)
+          setEditCaption('')
+          setEditTagsText('')
+          setEditError(null)
+        } else {
+          setEditError(translateQqErrorCode(res.message || res.code, locale))
+        }
+      } catch (err: unknown) {
+        if (!mountedRef.current) return
+        const msg = err instanceof Error ? err.message : 'qq.err.sticker_update_failed'
+        setEditError(translateQqErrorCode(msg, locale))
+      } finally {
+        savingEditRef.current = false
+        if (mountedRef.current) setSavingEdit(false)
       }
-    } catch (err: unknown) {
-      if (!mountedRef.current) return
-      const msg = err instanceof Error ? err.message : 'qq.err.sticker_update_failed'
-      setEditError(translateQqErrorCode(msg, locale))
-    } finally {
-      savingEditRef.current = false
-      if (mountedRef.current) setSavingEdit(false)
-    }
-  }
-
-  const onEditFormSubmit = (event: SyntheticEvent<HTMLFormElement>, sticker: QqStickerRecord): void => {
-    event.preventDefault()
-    void submitEditSticker(sticker)
-  }
+    })()
+  }, [locale, onStickerUpdated, remote])
 
   const onEditKeyDown = useCallback((event: KeyboardEvent<HTMLInputElement>): void => {
     if (event.key === 'Escape') {
@@ -431,29 +482,108 @@ export function QqStickersPanel(props: QqStickersPanelProps): React.JSX.Element 
     setEditError(prev => (prev ? null : prev))
   }, [])
 
-  const handleTogglePinClick = useCallback((event: React.MouseEvent<HTMLButtonElement>) => {
-    const id = event.currentTarget.dataset.stickerId
-    const sticker = stickers.find(item => item.id === id)
-    if (sticker !== undefined) onTogglePin(sticker)
-  }, [onTogglePin, stickers])
+  const renderStickerCard = (st: QqStickerRecord): React.JSX.Element => {
+    const isEditing = editingStickerId === st.id
+    const stickerBusy = busyStickerIds.has(st.id) || (isEditing && savingEdit)
+    const previewUrl = isSafeStickerPreviewUrl(st.previewDataUrl)
+      && !brokenPreviewUrls.has(st.previewDataUrl)
+      ? st.previewDataUrl
+      : undefined
+    return (
+      <QqStickerCard
+        key={st.id}
+        sticker={st}
+        t={t}
+        canEdit={Boolean(remote)}
+        busy={stickerBusy}
+        isEditing={isEditing}
+        savingEdit={isEditing && savingEdit}
+        previewUrl={previewUrl}
+        editCaption={isEditing ? editCaption : ''}
+        editTagsText={isEditing ? editTagsText : ''}
+        editError={isEditing ? editError : null}
+        editCaptionInputRef={isEditing ? editCaptionInputRef : undefined}
+        onMarkPreviewBroken={markPreviewBroken}
+        onEditCaptionChange={handleEditCaptionChange}
+        onEditTagsChange={handleEditTagsChange}
+        onEditKeyDown={onEditKeyDown}
+        onSubmitEdit={submitEditSticker}
+        onCancelEdit={cancelEditSticker}
+        onTogglePin={onTogglePin}
+        onToggleNoRandom={onToggleNoRandom}
+        onStartEdit={startEditSticker}
+        onDeleteSticker={onDeleteSticker}
+      />
+    )
+  }
 
-  const handleToggleNoRandomClick = useCallback((event: React.MouseEvent<HTMLButtonElement>) => {
-    const id = event.currentTarget.dataset.stickerId
-    const sticker = stickers.find(item => item.id === id)
-    if (sticker !== undefined) onToggleNoRandom(sticker)
-  }, [onToggleNoRandom, stickers])
-
-  const handleStartEditClick = useCallback((event: React.MouseEvent<HTMLButtonElement>) => {
-    const id = event.currentTarget.dataset.stickerId
-    const sticker = stickers.find(item => item.id === id)
-    if (sticker !== undefined) startEditSticker(sticker)
-  }, [startEditSticker, stickers])
-
-  const handleDeleteStickerClick = useCallback((event: React.MouseEvent<HTMLButtonElement>) => {
-    const id = event.currentTarget.dataset.stickerId
-    const sticker = stickers.find(item => item.id === id)
-    if (sticker !== undefined) onDeleteSticker(sticker)
-  }, [onDeleteSticker, stickers])
+  let galleryContent: React.JSX.Element
+  if (stickers.length === 0) {
+    if (isFiltered) {
+      galleryContent = (
+        <div className={stCss.filteredEmpty}>
+          <p className={lifeCss.note}>{t.stickers.filteredEmptyBody(activeTagDisplay)}</p>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={handleShowAllClick}
+          >
+            {t.stickers.showAllButton}
+          </Button>
+        </div>
+      )
+    } else {
+      galleryContent = (
+        <div className={stCss.emptyDropzone}>
+          <span className={stCss.emptyIcon}>
+            <StickerPlaceholderIcon size={20} />
+          </span>
+          <h3 className={stCss.emptyHeading}>{t.stickers.emptyTitle}</h3>
+          <p className={stCss.emptyCopy}>{t.stickers.emptyBody}</p>
+          <p className={stCss.emptyFormatHint}>{t.stickers.emptyFormatHint}</p>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={uploading || !remote}
+            onClick={openFilePicker}
+          >
+            {uploading ? t.stickers.uploadingButton : t.stickers.emptyUploadButton}
+          </Button>
+        </div>
+      )
+    }
+  } else if (stickerVirtualizer.enabled) {
+    galleryContent = (
+      <div ref={stickerScrollRef} className={stCss.stickerScroll}>
+        <div className={stCss.stickerVirtualList} style={{ height: stickerVirtualizer.totalSize }}>
+          {stickerVirtualizer.virtualItems.map((virtualRow) => {
+            const rowItems = stickerRows[virtualRow.index]
+            if (!rowItems) return null
+            return (
+              <div
+                key={virtualRow.key}
+                data-index={virtualRow.index}
+                ref={measureStickerRow}
+                className={stCss.stickerVirtualRow}
+                style={{
+                  transform: `translateY(${String(virtualRow.start)}px)`,
+                  gridTemplateColumns: `repeat(${String(columnCount)}, minmax(0, 1fr))`,
+                }}
+              >
+                {rowItems.map(renderStickerCard)}
+              </div>
+            )
+          })}
+        </div>
+      </div>
+    )
+  } else {
+    galleryContent = (
+      <div className={stCss.stickerGrid}>
+        {stickers.map(renderStickerCard)}
+      </div>
+    )
+  }
 
   return (
     <div
@@ -573,198 +703,7 @@ export function QqStickersPanel(props: QqStickersPanelProps): React.JSX.Element 
           </p>
         )}
 
-        {stickers.length === 0 ? (
-          isFiltered ? (
-            <div className={stCss.filteredEmpty}>
-              <p className={lifeCss.note}>{t.stickers.filteredEmptyBody(activeTagDisplay)}</p>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={handleShowAllClick}
-              >
-                {t.stickers.showAllButton}
-              </Button>
-            </div>
-          ) : (
-            <div className={stCss.emptyDropzone}>
-              <span className={stCss.emptyIcon}>
-                <StickerPlaceholderIcon size={20} />
-              </span>
-              <h3 className={stCss.emptyHeading}>{t.stickers.emptyTitle}</h3>
-              <p className={stCss.emptyCopy}>{t.stickers.emptyBody}</p>
-              <p className={stCss.emptyFormatHint}>{t.stickers.emptyFormatHint}</p>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={uploading || !remote}
-                onClick={openFilePicker}
-              >
-                {uploading ? t.stickers.uploadingButton : t.stickers.emptyUploadButton}
-              </Button>
-            </div>
-          )
-        ) : (
-          <div className={stCss.stickerGrid}>
-            {stickers.map((st) => {
-              const isEditing = editingStickerId === st.id
-              const stickerBusy = busyStickerIds.has(st.id) || (isEditing && savingEdit)
-              const captionText = st.caption || t.unnamedSticker
-              const metaText = t.stickerMeta(st.tags, st.sizeBytes, st.usageCount)
-              const previewUrl = isSafeStickerPreviewUrl(st.previewDataUrl)
-                && !brokenPreviewUrls.has(st.previewDataUrl)
-                ? st.previewDataUrl
-                : undefined
-              return (
-                <div
-                  key={st.id}
-                  className={stCss.stickerCard}
-                  data-pinned={st.pinManual ? 'true' : 'false'}
-                  data-editing={isEditing ? 'true' : 'false'}
-                >
-                  <div className={stCss.stickerThumb}>
-                    {previewUrl ? (
-                      <img
-                        src={previewUrl}
-                        alt={captionText}
-                        className={stCss.stickerImage}
-                        loading="lazy"
-                        decoding="async"
-                        onError={() => { markPreviewBroken(previewUrl) }}
-                      />
-                    ) : (
-                      <div className={stCss.stickerThumbFallback}>
-                        <StickerPlaceholderIcon size={22} />
-                        <span>{t.stickers.noPreviewLabel}</span>
-                      </div>
-                    )}
-                  </div>
-                  {isEditing ? (
-                    <form
-                      className={stCss.stickerEditForm}
-                      aria-label={t.stickers.editFormAria}
-                      onSubmit={(e) => { onEditFormSubmit(e, st) }}
-                    >
-                      <label className={stCss.stickerEditField}>
-                        <span className={stCss.stickerEditLabel}>{t.stickers.editCaptionLabel}</span>
-                        <Input
-                          ref={editCaptionInputRef}
-                          type="text"
-                          className={stCss.stickerEditInput ?? ''}
-                          maxLength={48}
-                          placeholder={t.stickers.editCaptionPlaceholder}
-                          value={editCaption}
-                          disabled={savingEdit}
-                          onChange={handleEditCaptionChange}
-                          onKeyDown={onEditKeyDown}
-                        />
-                      </label>
-                      <label className={stCss.stickerEditField}>
-                        <span className={stCss.stickerEditLabel}>{t.stickers.editTagsLabel}</span>
-                        <Input
-                          type="text"
-                          className={stCss.stickerEditInput ?? ''}
-                          maxLength={96}
-                          placeholder={t.stickers.editTagsPlaceholder}
-                          value={editTagsText}
-                          disabled={savingEdit}
-                          onChange={handleEditTagsChange}
-                          onKeyDown={onEditKeyDown}
-                        />
-                      </label>
-                      {editError && (
-                        <p role="alert" className={stCss.stickerEditError}>{editError}</p>
-                      )}
-                      <div className={stCss.stickerEditActions}>
-                        <Button
-                          type="submit"
-                          size="sm"
-                          variant="primary"
-                          className={stCss.stickerActionBtn}
-                          disabled={savingEdit || !remote}
-                        >
-                          {savingEdit ? t.stickers.editSavingButton : t.stickers.editSaveButton}
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          className={stCss.stickerActionBtn}
-                          disabled={savingEdit}
-                          onClick={cancelEditSticker}
-                        >
-                          {t.stickers.editCancelButton}
-                        </Button>
-                      </div>
-                    </form>
-                  ) : (
-                    <>
-                      <div className={stCss.stickerMeta}>
-                        <span className={stCss.stickerTitleRow}>
-                          <span className={stCss.stickerCaption} title={captionText}>
-                            {captionText}
-                          </span>
-                          {st.pinManual && (
-                            <span className={qqCss.statusReadout} data-tone="success">
-                              {t.pinnedTag}
-                            </span>
-                          )}
-                        </span>
-                        <span className={stCss.stickerMetaLine} title={metaText}>
-                          {metaText}
-                        </span>
-                      </div>
-                      <div className={stCss.stickerActions}>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          className={stCss.stickerActionBtn}
-                          aria-pressed={st.pinManual}
-                          disabled={stickerBusy}
-                          data-sticker-id={st.id}
-                          onClick={handleTogglePinClick}
-                        >
-                          {st.pinManual ? t.unpinButton : t.pinButton}
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          className={stCss.stickerActionBtn}
-                          aria-pressed={st.noRandom}
-                          data-active={st.noRandom ? 'true' : 'false'}
-                          data-tone="warn"
-                          disabled={stickerBusy}
-                          data-sticker-id={st.id}
-                          onClick={handleToggleNoRandomClick}
-                        >
-                          {st.noRandom ? t.noRandomLockedButton : t.allowRandomButton}
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          className={stCss.stickerActionBtn}
-                          disabled={stickerBusy || !remote}
-                          data-sticker-id={st.id}
-                          onClick={handleStartEditClick}
-                        >
-                          {t.stickers.editButton}
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          className={`${stCss.stickerActionBtn ?? ''} ${stCss.stickerDeleteBtn ?? ''}`}
-                          disabled={stickerBusy}
-                          data-sticker-id={st.id}
-                          onClick={handleDeleteStickerClick}
-                        >
-                          {t.deleteButton}
-                        </Button>
-                      </div>
-                    </>
-                  )}
-                </div>
-              )
-            })}
-          </div>
-        )}
+        {galleryContent}
       </HomeCard>
     </div>
   )

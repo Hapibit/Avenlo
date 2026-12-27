@@ -1638,3 +1638,66 @@ it('sanitizes raw voice transport/auth/quota/5xx/URL/runtime errors and removes 
   const livePanelCss = await readFile(resolve(import.meta.dirname, '../src/client/LivePanel.module.css'), 'utf8')
   expect(livePanelCss).not.toMatch(/#1677ff/iu)
 })
+
+it.each(['light', 'dark'] as const)(
+  'renders unavailable, unsaved connection draft, and saved states across %s theme',
+  async (scheme) => {
+    const prevScheme = document.documentElement.style.colorScheme
+    document.documentElement.style.colorScheme = scheme
+    try {
+      // 1. Unavailable state (initial settings GET fails)
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ error: 'service down' }), { status: 503 })))
+      const unavailableView = render(<LiveVoiceSettings {...stubSettingsProps} />)
+      expect(await screen.findByText(zh['settings.connection.loadFailedBadge'])).toBeTruthy()
+      expect(document.querySelector('[data-voice-card="load-error"]')).not.toBeNull()
+      unavailableView.unmount()
+
+      // 2. Draft + Saved state for Aliyun API key / baseUrl and OpenAI-compatible provider/models
+      let savedState: Record<string, unknown> = {
+        ...settings,
+        provider: 'aliyun',
+        workspaceId: 'ws-ready',
+        openaiBaseUrl: 'http://127.0.0.1:8000/v1',
+        openaiAsrModel: 'whisper-1',
+        openaiTtsModel: 'tts-1',
+        openaiTtsVoice: 'alloy',
+      }
+      vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init?: RequestInit) => {
+        if (init?.method === 'PUT') {
+          const patch = JSON.parse(typeof init.body === 'string' ? init.body : '{}') as Record<string, unknown>
+          savedState = { ...savedState, ...patch }
+          delete savedState.apiKey
+          delete savedState.openaiApiKey
+        }
+        return new Response(JSON.stringify(savedState))
+      }))
+      render(<LiveVoiceSettings {...stubSettingsProps} />)
+      const keyInput = await screen.findByLabelText<HTMLInputElement>(zh['settings.provider.apiKey'])
+      const connectionCard = document.querySelector<HTMLElement>('[data-voice-card="connection"]')
+      expect(connectionCard?.getAttribute('data-connection-dirty')).toBeNull()
+
+      // Typing an API key surfaces the unsaved-draft notice and dirty attribute.
+      fireEvent.change(keyInput, { target: { value: 'sk-draft-secret' } })
+      expect(connectionCard?.getAttribute('data-connection-dirty')).toBe('true')
+      expect(screen.getByText(zh['settings.connection.unsavedChanges'])).toBeTruthy()
+
+      // Saving transitions to saved state and clears dirty flag.
+      fireEvent.click(screen.getByRole('button', { name: zh['settings.connection.save'] }))
+      expect(await screen.findByText(zh['settings.connection.saved'])).toBeTruthy()
+      expect(connectionCard?.getAttribute('data-connection-dirty')).toBeNull()
+
+      // Switching provider to OpenAI-compatible and editing a model also surfaces unsaved draft until saved.
+      fireEvent.click(screen.getByRole('tab', { name: zh['settings.provider.openaiCompatible'] }))
+      expect(connectionCard?.getAttribute('data-connection-dirty')).toBe('true')
+      expect(screen.getByText(zh['settings.connection.unsavedChanges'])).toBeTruthy()
+
+      const baseUrlInput = screen.getByLabelText<HTMLInputElement>(zh['settings.openai.baseUrl'])
+      fireEvent.change(baseUrlInput, { target: { value: 'http://127.0.0.1:8880/v1' } })
+      fireEvent.click(screen.getByRole('button', { name: zh['settings.connection.save'] }))
+      expect(await screen.findByText(zh['settings.connection.saved'])).toBeTruthy()
+      expect(connectionCard?.getAttribute('data-connection-dirty')).toBeNull()
+    } finally {
+      document.documentElement.style.colorScheme = prevScheme
+    }
+  },
+)

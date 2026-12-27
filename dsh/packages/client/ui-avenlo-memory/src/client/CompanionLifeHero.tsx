@@ -1,6 +1,6 @@
 /** Companion identity, daily briefing and on-demand details. */
 import type React from 'react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Button, IconClockOutlineRegular, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { BodyAction, CompanionSnapshot, PersonaRecord } from '@deepseek-ai/dsh-avenlo-companion/types'
@@ -184,7 +184,9 @@ export function CompanionLifeHero({
   onOpenTodos,
   onOpenMemory,
 }: CompanionLifeHeroProps): React.JSX.Element {
-  const [detail, setDetail] = useState<'diary' | 'dayplan' | 'today' | 'updates' | 'preferences' | null>(null)
+  const [detail, setDetail] = useState<'diary' | 'dayplan' | 'today' | 'updates' | 'preferences' | null>(() => (
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(min-width: 640px)').matches ? 'today' : null
+  ))
   const disclosure = (key: NonNullable<typeof detail>) => ({
     open: detail === key,
     onOpenChange: (next: boolean) => { setDetail(next ? key : null) },
@@ -747,8 +749,8 @@ export function CompanionLifeHero({
     return () => { controller.abort(); window.clearTimeout(timer) }
   }, [ambientNow, readDay, activeSessionId])
   const hasTodayPlan = ambientNow?.timeline.some(slot => slot.kind === 'plan')
-  const cleanAmbientSummary = stripSimulatedPrefix(ambientNow?.summary ?? '')
-  const ambientLine = cleanAmbientSummary || t('heroAmbientFallback')
+  const ambientLine = stripSimulatedPrefix(ambientNow?.summary ?? '') || t('heroAmbientFallback')
+  const [ambientHead, ...ambientTail] = ambientLine.split(/\s*·\s*/u)
 
   const [expiryNowMs, setExpiryNowMs] = useState<number>(() => Date.now())
   const recentMoment = snapshot?.recentPetMoment
@@ -857,7 +859,9 @@ export function CompanionLifeHero({
               <h2 className={css.companionHeading}>{companionNameVal}</h2>
               {(effectiveSilent || !feedbackHasMood) && <span className={css.mood}>{moodVal}</span>}
             </div>
-            <p className={css.activity}>{ambientLine}</p>
+            <p className={css.activity}>{ambientHead}{withOccurrenceKeys(ambientTail.filter(Boolean), seg => seg).map(({ item, key }) => (
+              <Fragment key={key}> <span className={css.ambientSeg}>· {item}</span></Fragment>
+            ))}</p>
             {feedback ? <BodyActionFeedback feedback={feedback} t={t} className={css.heroActionFeedback} /> : <>
               {recentReaction && recentReaction !== ambientLine && <p className={css.recentReaction}>{recentReaction}</p>}
               {!effectiveSilent && resolvedMoodReason && resolvedMoodReason !== recentReaction && resolvedMoodReason !== ambientLine && (
@@ -969,7 +973,7 @@ export function CompanionLifeHero({
         )}
       </div>
 
-      <div className={css.details}>
+      <div className={css.details} data-expanded={detail !== null ? 'true' : 'false'}>
         {(snapshot || openLifeTab || actions?.generateSilently) && (
           <AnimatedDisclosure label={t('heroDiaryLabel')} {...disclosure('diary')}>
             {detail === 'diary' && (

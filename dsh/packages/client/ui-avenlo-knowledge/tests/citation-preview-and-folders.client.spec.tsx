@@ -294,6 +294,10 @@ describe('LinkedFoldersSection and CitationPreviewModal UI', () => {
     const toggle = container?.querySelector<HTMLButtonElement>('[data-avenlo-knowledge-entry] button')
     await act(async () => { toggle?.click() })
 
+    await vi.waitFor(async () => {
+      await act(async () => { await Promise.resolve() })
+      expect(document.body.querySelector<HTMLInputElement>('input[type="search"]')).not.toBeNull()
+    })
     const searchInput = document.body.querySelector<HTMLInputElement>('input[type="search"]')
     if (!searchInput) throw new Error('expected search input in popover')
     await act(async () => { setInputValue(searchInput, 'Grounded quote') })
@@ -305,6 +309,10 @@ describe('LinkedFoldersSection and CitationPreviewModal UI', () => {
     expect(previewBtn).not.toBeNull()
     await act(async () => { previewBtn?.click() })
 
+    await vi.waitFor(async () => {
+      await act(async () => { await Promise.resolve() })
+      expect(document.body.querySelector('[data-avenlo-kb-citation-mark]')).not.toBeNull()
+    })
     const mark = document.body.querySelector('[data-avenlo-kb-citation-mark]')
     expect(mark?.textContent).toBe('Grounded quote highlight target')
   })
@@ -418,7 +426,8 @@ describe('LinkedFoldersSection and CitationPreviewModal UI', () => {
       )
     })
 
-    await vi.waitFor(() => {
+    await vi.waitFor(async () => {
+      await act(async () => { await Promise.resolve() })
       expect(container?.querySelector('[data-avenlo-kb-linked-folders]')).not.toBeNull()
     })
 

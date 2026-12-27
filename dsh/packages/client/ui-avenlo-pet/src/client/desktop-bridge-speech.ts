@@ -319,20 +319,15 @@ export function createPetBridgeSpeechController(host: PetBridgeSpeechHost): PetB
     const cleanCaption = sanitizeNoticeText(sanitizeNoticeText(text).replace(/[\r\n\t]+/gu, ' '), 256)
     let playbackStarted = false
     let mouthOpened = false
+    let autoplayBlocked = false
     const sendOpenMouthCommand = (): void => {
       if (cancelled() || speechController !== controller || controller.signal.aborted || mouthOpened) return
       mouthOpened = true
-      if (useCaption) {
-        speechCaption = caption
-        void desktop.command({
-          kind: 'speaking',
-          generation,
-          speaking: true,
-          caption: { id: caption.id, ...(cleanCaption ? { text: cleanCaption } : {}) },
-        }).catch(onError)
-      } else {
-        void desktop.command({ kind: 'speaking', generation, speaking: true }).catch(onError)
-      }
+      if (useCaption) speechCaption = caption
+      const captionPayload = useCaption ? { id: caption.id, ...(cleanCaption ? { text: cleanCaption } : {}) } : undefined
+      void desktop.command({
+        kind: 'speaking', generation, speaking: true, ...(captionPayload ? { caption: captionPayload } : {}),
+      }).catch(onError)
     }
     const openMouth = (): void => {
       if (cancelled() || speechController !== controller || controller.signal.aborted) return
@@ -367,6 +362,7 @@ export function createPetBridgeSpeechController(host: PetBridgeSpeechHost): PetB
       .catch((error: unknown) => {
         if (controller.signal.aborted || cancelled()) return
         if (!playbackStarted && isAutoplayBlockedError(error)) {
+          autoplayBlocked = true
           scheduleBlockedSpeechRecovery(generation, text)
           if (source === 'startup-greeting' || source === 'whisper') {
             return desktop.notice({
@@ -401,7 +397,7 @@ export function createPetBridgeSpeechController(host: PetBridgeSpeechHost): PetB
           speechSource = undefined
           speechGeneration = undefined
           if (!cancelled()) {
-            emitSpeechPhaseEvent({ petId, generation, phase: 'idle', canReplay: true })
+            emitSpeechPhaseEvent({ petId, generation, phase: 'idle', canReplay: playbackStarted && !autoplayBlocked })
           }
         }
       })

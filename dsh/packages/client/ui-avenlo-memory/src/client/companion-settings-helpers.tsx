@@ -8,10 +8,33 @@ import type {
   UserAddressScene,
 } from '@deepseek-ai/dsh-avenlo-companion/types'
 import { sassFromPlayfulness } from './companion-card.ts'
+import {
+  normalizeAddressList,
+  normalizePlayfulness,
+  normalizeProactivity,
+  personaBaseOf,
+  sameCompanionStyle,
+  samePersonaBase,
+  samePersonaIdentity,
+  samePersonaStyle,
+  sameUserAddresses,
+} from './companion-draft-storage.ts'
 import type { MemoryKey, NS } from './locales.ts'
 import type { CompanionPersonaBase } from './types.ts'
 import css from './MemoryEntry.module.css'
 import settings from './CompanionSettings.module.css'
+
+export {
+  normalizeAddressList,
+  normalizePlayfulness,
+  normalizeProactivity,
+  personaBaseOf,
+  sameCompanionStyle,
+  samePersonaBase,
+  samePersonaIdentity,
+  samePersonaStyle,
+  sameUserAddresses,
+}
 
 type TranslateFn = PropsLocale<typeof NS>['t']
 
@@ -122,36 +145,6 @@ export function resolveArchetypeStyle(
   }
 }
 
-/**
- * Resolve playfulness (0..100), falling back from legacy sass (0|1|2 -> 15|50|85).
- * @param style - Style record or legacy partial style.
- * @returns Playfulness integer in 0..100.
- */
-export function normalizePlayfulness(style: Pick<CompanionStyle, 'sass'> & { playfulness?: number }): number {
-  return typeof style.playfulness === 'number' && Number.isInteger(style.playfulness)
-    ? style.playfulness
-    : style.sass === 0 ? 15 : style.sass === 2 ? 85 : 50
-}
-
-/**
- * Resolve proactivity (0..100), defaulting to 50 independently of playfulness.
- * @param style - Style record or legacy partial style.
- * @returns Proactivity integer in 0..100.
- */
-export function normalizeProactivity(style: { proactivity?: number }): number {
-  return typeof style.proactivity === 'number' && Number.isInteger(style.proactivity) ? style.proactivity : 50
-}
-
-/** Copy the committed base so drafts never retain a Host object reference. */
-export function personaBaseOf(persona: CompanionPersonaBase): CompanionPersonaBase {
-  return structuredClone({ name: persona.name, description: persona.description, style: persona.style })
-}
-
-/** Whether the identity card's own committed fields still match the current base. */
-export function samePersonaIdentity(left: CompanionPersonaBase, right: CompanionPersonaBase): boolean {
-  return left.name === right.name && left.description === right.description
-}
-
 /** Localized labels for user-address scene tags. */
 export const ADDRESS_SCENE_LABELS: Readonly<Record<UserAddressScene, MemoryKey>> = {
   default: 'userAddressesSceneDefault',
@@ -161,27 +154,6 @@ export const ADDRESS_SCENE_LABELS: Readonly<Record<UserAddressScene, MemoryKey>>
   hype: 'userAddressesSceneHype',
 }
 
-/** Normalize user-address entries by trimming names and omitting default scene markers. */
-export function normalizeAddressList(entries: readonly UserAddressEntry[] | undefined): readonly UserAddressEntry[] {
-  if (entries === undefined || entries.length === 0) return []
-  return entries
-    .map(entry => ({
-      name: entry.name.trim(),
-      ...(entry.scene === undefined || entry.scene === 'default' ? {} : { scene: entry.scene }),
-    }))
-    .filter(entry => entry.name.length > 0)
-}
-
-/** Whether two user-address entry lists normalize to identical entries. */
-export function sameUserAddresses(left: readonly UserAddressEntry[] | undefined, right: readonly UserAddressEntry[] | undefined): boolean {
-  const a = normalizeAddressList(left)
-  const b = normalizeAddressList(right)
-  return a.length === b.length && a.every((entry, idx) => {
-    const other = b[idx]
-    return other !== undefined && entry.name === other.name && entry.scene === other.scene
-  })
-}
-
 function formatUserAddressesSummary(entries: readonly UserAddressEntry[] | undefined, t: TranslateFn): string {
   const list = normalizeAddressList(entries)
   if (list.length === 0) return t('userAddressesPreviewEmpty')
@@ -189,29 +161,6 @@ function formatUserAddressesSummary(entries: readonly UserAddressEntry[] | undef
     const scene = entry.scene
     return scene === undefined ? entry.name : `${entry.name}（${t(ADDRESS_SCENE_LABELS[scene])}）`
   }).join('、')
-}
-
-/** Deep value comparison for the expression card; the Host always returns every style field. */
-export function sameCompanionStyle(left: CompanionStyle, right: CompanionStyle): boolean {
-  return left.length === right.length
-    && left.sass === right.sass
-    && normalizePlayfulness(left) === normalizePlayfulness(right)
-    && normalizeProactivity(left) === normalizeProactivity(right)
-    && left.cute === right.cute && left.action === right.action
-    && left.swearLevel === right.swearLevel && left.filler === right.filler
-    && left.selfMock === right.selfMock && left.custom === right.custom
-    && left.swearWords.length === right.swearWords.length && left.swearWords.every((word, index) => word === right.swearWords[index])
-    && sameUserAddresses(left.userAddresses, right.userAddresses)
-}
-
-/** Whether the expression card's own committed fields still match the current base. */
-export function samePersonaStyle(left: CompanionPersonaBase, right: CompanionPersonaBase): boolean {
-  return sameCompanionStyle(left.style, right.style)
-}
-
-/** Whether both cards still rest on the same committed base. */
-export function samePersonaBase(left: CompanionPersonaBase, right: CompanionPersonaBase): boolean {
-  return samePersonaIdentity(left, right) && samePersonaStyle(left, right)
 }
 
 /** Parse the word list only at save time; typing keeps its separators. */

@@ -437,4 +437,52 @@ describe('SkydiveLauncher & SkydiveFloatingBar', () => {
       timeoutSpy.mockRestore()
     }
   })
+
+  it('isolates 60Hz voice level updates to the cloud leaf without re-rendering SkydiveLauncher', async () => {
+    let phase: SkydiveVoicePhase = 'idle'
+    const listeners = new Set<Parameters<SkydiveVoiceBridge['subscribe']>[0]>()
+    const emit = (nextPhase: SkydiveVoicePhase, level = 0) => {
+      phase = nextPhase
+      for (const listener of listeners) listener(nextPhase, level)
+    }
+    const voice: SkydiveVoiceBridge = {
+      getPhase: () => phase,
+      subscribe(listener) {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+      connect: vi.fn(() => { emit('listening', 0.1) }),
+      toggleMute: vi.fn(),
+      mute: vi.fn(),
+      stop: vi.fn(async () => { emit('idle', 0) }),
+    }
+    const translateSpy = vi.fn(tZh)
+    await act(async () => {
+      root = createRoot(container)
+      root.render(<SkydiveLauncher
+        t={translateSpy}
+        getSettings={async () => makeSettings(true)}
+        watchTarget={(listener) => { listener(target('a')); return () => {} }}
+        prepareControl={async () => {}}
+        setControlEnabled={async enabled => makeSettings(enabled)}
+        revokeAllGlobal={async () => makeSettings(false)}
+        voice={voice}
+      />)
+    })
+    await vi.waitFor(() => { expect(button('launcher').disabled).toBe(false) })
+    await click('launcher')
+    expect(bar()).not.toBeNull()
+
+    translateSpy.mockClear()
+    const cloudEl = bar()?.querySelector<HTMLElement>('[title="' + zh.skydiveMoveBar + '"]')
+    expect(cloudEl).not.toBeNull()
+    await act(async () => {
+      for (let i = 1; i <= 20; i += 1) {
+        emit('listening', i * 0.04)
+      }
+    })
+    // 20 rapid voice level frames must update the cloud CSS var without re-rendering SkydiveLauncher or SkydiveFloatingBar.
+    expect(translateSpy).not.toHaveBeenCalled()
+    expect(cloudEl?.style.getPropertyValue('--level')).toBe('0.8')
+  })
 })

@@ -1,5 +1,5 @@
 /** R1 preview-before-apply card displaying grouped folder plans, collision badges, and 1-click apply/undo actions. */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Button, StateDot } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {
@@ -135,13 +135,19 @@ export function PetOrganizerPreviewCard({
     }
   }, [])
 
-  const groupedEntries = Object.entries(plan.summaryByCategory)
-  const itemsByCategory = new Map<string, FileOrganizePreviewPlanItem[]>()
-  for (const item of plan.items) {
-    const bucket = itemsByCategory.get(item.category) ?? []
-    bucket.push(item)
-    itemsByCategory.set(item.category, bucket)
-  }
+  const groupedEntries = useMemo(
+    () => Object.entries(plan.summaryByCategory),
+    [plan.summaryByCategory],
+  )
+  const itemsByCategory = useMemo(() => {
+    const map = new Map<string, FileOrganizePreviewPlanItem[]>()
+    for (const item of plan.items) {
+      const bucket = map.get(item.category) ?? []
+      bucket.push(item)
+      map.set(item.category, bucket)
+    }
+    return map
+  }, [plan.items])
 
   const handleApply = async (): Promise<void> => {
     if (!ready || applying || undoing || onApply === undefined || plan.items.length === 0) return

@@ -3,6 +3,8 @@
  * toolbar and the zoom cluster. Pure presentation — every value and callback
  * arrives through props, and nothing here reads ctx or stores.
  */
+import { useReactFlow, useStore } from '@xyflow/react'
+import { memo, useCallback } from 'react'
 import type * as React from 'react'
 import {
   BoltIcon,
@@ -354,3 +356,38 @@ export function ZoomBar(props: ZoomBarProps): React.JSX.Element {
     </fieldset>
   )
 }
+
+/** Props for {@link GraphZoomControls}. */
+export interface GraphZoomControlsProps {
+  readonly labels: ZoomBarProps['labels']
+  readonly onFit: () => void
+}
+
+const selectZoomPercent = (state: { readonly transform: readonly [number, number, number] }): number => (
+  Math.round(state.transform[2] * 100)
+)
+
+/**
+ * Leaf zoom control subscribing directly to React Flow's rounded zoom percentage so 60fps
+ * wheel/pinch zoom never re-renders the parent `GraphCanvasBody`.
+ * @param props - Localized zoom labels and fit-view callback.
+ * @returns Floating zoom cluster bound directly to the active React Flow store.
+ */
+export const GraphZoomControls = memo(function GraphZoomControls({
+  labels,
+  onFit,
+}: GraphZoomControlsProps): React.JSX.Element {
+  const zoomPercent = useStore(selectZoomPercent)
+  const { zoomIn, zoomOut } = useReactFlow()
+  const handleZoomIn = useCallback(() => { void zoomIn() }, [zoomIn])
+  const handleZoomOut = useCallback(() => { void zoomOut() }, [zoomOut])
+  return (
+    <ZoomBar
+      zoom={zoomPercent / 100}
+      labels={labels}
+      onZoomIn={handleZoomIn}
+      onZoomOut={handleZoomOut}
+      onFit={onFit}
+    />
+  )
+})

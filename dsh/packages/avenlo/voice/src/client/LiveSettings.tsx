@@ -45,10 +45,12 @@ import {
 import {
   ALIYUN_SUBMITTED_KEYS,
   DEFAULT_CONNECTION_DRAFT,
+  hasUnsavedConnectionDraft,
   mergeCustomVoiceDrafts,
   OPENAI_SUBMITTED_KEYS,
   requestLocalVoiceDiscovery,
   requestOpenaiPreviewAudio,
+  resolveConnectionNotice,
   type ConnectionDraft,
   type LiveVoiceSettingsProps,
 } from './live-settings-helpers.js'
@@ -601,12 +603,16 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
   const onApiKeyChange = (value: string): void => {
     apiKeyRef.current = value
     setApiKey(value)
+    setProviderNotice('')
+    setProviderError('')
   }
 
   const onOpenaiApiKeyChange = (value: string): void => {
     openaiApiKeyRef.current = value
     setOpenaiApiKey(value)
     setOpenaiPreviewBadge('')
+    setProviderNotice('')
+    setProviderError('')
   }
 
   const onRegionChange = (next: string): void => {
@@ -617,6 +623,8 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
       region: nextRegion,
       ...(syncDefaultUrl ? { baseUrl: nextRegion === 'singapore' ? SINGAPORE_BASE_URL : BEIJING_BASE_URL } : {}),
     })
+    setProviderNotice('')
+    setProviderError('')
   }
 
   const onBaseUrlChange = (value: string): void => {
@@ -629,6 +637,8 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
       baseUrl: value,
       ...(inferred === undefined ? {} : { region: inferred }),
     })
+    setProviderNotice('')
+    setProviderError('')
   }
 
   const commitQuickSetting = async (opts: {
@@ -968,14 +978,21 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
     setCustomVoices(next)
   }
 
-  const ttsCustomVoices = customVoices.filter(voice => voice.targetModel === ALIYUN_TTS_MODEL)
-  const omniCustomVoices = customVoices.filter(
-    voice => voice.targetModel !== ALIYUN_TTS_MODEL && voice.targetModel !== LEGACY_TTS_MODEL,
+  const ttsCustomVoices = useMemo(
+    () => customVoices.filter(voice => voice.targetModel === ALIYUN_TTS_MODEL),
+    [customVoices],
+  )
+  const omniCustomVoices = useMemo(
+    () => customVoices.filter(voice => voice.targetModel !== ALIYUN_TTS_MODEL && voice.targetModel !== LEGACY_TTS_MODEL),
+    [customVoices],
   )
   const savedTtsRegion = providerSettings === undefined ? undefined : inferRegion(providerSettings)
   const defaultTtsVoice = resolveTtsVoiceInRegion(savedTtsRegion)
   const effectiveTtsVoice = resolveTtsVoiceInRegion(savedTtsRegion, ttsVoiceId)
-  const selectedCustom = omniCustomVoices.find(voice => voice.id === voiceId)
+  const selectedCustom = useMemo(
+    () => omniCustomVoices.find(voice => voice.id === voiceId),
+    [omniCustomVoices, voiceId],
+  )
   const activeIsOpenAi = providerSettings?.provider === 'openai-compatible'
   const aliyunHasKey = providerSettings === undefined
     ? false
@@ -1003,32 +1020,17 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
 
   const workspacePending = draft.provider === 'aliyun' && providerSettings !== undefined
     && draft.workspaceId.trim() !== providerSettings.workspaceId
-  const actionsRef = useRef({
-    onProviderChange,
-    onRegionChange,
-    onBaseUrlChange,
-    onApiKeyChange,
-    onOpenaiApiKeyChange,
-    onScanLocalVoice,
-    onApplyLocalVoiceCandidate,
-    onClearOpenaiApiKey,
-    onTestOpenaiPreview,
-    onSaveProvider,
-    onReloadSettings,
-    focusApiKeyInput,
-    onSelectTtsVoice,
-    onSelectSpeechRate,
-    onClearVoiceCache,
-    onRefreshTtsVoice,
-    renameCustomVoice,
-    saveCustomVoices,
-    onSelectVoice,
-    onSelectTransportMode,
-    submitVoiceEnrollment,
-    onRecoverVoiceId,
-    updateDraftFields,
+  const connectionDraftPending = hasUnsavedConnectionDraft(draft, providerSettings, apiKey, openaiApiKey)
+  const connectionDirty = workspacePending || connectionDraftPending
+  const resolvedProviderNotice = resolveConnectionNotice({
+    t: props.t,
+    workspacePending,
+    connectionDraftPending,
+    savingProvider,
+    providerError,
+    providerNotice,
   })
-  actionsRef.current = {
+  const latestActions = {
     onProviderChange,
     onRegionChange,
     onBaseUrlChange,
@@ -1053,6 +1055,8 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
     onRecoverVoiceId,
     updateDraftFields,
   }
+  const actionsRef = useRef(latestActions)
+  actionsRef.current = latestActions
   const handlers = useMemo(() => ({
     onProviderChange: (next: VoiceProviderKind) => { actionsRef.current.onProviderChange(next) },
     onRegionChange: (next: string) => { actionsRef.current.onRegionChange(next) },
@@ -1064,13 +1068,23 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
     onBaseUrlChange: (next: string) => { actionsRef.current.onBaseUrlChange(next) },
     onApiKeyChange: (next: string) => { actionsRef.current.onApiKeyChange(next) },
     onOpenaiBaseUrlChange: (value: string) => {
+      setProviderNotice('')
+      setProviderError('')
       actionsRef.current.updateDraftFields({ openaiBaseUrl: value }, { clearPreviewBadge: true })
     },
-    onOpenaiAsrModelChange: (value: string) => { actionsRef.current.updateDraftFields({ openaiAsrModel: value }) },
+    onOpenaiAsrModelChange: (value: string) => {
+      setProviderNotice('')
+      setProviderError('')
+      actionsRef.current.updateDraftFields({ openaiAsrModel: value })
+    },
     onOpenaiTtsModelChange: (value: string) => {
+      setProviderNotice('')
+      setProviderError('')
       actionsRef.current.updateDraftFields({ openaiTtsModel: value }, { clearPreviewBadge: true })
     },
     onOpenaiTtsVoiceChange: (value: string) => {
+      setProviderNotice('')
+      setProviderError('')
       actionsRef.current.updateDraftFields({ openaiTtsVoice: value }, { clearPreviewBadge: true })
     },
     onOpenaiApiKeyChange: (next: string) => { actionsRef.current.onOpenaiApiKeyChange(next) },
@@ -1126,9 +1140,8 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
       openaiApiKey={openaiApiKey}
       openaiHasKey={providerSettings?.openaiHasKey === true}
       providerError={providerError}
-      providerNotice={workspacePending
-        ? (savingProvider || providerError ? '' : props.t('settings.connection.workspacePending'))
-        : providerNotice}
+      providerNotice={resolvedProviderNotice}
+      dirty={connectionDirty}
       savingProvider={savingProvider}
       testingOpenaiPreview={testingOpenaiPreview}
       openaiPreviewBadge={openaiPreviewBadge}

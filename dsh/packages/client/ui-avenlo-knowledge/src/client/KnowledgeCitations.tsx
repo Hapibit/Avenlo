@@ -1,10 +1,12 @@
 /** Open verified workspace citations from a settled Tool result or the settings search. */
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type JSX } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type JSX } from 'react'
 import type { CitationPreviewRequest } from '@deepseek-ai/dsh-avenlo-knowledge/types'
 import { isImeComposing, pickDefined } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ToolCallBlock, ToolChatData } from '@deepseek-ai/dsh-client-ui-chat/client'
-import { CitationPreviewModal } from './CitationPreviewModal.tsx'
+const LazyCitationPreviewModal = lazy(() =>
+  import('./CitationPreviewModal.tsx').then(module => ({ default: module.CitationPreviewModal })),
+)
 import {
   fetchKnowledgeOriginal,
   type KnowledgeCitation,
@@ -218,14 +220,16 @@ export function KnowledgeCitations({
       {...(prefillDraft === undefined ? {} : { prefillDraft })}
       {...(onAskCurrentPage === undefined ? {} : { onAskCurrentPage })} />}
     {previewRequest !== undefined && readCitationPreview !== undefined && (
-      <CitationPreviewModal
-        key={previewSelection}
-        request={previewRequest}
-        readCitationPreview={readCitationPreview}
-        onClose={closePreview}
-        {...(handlePreviewResync === undefined ? {} : { onResync: handlePreviewResync })}
-        t={t}
-      />
+      <Suspense fallback={null}>
+        <LazyCitationPreviewModal
+          key={previewSelection}
+          request={previewRequest}
+          readCitationPreview={readCitationPreview}
+          onClose={closePreview}
+          {...(handlePreviewResync === undefined ? {} : { onResync: handlePreviewResync })}
+          t={t}
+        />
+      </Suspense>
     )}
   </>
 }

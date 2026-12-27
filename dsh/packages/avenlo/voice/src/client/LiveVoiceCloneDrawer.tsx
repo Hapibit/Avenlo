@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ChangeEvent, type ReactNode, type RefObject } from 'react'
+import { memo, useCallback, useEffect, useRef, useState, type ChangeEvent, type ReactNode, type RefObject } from 'react'
 import { Button, Checkbox, Input, SegmentedControl } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { closeAudioContext, logAudioFallback } from './audio-utils.js'
 import { arrayBufferToBase64 } from './builtin-whale-voice.js'
@@ -190,7 +190,7 @@ export interface LiveOmniCloneDrawerProps {
  * @param props - 本地化函数、当前选中的自定义音色、卸载信号读取器及注册提交通道。
  * @returns Omni 音色复刻抽屉元素。
  */
-export function LiveOmniCloneDrawer(props: LiveOmniCloneDrawerProps) {
+export const LiveOmniCloneDrawer = memo(function LiveOmniCloneDrawer(props: LiveOmniCloneDrawerProps) {
   const [omniCloneFile, setOmniCloneFile] = useState<File | undefined>()
   const [omniCloneName, setOmniCloneName] = useState('')
   const [omniCloneConsent, setOmniCloneConsent] = useState(false)
@@ -254,7 +254,7 @@ export function LiveOmniCloneDrawer(props: LiveOmniCloneDrawerProps) {
       </div>
     </details>
   )
-}
+})
 
 /** `LiveTtsStudioDrawer` 组件入参。 */
 export interface LiveTtsStudioDrawerProps {
@@ -272,7 +272,7 @@ export interface LiveTtsStudioDrawerProps {
  * @param props - 本地化函数、草稿音色名称、试听互斥清理及注册/找回回调。
  * @returns CosyVoice 声音工坊抽屉元素。
  */
-export function LiveTtsStudioDrawer(props: LiveTtsStudioDrawerProps) {
+export const LiveTtsStudioDrawer = memo(function LiveTtsStudioDrawer(props: LiveTtsStudioDrawerProps) {
   const [studioTab, setStudioTab] = useState<StudioTab>('design')
   const [voiceFile, setVoiceFile] = useState<File | undefined>()
   const [cloneConsent, setCloneConsent] = useState(false)
@@ -611,4 +611,4 @@ export function LiveTtsStudioDrawer(props: LiveTtsStudioDrawerProps) {
       </div>
     </details>
   )
-}
+})

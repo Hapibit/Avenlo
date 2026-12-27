@@ -23,6 +23,7 @@ import { selectionResult, type GraphSelectionRemote } from './selection-remote.t
 import type { GraphSessionStore } from './session-store.ts'
 
 const isAborted = (signal: AbortSignal): boolean => signal.aborted
+const MINIMAP_MIN_WIDTH_PX = 880
 
 /** Parameters required by {@link useGraphCanvasInteractions}. */
 export interface UseGraphCanvasInteractionsParams {
@@ -52,9 +53,10 @@ export interface UseGraphCanvasInteractionsParams {
   readonly onToggleShortcuts?: (() => void) | undefined
 }
 
-/** Responsive inspector collapse state and canvas pointer/drop handlers returned by {@link useGraphCanvasInteractions}. */
+/** Responsive inspector collapse state, MiniMap visibility, and canvas pointer/drop handlers. */
 export interface GraphCanvasInteractionsController {
   readonly inspectorCollapsed: boolean
+  readonly showMiniMap: boolean
   readonly updateInspectorCollapsed: (collapsed: boolean) => void
   readonly handleDragStart: (_event: unknown, node: AnyGraphNode) => void
   readonly handleDrag: (_event: unknown, node: AnyGraphNode) => void
@@ -108,6 +110,10 @@ export function useGraphCanvasInteractions(
     const initialWidth = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1024
     return initialWidth <= NARROW_WORKBENCH_MAX_PX
   })
+  const [showMiniMap, setShowMiniMap] = useState<boolean>(() => {
+    const initialWidth = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1024
+    return initialWidth > MINIMAP_MIN_WIDTH_PX
+  })
   const [inspectorCollapsed, setInspectorCollapsed] = useState<boolean>(() =>
     readInspectorPreference(
       (typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1024) <= NARROW_WORKBENCH_MAX_PX,
@@ -115,6 +121,8 @@ export function useGraphCanvasInteractions(
   )
   const narrowWorkbenchRef = useRef(narrowWorkbench)
   narrowWorkbenchRef.current = narrowWorkbench
+  const showMiniMapRef = useRef(showMiniMap)
+  showMiniMapRef.current = showMiniMap
   const updateInspectorCollapsed = useCallback((collapsed: boolean) => {
     setInspectorCollapsed(collapsed)
     writeInspectorPreference(narrowWorkbenchRef.current, collapsed)
@@ -148,6 +156,11 @@ export function useGraphCanvasInteractions(
     if (root === null) return
     const syncWidth = (measured?: number): void => {
       const width = measured !== undefined && measured > 0 ? measured : readEffectiveContainerWidth(root)
+      const nextShowMiniMap = width > MINIMAP_MIN_WIDTH_PX
+      if (nextShowMiniMap !== showMiniMapRef.current) {
+        showMiniMapRef.current = nextShowMiniMap
+        setShowMiniMap(nextShowMiniMap)
+      }
       const nextNarrow = width <= NARROW_WORKBENCH_MAX_PX
       if (nextNarrow !== narrowWorkbenchRef.current) {
         narrowWorkbenchRef.current = nextNarrow
@@ -398,6 +411,7 @@ export function useGraphCanvasInteractions(
 
   return {
     inspectorCollapsed,
+    showMiniMap,
     updateInspectorCollapsed,
     handleDragStart,
     handleDrag,

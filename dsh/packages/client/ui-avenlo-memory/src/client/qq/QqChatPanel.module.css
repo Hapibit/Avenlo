@@ -114,6 +114,16 @@
   height: 34px;
 }
 
+.conversationScroll {
+  flex: 1 1 auto;
+  max-height: 430px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-width: 0;
+  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
+  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
+}
+
 .conversationList {
   flex: 1 1 auto;
   list-style: none;
@@ -125,18 +135,34 @@
   min-width: 0;
 }
 
+.conversationListVirtual {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
 .conversationItem {
   position: relative;
   display: flex;
   flex-direction: column;
   gap: 4px;
+  box-sizing: border-box;
   padding: 8px 14px;
   border-bottom: 0.5px solid var(--dsw-alias-border-l1);
   min-width: 0;
   transition: background-color 140ms ease;
 }
 
-.conversationItem:last-child {
+.conversationItemVirtual {
+  position: absolute;
+  top: 0;
+  inset-inline: 0;
+  width: 100%;
+}
+
+.conversationList > .conversationItem:last-child,
+.conversationItemVirtual[data-last="true"] {
   border-bottom: 0;
 }
 
@@ -403,12 +429,28 @@
   min-width: 0;
 }
 
+.messageListVirtual {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
 .messageItem {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: 4px;
+  box-sizing: border-box;
   min-width: 0;
+}
+
+.messageItemVirtual {
+  position: absolute;
+  top: 0;
+  inset-inline: 0;
+  width: 100%;
+  padding-bottom: 12px;
 }
 
 .messageItem[data-direction="out"] {
@@ -542,6 +584,7 @@
     border-bottom: 0.5px solid var(--dsw-alias-border-l1);
   }
 
+  .conversationScroll,
   .conversationList {
     max-height: 220px;
   }
@@ -577,6 +620,7 @@
     border-bottom: 0.5px solid var(--dsw-alias-border-l1);
   }
 
+  .conversationScroll,
   .conversationList {
     max-height: 220px;
   }

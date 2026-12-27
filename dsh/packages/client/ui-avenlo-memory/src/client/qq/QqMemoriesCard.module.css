@@ -1,0 +1,33 @@
+/* Bounded virtualized scroller styles for expanded QQ learned memories list (100% --dsw-* semantic tokens). */
+.memoryScroll {
+  max-height: 480px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+  min-width: 0;
+}
+
+.memoryVirtualList {
+  position: relative;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
+.memoryVirtualRow {
+  position: absolute;
+  top: 0;
+  inset-inline: 0;
+  box-sizing: border-box;
+  width: 100%;
+}
+
+.memoryVirtualList > .memoryVirtualRow {
+  padding: 12px 0;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l1);
+}
+
+.memoryVirtualList > .memoryVirtualRow[data-last="true"] {
+  border-bottom: 0;
+}

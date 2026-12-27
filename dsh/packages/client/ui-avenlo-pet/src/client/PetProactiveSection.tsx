@@ -1,7 +1,7 @@
 /** Proactive chat, companion vibe presets, voice broadcast, automatic whisper, and hotkey controls. */
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react'
+import { memo, useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react'
 import { isImeComposing, pickDefined } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
-import { Button, Checkbox, Input } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, Checkbox, Input, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { PetOrganizeUserRules, PetProfile, PetView } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { NS, PetKey } from './locales.ts'
@@ -201,7 +201,7 @@ export function applyConfirmedProactiveToProfile(
  * @param props Active pet view, interval draft state, locale translator, and persistence callbacks.
  * @returns Proactive chat and whisper settings items rendered inside the settings list.
  */
-export function PetProactiveSection({
+export const PetProactiveSection = memo(function PetProactiveSection({
   petId,
   fieldId,
   data,
@@ -354,7 +354,7 @@ export function PetProactiveSection({
   const activePreset = currentProactive?.vibePreset ?? 'normal-buddy'
   const voiceEnabled = activePreset === 'focus-silent' ? false : (currentProactive?.voiceEnabled ?? true)
   const activeHotkey = currentProactive?.voiceHotkey ?? 'Alt+Space'
-  const hotkeyOptions = [
+  const hotkeyOptions = useMemo(() => [
     { value: 'Alt+Space', label: t('voiceHotkeyAltSpace') },
     { value: 'CommandOrControl+Shift+V', label: t('voiceHotkeyCtrlShiftV') },
     { value: 'F9', label: t('voiceHotkeyF9') },
@@ -364,7 +364,7 @@ export function PetProactiveSection({
         ? []
         : [{ value: activeHotkey, label: activeHotkey }]
     ),
-  ]
+  ], [activeHotkey, t])
 
   const visibleFailureDetail = failureDetail !== null && feedback !== null
     ? formatPetFailureDetail(failureDetail, t(feedback))
@@ -530,24 +530,24 @@ export function PetProactiveSection({
 
   return <>
     <div className={css.settingItem}>
-      <div className={css.settingRow}>
+      <div className={css.switchRow}>
         <div className={css.settingMeta}>
-          <Checkbox
-            label={t('proactiveChatFeature')}
-            checked={activePreset === 'focus-silent' ? false : (currentProactive?.enabled ?? true)}
-            disabled={!ready || activePreset === 'focus-silent'}
-            onChange={handlers.onProactiveChatChange}
-          />
+          <span className={css.switchTitle}>{t('proactiveChatFeature')}</span>
           <small className={css.hint}>{t('proactiveChatHint')}</small>
         </div>
+        <Switch
+          label={t('proactiveChatFeature')}
+          checked={activePreset === 'focus-silent' ? false : (currentProactive?.enabled ?? true)}
+          disabled={!ready || activePreset === 'focus-silent'}
+          onChange={handlers.onProactiveChatChange}
+        />
       </div>
       <div className={css.subPanel}>
         <div className={css.settingMeta}>
           <span className={css.fieldLabel}>{t('vibePresetLabel')}</span>
           <fieldset
-            className={css.petTabs}
+            className={css.vibeSegmentWell}
             aria-label={t('vibePresetLabel')}
-            style={{ margin: 0, padding: 0, border: 0, minInlineSize: 0 }}
           >
             {VIBE_PRESET_ITEMS.map(({ preset, labelKey }) => {
               const activeVibe = activePreset === preset
@@ -555,7 +555,7 @@ export function PetProactiveSection({
                 <button
                   key={preset}
                   type="button"
-                  className={activeVibe ? css.petTabActive : css.petTab}
+                  className={css.vibeSegmentOption}
                   aria-pressed={activeVibe}
                   disabled={!ready}
                   onClick={() => {
@@ -578,14 +578,17 @@ export function PetProactiveSection({
             {t(VIBE_PRESET_ITEMS.find(item => item.preset === activePreset)?.descKey ?? 'vibeDescNormalBuddy')}
           </small>
         </div>
-        <div className={css.settingMeta}>
-          <Checkbox
+        <div className={css.switchRow}>
+          <div className={css.settingMeta}>
+            <span className={css.switchTitle}>{t('proactiveVoiceEnabled')}</span>
+            <small className={css.hint}>{t(openSection === undefined ? 'voiceBroadcastHint' : 'pausedSpeechHint')}</small>
+          </div>
+          <Switch
             label={t('proactiveVoiceEnabled')}
             checked={voiceEnabled}
             disabled={!ready || activePreset === 'focus-silent'}
             onChange={handlers.onProactiveVoiceChange}
           />
-          <small className={css.hint}>{t(openSection === undefined ? 'voiceBroadcastHint' : 'pausedSpeechHint')}</small>
         </div>
         {feedbackScope === 'proactive' && feedback !== null && (
           <p role={failed ? 'alert' : 'status'} className={css.feedback} data-tone={failed ? 'error' : undefined}>
@@ -596,29 +599,33 @@ export function PetProactiveSection({
     </div>
 
     <div className={css.settingItem}>
-      <div className={css.settingRow}>
+      <div className={css.switchRow}>
         <div className={css.settingMeta}>
-          <Checkbox
-            label={t('whisperFeature')}
-            checked={savedAutomatic?.enabled ?? false}
-            disabled={!ready || (!validAutomaticInterval && savedAutomatic?.enabled !== true)}
-            onChange={handlers.onWhisperEnabledChange}
-          />
+          <span className={css.switchTitle}>{t('whisperFeature')}</span>
         </div>
+        <Switch
+          label={t('whisperFeature')}
+          checked={savedAutomatic?.enabled ?? false}
+          disabled={!ready || (!validAutomaticInterval && savedAutomatic?.enabled !== true)}
+          onChange={handlers.onWhisperEnabledChange}
+        />
       </div>
       <div className={css.subPanel}>
-        <div className={css.broadcastRow}>
-          <Checkbox
+        <div className={css.switchRow}>
+          <div className={css.broadcastLabelGroup}>
+            <span className={css.switchTitle}>{t('voiceBroadcast')}</span>
+            {openSection !== undefined && (
+              <button type="button" className={css.inlineLinkBtn} onClick={() => { openSection(VOICE_SETTINGS_SECTION) }}>
+                {t('voiceBroadcastSettings')}
+              </button>
+            )}
+          </div>
+          <Switch
             label={t('voiceBroadcast')}
             checked={data.profile.voiceBroadcast ?? false}
             disabled={!ready}
             onChange={handlers.onVoiceBroadcastChange}
           />
-          {openSection !== undefined && (
-            <button type="button" className={css.inlineLinkBtn} onClick={() => { openSection(VOICE_SETTINGS_SECTION) }}>
-              {t('voiceBroadcastSettings')}
-            </button>
-          )}
         </div>
         {!validAutomaticInterval && <small role="alert" className={css.hint}>{t('whisperIntervalInvalid')}</small>}
         {feedbackScope === 'whisper' && feedback !== null && (
@@ -800,4 +807,4 @@ export function PetProactiveSection({
       </div>
     </details>
   </>
-}
+})

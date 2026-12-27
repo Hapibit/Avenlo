@@ -281,10 +281,9 @@ describe('MemorySettingsPage remote embedding and MemoryEntry FSRS-6 / causal ro
 
     // Switch to History & Evolution tab -> verify dead local-card scan stub is removed & causalRollback works even when undoBlocked=true
     fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
+    expect((await screen.findByRole('tab', { name: `${zh.evolutionTab} 1` })).getAttribute('aria-selected')).toBe('true')
     expect(screen.queryByRole('button', { name: '检查本地导出' })).toBeNull()
     expect(scanLocalCardEdits).not.toHaveBeenCalled()
-
-    expect(screen.getByRole('tab', { name: `${zh.evolutionTab} 1` }).getAttribute('aria-selected')).toBe('true')
     const causalBtn = screen.getByRole('button', { name: zh.causalRollbackAction })
     expect((causalBtn as HTMLButtonElement).disabled).toBe(false)
     // Causal rollback requires explicit 2-step confirmation

@@ -812,9 +812,10 @@ describe('Memory->Graph buffered queue, extra.memoryMeta roundtrip, and 60fps pe
         nodeEl?.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
       })
     }
-    const isDimmed = (nodeId: string): boolean => (
-      container.querySelector<HTMLElement>(`.react-flow__node[data-id="${nodeId}"]`)?.classList.contains('avenlo-graph-flow-dim') === true
-    )
+    const isDimmed = (nodeId: string): boolean => {
+      const wrapper = container.querySelector<HTMLElement>(`.react-flow__node[data-id="${nodeId}"]`)
+      return wrapper?.querySelector<HTMLElement>('[data-flow-highlight="dim"].avenlo-graph-flow-dim') !== null
+    }
 
     // 1. Delete hovered node n1 -> n3 clears dim immediately, and restoring n1 does NOT resurrect old hover state
     hoverNode('n1')
@@ -861,5 +862,66 @@ describe('Memory->Graph buffered queue, extra.memoryMeta roundtrip, and 60fps pe
     await vi.waitFor(() => {
       expect(isDimmed('n3')).toBe(false)
     })
+  })
+
+  it('delivers O(degree) node/edge notifications via FlowHighlightStore.subscribeNode without cloning viewNodes', () => {
+    const count = 120
+    const nodes: AnyGraphNode[] = Array.from({ length: count }, (_, idx) => ({
+      id: `n${String(idx)}`,
+      type: 'graph',
+      position: { x: idx * 200, y: 0 },
+      data: { label: `Node ${String(idx)}` },
+    }))
+    const edges: GraphEdge[] = Array.from({ length: count - 1 }, (_, idx) => ({
+      id: `e${String(idx)}`,
+      source: `n${String(idx)}`,
+      target: `n${String(idx + 1)}`,
+      type: 'smoothstep',
+    }))
+
+    const store = new FlowHighlightStore()
+    const nodeHits = new Map<string, number>()
+    let activeHits = 0
+    const unsubs: Array<() => void> = [
+      store.subscribeActive(() => { activeHits += 1 }),
+    ]
+    for (const node of nodes) {
+      unsubs.push(store.subscribeNode(node.id, () => {
+        nodeHits.set(node.id, (nodeHits.get(node.id) ?? 0) + 1)
+      }))
+    }
+
+    try {
+      expect(store.isActive()).toBe(false)
+      const hlA = computeFlowHighlight(nodes, edges, 'n10', '')
+      expect(hlA.active).toBe(true)
+      // computeViewNodes must NOT clone nodes when flowHighlight is active and search is empty.
+      expect(computeViewNodes(nodes, '', new Set(), undefined, hlA)).toBe(nodes)
+
+      store.setHighlight(hlA)
+      expect(store.isActive()).toBe(true)
+      expect(activeHits).toBe(1)
+      expect(store.getNodeState('n10')).toBe('lit')
+      expect(store.getNodeState('n11')).toBe('lit')
+      expect(store.getNodeState('n90')).toBe('dim')
+
+      // Transition to a distant hovered node n90: ONLY symmetric difference (O(degree)) notifies!
+      nodeHits.clear()
+      const hlB = computeFlowHighlight(nodes, edges, 'n90', '')
+      store.setHighlight(hlB)
+      expect(activeHits).toBe(1)
+      expect(store.getNodeState('n10')).toBe('dim')
+      expect(store.getNodeState('n90')).toBe('lit')
+      expect(nodeHits.size).toBeLessThanOrEqual(10)
+      expect(nodeHits.has('n50')).toBe(false)
+
+      // Leaving highlight mode resets all nodes to 'none' and fires active listener once.
+      store.setHighlight(EMPTY_GRAPH_FLOW_HIGHLIGHT)
+      expect(store.isActive()).toBe(false)
+      expect(activeHits).toBe(2)
+      expect(store.getNodeState('n90')).toBe('none')
+    } finally {
+      for (const unsub of unsubs) unsub()
+    }
   })
 })

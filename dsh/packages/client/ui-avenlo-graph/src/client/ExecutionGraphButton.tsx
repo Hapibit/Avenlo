@@ -3,7 +3,7 @@ import type { InjectFace } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type * as React from 'react'
 import type { ExecutionGraphKey } from './execution-graph-locales.ts'
-import css from './GraphTab.module.css'
+import css from './GraphTrigger.module.css'
 
 export interface ExecutionGraphButtonInjected {
   openExecutionGraph: () => void

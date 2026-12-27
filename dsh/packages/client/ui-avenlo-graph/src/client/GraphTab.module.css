@@ -507,8 +507,12 @@
 .canvas :global(.react-flow__minimap-node) { fill: color-mix(in srgb, var(--dsw-alias-state-business-primary) 32%, var(--dsw-alias-border-l3)); }
 .canvas :global(.react-flow__minimap-mask) { fill: color-mix(in srgb, var(--dsw-alias-bg-base) 64%, transparent); }
 .canvas :global(.react-flow__node.avenlo-graph-dim) { opacity: 0.22; transition: opacity 0.16s ease; }
-.canvas :global(.react-flow__node.avenlo-graph-flow-dim) { opacity: 0.36; transition: opacity 0.18s ease; }
-.canvas :global(.react-flow__node.avenlo-graph-flow-lit) { opacity: 1; transition: opacity 0.18s ease, filter 0.18s ease; }
+
+.canvas :global(.avenlo-graph-flow-dim),
+.canvas :global([data-flow-highlight='dim']) { opacity: 0.36; transition: opacity 0.18s ease; }
+
+.canvas :global(.avenlo-graph-flow-lit),
+.canvas :global([data-flow-highlight='lit']) { opacity: 1; transition: opacity 0.18s ease, filter 0.18s ease; }
 
 .canvas :global(.react-flow__node.avenlo-graph-match),
 .canvas :global(.react-flow__node.avenlo-graph-hit) { outline-offset: 2px; border-radius: var(--dsw-radius-md); }
@@ -795,16 +799,17 @@
 
 .sourcesBlock { width: 100%; gap: 6px; min-width: 0; }
 .sourcesHeading { color: var(--dsw-alias-label-secondary); font-size: 12px; font-weight: 500; }
-.sourcesList { gap: 6px; margin: 0; padding: 0; list-style: none; }
+.sourcesList { gap: 0; margin: 0; padding: 0; list-style: none; border-top: 0.5px solid var(--dsw-alias-border-l2); }
 
 .sourceItem {
   display: flex;
   align-items: flex-start;
   gap: 6px;
-  padding: 6px 8px;
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-sm);
-  background: var(--dsw-alias-bg-layer-1);
+  padding: 7px 2px;
+  border: 0;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: 0;
+  background: transparent;
   font-size: 12px;
 }
 
@@ -849,8 +854,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 22px;
-  padding: 0 7px;
+  min-height: 26px;
+  padding: 2px 8px;
   border-radius: var(--dsw-radius-xs);
   border: 0.5px solid var(--dsw-alias-border-l3);
   background: var(--dsw-alias-bg-module-platform);
@@ -958,24 +963,6 @@
 
 .upload { display: none; }
 
-.trigger {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border: 0;
-  border-radius: 999px;
-  corner-shape: round;
-  background: transparent;
-  color: var(--dsw-alias-label-secondary);
-  cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
-}
-
-.trigger:active { background: var(--dsw-alias-interactive-bg-active); color: var(--dsw-alias-label-primary); }
-
 @media (max-width: 520px) {
   .canvas { min-height: 220px; }
 }
@@ -1031,8 +1018,7 @@
 .inspectorToggle:focus-visible,
 .certaintyOption:focus-visible,
 .footerUndoBtn:focus-visible,
-.proposalActions button:focus-visible,
-.trigger:focus-visible {
+.proposalActions button:focus-visible {
   outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 1px;
 }
@@ -1063,8 +1049,7 @@
   .inspectorEditBtn:hover,
   .inspectorSecondaryBtn:hover,
   .breadcrumbItem:hover,
-  .inspectorToggle:hover,
-  .trigger:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+  .inspectorToggle:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
   .inspectorPrimaryBtn:hover { background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 16%, transparent); border-color: var(--dsw-alias-state-business-primary); }
   .breadcrumbUpBtn:hover { background: color-mix(in srgb, var(--tdag-accent) 18%, transparent); border-color: var(--tdag-accent); }
   .certaintyOption:hover:not(.certaintyOptionActive) { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }
@@ -1083,6 +1068,8 @@
   .breadcrumbUpBtn,
   .breadcrumbItem,
   .canvas :global(.react-flow__node.avenlo-graph-dim),
+  .canvas :global(.avenlo-graph-flow-dim),
+  .canvas :global(.avenlo-graph-flow-lit),
   .inspectorEditBtn,
   .inspectorPrimaryBtn,
   .inspectorSecondaryBtn,
@@ -1092,7 +1079,6 @@
   .inspectorBody > label > textarea,
   .certaintyOption,
   .proposalActions button,
-  .trigger,
   .guide button,
   .emptyTemplateBtn,
   .sourceCardTrigger,

@@ -1,6 +1,7 @@
 import type React from 'react'
-import { useCallback, useId, useState } from 'react'
+import { useCallback, useId, useMemo, useRef, useState } from 'react'
 import { Button, Checkbox, SegmentedControl } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { useAvenloVirtualizer } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import { HomeCard } from '../HomeCard.tsx'
 import lifeCss from '../LifestylePanels.module.css'
 import type { QqLocale, QqTranslator } from './locales.ts'
@@ -26,6 +27,15 @@ import { QqMemoriesCard } from './QqMemoriesCard.tsx'
 import type { QqLoginSession } from './use-qq-login.ts'
 
 const PLATFORM_FILTERS: readonly QqSurfPlatformFilter[] = ['all', 'bilibili', 'douyin']
+const LEDGER_VIRTUAL_THRESHOLD = 30
+const SURF_ROW_ESTIMATE_PX = 72
+const PEER_ROW_ESTIMATE_PX = 68
+const LEDGER_VIEWPORT_HEIGHT_PX = 480
+
+interface VirtualPosition {
+  readonly index: number
+  readonly start: number
+}
 
 function SelectChevron(): React.JSX.Element {
   return (
@@ -108,11 +118,13 @@ export function QqLedgerPanel(props: QqLedgerPanelProps): React.JSX.Element {
     onClearSocialScope,
   } = props
 
-  const surfT = createQqSurfTranslator(locale)
+  const surfT = useMemo(() => createQqSurfTranslator(locale), [locale])
   const frameSelectId = useId()
   const filterControlId = useId()
   const [showAllActivity, setShowAllActivity] = useState(false)
   const [platformFilter, setPlatformFilter] = useState<QqSurfPlatformFilter>('all')
+  const surfScrollRef = useRef<HTMLDivElement | null>(null)
+  const peerScrollRef = useRef<HTMLDivElement | null>(null)
 
   const surfStatus = overview?.surfStatus
   const douyinCooldownLabel = resolveSurfControlsView({
@@ -129,16 +141,24 @@ export function QqLedgerPanel(props: QqLedgerPanelProps): React.JSX.Element {
     ? SURF_FRAME_COUNT_OPTIONS
     : [...SURF_FRAME_COUNT_OPTIONS, selectedFrameCount].sort((a, b) => a - b)
 
-  const biliCount = surfItems.filter(item => item.platform === 'bilibili').length
-  const douyinCount = surfItems.filter(item => item.platform === 'douyin').length
-  const filterCounts: Readonly<Record<QqSurfPlatformFilter, number>> = {
+  const { biliCount, douyinCount } = useMemo(() => {
+    let bili = 0
+    let douyin = 0
+    for (const item of surfItems) {
+      if (item.platform === 'bilibili') bili += 1
+      else douyin += 1
+    }
+    return { biliCount: bili, douyinCount: douyin }
+  }, [surfItems])
+  const filterCounts = useMemo<Readonly<Record<QqSurfPlatformFilter, number>>>(() => ({
     all: surfItems.length,
     bilibili: biliCount,
     douyin: douyinCount,
-  }
-  const visibleSurfItems = platformFilter === 'all'
-    ? surfItems
-    : surfItems.filter(item => item.platform === platformFilter)
+  }), [biliCount, douyinCount, surfItems.length])
+  const visibleSurfItems = useMemo(
+    () => (platformFilter === 'all' ? surfItems : surfItems.filter(item => item.platform === platformFilter)),
+    [platformFilter, surfItems],
+  )
 
   const biliBusy = triggeringPlatform === 'bilibili' || (triggeringPlatform === null && surfStatus?.running === true)
   const douyinBusy = triggeringPlatform === 'douyin'
@@ -154,6 +174,209 @@ export function QqLedgerPanel(props: QqLedgerPanelProps): React.JSX.Element {
     const scopeKey = event.currentTarget.dataset.scopeKey
     if (scopeKey !== undefined) onClearSocialScope(scopeKey)
   }, [onClearSocialScope])
+
+  const getSurfScrollElement = useCallback(() => surfScrollRef.current, [])
+  const estimateSurfSize = useCallback(() => SURF_ROW_ESTIMATE_PX, [])
+  const surfVirtualizer = useAvenloVirtualizer({
+    count: showAllActivity ? visibleSurfItems.length : 0,
+    getScrollElement: getSurfScrollElement,
+    estimateSize: estimateSurfSize,
+    threshold: LEDGER_VIRTUAL_THRESHOLD,
+    overscan: 6,
+    initialViewportHeight: LEDGER_VIEWPORT_HEIGHT_PX,
+  })
+  const rawMeasureSurfRow = surfVirtualizer.measureElement
+  const measureSurfRow = useCallback((node: Element | null): void => {
+    if (node !== null && node.getBoundingClientRect().height <= 0) return
+    rawMeasureSurfRow(node)
+  }, [rawMeasureSurfRow])
+
+  const getPeerScrollElement = useCallback(() => peerScrollRef.current, [])
+  const estimatePeerSize = useCallback(() => PEER_ROW_ESTIMATE_PX, [])
+  const peerVirtualizer = useAvenloVirtualizer({
+    count: peerProfiles.length,
+    getScrollElement: getPeerScrollElement,
+    estimateSize: estimatePeerSize,
+    threshold: LEDGER_VIRTUAL_THRESHOLD,
+    overscan: 6,
+    initialViewportHeight: LEDGER_VIEWPORT_HEIGHT_PX,
+  })
+  const rawMeasurePeerRow = peerVirtualizer.measureElement
+  const measurePeerRow = useCallback((node: Element | null): void => {
+    if (node !== null && node.getBoundingClientRect().height <= 0) return
+    rawMeasurePeerRow(node)
+  }, [rawMeasurePeerRow])
+
+  const renderSurfRow = (
+    item: QqSurfItem,
+    virtualRow?: VirtualPosition,
+  ): React.JSX.Element => {
+    const safeUrl = toSafeHttpsUrl(item.url)
+    const author = item.author?.trim() ?? ''
+    const watchTime = formatSurfWatchTime(item.createdAtMs)
+    const durationSec = typeof item.durationSec === 'number'
+      && Number.isFinite(item.durationSec)
+      && item.durationSec > 0
+      ? item.durationSec
+      : null
+    const effectiveFrames = item.framesSampled ?? item.frameTimestampsSec?.length
+    const sampledTimestamps = formatSurfTimestamps(item.frameTimestampsSec)
+    const moodText = item.moodTag.trim()
+    const rowClassName = virtualRow !== undefined
+      ? `${ledgerCss.surfRow ?? ''} ${ledgerCss.surfVirtualRow ?? ''}`
+      : ledgerCss.surfRow
+    let dataLast: 'true' | 'false' | undefined
+    if (virtualRow !== undefined) {
+      dataLast = virtualRow.index === visibleSurfItems.length - 1 ? 'true' : 'false'
+    }
+    return (
+      <li
+        key={item.id}
+        className={rowClassName}
+        data-index={virtualRow?.index}
+        data-last={dataLast}
+        ref={virtualRow !== undefined ? measureSurfRow : undefined}
+        style={virtualRow !== undefined ? { transform: `translateY(${String(virtualRow.start)}px)` } : undefined}
+      >
+        <div className={ledgerCss.surfRowHeader}>
+          <div className={ledgerCss.surfRowTitleWrap}>
+            <span className={ledgerCss.surfPlatformInk} data-platform={item.platform}>
+              {surfT.platformLabel(item.platform)}
+            </span>
+            <span className={qqCss.itemTitle}>{item.title}</span>
+          </div>
+          {safeUrl !== null && (
+            <a
+              href={safeUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={ledgerCss.surfExternalLink}
+            >
+              {surfT.openOriginalLink}
+            </a>
+          )}
+        </div>
+
+        <div className={ledgerCss.surfDotMeta}>
+          {author && <span>{surfT.authorLabel(item.platform, author)}</span>}
+          {watchTime && <span>{watchTime}</span>}
+          {durationSec !== null && <span>{formatSurfDuration(durationSec)}</span>}
+          <span>{surfT.watchModeLabel(item.watchMode, effectiveFrames)}</span>
+          {moodText && <span>{surfT.moodLabel(moodText)}</span>}
+          {item.sharedToOwner === true && (
+            <span className={ledgerCss.surfSharedInk}>{surfT.sharedToOwnerLabel}</span>
+          )}
+        </div>
+
+        {sampledTimestamps && (
+          <p className={ledgerCss.surfTimestampsLine}>
+            {surfT.sampledFramesLine(sampledTimestamps)}
+          </p>
+        )}
+
+        <p className={ledgerCss.surfSummary}>{item.summary}</p>
+      </li>
+    )
+  }
+
+  const renderPeerRow = (
+    peer: QqPeerProfile,
+    virtualRow?: VirtualPosition,
+  ): React.JSX.Element => {
+    const scopeBusy = busyScopeKeys.has(peer.scopeKey)
+    const rowClassName = virtualRow !== undefined
+      ? `${qqCss.itemRow ?? ''} ${ledgerCss.peerVirtualRow ?? ''}`
+      : qqCss.itemRow
+    let dataLast: 'true' | 'false' | undefined
+    if (virtualRow !== undefined) {
+      dataLast = virtualRow.index === peerProfiles.length - 1 ? 'true' : 'false'
+    }
+    return (
+      <div
+        key={peer.scopeKey}
+        className={rowClassName}
+        data-index={virtualRow?.index}
+        data-last={dataLast}
+        ref={virtualRow !== undefined ? measurePeerRow : undefined}
+        style={virtualRow !== undefined ? { transform: `translateY(${String(virtualRow.start)}px)` } : undefined}
+      >
+        <div className={qqCss.itemBody}>
+          <span className={qqCss.itemTitle}>{t.peerHeader(peer.displayName, peer.maskedPeerId)}</span>
+          <span className={lifeCss.note}>{t.peerMeta(peer.scopeType, peer.interactionCount, peer.summaryNote)}</span>
+        </div>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={scopeBusy}
+          data-scope-key={peer.scopeKey}
+          onClick={handleClearScopeClick}
+        >
+          {t.clearScopeButton}
+        </Button>
+      </div>
+    )
+  }
+
+  let surfListBody: React.JSX.Element
+  if (visibleSurfItems.length === 0) {
+    surfListBody = (
+      <div className={qqCss.cardList}>
+        <p className={lifeCss.note}>
+          {surfItems.length === 0 ? t.emptySurfNote : surfT.emptyFilteredNote(platformFilter)}
+        </p>
+      </div>
+    )
+  } else if (surfVirtualizer.enabled) {
+    surfListBody = (
+      <div ref={surfScrollRef} className={ledgerCss.surfScroll}>
+        <ul
+          className={ledgerCss.surfVirtualList}
+          aria-label={surfT.listAria}
+          style={{ height: surfVirtualizer.totalSize }}
+        >
+          {surfVirtualizer.virtualItems.map((virtualRow) => {
+            const item = visibleSurfItems[virtualRow.index]
+            if (!item) return null
+            return renderSurfRow(item, virtualRow)
+          })}
+        </ul>
+      </div>
+    )
+  } else {
+    const displayedSurfItems = showAllActivity ? visibleSurfItems : visibleSurfItems.slice(0, 3)
+    surfListBody = (
+      <ul className={ledgerCss.surfList} aria-label={surfT.listAria}>
+        {displayedSurfItems.map(item => renderSurfRow(item))}
+      </ul>
+    )
+  }
+
+  let peersBody: React.JSX.Element
+  if (peerProfiles.length === 0) {
+    peersBody = (
+      <div className={qqCss.cardList}>
+        <p className={lifeCss.note}>{t.emptyPeersNote}</p>
+      </div>
+    )
+  } else if (peerVirtualizer.enabled) {
+    peersBody = (
+      <div ref={peerScrollRef} className={ledgerCss.peerScroll}>
+        <div className={ledgerCss.peerVirtualList} style={{ height: peerVirtualizer.totalSize }}>
+          {peerVirtualizer.virtualItems.map((virtualRow) => {
+            const peer = peerProfiles[virtualRow.index]
+            if (!peer) return null
+            return renderPeerRow(peer, virtualRow)
+          })}
+        </div>
+      </div>
+    )
+  } else {
+    peersBody = (
+      <div className={qqCss.cardList}>
+        {peerProfiles.map(peer => renderPeerRow(peer))}
+      </div>
+    )
+  }
 
   return (
     <div id={panelId} role="tabpanel" aria-labelledby={tabId} className={lifeCss.stack}>
@@ -272,70 +495,7 @@ export function QqLedgerPanel(props: QqLedgerPanelProps): React.JSX.Element {
             )}
           </div>
 
-          {visibleSurfItems.length === 0 ? (
-            <div className={qqCss.cardList}>
-              <p className={lifeCss.note}>
-                {surfItems.length === 0 ? t.emptySurfNote : surfT.emptyFilteredNote(platformFilter)}
-              </p>
-            </div>
-          ) : (
-            <ul className={ledgerCss.surfList} aria-label={surfT.listAria}>
-              {(showAllActivity ? visibleSurfItems : visibleSurfItems.slice(0, 3)).map((item) => {
-                const safeUrl = toSafeHttpsUrl(item.url)
-                const author = item.author?.trim() ?? ''
-                const watchTime = formatSurfWatchTime(item.createdAtMs)
-                const durationSec = typeof item.durationSec === 'number'
-                  && Number.isFinite(item.durationSec)
-                  && item.durationSec > 0
-                  ? item.durationSec
-                  : null
-                const effectiveFrames = item.framesSampled ?? item.frameTimestampsSec?.length
-                const sampledTimestamps = formatSurfTimestamps(item.frameTimestampsSec)
-                const moodText = item.moodTag.trim()
-                return (
-                  <li key={item.id} className={ledgerCss.surfRow}>
-                    <div className={ledgerCss.surfRowHeader}>
-                      <div className={ledgerCss.surfRowTitleWrap}>
-                        <span className={ledgerCss.surfPlatformInk} data-platform={item.platform}>
-                          {surfT.platformLabel(item.platform)}
-                        </span>
-                        <span className={qqCss.itemTitle}>{item.title}</span>
-                      </div>
-                      {safeUrl !== null && (
-                        <a
-                          href={safeUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className={ledgerCss.surfExternalLink}
-                        >
-                          {surfT.openOriginalLink}
-                        </a>
-                      )}
-                    </div>
-
-                    <div className={ledgerCss.surfDotMeta}>
-                      {author && <span>{surfT.authorLabel(item.platform, author)}</span>}
-                      {watchTime && <span>{watchTime}</span>}
-                      {durationSec !== null && <span>{formatSurfDuration(durationSec)}</span>}
-                      <span>{surfT.watchModeLabel(item.watchMode, effectiveFrames)}</span>
-                      {moodText && <span>{surfT.moodLabel(moodText)}</span>}
-                      {item.sharedToOwner === true && (
-                        <span className={ledgerCss.surfSharedInk}>{surfT.sharedToOwnerLabel}</span>
-                      )}
-                    </div>
-
-                    {sampledTimestamps && (
-                      <p className={ledgerCss.surfTimestampsLine}>
-                        {surfT.sampledFramesLine(sampledTimestamps)}
-                      </p>
-                    )}
-
-                    <p className={ledgerCss.surfSummary}>{item.summary}</p>
-                  </li>
-                )
-              })}
-            </ul>
-          )}
+          {surfListBody}
           {visibleSurfItems.length > 3 && (
             <div className={qqCss.moreRow}>
               <Button size="sm" variant="ghost" aria-expanded={showAllActivity} onClick={handleToggleShowAllActivity}>
@@ -356,29 +516,7 @@ export function QqLedgerPanel(props: QqLedgerPanelProps): React.JSX.Element {
           </span>
         )}
       >
-        <div className={qqCss.cardList}>
-          {peerProfiles.length === 0 && <p className={lifeCss.note}>{t.emptyPeersNote}</p>}
-          {peerProfiles.map((peer) => {
-            const scopeBusy = busyScopeKeys.has(peer.scopeKey)
-            return (
-              <div key={peer.scopeKey} className={qqCss.itemRow}>
-                <div className={qqCss.itemBody}>
-                  <span className={qqCss.itemTitle}>{t.peerHeader(peer.displayName, peer.maskedPeerId)}</span>
-                  <span className={lifeCss.note}>{t.peerMeta(peer.scopeType, peer.interactionCount, peer.summaryNote)}</span>
-                </div>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={scopeBusy}
-                  data-scope-key={peer.scopeKey}
-                  onClick={handleClearScopeClick}
-                >
-                  {t.clearScopeButton}
-                </Button>
-              </div>
-            )
-          })}
-        </div>
+        {peersBody}
       </HomeCard>
     </div>
   )

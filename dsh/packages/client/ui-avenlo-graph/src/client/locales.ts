@@ -1,5 +1,8 @@
 /** Graph workbench copy. */
+import { graphToolviewEn, graphToolviewZh } from './locales/graph-toolviews.ts'
+
 export const zh = {
+  ...graphToolviewZh,
   title: '图谱',
   pickerDescription: 'Avenlo 图文件',
   open: '打开图文件',
@@ -431,6 +434,7 @@ export type GraphKey = keyof typeof zh
 
 /** English dictionary for the graph workbench. */
 export const en: Record<GraphKey, string> = {
+  ...graphToolviewEn,
   title: 'Graph',
   pickerDescription: 'Avenlo graph',
   open: 'Open graph file',

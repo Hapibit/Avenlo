@@ -1,7 +1,11 @@
 /** Bilingual (`zh` / `en`) localization dictionary for Avenlo's Token Statistics & Heatmap workspace. */
+import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 
 /** Cordis locale namespace owned by the Token Statistics & Heatmap UI. */
 export const TOKEN_USAGE_NS = 'avenlo-token-usage' as const
+
+/** Shared navigation and `main` slot identity for the Token Statistics & Heatmap workspace. */
+export const TOKEN_USAGE_PANEL_ID = 'avenlo-token-usage' as MainPanelId
 
 /** Simplified Chinese copy table (all UI strings live here for `verify-client-ui-i18n`). */
 export const zh = {

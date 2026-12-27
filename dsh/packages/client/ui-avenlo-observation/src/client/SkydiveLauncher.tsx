@@ -3,13 +3,19 @@
  * OpenAI Skydive's 8-petal cloud + pointer emblem, with global shortcuts
  * (`Ctrl/Cmd+Shift+Space` toggle, double-`Esc` instant stop) and portalled {@link SkydiveFloatingBar}.
  */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type * as React from 'react'
 import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { InjectFace, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { NS } from './locales.ts'
 import { createPortal } from 'react-dom'
-import { useSkydiveDesktop, type DesktopState, type SkydiveVoicePhase } from './skydive-desktop.ts'
+import {
+  quantizeVoiceLevel,
+  useSkydiveDesktop,
+  type DesktopState,
+  type SkydiveVoiceLevelChannel,
+  type SkydiveVoicePhase,
+} from './skydive-desktop.ts'
 import type { ObservationCapsuleStatus, SkydiveLauncherInjected, SkydiveTarget } from './remote.ts'
 import { SkydiveFloatingBar } from './SkydiveFloatingBar.tsx'
 import { SkydiveCloudGlyph } from './SkydiveCloudGlyph.tsx'
@@ -86,11 +92,28 @@ export function SkydiveLauncher({
   const [notice, setNotice] = useState<{ id: string; text: string; error?: true } | null>(null)
   const [ready, setReady] = useState(false)
   const [epoch, setEpoch] = useState(0)
-  const [voiceLevel, setVoiceLevel] = useState(0)
   const [caption, setCaption] = useState('')
   const [questionPending, setQuestionPending] = useState(false)
   const enabledHere = useRef(false)
   const [voicePhase, setVoicePhase] = useState<SkydiveVoicePhase>(() => voice?.getPhase() ?? 'idle')
+  const voicePhaseRef = useRef(voicePhase)
+  voicePhaseRef.current = voicePhase
+  const noticeRef = useRef(notice)
+  noticeRef.current = notice
+  const voiceLevelRef = useRef(0)
+  const voiceLevelListenersRef = useRef<Set<(level: number) => void>>(new Set())
+  const emitVoiceLevel = useCallback((nextLevel: number): void => {
+    if (voiceLevelRef.current === nextLevel) return
+    voiceLevelRef.current = nextLevel
+    for (const listener of voiceLevelListenersRef.current) listener(nextLevel)
+  }, [])
+  const voiceLevelChannel = useMemo<SkydiveVoiceLevelChannel>(() => ({
+    get: () => voiceLevelRef.current,
+    subscribe: (listener) => {
+      voiceLevelListenersRef.current.add(listener)
+      return () => { voiceLevelListenersRef.current.delete(listener) }
+    },
+  }), [])
 
   const exiting = pending === 'exit' || failure?.kind === 'exit'
   const externalExit = useRef<(ownerOnly?: boolean) => void>(() => {})
@@ -162,24 +185,36 @@ export function SkydiveLauncher({
     return () => { clearTimeout(timer) }
   }, [notice])
   useEffect(() => {
-    if (!enabled || exiting) return
+    if (!enabled || exiting) {
+      emitVoiceLevel(0)
+      return
+    }
     if (voice === undefined) {
-      setVoiceLevel(0)
+      emitVoiceLevel(0)
       setVoicePhase('idle')
       return
     }
-    setVoicePhase(voice.getPhase())
+    const initialPhase = voice.getPhase()
+    if (voicePhaseRef.current !== initialPhase) {
+      voicePhaseRef.current = initialPhase
+      setVoicePhase(initialPhase)
+    }
     return voice.subscribe((phase, level = 0) => {
-      const quantized = phase === 'listening' || phase === 'speaking'
-        ? Math.round(Math.min(1, Math.max(0, Number.isFinite(level) ? level : 0)) * 100) / 100
-        : 0
-      setVoiceLevel(prev => prev === quantized ? prev : quantized)
-      setVoicePhase(prev => prev === phase ? prev : phase)
-      if (phase === 'listening' || phase === 'working' || phase === 'speaking') {
-        setNotice(current => (current && !current.error ? null : current))
+      emitVoiceLevel(quantizeVoiceLevel(phase, level))
+      if (voicePhaseRef.current !== phase) {
+        voicePhaseRef.current = phase
+        setVoicePhase(phase)
+      }
+      if (
+        (phase === 'listening' || phase === 'working' || phase === 'speaking')
+        && noticeRef.current !== null
+        && !noticeRef.current.error
+      ) {
+        noticeRef.current = null
+        setNotice(null)
       }
     })
-  }, [enabled, exiting, voice])
+  }, [emitVoiceLevel, enabled, exiting, voice])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -387,17 +422,30 @@ export function SkydiveLauncher({
       : notice?.id === target.id ? notice.text
         : !voice ? t('skydiveVoiceUnavailable')
           : voicePhase === 'error' ? t(voiceIssue(voice.errorCode?.())) : undefined
-  const state: DesktopState = {
-    enabled, sessionId: target.id, running: target.running, questionPending,
-    voicePhase: exiting ? 'idle' : voicePhase, voiceLevel: exiting ? 0 : voiceLevel,
-    caption: previewId ? caption : '',
-    controlling: Boolean(scoped?.inFlightControl), liveVision: Boolean(scoped?.liveVisionActive),
-    busy: exiting || pending !== null,
-    ...(feedback ? {
-      feedback,
-      feedbackKind: visibleFailure || voicePhase === 'error' || !voice || notice?.error ? 'error' : 'success',
-    } : {}),
-  }
+  const feedbackKind: DesktopState['feedbackKind'] = feedback
+    ? (visibleFailure || voicePhase === 'error' || !voice || notice?.error ? 'error' : 'success')
+    : undefined
+  const resolvedVoicePhase: SkydiveVoicePhase = exiting ? 'idle' : voicePhase
+  const resolvedCaption = previewId ? caption : ''
+  const controlling = Boolean(scoped?.inFlightControl)
+  const liveVision = Boolean(scoped?.liveVisionActive)
+  const busy = exiting || pending !== null
+  const state = useMemo<DesktopState>(() => ({
+    enabled,
+    sessionId: target.id,
+    running: target.running,
+    questionPending,
+    voicePhase: resolvedVoicePhase,
+    voiceLevel: 0,
+    caption: resolvedCaption,
+    controlling,
+    liveVision,
+    busy,
+    ...(feedback && feedbackKind ? { feedback, feedbackKind } : {}),
+  }), [
+    busy, controlling, enabled, feedback, feedbackKind, liveVision,
+    questionPending, resolvedCaption, resolvedVoicePhase, target.id, target.running,
+  ])
   const native = useSkydiveDesktop(desktop, state, (action) => {
     if (action.type === 'toggle') { toggleSkydive(); return }
     if (ownerId.current === null) return
@@ -407,7 +455,7 @@ export function SkydiveLauncher({
       case 'stop': run('stop'); break
       case 'voice': toggleMicrophone(); break
     }
-  }, darkTheme)
+  }, darkTheme, voiceLevelChannel)
 
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -448,7 +496,7 @@ export function SkydiveLauncher({
           aria-pressed={enabled}
           aria-label={ariaLabel}
           disabled={!enabled && (pending !== null || !ready)}
-          onClick={() => { toggleSkydive() }}
+          onClick={toggleSkydive}
         >
           <SkydiveCloudGlyph active={enabled} />
         </button>
@@ -467,6 +515,7 @@ export function SkydiveLauncher({
       <SkydiveFloatingBar
         t={t}
         state={state}
+        voiceLevelChannel={voiceLevelChannel}
         enabled={enabled && !native.available}
         onMicrophone={toggleMicrophone}
         onStop={handleStopBar}

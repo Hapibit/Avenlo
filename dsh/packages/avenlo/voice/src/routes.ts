@@ -24,7 +24,16 @@ import { isCompanionMuted } from './companion-context.js'
 import type { LiveCallHandle, LiveCallRegistry, VoiceTransport } from './controller.js'
 import { liveFailureBody, liveFailureFromUnknown, LiveVoiceError, voiceConnectionError } from './failure.js'
 import { DEFAULT_LIVE_TRANSPORT, type LiveConnectionCode, type VoiceProviderKind } from './kinds.js'
-import { admissionError, errorMessage, json, readJson, rejectUpgrade, voiceRequestRejection, writeSse } from './http.js'
+import {
+  admissionError,
+  errorMessage,
+  json,
+  readJson,
+  rejectUpgrade,
+  voiceRequestRejection,
+  writeSse,
+  type VoiceRequestPeer,
+} from './http.js'
 import { asPlainRecord, nonEmptyStringField, pickDefined } from './host-utils.js'
 import {
   LEGACY_ACTION_HEADER,
@@ -127,13 +136,14 @@ function guardVoiceRoute(
   req: IncomingMessage,
   res: ServerResponse,
   allowedMethods: string | readonly string[],
+  peer?: VoiceRequestPeer,
 ): boolean {
   const methods = typeof allowedMethods === 'string' ? [allowedMethods] : allowedMethods
   if (!methods.includes(req.method ?? '')) {
     json(res, 405, { error: 'method not allowed' })
     return false
   }
-  const rejection = voiceRequestRejection(webCtx, req)
+  const rejection = voiceRequestRejection(webCtx, req, peer)
   if (rejection !== undefined) {
     json(res, rejection, { error: admissionError(rejection) })
     return false
@@ -146,15 +156,15 @@ function registerGuardedVoiceRoute(
   path: string,
   label: string,
   allowedMethods: string | readonly string[],
-  handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void,
+  handler: (req: IncomingMessage, res: ServerResponse, peer?: VoiceRequestPeer) => Promise<void> | void,
 ): void {
   webCtx.effect(() => webCtx.webServer.register({
     kind: 'exact',
     path,
-    handler: async (req, res) => {
-      if (!guardVoiceRoute(webCtx, req, res, allowedMethods)) return
+    handler: async (req, res, peer) => {
+      if (!guardVoiceRoute(webCtx, req, res, allowedMethods, peer)) return
       try {
-        await handler(req, res)
+        await handler(req, res, peer)
       } catch (error) {
         if (error instanceof RouteAbort) {
           json(res, error.status, error.body)
@@ -518,7 +528,7 @@ export function registerLiveVoiceRoutes(
       catch { json(res, 503, { error: '无法打开系统设置，请手动打开「隐私与安全性 → 麦克风」。' }) }
     })
 
-    registerGuardedVoiceRoute(webCtx, LIVE_CALLS_PATH, 'avenlo-voice calls', 'POST', async (req, res) => {
+    registerGuardedVoiceRoute(webCtx, LIVE_CALLS_PATH, 'avenlo-voice calls', 'POST', async (req, res, peer) => {
       const body = await readRouteJsonObject(req, res)
       if (body === undefined) return
       const sessionId = nonEmptyStringField(body, 'sessionId')
@@ -574,7 +584,7 @@ export function registerLiveVoiceRoutes(
           ...pickDefined({ transport: requestedTransport, offerSdp }),
           sessionId,
           voice: nonEmptyStringField(body, 'voice'),
-          canResume: () => voiceRequestRejection(webCtx, req) === undefined,
+          canResume: () => voiceRequestRejection(webCtx, req, peer) === undefined,
           signal: dialAbort.signal,
         })
         startedCall = call
@@ -675,8 +685,9 @@ function resolveUpgradeCall(
   webCtx: Context,
   req: IncomingMessage,
   registry: LiveCallRegistry,
+  peer?: VoiceRequestPeer,
 ): LiveCallHandle | { status: number; message: string } {
-  const rejection = voiceRequestRejection(webCtx, req)
+  const rejection = voiceRequestRejection(webCtx, req, peer)
   if (rejection !== undefined) return { status: rejection, message: admissionError(rejection) }
   let url: URL
   try { url = new URL(req.url ?? '/', 'http://x') } catch { return { status: 400, message: 'invalid request URL' } }
@@ -720,8 +731,8 @@ function registerAudioUpgrade(webCtx: Context, registry: LiveCallRegistry): void
     heartbeatTimer.unref()
     const dispose = webCtx.webServer.registerUpgrade({
       path: LIVE_AUDIO_PATH,
-      handler: (req, socket, head) => {
-        const resolved = resolveUpgradeCall(webCtx, req, registry)
+      handler: (req, socket, head, peer) => {
+        const resolved = resolveUpgradeCall(webCtx, req, registry, peer)
         if ('status' in resolved) { rejectUpgrade(socket, resolved.status, resolved.message); return }
         sockets.handleUpgrade(req, socket, head, (ws) => {
           aliveClients.add(ws)

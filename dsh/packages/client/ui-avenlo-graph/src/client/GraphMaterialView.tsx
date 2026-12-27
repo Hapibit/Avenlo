@@ -4,6 +4,7 @@
 import { Handle, Position, type NodeProps } from '@xyflow/react'
 import { memo } from 'react'
 import type * as React from 'react'
+import { nodeFlowHighlightClassOf, useNodeFlowHighlightState } from './flow-highlight-store.ts'
 import type { GraphMaterialData, GraphMaterialNode, MaterialKind } from './graph.ts'
 import { useZoomTier } from './useZoomTier.ts'
 import css from './GraphMaterialView.module.css'
@@ -98,7 +99,9 @@ function VerticalHandles(): React.JSX.Element {
   )
 }
 
-export const GraphMaterialView = memo(function GraphMaterialView({ data, selected }: NodeProps<GraphMaterialNode>): React.JSX.Element {
+export const GraphMaterialView = memo(function GraphMaterialView({ id, data, selected }: NodeProps<GraphMaterialNode>): React.JSX.Element {
+  const flowState = useNodeFlowHighlightState(id)
+  const flowClass = nodeFlowHighlightClassOf(flowState)
   const tier = useZoomTier()
   const kind = data.material
   const fileName = data.fileName !== undefined && data.fileName !== '' ? data.fileName : data.label
@@ -109,7 +112,7 @@ export const GraphMaterialView = memo(function GraphMaterialView({ data, selecte
   if (tier === 'glyph') {
     // Glyph tier: one 96px seal; the shell keeps the card's world footprint.
     return (
-      <div className={css.glyphShell}>
+      <div className={`${css.glyphShell ?? ''}${flowClass}`} data-flow-highlight={flowState}>
         <div className={`drag-handle ${css.seal} ${SEAL_CLASS[kind]}${selected ? ` ${css.sealSelected}` : ''}`} title={title}>
           <MaterialIcon kind={kind} size={28} />
         </div>
@@ -126,7 +129,10 @@ export const GraphMaterialView = memo(function GraphMaterialView({ data, selecte
   if (tier === 'map') {
     // Map tier: a 26px plaque with just the kind icon and an 18px title.
     return (
-      <div className={`${css.node} ${css.mapNode}${kind === 'note' ? ` ${css.note}` : ''}${selected ? ` ${css.selected}` : ''}`}>
+      <div
+        className={`${css.node} ${css.mapNode}${kind === 'note' ? ` ${css.note}` : ''}${selected ? ` ${css.selected}` : ''}${flowClass}`}
+        data-flow-highlight={flowState}
+      >
         <div className={`drag-handle ${css.mapBody}`} title={title}>
           <span className={`${css.mapIcon} ${ICON_CLASS[kind]}`}><MaterialIcon kind={kind} size={18} /></span>
           <div className={css.mapTitle}>{title}</div>
@@ -139,7 +145,10 @@ export const GraphMaterialView = memo(function GraphMaterialView({ data, selecte
 
   if (kind === 'note') {
     return (
-      <div className={`${css.node} ${css.note}${selected ? ` ${css.selected}` : ''}`}>
+      <div
+        className={`${css.node} ${css.note}${selected ? ` ${css.selected}` : ''}${flowClass}`}
+        data-flow-highlight={flowState}
+      >
         <div className={`drag-handle ${css.noteBody}`} title={title}>
           <div className={css.titleRow}>
             <div className={css.noteTitle}>{title}</div>
@@ -154,7 +163,7 @@ export const GraphMaterialView = memo(function GraphMaterialView({ data, selecte
   }
 
   return (
-    <div className={`${css.node}${selected ? ` ${css.selected}` : ''}`}>
+    <div className={`${css.node}${selected ? ` ${css.selected}` : ''}${flowClass}`} data-flow-highlight={flowState}>
       <div className={`drag-handle ${css.row}`} title={title}>
         <span className={`${css.kindIcon} ${ICON_CLASS[kind]}`}><MaterialIcon kind={kind} size={18} /></span>
         <div className={css.textCol}>

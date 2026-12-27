@@ -391,19 +391,20 @@ function FileDetail({ file, t, children }: {
       <code>{file.path}</code>
       <div className={css.fileStatusRow}>
         <StateDot state={FILE_STATUS_DOT[file.status]} size={8} />
-        <p className={css.hint}>{[t(FILE_STATUS_LABEL[file.status]), fileSizeText(file.size),
-          ...(file.status === 'indexed' ? [t('fileChunks', { count: file.chunkCount })] : [])].join(' · ')}</p>
+        <p className={css.hint}>{[
+          t(FILE_STATUS_LABEL[file.status]),
+          fileSizeText(file.size),
+          ...(file.status === 'indexed'
+            ? [
+              t('fileChunks', { count: file.chunkCount }),
+              t(file.embeddingModelKey !== undefined ? 'fileVectorized' : 'fileLexicalOnly'),
+            ]
+            : []),
+        ].join(' · ')}</p>
       </div>
-      {(file.status === 'indexed' || file.libraryName !== undefined) && (
+      {file.libraryName !== undefined && (
         <div className={css.actions}>
-          {file.libraryName !== undefined && (
-            <Tag tone="neutral" className={css.statusTag}>{t('libraryBadge', { name: file.libraryName })}</Tag>
-          )}
-          {file.status === 'indexed' && (
-            <Tag tone={file.embeddingModelKey !== undefined ? 'success' : 'neutral'} className={css.statusTag}>
-              {t(file.embeddingModelKey !== undefined ? 'fileVectorized' : 'fileLexicalOnly')}
-            </Tag>
-          )}
+          <Tag tone="neutral" className={css.statusTag}>{t('libraryBadge', { name: file.libraryName })}</Tag>
         </div>
       )}
       {file.diagnostic !== undefined && <p className={css.hint}>{file.diagnostic}</p>}

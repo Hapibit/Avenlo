@@ -8,6 +8,7 @@ import { DisclosureRow, IconDeliverDocRegular } from '@deepseek-ai/dsh-client-ui
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client'
 import css from './ExplainToolRow.module.css'
+import { extractExplainErrorReason } from './explain-card-runtime.ts'
 import { parseExplainWidgetMeta, readStreamedWidgetTitle } from './frame.ts'
 import type { NS } from './locales.ts'
 import {
@@ -27,6 +28,8 @@ const noop = (): void => undefined
  * @returns Single-line status receipt row.
  */
 export function ExplainToolRow(props: ExplainToolRowProps): React.JSX.Element {
+  const { expanded, toggle } = props.useDisclosure()
+
   if (props.phase === 'preparing') {
     const partial = readPartialArgsFromPreparingBlock(props.block.args)
     const hasStreamedHtml = partial.html !== undefined && partial.html.trim().length > 0
@@ -86,14 +89,31 @@ export function ExplainToolRow(props: ExplainToolRowProps): React.JSX.Element {
         ? t('toolRowError')
         : t('toolRowDone')
 
+  const errorReason = settled && state === 'error'
+    ? extractExplainErrorReason(
+      {
+        phase: 'result',
+        callId: props.callId,
+        content: block.content,
+        isError: block.isError,
+        ...(block.error === undefined ? {} : { error: block.error }),
+      },
+      t('unknownFailure'),
+    )
+    : null
+  const isErrorExpandable = errorReason !== null
+  const open = isErrorExpandable && expanded
+
   return (
     <div data-tool="avenlo_explain_widget" data-avenlo-explain-tool-row={state}>
       <DisclosureRow
         title={t('toolRowTitle')}
         icon={<IconDeliverDocRegular size={14} />}
-        open={false}
-        expandable={false}
-        onToggle={noop}
+        open={open}
+        expandable={isErrorExpandable}
+        expandOnRowClick={isErrorExpandable}
+        keepContentWhenOpen={isErrorExpandable}
+        onToggle={isErrorExpandable ? toggle : noop}
         running={state === 'running'}
         collapsedContent={(
           <span className={css.summary}>
@@ -113,7 +133,13 @@ export function ExplainToolRow(props: ExplainToolRowProps): React.JSX.Element {
             )}
           </span>
         )}
-      />
+      >
+        {open && (
+          <div className={css.errorBody} role="alert" data-avenlo-explain-tool-error="">
+            {errorReason}
+          </div>
+        )}
+      </DisclosureRow>
     </div>
   )
 }

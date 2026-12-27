@@ -1,6 +1,7 @@
 import type React from 'react'
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Button, Input, SegmentedControl } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { useAvenloVirtualizer } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import { HomeCard } from '../HomeCard.tsx'
 import lifeCss from '../LifestylePanels.module.css'
 import { createQqTranslator, translateQqErrorCode, type QqLocale } from './locales.ts'
@@ -16,7 +17,17 @@ import type {
   QqLearnedMemoryItem,
 } from './qq-contract.ts'
 import qqCss from './QqCompanionPane.module.css'
+import memCss from './QqMemoriesCard.module.css'
 import proCss from './QqProactiveAndMemories.module.css'
+
+const MEMORY_VIRTUAL_THRESHOLD = 30
+const MEMORY_ROW_ESTIMATE_PX = 84
+const MEMORY_VIEWPORT_HEIGHT_PX = 480
+
+interface VirtualPosition {
+  readonly index: number
+  readonly start: number
+}
 
 /** Preserve the saved text and separate known transport markers only for display. */
 function memoryDisplay(content: string) {
@@ -97,6 +108,7 @@ export function QqMemoriesCard(props: QqMemoriesCardProps): React.JSX.Element {
   const extractingRef = useRef(false)
   const deletingIdsRef = useRef<Set<number>>(new Set())
   const mountedRef = useRef(true)
+  const memoryScrollRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     mountedRef.current = true
@@ -184,6 +196,22 @@ export function QqMemoriesCard(props: QqMemoriesCardProps): React.JSX.Element {
   }), [memories, scopeFilter, trimmedQuery])
 
   const isFiltered = scopeFilter !== 'all' || trimmedQuery.length > 0
+
+  const getMemoryScrollElement = useCallback(() => memoryScrollRef.current, [])
+  const estimateMemorySize = useCallback(() => MEMORY_ROW_ESTIMATE_PX, [])
+  const memoryVirtualizer = useAvenloVirtualizer({
+    count: showAll ? filteredMemories.length : 0,
+    getScrollElement: getMemoryScrollElement,
+    estimateSize: estimateMemorySize,
+    threshold: MEMORY_VIRTUAL_THRESHOLD,
+    overscan: 6,
+    initialViewportHeight: MEMORY_VIEWPORT_HEIGHT_PX,
+  })
+  const rawMeasureMemoryRow = memoryVirtualizer.measureElement
+  const measureMemoryRow = useCallback((node: Element | null): void => {
+    if (node !== null && node.getBoundingClientRect().height <= 0) return
+    rawMeasureMemoryRow(node)
+  }, [rawMeasureMemoryRow])
 
   const handleExtract = useCallback((): void => {
     if (!remote || extractingRef.current || !extractScopeKey) return
@@ -278,6 +306,110 @@ export function QqMemoriesCard(props: QqMemoriesCardProps): React.JSX.Element {
   }, [filteredMemories, handleDelete])
   const handleToggleShowAll = useCallback(() => { setShowAll(prev => !prev) }, [])
 
+  const renderMemoryRow = (
+    item: QqLearnedMemoryItem,
+    virtualRow?: VirtualPosition,
+  ): React.JSX.Element => {
+    const display = memoryDisplay(item.content)
+    const busy = deletingIds.has(item.id)
+    const createdText = formatSurfWatchTime(item.createdAtMs)
+    const rowClassName = virtualRow !== undefined
+      ? `${proCss.memoryRow ?? ''} ${memCss.memoryVirtualRow ?? ''}`
+      : proCss.memoryRow
+    let dataLast: 'true' | 'false' | undefined
+    if (virtualRow !== undefined) {
+      dataLast = virtualRow.index === filteredMemories.length - 1 ? 'true' : 'false'
+    }
+    return (
+      <li
+        key={item.id}
+        className={rowClassName}
+        data-index={virtualRow?.index}
+        data-last={dataLast}
+        ref={virtualRow !== undefined ? measureMemoryRow : undefined}
+        style={virtualRow !== undefined ? { transform: `translateY(${String(virtualRow.start)}px)` } : undefined}
+      >
+        <div className={proCss.memoryBody}>
+          <p className={proCss.memoryContent}>{display.text}</p>
+          <div className={proCss.memoryDotMeta}>
+            {display.assistant && <span>{copy.assistantLabel}</span>}
+            {display.voice && <span>{copy.voiceLabel}</span>}
+            <span>{copy.scopeTargetMeta(item.displayName, item.scopeType)}</span>
+            {createdText && <span>{createdText}</span>}
+            {item.bridgedToCore && (
+              <span className={proCss.bridgedInk}>{copy.bridgedToCoreLabel}</span>
+            )}
+          </div>
+        </div>
+        {remote && (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            data-memory-id={String(item.id)}
+            onClick={handleDeleteClick}
+          >
+            {busy ? copy.deletingButton : copy.deleteButton}
+          </Button>
+        )}
+      </li>
+    )
+  }
+
+  let memoryListBody: React.JSX.Element
+  if (loading) {
+    memoryListBody = (
+      <div className={proCss.emptyBlock}>
+        <p className={lifeCss.note}>{copy.loadingNote}</p>
+      </div>
+    )
+  } else if (filteredMemories.length === 0) {
+    memoryListBody = (
+      <div className={proCss.emptyBlock}>
+        {memories.length === 0 ? (
+          <>
+            <span className={proCss.emptyTitle}>{copy.emptyTitle}</span>
+            <p className={lifeCss.note}>{copy.emptyBody}</p>
+          </>
+        ) : (
+          <>
+            <p className={lifeCss.note}>{copy.emptyFilteredBody}</p>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={handleClearFilters}
+            >
+              {copy.clearFilterButton}
+            </Button>
+          </>
+        )}
+      </div>
+    )
+  } else if (memoryVirtualizer.enabled) {
+    memoryListBody = (
+      <div ref={memoryScrollRef} className={memCss.memoryScroll}>
+        <ul
+          className={memCss.memoryVirtualList}
+          aria-label={copy.listAria}
+          style={{ height: memoryVirtualizer.totalSize }}
+        >
+          {memoryVirtualizer.virtualItems.map((virtualRow) => {
+            const item = filteredMemories[virtualRow.index]
+            if (!item) return null
+            return renderMemoryRow(item, virtualRow)
+          })}
+        </ul>
+      </div>
+    )
+  } else {
+    const visibleItems = showAll ? filteredMemories : filteredMemories.slice(0, 6)
+    memoryListBody = (
+      <ul className={proCss.memoryList} aria-label={copy.listAria}>
+        {visibleItems.map(item => renderMemoryRow(item))}
+      </ul>
+    )
+  }
+
   return (
     <HomeCard
       title={copy.cardTitle}
@@ -356,66 +488,7 @@ export function QqMemoriesCard(props: QqMemoriesCardProps): React.JSX.Element {
         <p role="alert" className={qqCss.errorCallout}>{errorText}</p>
       )}
 
-      {loading ? (
-        <div className={proCss.emptyBlock}>
-          <p className={lifeCss.note}>{copy.loadingNote}</p>
-        </div>
-      ) : filteredMemories.length === 0 ? (
-        <div className={proCss.emptyBlock}>
-          {memories.length === 0 ? (
-            <>
-              <span className={proCss.emptyTitle}>{copy.emptyTitle}</span>
-              <p className={lifeCss.note}>{copy.emptyBody}</p>
-            </>
-          ) : (
-            <>
-              <p className={lifeCss.note}>{copy.emptyFilteredBody}</p>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={handleClearFilters}
-              >
-                {copy.clearFilterButton}
-              </Button>
-            </>
-          )}
-        </div>
-      ) : (
-        <ul className={proCss.memoryList} aria-label={copy.listAria}>
-          {(showAll ? filteredMemories : filteredMemories.slice(0, 6)).map((item) => {
-            const display = memoryDisplay(item.content)
-            const busy = deletingIds.has(item.id)
-            const createdText = formatSurfWatchTime(item.createdAtMs)
-            return (
-              <li key={item.id} className={proCss.memoryRow}>
-                <div className={proCss.memoryBody}>
-                  <p className={proCss.memoryContent}>{display.text}</p>
-                  <div className={proCss.memoryDotMeta}>
-                    {display.assistant && <span>{copy.assistantLabel}</span>}
-                    {display.voice && <span>{copy.voiceLabel}</span>}
-                    <span>{copy.scopeTargetMeta(item.displayName, item.scopeType)}</span>
-                    {createdText && <span>{createdText}</span>}
-                    {item.bridgedToCore && (
-                      <span className={proCss.bridgedInk}>{copy.bridgedToCoreLabel}</span>
-                    )}
-                  </div>
-                </div>
-                {remote && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={busy}
-                    data-memory-id={String(item.id)}
-                    onClick={handleDeleteClick}
-                  >
-                    {busy ? copy.deletingButton : copy.deleteButton}
-                  </Button>
-                )}
-              </li>
-            )
-          })}
-        </ul>
-      )}
+      {memoryListBody}
       {filteredMemories.length > 6 && (
         <div className={qqCss.moreRow}>
           <Button variant="ghost" size="sm" aria-expanded={showAll} onClick={handleToggleShowAll}>

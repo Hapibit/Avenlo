@@ -1,5 +1,5 @@
 /** Settings-section entry for the pet owner's controls. */
-import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent } from 'react'
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent } from 'react'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import { pickDefined } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
@@ -102,7 +102,7 @@ function sanitizeGreetingLine(raw: string): string {
   return cleaned.trim()
 }
 
-function PetNumericGridField({
+const PetNumericGridField = memo(function PetNumericGridField({
   fieldKey,
   id,
   label,
@@ -147,7 +147,7 @@ function PetNumericGridField({
       />
     </label>
   )
-}
+})
 
 function PetPageBody({
   t, openSection, usePetView, usePetCollection, useCollectionStatus, useSelectedPet, useDesktopError,
@@ -601,18 +601,26 @@ function PetPageBody({
     readonly step?: number | undefined
   }
   const desktopReady = !desktopFailed && desktopAvailable && data?.renderer.ready === true
-  const physicsFields: readonly GridField[] = profileDraft === null ? [] : [
-    { key: 'gravity', labelKey: 'gravity', id: 'gravity', value: profileDraft.physics.gravity, min: 0 },
-    { key: 'elasticity', labelKey: 'elasticity', id: 'elasticity', value: profileDraft.physics.elasticity, min: 0, max: 1, step: 0.01 },
-    { key: 'friction', labelKey: 'friction', id: 'friction', value: profileDraft.physics.friction, min: 0, step: 0.1 },
-    { key: 'force', labelKey: 'totalForce', id: 'total-force', value: profileDraft.physics.force, min: 0, step: 0.1 },
-  ]
-  const frequencyFields: readonly GridField[] = profileDraft === null ? [] : [
-    { key: 'idle', labelKey: 'idleFrequency', id: 'freq-idle', value: profileDraft.frequency.idle, min: 0 },
-    { key: 'turn', labelKey: 'turnFrequency', id: 'freq-turn', value: profileDraft.frequency.turn, min: 0 },
-    { key: 'move', labelKey: 'moveFrequency', id: 'freq-move', value: profileDraft.frequency.move, min: 0 },
-    { key: 'action', labelKey: 'randomFrequency', id: 'freq-action', value: profileDraft.frequency.action, min: 0 },
-  ]
+  const physics = profileDraft?.physics
+  const frequency = profileDraft?.frequency
+  const physicsFields = useMemo<readonly GridField[]>(() => (physics === undefined ? [] : [
+    { key: 'gravity', labelKey: 'gravity', id: 'gravity', value: physics.gravity, min: 0 },
+    { key: 'elasticity', labelKey: 'elasticity', id: 'elasticity', value: physics.elasticity, min: 0, max: 1, step: 0.01 },
+    { key: 'friction', labelKey: 'friction', id: 'friction', value: physics.friction, min: 0, step: 0.1 },
+    { key: 'force', labelKey: 'totalForce', id: 'total-force', value: physics.force, min: 0, step: 0.1 },
+  ]), [physics])
+  const frequencyFields = useMemo<readonly GridField[]>(() => (frequency === undefined ? [] : [
+    { key: 'idle', labelKey: 'idleFrequency', id: 'freq-idle', value: frequency.idle, min: 0 },
+    { key: 'turn', labelKey: 'turnFrequency', id: 'freq-turn', value: frequency.turn, min: 0 },
+    { key: 'move', labelKey: 'moveFrequency', id: 'freq-move', value: frequency.move, min: 0 },
+    { key: 'action', labelKey: 'randomFrequency', id: 'freq-action', value: frequency.action, min: 0 },
+  ]), [frequency])
+  const anchorOptions = useMemo<readonly { readonly value: PetProfile['anchor']; readonly label: string }[]>(() => [
+    { value: 'top-left', label: t('topLeft') },
+    { value: 'top-right', label: t('topRight') },
+    { value: 'bottom-left', label: t('bottomLeft') },
+    { value: 'bottom-right', label: t('bottomRight') },
+  ], [t])
 
   const pageActionsRef = useRef({
     petId,
@@ -698,6 +706,9 @@ function PetPageBody({
   }
 
   const pageHandlers = useMemo(() => createPetPageHandlers(pageActionsRef), [])
+  const handleRestoreDefaultSize = useCallback(() => {
+    pageActionsRef.current.setSizePxText(String(DEFAULT_PET_SIZE_PX))
+  }, [])
 
   const renderGridFields = (fields: readonly GridField[]): React.JSX.Element => <div className={css.fieldGrid}>
     {fields.map(field => (
@@ -717,7 +728,7 @@ function PetPageBody({
     ))}
   </div>
 
-  return <div className={css.host} data-pet-theme={themeColorScheme}><main className={css.page}>
+  return <div className={css.host} data-pet-theme={themeColorScheme}><main className={css.page} data-dirty={hasUnsavedChanges ? 'true' : undefined}>
     <header className={css.pageHeader}>
       <div>
         <h1>{t('title')}</h1>
@@ -835,20 +846,24 @@ function PetPageBody({
                       type="button"
                       className={css.inlineLinkBtn}
                       disabled={!ready || parsedSizePx === DEFAULT_PET_SIZE_PX}
-                      onClick={() => { setSizePxText(String(DEFAULT_PET_SIZE_PX)) }}
+                      onClick={handleRestoreDefaultSize}
                     >
                       {t('restoreDefaultSize')}
                     </button>
                   </div>
-                  <Input
-                    id={`pet-size-${petId}`}
-                    type="number"
-                    min={1}
-                    max={2048}
-                    value={displayedSizeText}
-                    disabled={!ready}
-                    onChange={pageHandlers.onSizePxChange}
-                  />
+                  <div className={css.unitInputRow}>
+                    <Input
+                      id={`pet-size-${petId}`}
+                      className={css.unitInput ?? ''}
+                      type="number"
+                      min={1}
+                      max={2048}
+                      value={displayedSizeText}
+                      disabled={!ready}
+                      onChange={pageHandlers.onSizePxChange}
+                    />
+                    <span className={css.inputUnit} aria-hidden="true">{t('sizeUnitPx')}</span>
+                  </div>
                   {!validSizePx && <small className={css.hint}>{t('invalidPetSize')}</small>}
                 </div>
                 <PetSelectMenu<PetProfile['anchor']>
@@ -856,12 +871,7 @@ function PetPageBody({
                   value={profileDraft.anchor}
                   disabled={!ready}
                   onChange={pageHandlers.onAnchorChange}
-                  options={[
-                    { value: 'top-left', label: t('topLeft') },
-                    { value: 'top-right', label: t('topRight') },
-                    { value: 'bottom-left', label: t('bottomLeft') },
-                    { value: 'bottom-right', label: t('bottomRight') },
-                  ]}
+                  options={anchorOptions}
                 />
               </div>
             </div>

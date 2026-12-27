@@ -172,7 +172,8 @@ describe('MemorySettingsPage, mount settings.section, and MemoryEntry recall sta
       const section = ctx.slots.entriesOfSlot('settings.section').find(e => e.options.id === 'avenlo-memory')
       expect(section).toBeDefined()
       expect(section?.options.order).toBe(52)
-      expect(section?.component).toBe(MemorySettingsPage)
+      expect(typeof section?.component).toBe('function')
+      expect(typeof section?.component === 'function' ? section.component.name : '').toBe('LazyMemorySettingsPage')
 
       await fiber.dispose()
       expect(ctx.slots.entriesOfSlot('settings.section').some(e => e.options.id === 'avenlo-memory')).toBe(false)

@@ -9,7 +9,6 @@ export interface FluidVoiceOrbProps {
   energy?: number
   size?: number
   className?: string
-  dark?: boolean
 }
 
 interface Palette {

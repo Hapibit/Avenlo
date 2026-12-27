@@ -284,7 +284,7 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
 
     render(<CompanionPage {...props} />)
 
-    const hero = screen.getByRole('region', { name: zh.heroDashboardTitle })
+    const hero = await screen.findByRole('region', { name: zh.heroDashboardTitle })
     await waitFor(() => {
       expect(within(hero).getAllByText(/并肩搭子/u).length).toBeGreaterThan(0)
     })
@@ -344,7 +344,7 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     expect(screen.getAllByRole('meter', { name: zh.thirst })).toHaveLength(1)
     expect(screen.getAllByRole('meter', { name: zh.sleepiness })).toHaveLength(1)
     fireEvent.click(screen.getByRole('button', { name: zh.openCompanionSettings }))
-    expect(screen.getByRole('textbox', { name: zh.personaName })).toHaveProperty('value', '大肥鱼')
+    expect(await screen.findByRole('textbox', { name: zh.personaName })).toHaveProperty('value', '大肥鱼')
   })
 
   it('renders compact empty-mind hint, drives 4-tier vibe + proactive + voiceEnabled + hotkey + nightly silent dream switches without ambientSight', async () => {

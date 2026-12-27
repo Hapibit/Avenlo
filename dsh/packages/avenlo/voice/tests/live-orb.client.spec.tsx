@@ -157,18 +157,26 @@ describe('inline voice call controls', () => {
     })
     render(<LiveChip {...makeLiveProps(session)} />)
     const chip = document.querySelector('[data-live-voice-chip]')
+    const popover = chip?.querySelector('[data-live-voice-error-popover]')
     const alert = screen.getByRole('alert')
+    expect(popover).not.toBeNull()
+    expect(popover?.contains(alert)).toBe(true)
     expect(chip?.contains(alert)).toBe(true)
     expect(alert.textContent).toBe(zh['error.friendly.auth'])
     expect(chip?.querySelector('canvas')).toBeNull()
 
-    fireEvent.click(screen.getByRole('button', { name: zh['action.retry'] }))
+    const retryBtn = screen.getByRole('button', { name: zh['action.retry'] })
+    const dismissBtn = screen.getByRole('button', { name: zh['action.dismiss'] })
+    expect(popover?.contains(retryBtn)).toBe(true)
+    expect(popover?.contains(dismissBtn)).toBe(true)
+    fireEvent.click(retryBtn)
     expect(session.start).toHaveBeenCalledOnce()
     const trigger = screen.getByRole('button', { name: zh['chip.aria'] })
     expect(trigger.hasAttribute('data-error')).toBe(true)
-    fireEvent.click(screen.getByRole('button', { name: zh['action.dismiss'] }))
+    fireEvent.click(dismissBtn)
     expect(spies.dismissError).toHaveBeenCalledOnce()
     expect(screen.queryByRole('alert')).toBeNull()
+    expect(chip?.querySelector('[data-live-voice-error-popover]')).toBeNull()
     expect(trigger.hasAttribute('data-error')).toBe(false)
   })
 
@@ -649,5 +657,38 @@ describe('inline voice call controls', () => {
     } finally {
       live.dispose()
     }
+  })
+
+  it('isolates 60Hz inputLevel and outputLevel updates to LiveChipOrb without re-rendering LiveChip', () => {
+    const { session, patch } = createFakeLiveSession({ phase: 'listening', inputLevel: 0.1 })
+    const liveOfSpy = vi.fn(() => session)
+    render(<LiveChip sessionId="session-perf" t={t} liveOf={liveOfSpy} />)
+    const orb = document.querySelector<HTMLElement>('[data-live-voice-orb]')
+    expect(orb?.style.getPropertyValue('--orb-energy')).toBe('0.100')
+
+    liveOfSpy.mockClear()
+    act(() => {
+      patch({ inputLevel: 0.35 })
+      patch({ inputLevel: 0.62 })
+      patch({ inputLevel: 0.84 })
+    })
+    expect(liveOfSpy).not.toHaveBeenCalled()
+    expect(orb?.style.getPropertyValue('--orb-energy')).toBe('0.840')
+
+    // Discrete phase change still re-renders LiveChip as expected.
+    act(() => { patch({ phase: 'speaking', outputLevel: 0.91 }) })
+    expect(liveOfSpy).toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: zh['action.interrupt'] })).toBeTruthy()
+    expect(orb?.dataset.phase).toBe('speaking')
+    expect(orb?.style.getPropertyValue('--orb-energy')).toBe('0.910')
+
+    // 60Hz outputLevel updates during speaking also stay isolated to LiveChipOrb.
+    liveOfSpy.mockClear()
+    act(() => {
+      patch({ outputLevel: 0.42 })
+      patch({ outputLevel: 0.77 })
+    })
+    expect(liveOfSpy).not.toHaveBeenCalled()
+    expect(orb?.style.getPropertyValue('--orb-energy')).toBe('0.770')
   })
 })

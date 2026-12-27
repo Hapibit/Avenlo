@@ -1,0 +1,30 @@
+/* Compact hairline action control inside Avenlo Graph chat tool-card headers. */
+
+.actionWrap {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+}
+
+.openFileBtn {
+  height: 22px;
+  padding: 0 7px;
+  gap: 4px;
+  border-radius: var(--dsw-radius-xs);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  color: var(--dsw-alias-label-secondary);
+  white-space: nowrap;
+}
+
+.openFileBtn:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+
+@media (hover: hover) {
+  .openFileBtn:hover:not(:disabled) {
+    color: var(--dsw-alias-label-primary);
+  }
+}

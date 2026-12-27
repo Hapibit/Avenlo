@@ -2,7 +2,7 @@
  * Presentational layout view extracted from `LiveSettings.tsx` to keep state orchestration
  * and section rendering cleanly separated below the file-size ratchet ceiling.
  */
-import type { ReactNode, RefObject } from 'react'
+import { memo, useMemo, type ReactNode, type RefObject } from 'react'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { VoiceProviderKind } from '../kinds.js'
 import {
@@ -78,8 +78,49 @@ export interface LiveSettingsViewProps {
 }
 
 /** Pure presentational page layout for Live Voice settings sections and drawers. */
-export function LiveSettingsView(props: LiveSettingsViewProps) {
-  const { providerSettings, loadError } = props
+export const LiveSettingsView = memo(function LiveSettingsView(props: LiveSettingsViewProps) {
+  const {
+    providerSettings,
+    loadError,
+    t,
+    voiceName,
+    designAudioRef,
+    onVoiceNameChange,
+    getUnmountSignal,
+    onSubmitEnrollment,
+    onRecoverVoiceId,
+    transportMode,
+    controlsDisabled,
+    onSelectTransportMode,
+    selectedCustom,
+  } = props
+  const studioDrawer = useMemo(() => (
+    <LiveTtsStudioDrawer
+      t={t}
+      voiceName={voiceName}
+      designAudioRef={designAudioRef}
+      onVoiceNameChange={onVoiceNameChange}
+      getUnmountSignal={getUnmountSignal}
+      onSubmitEnrollment={onSubmitEnrollment}
+      onRecoverVoiceId={onRecoverVoiceId}
+    />
+  ), [designAudioRef, getUnmountSignal, onRecoverVoiceId, onSubmitEnrollment, onVoiceNameChange, t, voiceName])
+  const transportControl = useMemo(() => (
+    <LiveTransportModeControl
+      t={t}
+      transportMode={transportMode}
+      disabled={controlsDisabled}
+      onSelectTransportMode={onSelectTransportMode}
+    />
+  ), [controlsDisabled, onSelectTransportMode, t, transportMode])
+  const cloneDrawer = useMemo(() => (
+    <LiveOmniCloneDrawer
+      t={t}
+      selectedCustom={selectedCustom}
+      getUnmountSignal={getUnmountSignal}
+      onSubmitEnrollment={onSubmitEnrollment}
+    />
+  ), [getUnmountSignal, onSubmitEnrollment, selectedCustom, t])
   return (
     <>
       <header className={css.pageHeader}>
@@ -158,17 +199,7 @@ export function LiveSettingsView(props: LiveSettingsViewProps) {
                 onRequestRemoveTtsVoice={props.onRequestRemoveTtsVoice}
                 onCancelRemoveTtsVoice={props.onCancelRemoveTtsVoice}
                 onConfirmRemoveTtsVoice={props.onConfirmRemoveTtsVoice}
-                studioDrawer={(
-                  <LiveTtsStudioDrawer
-                    t={props.t}
-                    voiceName={props.voiceName}
-                    designAudioRef={props.designAudioRef}
-                    onVoiceNameChange={props.onVoiceNameChange}
-                    getUnmountSignal={props.getUnmountSignal}
-                    onSubmitEnrollment={props.onSubmitEnrollment}
-                    onRecoverVoiceId={props.onRecoverVoiceId}
-                  />
-                )}
+                studioDrawer={studioDrawer}
               />
 
               <LiveOmniVoiceSection
@@ -189,22 +220,8 @@ export function LiveSettingsView(props: LiveSettingsViewProps) {
                 onRequestRemoveCustomVoice={props.onRequestRemoveOmniVoice}
                 onCancelRemoveCustomVoice={props.onCancelRemoveOmniVoice}
                 onConfirmRemoveCustomVoice={props.onConfirmRemoveOmniVoice}
-                transportControl={(
-                  <LiveTransportModeControl
-                    t={props.t}
-                    transportMode={props.transportMode}
-                    disabled={props.controlsDisabled}
-                    onSelectTransportMode={props.onSelectTransportMode}
-                  />
-                )}
-                cloneDrawer={(
-                  <LiveOmniCloneDrawer
-                    t={props.t}
-                    selectedCustom={props.selectedCustom}
-                    getUnmountSignal={props.getUnmountSignal}
-                    onSubmitEnrollment={props.onSubmitEnrollment}
-                  />
-                )}
+                transportControl={transportControl}
+                cloneDrawer={cloneDrawer}
               />
             </>
           )}
@@ -212,4 +229,4 @@ export function LiveSettingsView(props: LiveSettingsViewProps) {
       )}
     </>
   )
-}
+})

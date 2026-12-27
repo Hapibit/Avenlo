@@ -285,7 +285,7 @@ describe('buildStandaloneExplainHtml', () => {
     expect(darkDoc).toContain('--avenlo-explain-fg: #f8fafc;')
     expect(darkDoc).toContain('--avenlo-explain-bg: #0f172a;')
     expect(darkDoc).toContain('--avenlo-explain-surface: #020617;')
-    expect(darkDoc).toContain('--avenlo-explain-primary: #3b82f6;')
+    expect(darkDoc).toContain('--avenlo-explain-primary: #0070E0;')
     expect(darkDoc).not.toContain('evil.example')
 
     const lightDoc = buildStandaloneExplainHtml({
@@ -298,8 +298,8 @@ describe('buildStandaloneExplainHtml', () => {
     expect(lightDoc).toContain('<body>')
     expect(lightDoc).not.toContain('data-ds-dark-theme')
     expect(lightDoc).toContain('color-scheme: light;')
-    expect(lightDoc).toContain('--avenlo-explain-fg: #111827;')
-    expect(lightDoc).toContain('--avenlo-explain-bg: #ffffff;')
+    expect(lightDoc).toContain('--avenlo-explain-fg: #1D1D1F;')
+    expect(lightDoc).toContain('--avenlo-explain-bg: #FFFFFF;')
   })
 
   it('strictly escapes XSS payloads in <title> and header heading and falls back on blank titles', () => {

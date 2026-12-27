@@ -179,5 +179,8 @@
   .iconButton,
   .dot,
   .subgraphBadge { transition: none; }
+}
+
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: reduce) {
   .dot:hover { transform: none; }
 }

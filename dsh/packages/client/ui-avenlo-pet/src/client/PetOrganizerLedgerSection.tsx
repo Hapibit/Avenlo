@@ -96,6 +96,10 @@ export function PetOrganizerLedgerSection({
   const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('')
   const [refilingEntryId, setRefilingEntryId] = useState<string | null>(null)
   const [refileCategory, setRefileCategory] = useState('')
+  const refilingEntryIdRef = useRef(refilingEntryId)
+  refilingEntryIdRef.current = refilingEntryId
+  const refileCategoryRef = useRef(refileCategory)
+  refileCategoryRef.current = refileCategory
   const [confirmingUndoEntryId, setConfirmingUndoEntryId] = useState<string | null>(null)
   const [busyByEntry, setBusyByEntry] = useState<Readonly<Record<string, EntryBusyKind>>>({})
   const [actionFeedback, setActionFeedback] = useState<LedgerFeedback | null>(null)
@@ -183,6 +187,8 @@ export function PetOrganizerLedgerSection({
   )
   const categories = categoriesState.items
   const categoriesLoaded = categoriesState.loaded
+  const categoriesMetaRef = useRef({ loaded: categoriesLoaded, loading: categoriesLoading })
+  categoriesMetaRef.current = { loaded: categoriesLoaded, loading: categoriesLoading }
 
   const beginEntryAction = useCallback((entryId: string, kind: EntryBusyKind): AbortController => {
     const previous = actionAbortRefs.current.get(entryId)
@@ -243,7 +249,7 @@ export function PetOrganizerLedgerSection({
   }, [beginEntryAction, endEntryAction, openOrganizedEntry, ready, reportActionError, t])
 
   const handleToggleRefile = useCallback((entry: PetOrganizedEntry): void => {
-    if (refilingEntryId === entry.entryId) {
+    if (refilingEntryIdRef.current === entry.entryId) {
       setRefilingEntryId(null)
       setRefileCategory('')
       return
@@ -252,13 +258,13 @@ export function PetOrganizerLedgerSection({
     setRefileCategory(entry.category)
     setConfirmingUndoEntryId(null)
     setActionFeedback(null)
-    if (listOrganizeCategories !== undefined && !categoriesLoaded && !categoriesLoading) {
+    if (listOrganizeCategories !== undefined && !categoriesMetaRef.current.loaded && !categoriesMetaRef.current.loading) {
       loadCategories()
     }
-  }, [categoriesLoaded, categoriesLoading, listOrganizeCategories, loadCategories, refilingEntryId])
+  }, [listOrganizeCategories, loadCategories])
 
   const handleConfirmRefile = useCallback(async (entry: PetOrganizedEntry): Promise<void> => {
-    const nextCategory = refileCategory.trim()
+    const nextCategory = refileCategoryRef.current.trim()
     if (!ready || refileOrganizedEntry === undefined || nextCategory.length === 0 || nextCategory === entry.category) {
       return
     }
@@ -301,7 +307,7 @@ export function PetOrganizerLedgerSection({
     } finally {
       endEntryAction(entry.entryId, controller)
     }
-  }, [beginEntryAction, endEntryAction, petId, ready, refileCategory, refileOrganizedEntry, reportActionError, setEntries, t, warehouseDir])
+  }, [beginEntryAction, endEntryAction, petId, ready, refileOrganizedEntry, reportActionError, setEntries, t, warehouseDir])
 
   const handleUndo = useCallback(async (entry: PetOrganizedEntry): Promise<void> => {
     if (!ready || undoOrganizedEntry === undefined) return
@@ -321,7 +327,7 @@ export function PetOrganizerLedgerSection({
         updatedAt: Date.now(),
       }
       setEntries(prev => prev.map(item => (item.entryId === entry.entryId ? updatedEntry : item)))
-      if (refilingEntryId === entry.entryId) {
+      if (refilingEntryIdRef.current === entry.entryId) {
         setRefilingEntryId(null)
         setRefileCategory('')
       }
@@ -335,7 +341,7 @@ export function PetOrganizerLedgerSection({
     } finally {
       endEntryAction(entry.entryId, controller)
     }
-  }, [beginEntryAction, endEntryAction, ready, refilingEntryId, reportActionError, setEntries, t, undoOrganizedEntry])
+  }, [beginEntryAction, endEntryAction, ready, reportActionError, setEntries, t, undoOrganizedEntry])
 
   const onRowReveal = useCallback((entry: PetOrganizedEntry) => { void handleReveal(entry) }, [handleReveal])
   const onRowConfirmUndo = useCallback((entry: PetOrganizedEntry) => { void handleUndo(entry) }, [handleUndo])

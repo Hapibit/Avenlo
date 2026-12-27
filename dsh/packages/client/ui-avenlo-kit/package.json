@@ -45,6 +45,7 @@
   "devDependencies": {
     "@deepseek-ai/cordis": "workspace:~",
     "@deepseek-ai/dsh-client-ui-primitives": "workspace:*",
+    "@tanstack/react-virtual": "3.14.10",
     "@testing-library/react": "^16.3.3",
     "clsx": "^2.0.0",
     "katex": "^0.18.7",

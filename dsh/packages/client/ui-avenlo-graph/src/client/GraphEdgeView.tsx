@@ -9,7 +9,7 @@ import { createContext, memo, useCallback, useContext, useEffect, useId, useMemo
 import type * as React from 'react'
 import {
   BaseEdge, EdgeLabelRenderer, Position, useStore, useStoreApi,
-  type Edge, type EdgeProps, type InternalNode,
+  type Edge, type EdgeProps, type InternalNode, type Node,
 } from '@xyflow/react'
 import {
   buildGraphEdgeRoutingHints,
@@ -29,9 +29,11 @@ import { GraphCanvasActions } from './canvas-actions.ts'
 import { EdgeDraggingContext, useEdgeFlowHighlightState } from './flow-highlight-store.ts'
 import { COLLAPSED_FRAME_HEIGHT } from './frames.ts'
 import type { GraphEdge } from './graph.ts'
-import { zh } from './locales.ts'
 import { useZoomTier } from './useZoomTier.ts'
+import { getEdgeViewLabels, setEdgeViewLabels, type EdgeViewLabels } from './view-labels.ts'
 import css from './GraphEdgeView.module.css'
+
+export { setEdgeViewLabels, type EdgeViewLabels }
 
 /** 画布边路由模式上下文；默认使用正交圆角折线。 */
 export const EdgeRoutingContext = createContext<EdgeRoutingMode>('orthogonal')
@@ -56,6 +58,7 @@ interface CachedEdgeRouting {
 interface StoreGeometryEntry {
   version: number
   nodeGeometry: Map<string, CachedNodeGeometry>
+  nodesVersionMemo: WeakMap<readonly Node[], number>
 }
 
 const edgeHintsCache = new WeakMap<readonly Edge[], CachedEdgeRouting>()
@@ -126,6 +129,7 @@ function matchesNodeGeometry(
 }
 
 function getStoreNodeGeometryVersion(state: {
+  readonly nodes?: readonly Node[] | undefined
   readonly nodeLookup: ReadonlyMap<string, InternalNode>
 }): number {
   const memoized = stateVersionMemo.get(state)
@@ -133,17 +137,34 @@ function getStoreNodeGeometryVersion(state: {
 
   const existing = storeGeometryCache.get(state.nodeLookup)
   if (existing !== undefined) {
+    // 60fps pan/zoom allocates a new Zustand state without replacing state.nodes; skip O(N) scan.
+    if (state.nodes !== undefined) {
+      const cachedForNodes = existing.nodesVersionMemo.get(state.nodes)
+      if (cachedForNodes !== undefined) {
+        stateVersionMemo.set(state, cachedForNodes)
+        return cachedForNodes
+      }
+    }
     if (!matchesNodeGeometry(state.nodeLookup, existing.nodeGeometry)) {
       existing.version += 1
       existing.nodeGeometry = snapshotNodeGeometry(state.nodeLookup)
+      existing.nodesVersionMemo = new WeakMap<readonly Node[], number>()
+    }
+    if (state.nodes !== undefined) {
+      existing.nodesVersionMemo.set(state.nodes, existing.version)
     }
     stateVersionMemo.set(state, existing.version)
     return existing.version
   }
 
+  const nodesVersionMemo = new WeakMap<readonly Node[], number>()
   const initial: StoreGeometryEntry = {
     version: 1,
     nodeGeometry: snapshotNodeGeometry(state.nodeLookup),
+    nodesVersionMemo,
+  }
+  if (state.nodes !== undefined) {
+    nodesVersionMemo.set(state.nodes, initial.version)
   }
   storeGeometryCache.set(state.nodeLookup, initial)
   stateVersionMemo.set(state, initial.version)
@@ -204,23 +225,6 @@ function getCachedEdgeRouting(
   edgeHintsCache.set(edges, entry)
   return entry
 }
-
-/** Localized accessibility getters for edges, installed at plugin startup. */
-export interface EdgeViewLabels {
-  deleteEdge: () => string
-  deleteEdgeNamed: () => string
-}
-
-let edgeLabels: EdgeViewLabels = {
-  deleteEdge: () => zh.deleteEdge,
-  deleteEdgeNamed: () => zh.deleteEdgeNamed,
-}
-
-/**
- * Install localized copy getters for graph edges.
- * @param next - Locale-bound getter map.
- */
-export function setEdgeViewLabels(next: EdgeViewLabels): void { edgeLabels = next }
 
 /** Display-only edge; selection, label and geometry arrive as React Flow props. */
 export const GraphEdgeView = memo(function GraphEdgeView({
@@ -408,6 +412,7 @@ export const GraphEdgeView = memo(function GraphEdgeView({
   const hasLabel = label !== undefined && label !== null && label !== ''
   const showLabelPill = hasLabel && zoomTier === 'work'
   const labelText = typeof label === 'string' ? label : typeof label === 'number' ? String(label) : ''
+  const edgeLabels = getEdgeViewLabels()
   const deleteAriaLabel = labelText !== ''
     ? edgeLabels.deleteEdgeNamed().replace('{label}', labelText)
     : edgeLabels.deleteEdge()
@@ -500,7 +505,7 @@ export const GraphEdgeView = memo(function GraphEdgeView({
                 type="text"
                 className={css.labelInput}
                 value={draftLabel}
-                aria-label={labelText !== '' ? labelText : zh.editProperties}
+                aria-label={labelText !== '' ? labelText : edgeLabels.editProperties()}
                 onChange={(event) => { setDraftLabel(event.target.value) }}
                 onClick={(event) => { event.stopPropagation() }}
                 onDoubleClick={(event) => { event.stopPropagation() }}
@@ -520,7 +525,7 @@ export const GraphEdgeView = memo(function GraphEdgeView({
               <button
                 type="button"
                 className={css.labelPill}
-                title={labelText !== '' ? `${labelText}${zh.doubleClickEditEdge}` : undefined}
+                title={labelText !== '' ? `${labelText}${edgeLabels.doubleClickEditEdge()}` : undefined}
                 onDoubleClick={startLabelEdit}
               >
                 {label}
@@ -530,7 +535,7 @@ export const GraphEdgeView = memo(function GraphEdgeView({
               <button
                 type="button"
                 className={css.labelPill}
-                aria-label={zh.editProperties}
+                aria-label={edgeLabels.editProperties()}
                 onClick={startLabelEdit}
               >
                 +

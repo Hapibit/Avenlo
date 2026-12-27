@@ -20,6 +20,13 @@ const RECOVERY_CONFIRMATION_MS = 2_000
 /** Minimum visible time for the connecting pill; shorter attempts read as flicker. */
 const CONNECTING_MIN_VISIBLE_MS = 800
 
+/** Scroll a nav cell into view when the host implements `scrollIntoView` (jsdom omits it). */
+function scrollNavCellIntoView(button: HTMLButtonElement | undefined): void {
+  if (button !== undefined && typeof button.scrollIntoView === 'function') {
+    button.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }
+}
+
 /** Nav glyph by section id; unknown ids fall back to the settings gear. */
 function navIcon(id: string) {
   if (id === 'account') return <IconUserOutlineMedium size={16} />
@@ -56,7 +63,13 @@ function SettingsPanel({ rows, renderSlot, renderFactorySlot, activeId, onSelect
   const titleId = useId()
 
   const panel = useRef<HTMLDivElement>(null)
+  const navButtons = useRef(new Map<string, HTMLButtonElement>())
   useModalLayer(panel, true, onClose)
+
+  useEffect(() => {
+    if (active === undefined) return
+    scrollNavCellIntoView(navButtons.current.get(active))
+  }, [active])
 
   // Portalled beside #root like the Modal primitive: a covering surface mounted
   // inside the root would precede the columns' chrome in document order, so a
@@ -75,11 +88,15 @@ function SettingsPanel({ rows, renderSlot, renderFactorySlot, activeId, onSelect
             {rows.map(row => (
               <button
                 key={row.id}
+                ref={(node) => {
+                  if (node === null) navButtons.current.delete(row.id)
+                  else navButtons.current.set(row.id, node)
+                }}
                 type="button"
                 className={clsx(css.navCell, row.id === active && css.active)}
                 aria-current={row.id === active ? 'true' : undefined}
                 data-modal-autofocus={row.id === active ? '' : undefined}
-                onFocus={(event) => { event.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' }) }}
+                onFocus={(event) => { scrollNavCellIntoView(event.currentTarget) }}
                 onClick={() => { onSelect(row.id) }}
               >
                 <span className={css.navIcon} aria-hidden="true">

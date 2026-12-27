@@ -128,6 +128,15 @@
 }
 
 /* Flush hairline watched-video list (zero nested card cages). */
+.surfScroll,
+.peerScroll {
+  max-height: 480px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+  min-width: 0;
+}
+
 .surfList {
   list-style: none;
   margin: 0;
@@ -136,6 +145,39 @@
   flex-direction: column;
   border-top: 0.5px solid var(--dsw-alias-border-l1);
   min-width: 0;
+}
+
+.surfVirtualList {
+  position: relative;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
+.peerVirtualList {
+  position: relative;
+  min-width: 0;
+}
+
+.surfVirtualRow,
+.peerVirtualRow {
+  position: absolute;
+  top: 0;
+  inset-inline: 0;
+  box-sizing: border-box;
+  width: 100%;
+}
+
+.surfVirtualList > .surfVirtualRow,
+.peerVirtualList > .peerVirtualRow {
+  padding: 12px 0;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l1);
+}
+
+.surfVirtualList > .surfVirtualRow[data-last="true"],
+.peerVirtualList > .peerVirtualRow[data-last="true"] {
+  border-bottom: 0;
 }
 
 .surfRow {

@@ -1,5 +1,6 @@
 /** Typed labels for the pet control page. */
 import { organizerPreviewEn, organizerPreviewZh } from './contract/locales/organizer-preview.ts'
+import { petToolViewsEn, petToolViewsZh } from './contract/locales/pet-toolviews.ts'
 export const NS = 'avenlo.pet' as const/** Chinese controls, status feedback and native notices. */
 export const zh = {
   navigation: '桌宠',
@@ -420,8 +421,8 @@ export const zh = {
   webSpeechPreparing: '准备开口中…',
   webSpeechSpeaking: '正在朗读',
   webSpeechStop: '停止',
-  webSpeechReplay: '再说一遍',
-  webSpeechClickToPlay: '点我播放语音',
+  webSpeechReplay: '重播',
+  webSpeechClickToPlay: '播放语音',
   webPttNeedsBailianKey: '语音输入需先在「设置 → 语音通话」配置阿里云百炼 API Key 哦～',
   webMenuLabel: '桌宠快捷菜单',
   webMenuChat: '聊一句',
@@ -460,6 +461,7 @@ export const zh = {
   disabledHintInUseCannotDelete: '当前形象正在使用，无法删除',
   disabledHintFixInvalidFields: '请先修正无效输入项后再保存',
   ...organizerPreviewZh,
+  ...petToolViewsZh,
 } as const
 /** All copy keys exposed by the pet locale namespace. */
 export type PetKey = keyof typeof zh
@@ -884,7 +886,7 @@ export const en: Record<PetKey, string> = {
   webSpeechSpeaking: 'Speaking',
   webSpeechStop: 'Stop',
   webSpeechReplay: 'Replay',
-  webSpeechClickToPlay: 'Tap to play voice',
+  webSpeechClickToPlay: 'Play voice',
   webPttNeedsBailianKey: 'Voice input requires an Aliyun Bailian API key in Settings → Voice call.',
   webMenuLabel: 'Pet quick menu',
   webMenuChat: 'Quick chat',
@@ -923,6 +925,7 @@ export const en: Record<PetKey, string> = {
   disabledHintInUseCannotDelete: 'Cannot delete an appearance currently in use',
   disabledHintFixInvalidFields: 'Fix invalid fields before saving',
   ...organizerPreviewEn,
+  ...petToolViewsEn,
 }
 
 declare module '@deepseek-ai/dsh-client-ui-slots/client' {

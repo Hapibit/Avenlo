@@ -25,6 +25,10 @@
     color-mix(in srgb, var(--dsw-alias-state-business-primary) 16%, transparent),
     color-mix(in srgb, var(--dsw-alias-state-business-primary) 22%, transparent)
   );
+  --math-surface-wire: light-dark(
+    color-mix(in srgb, var(--tdag-card) 60%, transparent),
+    color-mix(in srgb, var(--tdag-ink) 24%, transparent)
+  );
 }
 
 .svgWrap,
@@ -45,6 +49,7 @@
 .canvas3d {
   height: 186px;
   cursor: grab;
+  color: var(--math-surface-wire);
   background: color-mix(in srgb, var(--tdag-card) 82%, transparent);
 }
 

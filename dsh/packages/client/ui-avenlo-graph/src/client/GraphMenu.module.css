@@ -47,7 +47,11 @@
   cursor: pointer;
 }
 
-.item:focus-visible { background: var(--dsw-alias-interactive-bg-hover); outline: none; }
+.item:focus-visible {
+  background: var(--dsw-alias-interactive-bg-hover);
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -1px;
+}
 
 .itemIcon {
   display: inline-flex;
@@ -62,7 +66,11 @@
 .itemIcon svg { width: 14px; height: 14px; }
 .danger,
 .danger .itemIcon { color: var(--dsw-alias-state-error-primary); }
-.danger:focus-visible { background: var(--dsw-alias-interactive-bg-hover-danger); outline: none; }
+.danger:focus-visible {
+  background: var(--dsw-alias-interactive-bg-hover-danger);
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -1px;
+}
 
 @media (hover: hover) and (pointer: fine) {
   .item:hover { background: var(--dsw-alias-interactive-bg-hover); }

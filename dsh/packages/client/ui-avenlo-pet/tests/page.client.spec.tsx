@@ -507,14 +507,14 @@ it('saves either whisper switch immediately without saving unrelated drafts', as
   render(<PetPage {...f.props} />)
   fireEvent.change(screen.getByRole('textbox', { name: zh.petName }), { target: { value: '未保存的名字' } })
 
-  fireEvent.click(screen.getByRole('checkbox', { name: zh.whisperFeature }))
-  await waitFor(() =>{  expect(screen.getByRole('checkbox', { name: zh.whisperFeature })).toHaveProperty('checked', true) })
+  fireEvent.click(screen.getByRole('switch', { name: zh.whisperFeature }))
+  await waitFor(() => { expect(screen.getByRole('switch', { name: zh.whisperFeature }).getAttribute('aria-checked')).toBe('true') })
   expect(f.configure).toHaveBeenNthCalledWith(1, {
     profile: { automaticWhisper: { enabled: true, minMinutes: 60, maxMinutes: 180 } },
   }, f.view.revision, expect.any(AbortSignal))
-  await waitFor(() =>{  expect(screen.getByRole('checkbox', { name: zh.voiceBroadcast })).toHaveProperty('disabled', false) })
-  fireEvent.click(screen.getByRole('checkbox', { name: zh.voiceBroadcast }))
-  await waitFor(() =>{  expect(screen.getByRole('checkbox', { name: zh.voiceBroadcast })).toHaveProperty('checked', true) })
+  await waitFor(() => { expect(screen.getByRole('switch', { name: zh.voiceBroadcast })).toHaveProperty('disabled', false) })
+  fireEvent.click(screen.getByRole('switch', { name: zh.voiceBroadcast }))
+  await waitFor(() => { expect(screen.getByRole('switch', { name: zh.voiceBroadcast }).getAttribute('aria-checked')).toBe('true') })
   expect(f.configure).toHaveBeenNthCalledWith(2, { profile: { voiceBroadcast: true } }, f.view.revision + 1, expect.any(AbortSignal))
   expect(screen.getByRole('textbox', { name: zh.petName })).toHaveProperty('value', '未保存的名字')
   expect(stored.profile.name).toBe(f.view.profile.name)
@@ -524,9 +524,9 @@ it('keeps a failed whisper switch at the saved value and reports the failure bes
   const f = fixture()
   f.configure.mockRejectedValue(new Error('fixture persistence failure'))
   render(<PetPage {...f.props} />)
-  fireEvent.click(screen.getByRole('checkbox', { name: zh.voiceBroadcast }))
+  fireEvent.click(screen.getByRole('switch', { name: zh.voiceBroadcast }))
   await screen.findByText('碎碎念设置保存失败，请重试。')
-  expect(screen.getByRole('checkbox', { name: zh.voiceBroadcast })).toHaveProperty('checked', false)
+  expect(screen.getByRole('switch', { name: zh.voiceBroadcast }).getAttribute('aria-checked')).toBe('false')
 })
 
 it('commits the current minute draft when enabling whispers and leaves other edits unsaved', async () => {
@@ -538,9 +538,9 @@ it('commits the current minute draft when enabling whispers and leaves other edi
   fireEvent.change(screen.getByRole('textbox', { name: zh.petName }), { target: { value: '未保存的名字' } })
   fireEvent.change(screen.getByRole('spinbutton', { name: zh.whisperMinimum }), { target: { value: '90' } })
   fireEvent.change(screen.getByRole('spinbutton', { name: zh.whisperMaximum }), { target: { value: '240' } })
-  fireEvent.click(screen.getByRole('checkbox', { name: zh.whisperFeature }))
+  fireEvent.click(screen.getByRole('switch', { name: zh.whisperFeature }))
   await waitFor(() => {
-    expect(screen.getByRole('checkbox', { name: zh.whisperFeature })).toHaveProperty('checked', true)
+    expect(screen.getByRole('switch', { name: zh.whisperFeature }).getAttribute('aria-checked')).toBe('true')
   })
   expect(f.configure).toHaveBeenCalledExactlyOnceWith({
     profile: { automaticWhisper: { enabled: true, minMinutes: 90, maxMinutes: 240 } },
@@ -610,8 +610,8 @@ it('hides unsupported placeholders in the legacy pet view while keeping implemen
   expect(screen.queryByText('自动余额提示')).toBeNull()
   expect(screen.getByText(zh.whisperFeature)).toBeTruthy()
   expect(screen.getByText('可在桌宠右键菜单手动触发碎碎念。')).toBeTruthy()
-  expect(screen.getByRole('checkbox', { name: zh.whisperFeature })).toHaveProperty('checked', false)
-  expect(screen.getByRole('checkbox', { name: zh.voiceBroadcast })).toHaveProperty('checked', false)
+  expect(screen.getByRole('switch', { name: zh.whisperFeature }).getAttribute('aria-checked')).toBe('false')
+  expect(screen.getByRole('switch', { name: zh.voiceBroadcast }).getAttribute('aria-checked')).toBe('false')
   expect(screen.queryByText('人设（可选）')).toBeNull()
   expect(screen.queryByText('宠物互撞')).toBeNull()
   expect(screen.queryByRole('button', { name: zh.addPet })).toBeNull()

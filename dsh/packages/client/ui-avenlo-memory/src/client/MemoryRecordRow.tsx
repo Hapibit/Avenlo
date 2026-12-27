@@ -1,5 +1,5 @@
 /** A current record editor; drafts remain local until the Host commits the action. */
-import { memo, useCallback, useId, useState } from 'react'
+import { memo, useCallback, useId, useMemo, useState } from 'react'
 import type React from 'react'
 import type { MemoryId, MemoryPreference, MemoryRecord, MemoryReusableKind, MemoryScope } from '@deepseek-ai/dsh-avenlo-memory/types'
 import { needsSensitiveConfirmation } from '@deepseek-ai/dsh-avenlo-memory/confirmation-policy'
@@ -137,27 +137,30 @@ export const MemoryRecordRow = memo(function MemoryRecordRow({
     && record.mastery !== 'resolved'
   const skill = record.proceduralSkill
   const promote = record.scope.kind !== 'global' ? promoteToGlobal : undefined
-  const actions: ActionMenuItem[] = []
-  if (setPreference !== undefined) {
-    actions.push({
-      id: 'pin', label: t(preference?.pinned ? 'unpinMemory' : 'pinMemory'),
-      icon: preference?.pinned ? <IconPinFillRegular /> : <IconPinOutlineRegular />,
-      run: () => {
-        setConfirmation(undefined)
-        void perform(signal => setPreference(record.id, { pinned: !preference?.pinned }, preference ?? null, signal).then(() => ({})), 'preferenceSaved')
-      },
+  const actions = useMemo<ActionMenuItem[]>(() => {
+    const items: ActionMenuItem[] = []
+    if (setPreference !== undefined) {
+      items.push({
+        id: 'pin', label: t(preference?.pinned ? 'unpinMemory' : 'pinMemory'),
+        icon: preference?.pinned ? <IconPinFillRegular /> : <IconPinOutlineRegular />,
+        run: () => {
+          setConfirmation(undefined)
+          void perform(signal => setPreference(record.id, { pinned: !preference?.pinned }, preference ?? null, signal).then(() => ({})), 'preferenceSaved')
+        },
+      })
+    }
+    if (promote !== undefined) {
+      items.push({
+        id: 'promote', label: t('promoteToGlobal'), icon: <IconGlobeOutlineRegular />,
+        run: () => { setConfirmation('promote') },
+      })
+    }
+    items.push({
+      id: 'forget', label: t('forget'), icon: <IconTrashOutlineRegular />, danger: true,
+      run: () => { setConfirmation('forget') },
     })
-  }
-  if (promote !== undefined) {
-    actions.push({
-      id: 'promote', label: t('promoteToGlobal'), icon: <IconGlobeOutlineRegular />,
-      run: () => { setConfirmation('promote') },
-    })
-  }
-  actions.push({
-    id: 'forget', label: t('forget'), icon: <IconTrashOutlineRegular />, danger: true,
-    run: () => { setConfirmation('forget') },
-  })
+    return items
+  }, [perform, preference, promote, record.id, setPreference, t])
   const confirmChange = confirmation === 'forget'
     ? () => perform(signal => forget([record.id], signal), 'forgotten')
     : confirmation === 'promote' && promote !== undefined

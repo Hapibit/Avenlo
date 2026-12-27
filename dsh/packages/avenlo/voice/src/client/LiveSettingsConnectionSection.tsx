@@ -1,4 +1,4 @@
-import { useCallback, type ChangeEvent, type ComponentProps, type ReactNode, type RefObject } from 'react'
+import { memo, useCallback, type ChangeEvent, type ComponentProps, type ReactNode, type RefObject } from 'react'
 import {
   Button,
   Input,
@@ -531,7 +531,7 @@ export interface LiveTransportModeControlProps {
  * @param props - 本地化函数、当前传输模式与切换回调。
  * @returns 传输模式配置块。
  */
-export function LiveTransportModeControl(props: LiveTransportModeControlProps) {
+export const LiveTransportModeControl = memo(function LiveTransportModeControl(props: LiveTransportModeControlProps) {
   const locked = props.disabled === true
   return (
     <div className={css.subBlock}>
@@ -551,7 +551,7 @@ export function LiveTransportModeControl(props: LiveTransportModeControlProps) {
       </p>
     </div>
   )
-}
+})
 
 function isClientLoopbackUrl(raw: string): boolean {
   const trimmed = raw.trim()
@@ -590,6 +590,7 @@ export interface LiveSettingsConnectionSectionProps {
   readonly apiKeyInputRef?: RefObject<HTMLInputElement | null>
   readonly providerError: string
   readonly providerNotice: string
+  readonly dirty?: boolean
   readonly savingProvider: boolean
   readonly testingOpenaiPreview?: boolean
   readonly openaiPreviewBadge?: string
@@ -621,7 +622,7 @@ export interface LiveSettingsConnectionSectionProps {
  * @param props - 提供方选择、连接字段状态、校验报错及变更与保存回调。
  * @returns 语音连接配置卡片。
  */
-export function LiveSettingsConnectionSection(props: LiveSettingsConnectionSectionProps) {
+export const LiveSettingsConnectionSection = memo(function LiveSettingsConnectionSection(props: LiveSettingsConnectionSectionProps) {
   const { t } = props
   const formatLocalDiscovery = useCallback(
     (key: Parameters<VoiceTranslateFn>[0], params?: Record<string, string | number>) => formatMessage(t, key, params),
@@ -681,7 +682,12 @@ export function LiveSettingsConnectionSection(props: LiveSettingsConnectionSecti
   )
 
   return (
-    <section className={css.section} data-voice-card="connection" aria-busy={props.loading === true ? 'true' : undefined}>
+    <section
+      className={css.section}
+      data-voice-card="connection"
+      data-connection-dirty={props.dirty === true ? 'true' : undefined}
+      aria-busy={props.loading === true ? 'true' : undefined}
+    >
       <div className={css.sectionHead}>
         <div className={css.sectionHeading}>
           <div className={css.sectionTitle}>
@@ -883,4 +889,4 @@ export function LiveSettingsConnectionSection(props: LiveSettingsConnectionSecti
       )}
     </section>
   )
-}
+})

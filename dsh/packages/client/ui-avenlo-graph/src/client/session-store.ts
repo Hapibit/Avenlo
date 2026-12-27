@@ -12,13 +12,13 @@ import {
   type AnyGraphNode, type GraphDocumentMeta, type GraphEdge, type GraphFile, type GraphType,
 } from './graph.ts'
 import { stableGraphEqual } from './merge.ts'
-import { friendlyGraphTitle } from './graph-tab-helpers.ts'
 import { buildSelectionState, selectionStateKey } from './selection-state.ts'
 import { selectionResult, waitForRetry, type GraphSelectionRemote } from './selection-remote.ts'
 import {
   basenameOfPath,
   cloneHistoryEntry,
   fileStorageKeyOf,
+  friendlyGraphTitle,
   GRAPH_PERSIST_DEBOUNCE_MS,
   GRAPH_STORAGE_PREFIX,
   hydrateGraphSessionState,

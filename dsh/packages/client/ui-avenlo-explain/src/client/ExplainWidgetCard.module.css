@@ -224,7 +224,7 @@
   align-items: flex-end;
   justify-content: center;
   padding-bottom: 8px;
-  background: var(--dsw-alias-bg-layer-1);
+  background: linear-gradient(to bottom, transparent, var(--dsw-alias-bg-layer-1) 72%);
   pointer-events: none;
 }
 

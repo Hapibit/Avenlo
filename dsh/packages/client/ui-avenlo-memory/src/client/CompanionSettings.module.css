@@ -507,7 +507,6 @@
   transition: background-color 120ms ease, color 120ms ease, opacity 140ms ease;
 }
 
-.traitList > li:hover .traitActions > button,
 .traitList > li:focus-within .traitActions > button { opacity: 1; }
 
 @media (hover: none) {
@@ -559,7 +558,7 @@
 button.dangerConfirmBtn {
   border: 0.5px solid var(--dsw-alias-border-l2);
   background: var(--dsw-alias-state-error-primary);
-  color: var(--dsw-alias-label-primary-foreground, var(--dsw-static-neutral-00));
+  color: var(--dsw-alias-label-primary-foreground);
   font-weight: 500;
 }
 
@@ -855,6 +854,7 @@ button.dangerConfirmBtn {
 @media (hover: hover) and (pointer: fine) {
   .silentCard:hover { border-color: var(--dsw-alias-border-l3); }
   .settingRowChoices:not(:disabled) label:hover:not([data-selected="true"]) { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }
+  .traitList > li:hover .traitActions > button { opacity: 1; }
   .traitActions > button:hover:not(:disabled),
   .archetypeButton:hover:not(:disabled):not([data-selected="true"]),
   .addressSceneChip:hover:not(:disabled):not([aria-pressed="true"]) { background: var(--dsw-alias-interactive-bg-hover); }
@@ -862,7 +862,7 @@ button.dangerConfirmBtn {
   button.dangerConfirmBtn:hover:not(:disabled) {
     border-color: var(--dsw-alias-state-error-primary);
     background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 86%, var(--dsw-alias-label-primary));
-    color: var(--dsw-alias-label-primary-foreground, var(--dsw-static-neutral-00));
+    color: var(--dsw-alias-label-primary-foreground);
   }
   .addressChipScene:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent); color: var(--dsw-alias-state-business-primary); }
   .addressChipRemove:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent); color: var(--dsw-alias-state-error-primary); }

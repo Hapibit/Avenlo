@@ -185,10 +185,9 @@
   margin: 0 auto;
   padding: 0 28px 0 max(28px, var(--dsh-frame-leading-clearance, 0px));
 }
-@container (min-width: 681px) {
-  .homeNavInner .homeTitleBar { order: 1; flex: none; width: auto; }
-  .homeNavInner .homeTabs.studioTabs { flex: 1; }
-  .homeTitleBar h1 { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+.homeNavInner .homeTitleBar { order: 1; flex: none; width: auto; }
+.homeNavInner .homeTabs.studioTabs { flex: 1; min-width: 0; }
+@container (min-width: 689px) {
   .homeNavInner .homeTabs.studioTabs button { min-height: 60px; font-size: 15px; }
 }
 
@@ -217,7 +216,7 @@
 .headerTitleGroup { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
 .recallStatus { display: inline-flex; align-items: center; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1.5; text-wrap: balance; }
 .recallStatus[data-tone="warning"] { color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 72%, var(--dsw-alias-label-primary)); font-weight: 500; }
-.homeTitleBar h1 { margin: 0; font-size: 24px; line-height: 1.25; font-weight: 500; letter-spacing: -0.03em; color: var(--dsw-alias-label-primary); text-wrap: balance; }
+.homeTitleBar h1 { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; margin: 0; }
 .homeHeaderActions { display: flex; gap: 8px; align-items: center; flex: none; }
 .panel .refreshButton {
   display: inline-flex;
@@ -231,9 +230,10 @@
 }
 .homeNavBar .homeHeaderActions > button { min-height: 34px; gap: 6px; font-size: 13px; font-weight: 500; white-space: nowrap; }
 .homeNavBar .homeHeaderActions .refreshButton { width: 34px; }
-@container (max-width: 680px) {
-  .homeNavBar .homeHeaderActions { flex-wrap: wrap; justify-content: end; flex-shrink: 1; }
-  .homeTitleBar h1 { flex: none; }
+@container (max-width: 688px) {
+  .homeNavBar .homeHeaderActions { flex-wrap: nowrap; justify-content: end; flex: none; }
+  .homeNavBar .homeHeaderActions > button { min-height: 40px; }
+  .homeNavBar .homeHeaderActions .refreshButton { width: 40px; height: 40px; padding: 0; }
 }
 @container (max-width: 430px) {
   .homeNavBar .homeHeaderActions { gap: 4px; }
@@ -610,7 +610,7 @@
   .toolsSurface .searchInput:has(+ .searchShortcut) { padding-inline-end: 10px; }
   .memoryTools .homeSearch:has(.mobileFilterToggle) { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 6px; }
   .memoryTools .sourceField { display: none; grid-column: 1 / -1; grid-row: 2; }
-  .memoryTools:has(.mobileFilterToggle[aria-expanded="true"]) .sourceField { display: flex; }
+  .memoryTools[data-filters-open="true"] .sourceField { display: flex; }
   .memoryTools .graphButton > span { display: none; }
   .panel .memoryTools .graphButton { padding-inline: 0; width: 36px; }
   .filterRibbon .segmentedGroup { flex-wrap: wrap; border-radius: var(--dsw-radius-md); }
@@ -1025,13 +1025,16 @@
   .composer > summary:hover { color: var(--dsw-alias-label-primary); }
 }
 
-@container (max-width: 680px) {
-  .homeNavInner { flex-direction: column; gap: 5px; padding: 8px 16px 0; }
-  .homeNavInner .homeTitleBar {
-    box-sizing: border-box;
-    min-height: 40px;
-    padding-inline-start: max(0px, calc(var(--dsh-frame-leading-clearance, 0px) - 16px));
+@container (max-width: 688px) {
+  .homeNavInner { gap: 10px; padding: 0 16px; }
+  .homeNavInner .homeTitleBar { box-sizing: border-box; min-height: 0; padding-inline-start: 0; }
+  .homeTabs.studioTabs {
+    gap: 14px;
+    padding-inline-end: 20px;
+    -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 20px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 20px), transparent 100%);
   }
+  .homeTabs.studioTabs button { min-height: 44px; font-size: 14px; }
   .homeContent { padding: 12px 16px 24px; }
   .homeCard,
   .sheetSection,
@@ -1040,9 +1043,7 @@
 }
 
 @container (max-width: 520px) {
-  .homeTabs.studioTabs { gap: 18px; }
-  .homeTabs.studioTabs button { font-size: 13px; min-height: 42px; }
-  .homeTitleBar h1 { font-size: 21px; }
+  .homeTabs.studioTabs button { font-size: 13.5px; min-height: 44px; }
   .ledgerTitle { gap: 6px; }
 }
 

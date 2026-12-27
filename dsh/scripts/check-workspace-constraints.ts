@@ -316,8 +316,9 @@ const packageFileExtras: Readonly<Record<string, readonly string[]>> = {
   '@deepseek-ai/dsh-avenlo-voice': ['THIRD_PARTY_NOTICES.md'],
   '@deepseek-ai/dsh-client-ui-avenlo-kit': ['lib/client.*.js'],
   '@deepseek-ai/dsh-client-ui-avenlo-explain': ['THIRD_PARTY_NOTICES.md'],
-  '@deepseek-ai/dsh-client-ui-avenlo-graph': ['THIRD_PARTY_NOTICES.md'],
-  '@deepseek-ai/dsh-client-ui-avenlo-memory': ['THIRD_PARTY_NOTICES.md'],
+  '@deepseek-ai/dsh-client-ui-avenlo-graph': ['lib/client.*.js', 'THIRD_PARTY_NOTICES.md'],
+  '@deepseek-ai/dsh-client-ui-avenlo-knowledge': ['lib/client.*.js'],
+  '@deepseek-ai/dsh-client-ui-avenlo-memory': ['lib/client.*.js', 'THIRD_PARTY_NOTICES.md'],
   '@deepseek-ai/dsh-client-ui-avenlo-pet': ['lib/client/player.js', 'THIRD_PARTY_NOTICES.md'],
 }
 

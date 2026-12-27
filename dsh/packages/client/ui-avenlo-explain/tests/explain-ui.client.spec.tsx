@@ -6,7 +6,7 @@ import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { InputActions, InputState } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { GlobalStandardProps, SessionStandardProps } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
-import { act, type ComponentProps } from 'react'
+import { act, useState, type ComponentProps } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
@@ -1872,6 +1872,85 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
     expect(inspectCallSpy).toHaveBeenCalledWith('c-exp-1')
   })
 
+  it('allows expanding ExplainToolRow directly via useDisclosure when state is error without opening Inspect', async () => {
+    const inspectSpy = vi.fn()
+
+    function StatefulErrorRow(): React.JSX.Element {
+      const useLocalDisclosure = (): {
+        readonly expanded: boolean
+        readonly setExpanded: (next: boolean) => void
+        readonly toggle: () => void
+      } => {
+        const [expanded, setExpanded] = useState(false)
+        return {
+          expanded,
+          setExpanded,
+          toggle: () => { setExpanded(prev => !prev) },
+        }
+      }
+      return (
+        <ExplainToolRow
+          {...standard}
+          {...sessionHooks}
+          sessionId={SessionId('sess-err-row')}
+          callId="c-exp-err"
+          toolName={EXPLAIN_WIDGET_TOOL_NAME}
+          phase="result"
+          block={{
+            kind: 'tool-result',
+            seq: SessionSeq(22),
+            time: 220,
+            callId: 'c-exp-err',
+            name: EXPLAIN_WIDGET_TOOL_NAME,
+            args: { get: () => undefined } as never,
+            call: { name: EXPLAIN_WIDGET_TOOL_NAME, argsRaw: JSON.stringify({ title: '失败实验台' }) },
+            callTime: 200,
+            content: [{ type: 'text', text: 'Widget HTML exceeded offline size budget' }],
+            isError: true,
+            subCalls: [],
+          }}
+          useDisclosure={useLocalDisclosure}
+          openFile={() => {}}
+          loadImage={Object.assign(async () => '', {})}
+          useInput={selector => selector(makeInputState(''))}
+          inputActions={makeInputActions(() => {})}
+          inspect={inspectSpy}
+          t={formatZh}
+        />
+      )
+    }
+
+    const mountRoot = createRoot(container)
+    root = mountRoot
+    await act(async () => { mountRoot.render(<StatefulErrorRow />) })
+
+    const rowRoot = container.querySelector('[data-avenlo-explain-tool-row="error"]')
+    expect(rowRoot).not.toBeNull()
+    expect(rowRoot?.textContent).toContain(zh.toolRowError)
+    expect(container.querySelector('[data-avenlo-explain-tool-error]')).toBeNull()
+
+    const disclosureBtn = container.querySelector<HTMLElement>('[data-disclosure-row][role="button"]')
+    expect(disclosureBtn).not.toBeNull()
+    expect(disclosureBtn?.getAttribute('aria-expanded')).toBe('false')
+
+    // Clicking Inspect keeps the disclosure collapsed
+    const inspectBtn = container.querySelector<HTMLButtonElement>('button')
+    await act(async () => { inspectBtn?.click() })
+    expect(inspectSpy).toHaveBeenCalledTimes(1)
+    expect(container.querySelector('[data-avenlo-explain-tool-error]')).toBeNull()
+
+    // Clicking the disclosure row expands the error reason directly inline
+    await act(async () => { disclosureBtn?.click() })
+    expect(disclosureBtn?.getAttribute('aria-expanded')).toBe('true')
+    const errorBody = container.querySelector('[data-avenlo-explain-tool-error]')
+    expect(errorBody?.textContent).toBe('Widget HTML exceeded offline size budget')
+
+    // Clicking again collapses it
+    await act(async () => { disclosureBtn?.click() })
+    expect(disclosureBtn?.getAttribute('aria-expanded')).toBe('false')
+    expect(container.querySelector('[data-avenlo-explain-tool-error]')).toBeNull()
+  })
+
   it('supports window.avenloExplain.setState (300ms throttle, <=500 chars sanitized) and zero-effort automatic DOM fallback', () => {
     vi.useFakeTimers()
     try {
@@ -2588,6 +2667,11 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
     expect(engine.evaluate('2x + 1', { x: 3 })).toBe(7)
     expect(engine.evaluate('sin(0) + cos(0)', {})).toBeCloseTo(1, 6)
     expect(() => engine.evaluate('__proto__', {})).toThrow()
+    expect(mathRuntimeScript).not.toContain('#2563eb')
+    expect(mathRuntimeScript).not.toContain('#d97706')
+    expect(mathRuntimeScript).not.toContain('#059669')
+    expect(mathRuntimeScript).not.toContain('#db2777')
+    expect(mathRuntimeScript).not.toContain('rgba(255,255,255,0.22)')
   })
 
   it('provides compact 4-option teachingStyle switcher and aha receipt quick actions without auto-sending', async () => {

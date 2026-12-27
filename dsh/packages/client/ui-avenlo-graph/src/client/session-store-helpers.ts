@@ -814,6 +814,55 @@ export function migrateWorkspaceRenameStorage(
 }
 
 /**
+ * Strip leading directories and `.graph.json`/`.json` suffixes from a graph filename or path.
+ * @param raw - Raw filename or relative path.
+ * @returns Trimmed stem without graph extensions.
+ */
+export function stripGraphExt(raw: string): string {
+  return raw.replace(/^.*\//u, '').replace(/\.graph\.json$/iu, '').replace(/\.json$/iu, '').trim()
+}
+
+/**
+ * Detect whether a stem is an auto-generated `session-*` or UUID identifier rather than a human title.
+ * @param value - Candidate graph stem or name.
+ * @returns `true` if `value` matches a legacy session slug or UUID.
+ */
+export function isLegacySessionSlug(value: string): boolean {
+  const trimmed = value.trim()
+  return /^session-[a-z0-9_-]{8,}$/iu.test(trimmed)
+    || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(trimmed)
+}
+
+/**
+ * Resolve a readable graph display title while hiding legacy UUID/session filenames.
+ * @param metaName - Explicit `name` from graph metadata.
+ * @param fileName - Current store filename.
+ * @param filePath - Workspace-relative file path when bound.
+ * @param sessionFallback - Localized fallback label.
+ * @returns Display title suitable for headers, breadcrumbs, and menus.
+ */
+export function friendlyGraphTitle(
+  metaName: string | undefined,
+  fileName: string,
+  filePath: string | undefined,
+  sessionFallback: string,
+): string {
+  const trimmedMeta = metaName?.trim()
+  if (trimmedMeta !== undefined && trimmedMeta !== '' && !isLegacySessionSlug(stripGraphExt(trimmedMeta))) {
+    return trimmedMeta
+  }
+  const fromFileName = stripGraphExt(fileName)
+  if (fromFileName !== '' && !isLegacySessionSlug(fromFileName)) {
+    return fromFileName
+  }
+  if (filePath !== undefined) {
+    const fromPath = stripGraphExt(filePath)
+    if (fromPath !== '' && !isLegacySessionSlug(fromPath)) return fromPath
+  }
+  return sessionFallback
+}
+
+/**
  * Write UTF-8 text atomically to a browser `FileSystemFileHandle`, aborting the swap stream
  * if `write()` or `close()` fails so temporary `.crswap` locks are never leaked on Windows.
  * @param handle - Target browser file handle.

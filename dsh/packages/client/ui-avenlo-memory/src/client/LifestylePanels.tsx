@@ -47,8 +47,12 @@ export function LifestylePanels({
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState<string | null>(null)
   const [feedback, setFeedback] = useState<LifeKey | null>(null)
+  const [qqMounted, setQqMounted] = useState(tab === 'qq')
   const pending = useRef<AbortController | null>(null)
   useEffect(() => () => { pending.current?.abort() }, [])
+  useEffect(() => {
+    if (tab === 'qq') setQqMounted(true)
+  }, [tab])
   useEffect(() => {
     if (!active) { pending.current?.abort(); pending.current = null; setBusy(false) }
   }, [active])
@@ -114,7 +118,7 @@ export function LifestylePanels({
       />
     </div>
     <div className={css.paneWrap} hidden={tab !== 'qq'}>
-      {QqPane !== undefined && <QqPane remote={qqRemote} active={active && tab === 'qq'} sampleTabLabel={t('lifeQqCompanion')} />}
+      {QqPane !== undefined && (qqMounted || tab === 'qq') && <QqPane remote={qqRemote} active={active && tab === 'qq'} sampleTabLabel={t('lifeQqCompanion')} />}
     </div>
   </div>
 }

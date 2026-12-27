@@ -430,8 +430,8 @@ export function registerAsrStreamRoute(ctx: Context, options: AsrStreamRouteOpti
       const sockets = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 })
       const dispose = webCtx.webServer.registerUpgrade({
         path: LIVE_ASR_STREAM_PATH,
-        handler: (req, socket, head) => {
-          const rejection = voiceRequestRejection(webCtx, req)
+        handler: (req, socket, head, peer) => {
+          const rejection = voiceRequestRejection(webCtx, req, peer)
           if (rejection !== undefined) {
             rejectUpgrade(socket, rejection, admissionError(rejection))
             return

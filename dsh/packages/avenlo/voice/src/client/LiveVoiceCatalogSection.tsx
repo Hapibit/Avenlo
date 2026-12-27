@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import type * as React from 'react'
 import {
   Button,
@@ -64,7 +64,7 @@ function handleRadioGroupKeyDown(event: React.KeyboardEvent<HTMLDivElement>): vo
   }
 }
 
-function PresetVoiceCard(props: {
+const PresetVoiceCard = memo(function PresetVoiceCard(props: {
   readonly value: string
   readonly selected: boolean
   readonly tabIndex: number
@@ -118,9 +118,9 @@ function PresetVoiceCard(props: {
       )}
     </button>
   )
-}
+})
 
-function CustomVoiceCard(props: {
+const CustomVoiceCard = memo(function CustomVoiceCard(props: {
   readonly t: VoiceTranslateFn
   readonly voice: CustomVoiceEntry
   readonly selected: boolean
@@ -285,7 +285,7 @@ function CustomVoiceCard(props: {
       )}
     </div>
   )
-}
+})
 
 function CustomVoiceDeleteModal(props: {
   readonly t: VoiceTranslateFn
@@ -356,7 +356,7 @@ export interface LiveOmniVoiceSectionProps {
  * @param props - 音色列表状态、删除确认态及各类交互回调。
  * @returns 实时对话音色卡片区域。
  */
-export function LiveOmniVoiceSection(props: LiveOmniVoiceSectionProps) {
+export const LiveOmniVoiceSection = memo(function LiveOmniVoiceSection(props: LiveOmniVoiceSectionProps) {
   const locked = props.disabled === true
   const isOmniInactive = props.transportMode === 'asr-tts'
   const defaultVoice = QWEN_OMNI_VOICES.find(option => option.value === QWEN_OMNI_DEFAULT_VOICE)
@@ -488,7 +488,7 @@ export function LiveOmniVoiceSection(props: LiveOmniVoiceSectionProps) {
       {controls}
     </section>
   )
-}
+})
 
 /** 可选播报语速档位（与服务端 0.75..1.5 校验区间一致）。 */
 const SPEECH_RATE_PRESETS = ['0.85', '1', '1.15', '1.3', '1.45'] as const
@@ -560,7 +560,7 @@ export interface LiveTtsVoiceSectionProps {
  * @param props - TTS 音色目录状态、刷新状态、提示信息与交互回调。
  * @returns CosyVoice 音色卡片区域。
  */
-export function LiveTtsVoiceSection(props: LiveTtsVoiceSectionProps) {
+export const LiveTtsVoiceSection = memo(function LiveTtsVoiceSection(props: LiveTtsVoiceSectionProps) {
   const { onSelectSpeechRate } = props
   const handleSelectSpeechRateOption = useCallback((next: SpeechRateOption) => {
     onSelectSpeechRate?.(Number(next))
@@ -612,7 +612,7 @@ export function LiveTtsVoiceSection(props: LiveTtsVoiceSectionProps) {
         {props.loading !== true && props.onClearVoiceCache !== undefined && (
           <Button
             size="sm"
-            variant="ghost"
+            variant="outline"
             disabled={locked || props.clearingCache === true}
             onClick={props.onClearVoiceCache}
           >
@@ -740,4 +740,4 @@ export function LiveTtsVoiceSection(props: LiveTtsVoiceSectionProps) {
       )}
     </section>
   )
-}
+})

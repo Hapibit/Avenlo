@@ -1,5 +1,5 @@
 /** Transparent saved desktop skill & recipe manager with step timeline, parameter preview, and confirmed delete. */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import type * as React from 'react'
 import type {
   DesktopSkillRecipeStepView,
@@ -108,7 +108,7 @@ interface SkillParamFieldProps {
   readonly onParamChange: (skillId: string, paramName: string, nextValue: string) => void
 }
 
-function SkillParamField({
+const SkillParamField = memo(function SkillParamField({
   skillId,
   param,
   value,
@@ -132,7 +132,7 @@ function SkillParamField({
       />
     </label>
   )
-}
+})
 
 interface SkillRecipeCardProps {
   readonly skill: DesktopSkillRecipeView
@@ -150,7 +150,7 @@ interface SkillRecipeCardProps {
   readonly onParamChange: (skillId: string, paramName: string, nextValue: string) => void
 }
 
-function SkillRecipeCard({
+const SkillRecipeCard = memo(function SkillRecipeCard({
   skill,
   t,
   expanded,
@@ -306,7 +306,7 @@ function SkillRecipeCard({
       )}
     </li>
   )
-}
+})
 
 /**
  * Render saved desktop automation skill recipes with transparent step timelines, risk tier badges,
@@ -323,8 +323,12 @@ export function ObservationSkillsPanel({
 }: ObservationSkillsPanelProps): React.JSX.Element | null {
   const [epoch, setEpoch] = useState(0)
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set())
+  const expandedIdsRef = useRef(expandedIds)
+  expandedIdsRef.current = expandedIds
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
   const [deletingId, setDeletingId] = useState<string | null>(null)
+  const deletingIdRef = useRef(deletingId)
+  deletingIdRef.current = deletingId
   const [deleteDoneMessage, setDeleteDoneMessage] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [paramDrafts, setParamDrafts] = useState<Readonly<Record<string, Readonly<Record<string, string>>>>>({})
@@ -378,14 +382,14 @@ export function ObservationSkillsPanel({
   }, [setSkills])
 
   const handleToggleExpand = useCallback((skill: DesktopSkillRecipeView): void => {
-    const currentlyExpanded = expandedIds.has(skill.id)
+    const willExpand = !expandedIdsRef.current.has(skill.id)
     setExpandedIds((prev) => {
       const next = new Set(prev)
-      if (currentlyExpanded) next.delete(skill.id)
+      if (prev.has(skill.id)) next.delete(skill.id)
       else next.add(skill.id)
       return next
     })
-    if (!currentlyExpanded && getDesktopSkill !== undefined) {
+    if (willExpand && getDesktopSkill !== undefined) {
       const controller = lifetimeRef.current
       if (controller === null || controller.signal.aborted) return
       setActionError(null)
@@ -405,7 +409,7 @@ export function ObservationSkillsPanel({
           setActionError(t('skillsInspectFailed', { name: skill.name }))
         })
     }
-  }, [expandedIds, getDesktopSkill, removeSkillFromUi, setSkills, t])
+  }, [getDesktopSkill, removeSkillFromUi, setSkills, t])
 
   const handleParamChange = useCallback((skillId: string, paramName: string, nextValue: string): void => {
     setParamDrafts(prev => ({
@@ -428,7 +432,7 @@ export function ObservationSkillsPanel({
   }, [])
 
   const handleConfirmDelete = useCallback(async (skill: DesktopSkillRecipeView): Promise<void> => {
-    if (deleteDesktopSkill === undefined || deletingId !== null) return
+    if (deleteDesktopSkill === undefined || deletingIdRef.current !== null) return
     const controller = lifetimeRef.current
     if (controller === null || controller.signal.aborted) return
     setDeletingId(skill.id)
@@ -454,7 +458,7 @@ export function ObservationSkillsPanel({
         setDeletingId(null)
       }
     }
-  }, [deleteDesktopSkill, deletingId, refresh, removeSkillFromUi, t])
+  }, [deleteDesktopSkill, refresh, removeSkillFromUi, t])
 
   if (skills?.length === 0 && loadError === null && actionError === null) {
     return deleteDoneMessage === null ? null : <p role="status" className={css.notice}>{deleteDoneMessage}</p>
@@ -486,7 +490,7 @@ export function ObservationSkillsPanel({
       </header>
 
       {loading && skills === null && (
-        <p role="status" className={css.notice}>{t('skillsLoading')}</p>
+        <p role="status" className={css.loadingNotice}>{t('skillsLoading')}</p>
       )}
       {loadError !== null && (
         <div className={css.statusRow}>

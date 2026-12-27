@@ -77,7 +77,8 @@ describe('CompanionPage session selection, PanicSwitch, MemoryToolChip undo, and
     />)
 
     fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.memoryReviewAction })) })
+    const reviewBtn = await screen.findByRole('button', { name: zh.memoryReviewAction })
+    await act(async () => { fireEvent.click(reviewBtn) })
     expect(requestReview).toHaveBeenCalledWith('r-new', expect.any(AbortSignal))
   })
 
@@ -273,19 +274,20 @@ describe('CompanionPage session selection, PanicSwitch, MemoryToolChip undo, and
       const chipEntry = ctx.slots.entriesOfSlot('tool.call.toolview').find(e => e.options.key === 'avenlo_memory_correct')
       expect(chipEntry).toBeDefined()
       const sid = 'chip-mount-session' as SessionId
-      const chipInjected = Reflect.apply(chipEntry!.inject!, undefined, [sid]) as Pick<MemoryToolChipProps, 't' | 'undoMemoryWrite' | 'sessionId'>
+      const chipInjected = Reflect.apply(chipEntry!.inject!, undefined, [sid]) as Pick<MemoryToolChipProps, 'undoMemoryWrite' | 'sessionId'>
+      const chipT = ctx.locale.bind(NS)
       render(<MemoryToolChip
         phase="result"
         toolName="avenlo_memory_correct"
         sessionId={chipInjected.sessionId}
-        t={chipInjected.t}
+        t={chipT}
         undoMemoryWrite={chipInjected.undoMemoryWrite}
         block={{
           args: { text: (k: string) => (k === 'text' ? '常住上海' : undefined) },
           content: [{ type: 'text', text: JSON.stringify({ state: 'active', id: 'corr-mem-1', duplicate: false }) }],
         }}
       />)
-      await act(async () => { fireEvent.click(screen.getByRole('button', { name: chipInjected.t('memoryChipUndo') })) })
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: chipT('memoryChipUndo') })) })
       expect(revertWrite).toHaveBeenCalledWith(sid, 'corr-mem-1', expect.any(AbortSignal))
       expect(forget).not.toHaveBeenCalled()
 

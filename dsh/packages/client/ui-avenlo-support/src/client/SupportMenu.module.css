@@ -158,7 +158,7 @@
   padding: 10px 12px;
   border-radius: var(--dsw-radius-md);
   border: 0.5px solid var(--dsw-alias-border-l1);
-  background: var(--dsw-alias-bg-layer-1);
+  background: var(--dsw-alias-settings-well-fill);
   color: var(--dsw-alias-label-secondary);
   font-family: inherit;
   font-size: 12px;

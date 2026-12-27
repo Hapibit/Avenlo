@@ -42,7 +42,7 @@
   border-radius: 999px;
   corner-shape: round;
   background: var(--dsw-alias-state-business-primary);
-  color: var(--dsw-static-neutral-00);
+  color: var(--dsw-alias-label-primary-foreground);
   font-size: 12px;
   font-weight: 600;
   line-height: 1;

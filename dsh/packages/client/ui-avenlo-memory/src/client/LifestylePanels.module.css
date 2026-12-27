@@ -239,7 +239,7 @@ fieldset.actions { margin: 0; padding: 0; border: 0; min-inline-size: 0; }
   font-size: 14px;
   font-variant-numeric: tabular-nums;
 }
-.meter[data-percent] { grid-template-columns: min(5em, 32%) minmax(0, 1fr) 4.9ch; gap: 8px; font-size: 13px; }
+.meter[data-percent] { grid-template-columns: max-content minmax(0, 1fr) 4.2ch; gap: 10px; font-size: 13px; }
 .meterLabel { color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
 .rightMetricCol { gap: 22px; }
 .hormoneGroup { padding-top: 18px; border-top: 0.5px solid var(--dsw-alias-border-l1); }
@@ -281,10 +281,6 @@ fieldset.actions { margin: 0; padding: 0; border: 0; min-inline-size: 0; }
 }
 .value[data-alert="true"] { text-decoration: underline; text-underline-offset: 3px; }
 
-/* Preserve the theme hue and strengthen chroma without brightening the reading text. */
-@supports (color: oklch(from currentColor l c h)) {
-  .fill { background: oklch(from var(--meter-fill) l calc(c * 1.65) h); }
-}
 @media (forced-colors: active) {
   .track { forced-color-adjust: none; background: Canvas; outline: 1px solid CanvasText; }
   .fill { background: Highlight; }
@@ -452,6 +448,17 @@ fieldset.actions { margin: 0; padding: 0; border: 0; min-inline-size: 0; }
 button.dangerConfirmBtn { border: 0.5px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-state-error-primary); color: var(--dsw-alias-label-primary-foreground); font-weight: 500; }
 
 .editor { gap: 16px; padding: 18px 0 0; border-top: 0.5px solid var(--dsw-alias-border-l1); }
+.settingsSubSection {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px 0 0;
+  border: 0;
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
 .editorGrid,
 .fieldGrid { gap: 16px 20px; }
 .fieldGrid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
@@ -474,14 +481,26 @@ button.dangerConfirmBtn { border: 0.5px solid var(--dsw-alias-border-l2); backgr
 .milestoneTitle { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .milestoneItem[data-achieved="true"] .milestoneTitle small { color: color-mix(in srgb, var(--avenlo-hue-jade) 68%, var(--dsw-alias-label-primary)); }
 
-.promiseRow[data-status="done"] .promiseMain > [data-tone] {
-  background: color-mix(in srgb, var(--avenlo-hue-jade) 11%, transparent);
-  color: color-mix(in srgb, var(--avenlo-hue-jade) 60%, var(--dsw-alias-label-primary));
+.promiseStatusReadout,
+.inlineStatusReadout {
+  display: inline-flex;
+  align-items: center;
+  font-size: 12px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-secondary);
 }
 
-.promiseRow[data-status="missed"] .promiseMain > [data-tone] {
-  background: color-mix(in srgb, var(--avenlo-hue-copper) 11%, transparent);
+.promiseStatusReadout[data-status="done"],
+.inlineStatusReadout[data-status="active"] {
+  color: color-mix(in srgb, var(--avenlo-hue-jade) 54%, var(--dsw-alias-label-primary));
+  font-weight: 500;
+}
+
+.promiseStatusReadout[data-status="missed"] {
   color: color-mix(in srgb, var(--avenlo-hue-copper) 60%, var(--dsw-alias-label-primary));
+  font-weight: 500;
 }
 
 .milestoneTitle strong { font-weight: 500; }
@@ -744,7 +763,7 @@ button.dangerConfirmBtn { border: 0.5px solid var(--dsw-alias-border-l2); backgr
 @container (max-width: 680px) {
   .diaryFilterInput { flex-basis: 100%; }
   .journalHead .journalTools { margin-inline-start: 0; }
-  .journalHead:has(.journalTools) .entryTitle { flex-basis: 100%; }
+  .journalHead[data-has-tools="true"] .entryTitle { flex-basis: 100%; }
   .entryTitle { flex-basis: 150px; gap: 4px 10px; }
   .diaryText { font-size: 14px; }
   .milestoneGrid,

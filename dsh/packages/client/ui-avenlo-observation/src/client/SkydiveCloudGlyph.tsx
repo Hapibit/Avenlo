@@ -1,30 +1,57 @@
-import { useEffect, useId, useRef, type JSX } from 'react'
+import { memo, useEffect, useId, useRef, type JSX } from 'react'
+import { quantizeVoiceLevel, type SkydiveVoiceLevelChannel, type SkydiveVoicePhase } from './skydive-desktop.ts'
 import { mountVoiceCloud } from './voice-cloud.ts'
 
 const DOCKED_POINTER = 'M17.4 15.4c-1.5-.7-2.8.6-2.1 2.1l6.9 14a1.4 1.4 0 0 0 2.6-.2l1.6-5 5-1.6a1.4 1.4 0 0 0 .2-2.6z'
 
 /** The canvas changes shape independently of the pointer and the drag target. */
-export function VoiceCloud({ phase, level }: { readonly phase: string; readonly level: number }): JSX.Element {
+export const VoiceCloud = memo(function VoiceCloud({
+  phase,
+  level = 0,
+  voiceLevelChannel,
+}: {
+  readonly phase: string
+  readonly level?: number
+  readonly voiceLevelChannel?: SkydiveVoiceLevelChannel | undefined
+}): JSX.Element {
   const canvas = useRef<HTMLCanvasElement>(null)
   const cloud = useRef<ReturnType<typeof mountVoiceCloud>>(undefined)
+  const phaseRef = useRef(phase)
+  phaseRef.current = phase
   useEffect(() => {
     if (!canvas.current) return
     const renderer = mountVoiceCloud(canvas.current)
     cloud.current = renderer
+    const initialLevel = voiceLevelChannel !== undefined
+      ? quantizeVoiceLevel(phaseRef.current as SkydiveVoicePhase, voiceLevelChannel.get())
+      : level
+    renderer?.update(phaseRef.current, initialLevel)
     return () => { renderer?.dispose(); cloud.current = undefined }
-  }, [])
-  useEffect(() => { cloud.current?.update(phase, level) }, [phase, level])
+  }, [voiceLevelChannel])
+  useEffect(() => {
+    const resolvedLevel = voiceLevelChannel !== undefined
+      ? quantizeVoiceLevel(phase as SkydiveVoicePhase, voiceLevelChannel.get())
+      : level
+    cloud.current?.update(phase, resolvedLevel)
+  }, [phase, level, voiceLevelChannel])
+  useEffect(() => {
+    if (voiceLevelChannel === undefined) return
+    return voiceLevelChannel.subscribe((nextRaw) => {
+      const currentPhase = phaseRef.current
+      cloud.current?.update(currentPhase, quantizeVoiceLevel(currentPhase as SkydiveVoicePhase, nextRaw))
+    })
+  }, [voiceLevelChannel])
 
   return <>
     <canvas ref={canvas} width="96" height="96" />
     <svg viewBox="0 0 48 48" width="48" height="48" aria-hidden="true">
-      <path fill="var(--dsw-static-blue-950)" d={DOCKED_POINTER} />
+      <path fill="color-mix(in srgb, var(--dsw-alias-brand-primary) 34%, var(--dsw-alias-bg-presentation-stage))" d={DOCKED_POINTER} />
     </svg>
   </>
-}
+})
 
 /** Static sidebar emblem. Only the floating controller needs an animation clock. */
-export function SkydiveCloudGlyph({ active }: { readonly active: boolean }): JSX.Element {
+export const SkydiveCloudGlyph = memo(function SkydiveCloudGlyph({ active }: { readonly active: boolean }): JSX.Element {
   const id = useId()
   const maskId = `skydive-cloud-cutout-${id}`
   const gradId = `skydive-cloud-grad-${id}`
@@ -32,8 +59,8 @@ export function SkydiveCloudGlyph({ active }: { readonly active: boolean }): JSX
     <svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true">
       <defs>
         <linearGradient id={gradId} x1="0%" y1="0%" x2="100%" y2="100%">
-          <stop offset="0%" stopColor="var(--dsw-static-blue-400)" />
-          <stop offset="100%" stopColor="var(--dsw-static-blue-600)" />
+          <stop offset="0%" stopColor="var(--avenlo-hue-sky)" />
+          <stop offset="100%" stopColor="var(--dsw-alias-brand-primary)" />
         </linearGradient>
         <mask id={maskId}>
           <rect x="0" y="0" width="24" height="24" fill="white" />
@@ -53,4 +80,4 @@ export function SkydiveCloudGlyph({ active }: { readonly active: boolean }): JSX
       </g>
     </svg>
   )
-}
+})

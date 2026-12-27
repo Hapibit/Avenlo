@@ -68,6 +68,7 @@
 }
 
 .notice,
+.loadingNotice,
 .errorNotice {
   margin: 0;
   padding: 10px 0;
@@ -77,6 +78,10 @@
 
 .notice {
   color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 78%, var(--dsw-alias-label-primary));
+}
+
+.loadingNotice {
+  color: var(--dsw-alias-label-tertiary);
 }
 
 .errorNotice {

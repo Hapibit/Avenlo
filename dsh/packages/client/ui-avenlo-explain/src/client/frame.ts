@@ -331,12 +331,12 @@ export interface BuildExplainFrameDocOptions {
  * @returns Sanitized token map ready for `:root` injection or `postMessage`.
  */
 export function buildExplainThemeTokens(theme: ExplainResolvedTheme): Record<string, string> {
-  const fallbackFg = theme.colorScheme === 'dark' ? '#e5e7eb' : '#111827'
-  const fallbackBg = theme.colorScheme === 'dark' ? '#1f2937' : '#ffffff'
-  const fallbackMuted = theme.colorScheme === 'dark' ? '#9ca3af' : '#6b7280'
-  const fallbackBorder = theme.colorScheme === 'dark' ? 'rgba(255,255,255,0.14)' : 'rgba(17,24,39,0.14)'
-  const fallbackPrimary = '#3b82f6'
-  const fallbackPrimaryFg = '#ffffff'
+  const fallbackFg = theme.colorScheme === 'dark' ? '#F5F5F7' : '#1D1D1F'
+  const fallbackBg = theme.colorScheme === 'dark' ? '#303135' : '#FFFFFF'
+  const fallbackMuted = theme.colorScheme === 'dark' ? '#98989D' : '#66666C'
+  const fallbackBorder = theme.colorScheme === 'dark' ? 'rgba(255,255,255,0.14)' : 'rgba(20,30,45,0.13)'
+  const fallbackPrimary = theme.colorScheme === 'dark' ? '#0070E0' : '#0071E3'
+  const fallbackPrimaryFg = '#FFFFFF'
 
   const resolveVar = (raw: string | undefined, fallback: string): string => {
     if (typeof raw !== 'string') return fallback

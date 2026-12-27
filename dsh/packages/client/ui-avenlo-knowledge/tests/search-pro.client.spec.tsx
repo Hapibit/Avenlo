@@ -557,4 +557,48 @@ describe('KnowledgeIndexSearch Search Pro UI', () => {
     expect(openSettings).toHaveBeenCalledTimes(1)
     expect(document.body.querySelector('[role="dialog"]')).toBeNull()
   })
+
+  it('displays 1-based ordinal citations instead of raw database chunkId while keeping data-chunk-id attribute', async () => {
+    const search = vi.fn(async () => ({
+      workspaceRoot: '/repo',
+      autoSynced: false,
+      totalHits: 2,
+      hits: [
+        {
+          path: 'docs/manual.md',
+          format: 'text' as const,
+          score: 0.9,
+          snippet: 'First remote passage',
+          source: { provider: 'ragflow' as const, documentId: 'doc_manual', chunkId: 'db_raw_chunk_9f8a7b' },
+        },
+        {
+          path: 'docs/manual.md',
+          format: 'text' as const,
+          score: 0.7,
+          snippet: 'Second remote passage',
+          source: { provider: 'ragflow' as const, documentId: 'doc_manual', chunkId: 'db_raw_chunk_1c2d3e' },
+        },
+      ],
+    }))
+    root = createRoot(container)
+    await act(async () => {
+      root?.render(<KnowledgeIndexSearch targetId="ws-ord" search={search} t={formatZh} />)
+    })
+
+    const input = container.querySelector<HTMLInputElement>('input[type="search"]')
+    if (!input) throw new Error('expected search input')
+    await act(async () => { setInputValue(input, 'passage') })
+    await act(async () => {
+      input.form?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    })
+
+    const items = Array.from(container.querySelectorAll('ol li'))
+    expect(items).toHaveLength(2)
+    expect(items[0]?.textContent).toContain('片段 #1')
+    expect(items[0]?.textContent).not.toContain('db_raw_chunk_9f8a7b')
+    expect(items[0]?.getAttribute('data-chunk-id')).toBe('db_raw_chunk_9f8a7b')
+    expect(items[1]?.textContent).toContain('片段 #2')
+    expect(items[1]?.textContent).not.toContain('db_raw_chunk_1c2d3e')
+    expect(items[1]?.getAttribute('data-chunk-id')).toBe('db_raw_chunk_1c2d3e')
+  })
 })

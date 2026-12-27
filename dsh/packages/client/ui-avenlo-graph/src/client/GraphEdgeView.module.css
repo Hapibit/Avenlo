@@ -107,8 +107,13 @@
   border: 1.5px solid var(--tdag-accent);
   background: var(--tdag-card);
   color: var(--tdag-ink);
-  outline: none;
   box-shadow: var(--dsw-elevation-panel);
+}
+
+.labelPill:focus-visible,
+.labelInput:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 1px;
 }
 
 .deleteButton {

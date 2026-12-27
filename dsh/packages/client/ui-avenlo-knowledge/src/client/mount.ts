@@ -13,7 +13,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { RemoteResult, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 import { getOptionalMethod, isPlainRecord, pickDefined } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import { KnowledgeEntry } from './KnowledgeEntry.tsx'
-import { KnowledgeSettings } from './KnowledgeSettingsPage.tsx'
+import { KnowledgeSettings } from './KnowledgeSettingsLazy.tsx'
 import { en, NS, zh } from './locales.ts'
 import type { KnowledgeUiKey } from './locales.ts'
 import { unwrapKnowledgeRemote } from './remote.ts'
@@ -23,11 +23,20 @@ import { createOcrSettings } from './ocr-settings.ts'
 import { createRerankSettings } from './rerank-settings.ts'
 import { createWorkspaceUpload } from './workspace-upload.ts'
 import { KnowledgeTurnCitations, type PrefillKnowledgeDraft, type RenderKnowledgeOriginal } from './KnowledgeCitations.tsx'
+import {
+  KNOWLEDGE_TOOLVIEW_NS,
+  knowledgeToolviewEn,
+  knowledgeToolviewZh,
+  type KnowledgeToolviewKey,
+} from './knowledge-toolview-locales.ts'
+import { KNOWLEDGE_TOOLVIEW_ENTRIES } from './knowledge-toolviews.tsx'
 
 declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     /** Workspace knowledge base interface copy. */
     avenloKnowledge: KnowledgeUiKey
+    /** Chat tool-call card copy for `avenlo_kb_*` tools. */
+    avenloKnowledgeToolviews: KnowledgeToolviewKey
   }
 }
 
@@ -65,6 +74,10 @@ export async function mountKnowledgeUi(
 
 function registerKnowledgeUi(innerCtx: Context): void {
   innerCtx.effect(() => innerCtx.locale.register(NS, { zh, en }), 'avenlo-knowledge: dictionaries')
+  innerCtx.effect(
+    () => innerCtx.locale.register(KNOWLEDGE_TOOLVIEW_NS, { zh: knowledgeToolviewZh, en: knowledgeToolviewEn }),
+    'avenlo-knowledge: toolview dictionaries',
+  )
   const t = innerCtx.locale.bind(NS)
   const workspaceStatus: KnowledgeSettingsInjected['workspaceStatus'] = (workspaceId, signal) =>
     unwrapKnowledgeRemote(innerCtx.remote.avenloKnowledge.workspaceStatus(workspaceId, signal))
@@ -277,6 +290,23 @@ function registerKnowledgeUi(innerCtx: Context): void {
       hooks: { activeSession: settingsSession },
     }),
   }, KnowledgeTurnCitations))
+  const slotInject = Reflect.get(innerCtx.slots, 'inject')
+  const slotRegister = Reflect.get(innerCtx.slots, 'register')
+  if (typeof slotInject === 'function' && typeof slotRegister === 'function') {
+    for (const [key, component] of KNOWLEDGE_TOOLVIEW_ENTRIES) {
+      Reflect.apply(slotInject, innerCtx.slots, [
+        'tool.call.toolview',
+        (): unknown => Reflect.apply(slotRegister, innerCtx.slots, [
+          {
+            name: 'tool.call.toolview',
+            key,
+            locale: KNOWLEDGE_TOOLVIEW_NS,
+          },
+          component,
+        ]),
+      ])
+    }
+  }
   const ragflow: NonNullable<KnowledgeSettingsInjected['ragflow']> = {
     profile,
     connection: signal => unwrapKnowledgeRemote(innerCtx.remote.avenloKnowledge.ragflowConnection(signal)),

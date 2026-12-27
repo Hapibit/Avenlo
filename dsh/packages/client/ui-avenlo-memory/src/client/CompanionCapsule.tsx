@@ -11,7 +11,7 @@ import {
   type MemoryDigestCueInfo,
   type MemoryDigestDraftItem,
 } from './MemoryDigestCard.tsx'
-import { StudyReviewModal } from './StudyReviewModal.tsx'
+import { LazyStudyReviewModal } from './memory-lazy-panels.tsx'
 import type { MemoryKey, NS } from './locales.ts'
 import type { CompanionTeachingStyle, MemoryDueStudyReviewItem } from './types.ts'
 import { formatFriendlyMemoryError } from './ui-helpers.ts'
@@ -939,8 +939,8 @@ export function CompanionCapsuleDeck({
           {...(runtime?.revertMemoryWrite === undefined ? {} : { onUndoCommitted: handleUndoCommitted })}
         />
       )}
-      {runtime?.recordStudyReview !== undefined && (
-        <StudyReviewModal
+      {runtime?.recordStudyReview !== undefined && studyReviewOpen && (
+        <LazyStudyReviewModal
           open={studyReviewOpen}
           t={t}
           items={dueStudyReviews}

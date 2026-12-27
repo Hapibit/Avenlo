@@ -332,7 +332,7 @@ describe('MemoryEvolutionCard & MemoryEntry transparent evolution visibility', (
 
     render(<MemoryEntry {...props} />)
     fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
-    expect(screen.getByRole('tab', { name: `${zh.evolutionTab} 2` }).getAttribute('aria-selected')).toBe('true')
+    expect((await screen.findByRole('tab', { name: `${zh.evolutionTab} 2` })).getAttribute('aria-selected')).toBe('true')
 
     // Fallback lookup from data.approved surfaces evolved output directly in Evolution tab
     expect(screen.getByText(activeAfter.text)).toBeTruthy()
@@ -558,7 +558,7 @@ describe('History & Evolution -> Evolution Hub Bar (cross-device evolution witho
 
     render(<MemoryEntry {...props} />)
     fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
-    expect(screen.getByRole('tab', { name: `${zh.evolutionTab} 0` }).getAttribute('aria-selected')).toBe('true')
+    expect((await screen.findByRole('tab', { name: `${zh.evolutionTab} 0` })).getAttribute('aria-selected')).toBe('true')
 
     const hub = screen.getByRole('region', { name: growthEvoZh.growthHubRegionAria })
     // Excludes legacy ungrounded preset -> shows 2 real impressions, never renders legacy text
@@ -587,7 +587,7 @@ describe('History & Evolution -> Evolution Hub Bar (cross-device evolution witho
 
     // Clicking "管理成长与自动演化" navigates straight to Companion -> Growth Appendix
     fireEvent.click(within(hub).getByRole('button', { name: growthEvoZh.growthHubManageBtn }))
-    const growthTab = screen.getByRole('tab', { name: zh.companionSectionGrowth })
+    const growthTab = await screen.findByRole('tab', { name: zh.companionSectionGrowth })
     expect(growthTab.getAttribute('aria-selected')).toBe('true')
     expect(screen.getByRole('region', { name: growthEvoZh.growthAutoSectionAria })).toBeTruthy()
   })
@@ -622,7 +622,7 @@ describe('History & Evolution -> Evolution Hub Bar (cross-device evolution witho
 
     fireEvent.click(screen.getByRole('button', { name: new RegExp(en.trigger) }))
     fireEvent.click(screen.getByRole('tab', { name: en.historyTab }))
-    expect(screen.getByRole('tab', { name: `${en.evolutionTab} 0` }).getAttribute('aria-selected')).toBe('true')
+    expect((await screen.findByRole('tab', { name: `${en.evolutionTab} 0` })).getAttribute('aria-selected')).toBe('true')
 
     const hub = screen.getByRole('region', { name: growthEvoEn.growthHubRegionAria })
     expect(hub.getAttribute('data-compact')).toBe('true')

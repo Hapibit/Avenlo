@@ -34,6 +34,7 @@ import type {
   SkydiveVoiceBridge,
 } from './remote.ts'
 import { SkydiveLauncher } from './SkydiveLauncher.tsx'
+import { OBSERVATION_TOOLVIEW_NAMES, ObservationToolView } from './observation-toolviews.tsx'
 import { desktopBridge } from './skydive-desktop.ts'
 import { createControlChannel, createSkydiveSessionActions } from './skydive-session.ts'
 import { createSkydiveVoicePreviewSource, watchSkydivePreview } from './skydive-preview.ts'
@@ -709,6 +710,21 @@ function registerObservationUi(innerCtx: Context): void {
         },
         SkydiveLauncher,
       ]),
+    ])
+    Reflect.apply(injectSidebarSlot, innerCtx.slots, [
+      'tool.call.toolview',
+      function* () {
+        for (const key of OBSERVATION_TOOLVIEW_NAMES) {
+          yield Reflect.apply(registerSidebarSlot, innerCtx.slots, [
+            {
+              name: 'tool.call.toolview',
+              key,
+              locale: NS,
+            },
+            ObservationToolView,
+          ])
+        }
+      },
     ])
   }
 }

@@ -444,7 +444,7 @@ describe('Phase 2: Companion Prop Handoff & Memory/History P0/P1/P2 Fixes', () =
 
     render(<CompanionPage {...props} />)
     // mood.reason is surfaced via CompanionLifeHero without duplicating CompanionSettings mood meters
-    expect(screen.getAllByText('刚刚一起修好了一个棘手 Bug，很有成就感').length).toBeGreaterThanOrEqual(1)
+    expect((await screen.findAllByText('刚刚一起修好了一个棘手 Bug，很有成就感')).length).toBeGreaterThanOrEqual(1)
     expect(screen.queryByRole('meter', { name: zh.energy })).toBeNull()
 
     // Opening the schedule preview must not navigate away until the full plan is requested.
@@ -454,7 +454,7 @@ describe('Phase 2: Companion Prop Handoff & Memory/History P0/P1/P2 Fixes', () =
     })
     fireEvent.click(screen.getByRole('button', { name: zh.heroRhythmOpenSchedule }))
     expect(screen.getByRole('tab', { name: zh.lifeLifestyleTab }).getAttribute('aria-selected')).toBe('true')
-    expect(screen.getByRole('tab', { name: zh.lifeRoutine }).getAttribute('aria-selected')).toBe('true')
+    expect((await screen.findByRole('tab', { name: zh.lifeRoutine })).getAttribute('aria-selected')).toBe('true')
 
     // Switch to Diary/Life sub-tab -> receives exact 6 backend milestones instead of drifting to 5
     fireEvent.click(screen.getByRole('tab', { name: zh.lifeDiaryReview }))
@@ -493,7 +493,7 @@ describe('Phase 2: Companion Prop Handoff & Memory/History P0/P1/P2 Fixes', () =
 
     // Switch to History & Evolution -> inherited filter pill, filtered count, and honest disabled tooltip without session
     fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
-    fireEvent.click(screen.getByRole('tab', { name: `${zh.changesTab} 1` }))
+    fireEvent.click(await screen.findByRole('tab', { name: `${zh.changesTab} 1` }))
     expect(screen.getByText(`${zh.memoryAppliedFilters} · ${zh.ai_background}`)).toBeTruthy()
     expect(screen.getByText(translate('filteredResultCount', { count: 1 }))).toBeTruthy()
     const reviewBtn = screen.getByRole('button', { name: zh.memoryReviewAction })
@@ -541,8 +541,8 @@ describe('Phase 2: Companion Prop Handoff & Memory/History P0/P1/P2 Fixes', () =
 
     render(<CompanionPage {...props} />)
     fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
+    expect(await screen.findByRole('button', { name: zh.ledgerAction })).toBeTruthy()
     expect(screen.queryByRole('button', { name: '检查本地导出' })).toBeNull()
-    expect(screen.getByRole('button', { name: zh.ledgerAction })).toBeTruthy()
     expect(scanLocalCardEdits).not.toHaveBeenCalled()
   })
 
@@ -607,7 +607,7 @@ describe('Phase 2: Companion Prop Handoff & Memory/History P0/P1/P2 Fixes', () =
     expect(screen.getByRole('button', { name: zh.domainAll }).getAttribute('aria-pressed')).toBe('true')
   })
 
-  it('[P1 #112] scopes historyStatusFilter to History tab so switching back to Memory restores unfiltered historyTotal', () => {
+  it('[P1 #112] scopes historyStatusFilter to History tab so switching back to Memory restores unfiltered historyTotal', async () => {
     const unfilteredView = makePageView({ approvedTotal: 10, historyTotal: 25, evolutionTotal: 0 })
     const filteredHistoryView = makePageView({ approvedTotal: 10, historyTotal: 2, evolutionTotal: 0 })
     const addresses: string[] = []
@@ -621,7 +621,7 @@ describe('Phase 2: Companion Prop Handoff & Memory/History P0/P1/P2 Fixes', () =
 
     render(<CompanionPage {...props} />)
     fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
-    fireEvent.click(screen.getByRole('tab', { name: `${zh.changesTab} 25` }))
+    fireEvent.click(await screen.findByRole('tab', { name: `${zh.changesTab} 25` }))
     fireEvent.click(screen.getByRole('button', { name: zh.statusDeleted }))
     const historyAddr = new URL(addresses.findLast(addr => addr.startsWith('dsh-resource://avenloowner/'))!)
     expect(historyAddr.searchParams.get('historyStatus')).toBe('deleted')

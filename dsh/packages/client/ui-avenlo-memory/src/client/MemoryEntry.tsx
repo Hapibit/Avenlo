@@ -33,11 +33,7 @@ import { memoryAddress, ownerMemoryAddress } from './resource.ts'
 import { NS, type MemoryKey } from './locales.ts'
 import { MemoryRecordRow } from './MemoryRecordRow.tsx'
 import { buildEvolutionRecordLookup } from './MemoryEvolutionCard.tsx'
-import { MemoryHistoryTabPanel } from './MemoryHistoryTabPanel.tsx'
 import { defaultScopeKind, needsSensitiveConfirmation } from '@deepseek-ai/dsh-avenlo-memory/confirmation-policy'
-import { CompanionSettings, personaBaseOf } from './CompanionSettings.tsx'
-import { CompanionLifeHero } from './CompanionLifeHero.tsx'
-import { CompanionPromises } from './CompanionPromises.tsx'
 import { formatFriendlyMemoryError, downloadTextFile, pendingDraftReasonKey, readUploadedTextFile } from './ui-helpers.ts'
 export { pendingDraftReasonKey }
 import {
@@ -58,19 +54,18 @@ import {
   SCOPE_FILTERS,
   type MemoryImportPreviewState,
 } from './memory-entry-parts.tsx'
-import { PersonalTodos } from './PersonalTodos.tsx'
-import { CompanionLifestyle } from './CompanionLifestyle.tsx'
 import { HomeTabs } from './HomeCard.tsx'
 import { CompanionNavigation, OWNER_TAB_ORDER, SESSION_TAB_ORDER, type BookTab } from './CompanionNavigation.tsx'
 import { AnimatedDisclosure } from './AnimatedDisclosure.tsx'
 import { PendingMemoryUpdates } from './PendingMemoryUpdates.tsx'
-import { MemoryHealthPanel } from './MemoryHealthPanel.tsx'
 import { MemoryHygieneNotice, MemoryScenesBar } from './MemoryScenesBar.tsx'
 import { CausalRippleAlertPanel } from './CausalRippleAlertPanel.tsx'
-import { MemoryProspectivePanel } from './MemoryProspectivePanel.tsx'
 import { launchMemoryGraphProjection } from './v4-actions.ts'
-import { readCompanionDrafts, restoreCompanionDrafts, writeCompanionDrafts } from './companion-draft-storage.ts'
-import { StudyReviewModal } from './StudyReviewModal.tsx'
+import { personaBaseOf, readCompanionDrafts, restoreCompanionDrafts, writeCompanionDrafts } from './companion-draft-storage.ts'
+import {
+  LazyCompanionLifeHero, LazyCompanionLifestyle, LazyCompanionPromises, LazyCompanionSettings, LazyMemoryHealthPanel,
+  LazyMemoryHistoryTabPanel, LazyMemoryProspectivePanel, LazyPersonalTodos, LazyStudyReviewModal,
+} from './memory-lazy-panels.tsx'
 import { CompanionCapsuleTrigger, SessionMemoryLensBar, type CompanionCapsuleRuntime } from './CompanionCapsule.tsx'
 import css from './MemoryEntry.module.css'
 import management from './MemoryManagement.module.css'
@@ -268,6 +263,10 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const data = resource.value ?? (resource.status === 'loading' ? lastLiveResourceRef.current?.value : undefined)
   const hasCompanion = data?.persona !== undefined && data.current !== undefined
   const tab = !hasCompanion && (requestedTab === 'companion' || requestedTab === 'lifestyle') ? 'current' : requestedTab
+  const [visitedTabs, setVisitedTabs] = useState<ReadonlySet<BookTab>>(() => new Set())
+  useEffect(() => {
+    if (tab === 'lifestyle' || tab === 'todo') setVisitedTabs(prev => (prev.has(tab) ? prev : new Set(prev).add(tab)))
+  }, [tab])
   const memoryFiltered = searchText.trim() !== '' || sourceFilter !== 'all'
     || categoryFilter !== 'all' || domainFilter !== 'all' || sceneFilter !== 'all' || scopeFilter !== 'all'
   const historyFiltered = memoryFiltered || historyStatusFilter !== 'all'
@@ -1207,7 +1206,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
             onDataMutated={bumpRevision}
           />
         )}
-        {tab === 'current' && !emptyLibrary && <div className={`${css.memoryTools} ${page ? css.toolsSurface : ''}`}>
+        {tab === 'current' && !emptyLibrary && <div className={`${css.memoryTools} ${page ? css.toolsSurface : ''}`} data-filters-open={filtersOpen ? 'true' : undefined}>
           <div className={css.homeSearch}>
             <div className={css.searchField}>
               <Input
@@ -1316,7 +1315,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
           </>
         )}
         {page && tab === 'current' && data !== undefined && inspectHealth !== undefined && (!emptyLibrary || healthError !== null) && (
-          <MemoryHealthPanel t={t} report={healthReport} loading={healthLoading} staging={healthStaging} busy={busy}
+          <LazyMemoryHealthPanel t={t} report={healthReport} loading={healthLoading} staging={healthStaging} busy={busy}
             stagedNotice={healthStagedNotice} errorDetail={healthError}
             onRefresh={handleRefreshHealth}
             {...(runDreamHygiene === undefined ? {} : { onStageHygiene: handleStageHygiene })}
@@ -1537,7 +1536,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
                 </AnimatedDisclosure>)}
               {page && listProspectiveTriggers !== undefined && addProspectiveTrigger !== undefined
                 && resolveProspectiveTrigger !== undefined && removeProspectiveTrigger !== undefined && (
-                <MemoryProspectivePanel t={t} revision={revision}
+                <LazyMemoryProspectivePanel t={t} revision={revision}
                   {...(props.actionWorkspaceId === undefined ? {} : { workspaceId: props.actionWorkspaceId })}
                   listTriggers={listProspectiveTriggers} addTrigger={addProspectiveTrigger}
                   resolveTrigger={resolveProspectiveTrigger}
@@ -1568,7 +1567,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
             </>
           })()}
           {tab === 'history' && (
-            <MemoryHistoryTabPanel
+            <LazyMemoryHistoryTabPanel
               t={t}
               tabId={tabId}
               owner={owner}
@@ -1614,7 +1613,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
           )}
           {tab === 'companion' && data.persona !== undefined && data.current !== undefined && <>
             {page && !settingsOpen && (
-              <CompanionLifeHero
+              <LazyCompanionLifeHero
                 t={t}
                 persona={data.persona}
                 current={data.current}
@@ -1640,7 +1639,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
                 } : {})}
               />
             )}
-            {(!page || !owner || settingsOpen) && <CompanionSettings persona={data.persona} current={data.current} t={t} ready={ready}
+            {(!page || !owner || settingsOpen) && <LazyCompanionSettings persona={data.persona} current={data.current} t={t} ready={ready}
               trialSessionId={props.view === 'owner' ? props.actionSessionId : props.sessionId}
               evolutionSessionId={props.view === 'owner' ? props.actionSessionId : props.sessionId}
               {...(companionSectionRequest === undefined ? {} : { requestedSection: companionSectionRequest })}
@@ -1651,58 +1650,34 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
               {...setGrowthEnabled === undefined ? {} : { onGrowthEnabled: handleGrowthEnabledChange }} />}
           </>}
         </div>}
-        {page && owner && (
-          <div
-            hidden={tab !== 'lifestyle'}
-            role="tabpanel"
-            id={`${tabId}-lifestyle-panel`}
-            aria-labelledby={`${tabId}-lifestyle`}
-            data-nav-dir={tab === 'lifestyle' ? tabNavDir : undefined}
-          >
-            <CompanionLifestyle active={tab === 'lifestyle' && data !== undefined} useResource={useResource} t={t}
-              refreshKey={revision}
-              requestedTab={lifestyleRequest}
+        {page && owner && <div hidden={tab !== 'lifestyle'} role="tabpanel" id={`${tabId}-lifestyle-panel`}
+          aria-labelledby={`${tabId}-lifestyle`} data-nav-dir={tab === 'lifestyle' ? tabNavDir : undefined}>
+          {(tab === 'lifestyle' || visitedTabs.has('lifestyle')) && (
+            <LazyCompanionLifestyle active={tab === 'lifestyle' && data !== undefined} useResource={useResource} t={t}
+              refreshKey={revision} requestedTab={lifestyleRequest}
               {...heroMilestones === undefined ? {} : { milestones: heroMilestones }}
               {...props.actionSessionId !== undefined ? { actionSessionId: props.actionSessionId } : {}}
               {...props.sessionOptions === undefined ? {} : { sessionOptions: props.sessionOptions }}
               {...companionActions === undefined ? {} : { companionActions }} />
-          </div>
-        )}
-        {page && owner && (
-          <div
-            hidden={tab !== 'todo'}
-            role="tabpanel"
-            id={`${tabId}-todo-panel`}
-            aria-labelledby={`${tabId}-todo`}
-            data-nav-dir={tab === 'todo' ? tabNavDir : undefined}
-          >
-            <PersonalTodos active={tab === 'todo'} t={t} refreshKey={revision}
+          )}
+        </div>}
+        {page && owner && <div hidden={tab !== 'todo'} role="tabpanel" id={`${tabId}-todo-panel`}
+          aria-labelledby={`${tabId}-todo`} data-nav-dir={tab === 'todo' ? tabNavDir : undefined}>
+          {(tab === 'todo' || visitedTabs.has('todo')) && <>
+            <LazyPersonalTodos active={tab === 'todo'} t={t} refreshKey={revision}
               {...subscribeChanges === undefined ? {} : { subscribeChanges }}
               {...props.todoActions === undefined ? {} : { actions: props.todoActions }} />
-            <CompanionPromises active={tab === 'todo'} useResource={useResource} t={t} companionActions={companionActions}
+            <LazyCompanionPromises active={tab === 'todo'} useResource={useResource} t={t} companionActions={companionActions}
               {...subscribeChanges === undefined ? {} : { subscribeChanges }}
-              onPromisesChanged={bumpRevision}
-              onManagePromises={openDiary} />
-          </div>
-        )}
+              onPromisesChanged={bumpRevision} onManagePromises={openDiary} />
+          </>}
+        </div>}
         {!owner && tab === 'current' && manualOpen && <p className={css.hint}>{t('hint')}</p>}
-        <MemoryImportPreviewModal
-          importPreview={importPreview}
-          busy={busy}
-          ready={ready}
-          t={t}
-          onClose={handleCloseImportPreview}
-          onConfirm={confirmImportMemories}
-        />
-        {recordStudyReview !== undefined && (
-          <StudyReviewModal
-            open={studyReviewOpen}
-            t={t}
-            items={dueStudyReviews}
-            onRate={handleStudyRate}
-            onCompleted={handleStudyCompleted}
-            onClose={handleStudyClose}
-          />
+        <MemoryImportPreviewModal importPreview={importPreview} busy={busy} ready={ready} t={t}
+          onClose={handleCloseImportPreview} onConfirm={confirmImportMemories} />
+        {recordStudyReview !== undefined && studyReviewOpen && (
+          <LazyStudyReviewModal open={studyReviewOpen} t={t} items={dueStudyReviews}
+            onRate={handleStudyRate} onCompleted={handleStudyCompleted} onClose={handleStudyClose} />
         )}
       </div>
     </>

@@ -4,7 +4,6 @@
  */
 import type React from 'react'
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
-import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { Button, Pill, SegmentedControl, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {
@@ -21,14 +20,13 @@ import {
   formatReferenceCost,
   formatSourceLabel,
 } from './format.ts'
-import type { TOKEN_USAGE_NS } from './locales.ts'
+import { TOKEN_USAGE_PANEL_ID, type TOKEN_USAGE_NS } from './locales.ts'
 import { TokenBreakdownTables } from './TokenBreakdownTables.tsx'
 import { TokenDayDetailPanel } from './TokenDayDetailPanel.tsx'
 import { TokenHeatmapGrid } from './TokenHeatmapGrid.tsx'
 import css from './TokenUsagePage.module.css'
 
-/** Shared navigation and `main` slot identity for the Token Statistics & Heatmap workspace. */
-export const TOKEN_USAGE_PANEL_ID = 'avenlo-token-usage' as MainPanelId
+export { TOKEN_USAGE_PANEL_ID }
 
 const SHOW_COST_STORAGE_KEY = 'avenlo:token-usage:show-cost'
 const SOURCE_FILTER_OPTIONS: readonly TokenUsageSourceFilter[] = [

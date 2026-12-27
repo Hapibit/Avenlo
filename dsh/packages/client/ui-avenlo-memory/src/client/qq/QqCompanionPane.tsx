@@ -1,5 +1,5 @@
 import type React from 'react'
-import { useCallback, useEffect, useId, useReducer, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useReducer, useRef, useState } from 'react'
 import { Button, Checkbox, Input } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { HomeCard, HomeChoices, HomeField } from '../HomeCard.tsx'
 import { TextField } from '../LifestyleFields.tsx'
@@ -71,9 +71,9 @@ const OWNER_AGENT_POLL_MS = 3000
 export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element {
   const { remote, active = true, sampleTabLabel } = props
   const locale = resolveQqLocale(sampleTabLabel)
-  const t = createQqTranslator(locale)
-  const gatewayCopy = createQqGatewayTranslator(locale)
-  const chatT = createQqChatTranslator(locale)
+  const t = useMemo(() => createQqTranslator(locale), [locale])
+  const gatewayCopy = useMemo(() => createQqGatewayTranslator(locale), [locale])
+  const chatT = useMemo(() => createQqChatTranslator(locale), [locale])
   const [state, dispatch] = useReducer(reduceQqUiState, undefined, createInitialQqUiState)
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [auditioning, setAuditioning] = useState(false)
@@ -325,18 +325,26 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
     }, OWNER_AGENT_POLL_MS)
     return () => { window.clearInterval(timerId) }
   }, [active, remote, ownerAgentRunning, pollOverview])
-  const allErrorEntries = Object.entries(state.fieldErrors)
-  const hasErrors = allErrorEntries.length > 0
-  const advancedErrorEntries = allErrorEntries.filter(([k]) => ADVANCED_GATEWAY_ERROR_KEYS.has(k))
-  const voiceErrorEntries = allErrorEntries.filter(([k]) => VOICE_ERROR_KEYS.has(k))
-  const proactiveErrorEntries = allErrorEntries.filter(([k]) => PROACTIVE_ERROR_KEYS.has(k))
-  const agentWorkErrorEntries = allErrorEntries.filter(([k]) => AGENT_WORK_ERROR_KEYS.has(k))
-  const primaryErrorEntries = allErrorEntries.filter(
-    ([k]) => !ADVANCED_GATEWAY_ERROR_KEYS.has(k)
-      && !VOICE_ERROR_KEYS.has(k)
-      && !PROACTIVE_ERROR_KEYS.has(k)
-      && !AGENT_WORK_ERROR_KEYS.has(k),
-  )
+  const {
+    hasErrors, advancedErrorEntries, voiceErrorEntries,
+    proactiveErrorEntries, agentWorkErrorEntries, primaryErrorEntries,
+  } = useMemo(() => {
+    const allEntries = Object.entries(state.fieldErrors)
+    const advanced: [string, string][] = [], voice: [string, string][] = []
+    const proactive: [string, string][] = [], agentWork: [string, string][] = [], primary: [string, string][] = []
+    for (const entry of allEntries) {
+      const [key] = entry
+      if (ADVANCED_GATEWAY_ERROR_KEYS.has(key)) advanced.push(entry)
+      else if (VOICE_ERROR_KEYS.has(key)) voice.push(entry)
+      else if (PROACTIVE_ERROR_KEYS.has(key)) proactive.push(entry)
+      else if (AGENT_WORK_ERROR_KEYS.has(key)) agentWork.push(entry)
+      else primary.push(entry)
+    }
+    return {
+      hasErrors: allEntries.length > 0, advancedErrorEntries: advanced, voiceErrorEntries: voice,
+      proactiveErrorEntries: proactive, agentWorkErrorEntries: agentWork, primaryErrorEntries: primary,
+    }
+  }, [state.fieldErrors])
   const hasAdvancedErrors = advancedErrorEntries.length > 0 || Boolean(loginSession.advancedError)
 
   useEffect(() => {

@@ -5,16 +5,16 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import {
   Background, BackgroundVariant, ConnectionMode,
   MiniMap, ReactFlow, ReactFlowProvider, SelectionMode,
-  useReactFlow, useStore,
+  useReactFlow,
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type * as React from 'react'
-import { EMPTY_GRAPH_FLOW_HIGHLIGHT, GraphCanvasActions, GraphFlowHighlightContext, type GraphFlowHighlight } from './canvas-actions.ts'
+import { EMPTY_GRAPH_FLOW_HIGHLIGHT, GraphCanvasActions, GraphFlowHighlightContext } from './canvas-actions.ts'
 import type { EdgeRoutingMode } from './edge-path.ts'
 import {
   DEFAULT_EDGE_OPTIONS, EdgeDraggingContext, FlowHighlightStoreContext,
-  MINIMAP_STYLE, PAN_ON_DRAG, useFlowHighlightBridge, useGraphDragState,
+  MINIMAP_STYLE, PAN_ON_DRAG, useGraphDragState, useImperativeFlowHighlight,
 } from './flow-highlight-store.ts'
 import { EdgeRoutingContext, GraphEdgeView } from './GraphEdgeView.tsx'
 import { GraphFrameView } from './GraphFrameView.tsx'
@@ -37,7 +37,7 @@ import {
   type GraphTemplateId,
 } from './graph-templates.ts'
 import {
-  isFrameNode, isMaterialNode, linkedWorkspaceGraph, parseGraph,
+  isMaterialNode, linkedWorkspaceGraph, parseGraph,
   type AnyGraphNode, type GraphEdge, type GraphNodeData,
 } from './graph.ts'
 import { TemplateIcon } from './icons.tsx'
@@ -111,7 +111,7 @@ function GraphCanvasBody({
   const canUndo = history.length > 0
   const canRedo = future.length > 0
   const {
-    fitView, getViewport, setViewport, screenToFlowPosition, setCenter, viewportInitialized, zoomIn, zoomOut,
+    fitView, getViewport, setViewport, screenToFlowPosition, setCenter, viewportInitialized,
   } = useReactFlow<AnyGraphNode, GraphEdge>()
 
   const graphKey = useCallback((key: GraphKey) => t(key), [t])
@@ -147,7 +147,6 @@ function GraphCanvasBody({
   const [pendingReplace, setPendingReplace] = useState<{ run: () => void } | undefined>(undefined)
   const [sendMenu, setSendMenu] = useState<{ x: number; y: number } | undefined>(undefined)
   const [sendTargetId, setSendTargetId] = useState<string>(sessionId)
-  const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null)
   const { isDraggingNode, updateDraggingNode } = useGraphDragState()
   const [showGuide, setShowGuide] = useState(() => {
     try { return localStorage.getItem('avenlo.guide.seen') === null } catch { return false }
@@ -318,7 +317,6 @@ function GraphCanvasBody({
     } else if (fitRevision > 0) fitWhenSettled()
   }, [activeWorkspacePath, fitWhenSettled, fitRevision, setViewport, store, viewportInitialized])
 
-  const zoom = useStore(state => state.transform[2])
   const canExport = nodes.length > 0
   useEffect(() => {
     if (!canExport) setExportMenu(undefined)
@@ -363,30 +361,24 @@ function GraphCanvasBody({
   }
 
   const projected = useCollapsedFrameProjection(nodes, edges, isDraggingNode)
-  const effectiveHoveredNodeId = useMemo(() => {
-    if (hoveredNodeId === null || projected.hiddenNodeIds.has(hoveredNodeId)) return null
-    const target = projected.nodes.find(node => node.id === hoveredNodeId)
-    return target !== undefined && target.hidden !== true ? hoveredNodeId : null
-  }, [hoveredNodeId, projected])
-  useEffect(() => {
-    void sessionState.syncGeneration
-    setHoveredNodeId(null)
-  }, [sessionState.syncGeneration])
-  useEffect(() => {
-    if (hoveredNodeId !== null && effectiveHoveredNodeId === null) {
-      setHoveredNodeId(null)
-    }
-  }, [hoveredNodeId, effectiveHoveredNodeId])
-  const flowHighlight = useMemo<GraphFlowHighlight>(
-    () => (isDraggingNode
-      ? EMPTY_GRAPH_FLOW_HIGHLIGHT
-      : computeFlowHighlight(projected.nodes, projected.edges, effectiveHoveredNodeId, query)),
-    [isDraggingNode, projected.nodes, projected.edges, effectiveHoveredNodeId, query],
-  )
-  const flowHighlightStore = useFlowHighlightBridge(flowHighlight)
+  const {
+    store: flowHighlightStore,
+    onNodeMouseEnter: handleNodeMouseEnter,
+    onNodeMouseLeave: handleNodeMouseLeave,
+    clearHover: clearFlowHover,
+  } = useImperativeFlowHighlight({
+    nodes: projected.nodes,
+    edges: projected.edges,
+    hiddenNodeIds: projected.hiddenNodeIds,
+    query,
+    isDraggingNode,
+    syncGeneration: sessionState.syncGeneration,
+    canvasRef: canvas,
+    computeHighlight: computeFlowHighlight,
+  })
   const viewNodes = useMemo(
-    () => computeViewNodes(projected.nodes, query, hitIds, activeHitId, flowHighlight),
-    [projected.nodes, query, hitIds, activeHitId, flowHighlight],
+    () => computeViewNodes(projected.nodes, query, hitIds, activeHitId),
+    [projected.nodes, query, hitIds, activeHitId],
   )
   const viewEdges = projected.edges
 
@@ -577,6 +569,7 @@ function GraphCanvasBody({
 
   const {
     inspectorCollapsed,
+    showMiniMap,
     updateInspectorCollapsed,
     handleDragStart,
     handleDrag,
@@ -625,13 +618,10 @@ function GraphCanvasBody({
   const handleMoveEnd = useCallback((e: MouseEvent | TouchEvent | null, vp: { x: number; y: number; zoom: number }) => {
     if (e !== null) store.rememberWorkspaceViewport(vp)
   }, [store])
-  const handleNodeMouseEnter = useCallback((_: React.MouseEvent, n: AnyGraphNode) => {
-    if (!isFrameNode(n)) setHoveredNodeId(n.id)
-  }, [])
-  const handleNodeMouseLeave = useCallback((_: React.MouseEvent, n: AnyGraphNode) => {
-    setHoveredNodeId(cur => (cur === n.id ? null : cur))
-  }, [])
-  const handlePaneClick = useCallback(() => { setMenu(undefined); setHoveredNodeId(null) }, [])
+  const handlePaneClick = useCallback(() => {
+    setMenu(undefined)
+    clearFlowHover()
+  }, [clearFlowHover])
   const handleEdgeContextMenu = useCallback((e: React.MouseEvent, edge: GraphEdge) => {
     e.preventDefault(); edgeLabelHistory.current = false; setEdgeMenu({ x: e.clientX, y: e.clientY, edgeId: edge.id })
   }, [])
@@ -740,8 +730,6 @@ function GraphCanvasBody({
   const handleSearchQueryChange = useCallback((value: string) => { setQuery(value); setHitIndex(0) }, [])
   const handleNextHit = useCallback(() => { stepHit(1) }, [stepHit])
   const handlePreviousHit = useCallback(() => { stepHit(-1) }, [stepHit])
-  const handleZoomIn = useCallback(() => { void zoomIn() }, [zoomIn])
-  const handleZoomOut = useCallback(() => { void zoomOut() }, [zoomOut])
   const handleFitView = useCallback(() => { void fitView(FIT_VIEW_OPTIONS) }, [fitView])
   const handleOpenSubgraphDown = useCallback((childGraph: string, nodeId?: string) => {
     void openLinkedGraph(childGraph, 'down', undefined, nodeId)
@@ -893,10 +881,11 @@ function GraphCanvasBody({
                       nodeDragThreshold={5}
                       connectionRadius={40}
                       zoomOnDoubleClick={false}
+                      onlyRenderVisibleElements={viewNodes.length >= 60}
                       defaultEdgeOptions={DEFAULT_EDGE_OPTIONS}
                     >
                       <Background variant={BackgroundVariant.Dots} gap={24} size={1.4} />
-                      <MiniMap position="bottom-left" pannable zoomable style={MINIMAP_STYLE} />
+                      {showMiniMap && <MiniMap position="bottom-left" pannable zoomable style={MINIMAP_STYLE} />}
                     </ReactFlow>
                   </EdgeRoutingContext.Provider>
                 </EdgeDraggingContext.Provider>
@@ -913,9 +902,6 @@ function GraphCanvasBody({
             onNextHit={handleNextHit}
             onPreviousHit={handlePreviousHit}
             onCloseSearch={closeSearch}
-            zoom={zoom}
-            onZoomIn={handleZoomIn}
-            onZoomOut={handleZoomOut}
             onFitView={handleFitView}
             selectedCount={selectedCount}
             selection={selection}

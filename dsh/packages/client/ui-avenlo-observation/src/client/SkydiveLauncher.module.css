@@ -60,7 +60,7 @@
 }
 
 .launcher[data-active] {
-  background: color-mix(in srgb, var(--dsw-static-blue-400) 16%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 16%, transparent);
 }
 
 .launcher[data-error] {
@@ -78,7 +78,7 @@
     color: var(--dsw-alias-label-primary);
   }
   .launcher[data-active]:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--dsw-static-blue-400) 24%, transparent);
+    background: color-mix(in srgb, var(--dsw-alias-brand-primary) 24%, transparent);
   }
 }
 

@@ -72,6 +72,8 @@ import type {
 import { ExplainToolRow } from './ExplainToolRow.tsx'
 import type { ExplainToolRowProps } from './ExplainToolRow.tsx'
 import { ExplainWidgetCard } from './ExplainWidgetCard.tsx'
+import { READONLY_PTC_TOOL_NAME, ReadonlyPtcToolCard } from './ReadonlyPtcToolCard.tsx'
+import type { ReadonlyPtcToolCardProps } from './ReadonlyPtcToolCard.tsx'
 import {
   ExplainFrameLruPool,
   explainFramePool,
@@ -247,7 +249,9 @@ export {
   prepareStreamingPreviewHtml,
   PromptRateGate,
   ReactionRateGate,
+  READONLY_PTC_TOOL_NAME,
   readPartialArgsFromPreparingBlock,
+  ReadonlyPtcToolCard,
   resolveHostExplainTheme,
   resolveSessionConversationTarget,
   sanitizeCssTokenValue,
@@ -295,6 +299,7 @@ export type {
   ExplainWidgetCardProps,
   PartialArgsReaderLike,
   PartialExplainArgs,
+  ReadonlyPtcToolCardProps,
   ValidatedExplainMessage,
 }
 
@@ -372,14 +377,22 @@ export function apply(ctx: Context): void {
       ExplainWidgetCard,
     ),
   )
-  ctx.slots.inject('tool.call.toolview', () =>
-    ctx.slots.register(
+  ctx.slots.inject('tool.call.toolview', function* () {
+    yield ctx.slots.register(
       {
         name: 'tool.call.toolview',
         key: EXPLAIN_WIDGET_TOOL_NAME,
         locale: NS,
       },
       ExplainToolRow,
-    ),
-  )
+    )
+    yield ctx.slots.register(
+      {
+        name: 'tool.call.toolview',
+        key: READONLY_PTC_TOOL_NAME,
+        locale: NS,
+      },
+      ReadonlyPtcToolCard,
+    )
+  })
 }

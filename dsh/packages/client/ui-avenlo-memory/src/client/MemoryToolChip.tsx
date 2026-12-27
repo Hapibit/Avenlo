@@ -1,24 +1,59 @@
-/** Inline `tool.call.toolview` card summarizing memory writes with one-click undo and search recall attribution. */
-import { useEffect, useRef, useState } from 'react'
-import { isPlainRecord } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
+/** Inline `tool.call.toolview` card for memory search recall attribution and memory write/forget actions. */
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import {
+  IconEditOutlineRegular,
+  IconSearchOutlineRegular,
+  IconSparkleRegular,
+  IconTrashOutlineRegular,
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
+import {
+  AvenloActionChip,
+  extractFirstTextContent,
+  isPlainRecord,
+  parseToolJsonObject,
+  truncateInline,
+  type AvenloToolStatus,
+} from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { MemoryKey } from './locales.ts'
+import {
+  detectToolViewLocale,
+  extractToolErrorMessage,
+  formatCategoryLabel,
+  formatScopeLabel,
+  lifecycleStatusLabel,
+  readToolArgString,
+  readToolArgValue,
+  resolveBaseToolStatus,
+  translateToolView,
+  useSafeToolDisclosure,
+  type ToolBlockLike,
+  type ToolViewLocale,
+  type UseDisclosureLike,
+} from './toolview-locales.ts'
 import css from './MemoryToolChip.module.css'
-
-interface ToolResultBlockLike {
-  readonly type?: unknown
-  readonly text?: unknown
-}
-
-interface ToolBlockLike {
-  readonly args?: { text?: (key: string) => string | undefined }
-  readonly content?: readonly ToolResultBlockLike[]
-  readonly isError?: boolean
-}
 
 interface RecalledItemSummary {
   readonly id: string
   readonly text: string
+}
+
+interface ParsedWritePayload {
+  readonly state?: string | undefined
+  readonly id?: string | undefined
+  readonly duplicate?: boolean | undefined
+  readonly discarded?: boolean | undefined
+  readonly cancelled?: boolean | undefined
+  readonly text?: string | undefined
+  readonly category?: string | undefined
+  readonly scope?: unknown
+  readonly forgottenCount?: number | undefined
+  readonly reasons?: readonly string[] | undefined
+}
+
+interface ParsedSearchPayload {
+  readonly items: readonly RecalledItemSummary[]
+  readonly note?: string | undefined
 }
 
 /** Runtime shape passed by `ui-tool` to `tool.call.toolview` plus injected undo and session-mute callbacks. */
@@ -31,16 +66,16 @@ export interface MemoryToolChipProps {
   readonly undoMemoryWrite: (sessionId: SessionId, memoryId: string, signal: AbortSignal) => Promise<void>
   readonly muteMemoryForSession?: ((sessionId: SessionId, memoryId: string, signal: AbortSignal) => Promise<void>) | undefined
   readonly openMemoryPanel?: ((sessionId: SessionId) => void) | undefined
+  readonly useDisclosure?: UseDisclosureLike | undefined
+  readonly inspect?: (() => void) | undefined
+  readonly callId?: string | undefined
 }
 
-function readArgText(block: ToolBlockLike): string {
-  const args = block.args
-  if (args === undefined || typeof args.text !== 'function') return ''
-  return args.text('text')?.trim() ?? ''
-}
+const EMPTY_SEARCH_PAYLOAD: ParsedSearchPayload = { items: [] }
+const EMPTY_WRITE_PAYLOAD: ParsedWritePayload = {}
 
 function readNonEmptyId(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim().length > 0 ? value : undefined
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined
 }
 
 function cleanRecalledCopy(raw: string): string {
@@ -50,84 +85,106 @@ function cleanRecalledCopy(raw: string): string {
     .trim()
 }
 
-function extractWriteId(fields: ReadonlyMap<string, unknown>, state: unknown): string | undefined {
-  const topId = readNonEmptyId(fields.get('id'))
-  if (topId !== undefined) return topId
-  const nestedKeys = state === 'draft' ? (['draft', 'record'] as const) : (['record', 'draft'] as const)
-  for (const key of nestedKeys) {
-    const nested = fields.get(key)
-    if (!isPlainRecord(nested)) continue
-    const nestedId = readNonEmptyId(nested.id)
-    if (nestedId !== undefined) return nestedId
+function extractNestedRecord(parsed: Record<string, unknown>, state: unknown): Record<string, unknown> | undefined {
+  const keys = state === 'draft' ? (['draft', 'record'] as const) : (['record', 'draft'] as const)
+  for (const key of keys) {
+    const candidate = parsed[key]
+    if (isPlainRecord(candidate)) return candidate
   }
   return undefined
 }
 
-function readRecordFields(obj: object): ReadonlyMap<string, unknown> {
-  return new Map(Object.entries(obj))
+function parseWritePayload(block: ToolBlockLike): ParsedWritePayload {
+  const rawText = extractFirstTextContent(block.content)
+  if (rawText.length === 0) return EMPTY_WRITE_PAYLOAD
+  const parsed = parseToolJsonObject(rawText)
+  if (parsed === null) return EMPTY_WRITE_PAYLOAD
+
+  const state = typeof parsed.state === 'string' ? parsed.state : undefined
+  const nested = extractNestedRecord(parsed, state)
+  const id = readNonEmptyId(parsed.id) ?? (nested !== undefined ? readNonEmptyId(nested.id) : undefined)
+  const nestedText = nested !== undefined && typeof nested.text === 'string' && nested.text.trim().length > 0
+    ? nested.text.trim()
+    : undefined
+  const text = typeof parsed.text === 'string' && parsed.text.trim().length > 0
+    ? parsed.text.trim()
+    : nestedText
+  const nestedCategory = nested !== undefined && typeof nested.category === 'string' ? nested.category : undefined
+  const category = typeof parsed.category === 'string' ? parsed.category : nestedCategory
+  const scope = parsed.scope ?? nested?.scope
+  const forgottenCount = Array.isArray(parsed.forgotten) ? parsed.forgotten.length : undefined
+  const reasons = Array.isArray(parsed.reasons)
+    ? parsed.reasons.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+    : undefined
+
+  return {
+    state,
+    id,
+    duplicate: typeof parsed.duplicate === 'boolean' ? parsed.duplicate : undefined,
+    discarded: parsed.discarded === true || state === 'discarded',
+    cancelled: parsed.cancelled === true || state === 'cancelled',
+    text,
+    category,
+    scope,
+    forgottenCount,
+    reasons,
+  }
 }
 
-function parseWritePayload(block: ToolBlockLike): { state?: string; id?: string; duplicate?: boolean } {
-  const content = block.content
-  if (content === undefined) return {}
-  for (const item of content) {
-    if (item.type !== 'text' || typeof item.text !== 'string') continue
-    try {
-      const parsed: unknown = JSON.parse(item.text)
-      if (!isPlainRecord(parsed)) continue
-      const fields = readRecordFields(parsed)
-      const state = fields.get('state')
-      const id = extractWriteId(fields, state)
-      const duplicate = fields.get('duplicate')
-      return {
-        ...(typeof state === 'string' ? { state } : {}),
-        ...(id !== undefined ? { id } : {}),
-        ...(typeof duplicate === 'boolean' ? { duplicate } : {}),
-      }
-    } catch (error: unknown) {
-      if (!(error instanceof SyntaxError)) {
-        console.warn('[avenlo-memory] unexpected write payload parse error:', error instanceof Error ? error.name : typeof error)
-      }
-    }
+function parseSearchPayload(block: ToolBlockLike): ParsedSearchPayload {
+  const rawText = extractFirstTextContent(block.content)
+  if (rawText.length === 0) return EMPTY_SEARCH_PAYLOAD
+  const parsed = parseToolJsonObject(rawText)
+  if (parsed === null) return EMPTY_SEARCH_PAYLOAD
+
+  const note = typeof parsed.note === 'string' && parsed.note.trim().length > 0 ? parsed.note.trim() : undefined
+  if (!Array.isArray(parsed.records)) return { items: [], note }
+
+  const items: RecalledItemSummary[] = []
+  const seen = new Set<string>()
+  for (const entry of parsed.records) {
+    if (!isPlainRecord(entry)) continue
+    const id = readNonEmptyId(entry.id)
+    const text = typeof entry.text === 'string' ? cleanRecalledCopy(entry.text) : ''
+    if (id === undefined || text.length === 0 || seen.has(id)) continue
+    seen.add(id)
+    items.push({ id, text })
   }
-  return {}
+  return { items, note }
 }
 
-function parseRecalledItems(block: ToolBlockLike): readonly RecalledItemSummary[] {
-  const content = block.content
-  if (content === undefined) return []
-  for (const item of content) {
-    if (item.type !== 'text' || typeof item.text !== 'string') continue
-    try {
-      const parsed: unknown = JSON.parse(item.text)
-      if (!isPlainRecord(parsed) || !Array.isArray(parsed.records)) continue
-      const items: RecalledItemSummary[] = []
-      const seen = new Set<string>()
-      for (const entry of parsed.records) {
-        if (!isPlainRecord(entry)) continue
-        const id = readNonEmptyId(entry.id)
-        const text = typeof entry.text === 'string' ? cleanRecalledCopy(entry.text) : ''
-        if (id === undefined || text.length === 0 || seen.has(id)) continue
-        seen.add(id)
-        items.push({ id, text })
-      }
-      return items
-    } catch (error: unknown) {
-      if (!(error instanceof SyntaxError)) {
-        console.warn('[avenlo-memory] unexpected recall payload parse error:', error instanceof Error ? error.name : typeof error)
-      }
-    }
-  }
-  return []
+function readArgIdsCount(block: ToolBlockLike): number | undefined {
+  const ids = readToolArgValue(block, 'ids')
+  if (!Array.isArray(ids)) return undefined
+  return ids.length
+}
+
+function formatForgetSummary(locale: ToolViewLocale, count: number, isRunning: boolean): string {
+  if (isRunning) return translateToolView(locale, 'memoryForgetPreparing', { count })
+  if (count === 1) return translateToolView(locale, 'memoryForgetSingle')
+  return translateToolView(locale, 'memoryForgetCount', { count })
+}
+
+function resolveWriteActionKey(toolName: string): MemoryKey {
+  if (toolName === 'avenlo_memory_correct') return 'memoryChipCorrect'
+  if (toolName === 'avenlo_memory_forget') return 'memoryChipForget'
+  return 'memoryChipRemember'
+}
+
+function renderMemoryIcon(toolName: string) {
+  if (toolName === 'avenlo_memory_search') return <IconSearchOutlineRegular size={16} />
+  if (toolName === 'avenlo_memory_correct') return <IconEditOutlineRegular size={16} />
+  if (toolName === 'avenlo_memory_forget') return <IconTrashOutlineRegular size={16} />
+  return <IconSparkleRegular size={16} />
 }
 
 /**
  * Compact inline chip rendered inside conversation turns for `avenlo_memory_search`,
  * `avenlo_memory_remember`, `avenlo_memory_correct`, and `avenlo_memory_forget`.
  * @param props - Tool call stage props and injected Session undo/mute handlers.
- * @returns Collapsed attribution disclosure for memory searches, or compact status chip with `[撤销]` for writes.
+ * @returns Disclosure-backed action chip with full lifecycle handling, recall attribution, and `[撤销]`.
  */
-export function MemoryToolChip({
+export const MemoryToolChip = memo(function MemoryToolChip({
   phase,
   toolName,
   block,
@@ -136,8 +193,11 @@ export function MemoryToolChip({
   undoMemoryWrite,
   muteMemoryForSession,
   openMemoryPanel,
+  useDisclosure,
+  inspect,
 }: MemoryToolChipProps) {
-  const [undoState, setUndoState] = useState<'idle' | 'busy' | 'undone' | 'failed'>('idle')
+  const disclosure = useSafeToolDisclosure(useDisclosure)
+  const [undoEntry, setUndoEntry] = useState<{ readonly id: string; readonly status: 'busy' | 'undone' | 'failed' } | null>(null)
   const [mutedMap, setMutedMap] = useState<Readonly<Record<string, 'busy' | 'muted' | 'failed'>>>({})
   const controllerRef = useRef<AbortController | null>(null)
   const muteControllersRef = useRef<Set<AbortController>>(new Set())
@@ -148,10 +208,95 @@ export function MemoryToolChip({
     muteControllersRef.current.clear()
   }, [])
 
+  const locale = useMemo(() => detectToolViewLocale(t('close')), [t])
+  const baseStatus = resolveBaseToolStatus(phase, block)
+  const inspectLabel = translateToolView(locale, 'inspectCall')
+
+  const searchPayload = useMemo(
+    () => (toolName === 'avenlo_memory_search' && baseStatus === 'done'
+      ? parseSearchPayload(block)
+      : EMPTY_SEARCH_PAYLOAD),
+    [toolName, baseStatus, block],
+  )
+  const writePayload = useMemo(
+    () => (toolName !== 'avenlo_memory_search' && baseStatus === 'done'
+      ? parseWritePayload(block)
+      : EMPTY_WRITE_PAYLOAD),
+    [toolName, baseStatus, block],
+  )
+
+  const argQuery = useMemo(
+    () => (toolName === 'avenlo_memory_search' ? readToolArgString(block, 'query') : undefined),
+    [toolName, block],
+  )
+  const argText = useMemo(
+    () => (toolName === 'avenlo_memory_remember' || toolName === 'avenlo_memory_correct'
+      ? readToolArgString(block, 'text')
+      : undefined),
+    [toolName, block],
+  )
+  const argIdsCount = useMemo(
+    () => (toolName === 'avenlo_memory_forget' ? readArgIdsCount(block) : undefined),
+    [toolName, block],
+  )
+
   if (toolName === 'avenlo_memory_search') {
-    if (phase !== 'result' || block.isError) return null
-    const items = parseRecalledItems(block)
-    if (items.length === 0) return null
+    const querySummary = argQuery !== undefined ? truncateInline(argQuery, 56) : undefined
+    if (baseStatus === 'preparing' || baseStatus === 'running') {
+      return (
+        <AvenloActionChip
+          toolName={toolName}
+          icon={renderMemoryIcon(toolName)}
+          title={translateToolView(locale, 'memorySearchTitle')}
+          summary={querySummary}
+          status={baseStatus}
+          statusLabel={lifecycleStatusLabel(locale, baseStatus)}
+          open={disclosure.expanded}
+          onToggle={disclosure.toggle}
+          inspect={inspect}
+          inspectLabel={inspectLabel}
+        />
+      )
+    }
+    if (baseStatus === 'error' || baseStatus === 'stopped') {
+      const fallbackKey = baseStatus === 'stopped' ? 'stoppedDetailFallback' : 'errorDetailFallback'
+      return (
+        <AvenloActionChip
+          toolName={toolName}
+          icon={renderMemoryIcon(toolName)}
+          title={translateToolView(locale, 'memorySearchTitle')}
+          summary={querySummary}
+          status={baseStatus}
+          statusLabel={lifecycleStatusLabel(locale, baseStatus)}
+          errorText={extractToolErrorMessage(block, translateToolView(locale, fallbackKey))}
+          open={disclosure.expanded}
+          onToggle={disclosure.toggle}
+          inspect={inspect}
+          inspectLabel={inspectLabel}
+        />
+      )
+    }
+
+    const recalledItems = searchPayload.items
+    if (recalledItems.length === 0) {
+      return (
+        <AvenloActionChip
+          toolName={toolName}
+          icon={renderMemoryIcon(toolName)}
+          title={translateToolView(locale, 'memorySearchTitle')}
+          summary={querySummary}
+          status="done"
+          statusLabel={translateToolView(locale, 'memorySearchEmpty')}
+          open={disclosure.expanded}
+          onToggle={disclosure.toggle}
+          inspect={inspect}
+          inspectLabel={inspectLabel}
+        >
+          {searchPayload.note !== undefined && <p className={css.detailNote}>{searchPayload.note}</p>}
+        </AvenloActionChip>
+      )
+    }
+
     const handleMute = (memoryId: string): void => {
       if (muteMemoryForSession === undefined) return
       const existingState = mutedMap[memoryId]
@@ -171,13 +316,21 @@ export function MemoryToolChip({
         muteControllersRef.current.delete(controller)
       })
     }
+
     return (
-      <details className={css.attribution} data-memory-tool={toolName}>
-        <summary className={css.attributionSummary}>
-          <span>{t('memoryAttributionSummary', { count: items.length })}</span>
-        </summary>
+      <AvenloActionChip
+        toolName={toolName}
+        icon={renderMemoryIcon(toolName)}
+        title={t('memoryAttributionSummary', { count: recalledItems.length })}
+        summary={querySummary}
+        status="done"
+        open={disclosure.expanded}
+        onToggle={disclosure.toggle}
+        inspect={inspect}
+        inspectLabel={inspectLabel}
+      >
         <ul className={css.attributionList}>
-          {items.map((item) => {
+          {recalledItems.map((item) => {
             const muteStatus = mutedMap[item.id]
             return (
               <li key={item.id} className={css.attributionItem} data-muted={muteStatus === 'muted' ? 'true' : undefined}>
@@ -211,49 +364,160 @@ export function MemoryToolChip({
             )
           })}
         </ul>
-      </details>
+      </AvenloActionChip>
     )
   }
 
-  const actionKey: MemoryKey = toolName === 'avenlo_memory_correct'
-    ? 'memoryChipCorrect'
-    : toolName === 'avenlo_memory_forget'
-      ? 'memoryChipForget'
-      : 'memoryChipRemember'
+  const actionTitle = t(resolveWriteActionKey(toolName))
+  const isForget = toolName === 'avenlo_memory_forget'
+  const effectiveText = writePayload.text ?? argText ?? ''
+  const forgetCount = writePayload.forgottenCount ?? argIdsCount
+  const isRunning = baseStatus === 'preparing' || baseStatus === 'running'
 
-  const summary = readArgText(block)
-  const payload = phase === 'result' && !block.isError ? parseWritePayload(block) : {}
-  const memoryId = payload.id
-  const canUndo = phase === 'result'
-    && !block.isError
+  let summary: string | undefined
+  if (isForget) {
+    if (forgetCount !== undefined && forgetCount > 0) {
+      summary = formatForgetSummary(locale, forgetCount, isRunning)
+    }
+  } else if (effectiveText.length > 0) {
+    summary = truncateInline(effectiveText, 72)
+  }
+
+  const memoryId = writePayload.id
+  const canUndo = baseStatus === 'done'
     && (toolName === 'avenlo_memory_remember' || toolName === 'avenlo_memory_correct')
     && memoryId !== undefined
-    && payload.duplicate !== true
-    && payload.state !== 'draft'
-    && payload.state !== 'cancelled'
+    && writePayload.duplicate !== true
+    && writePayload.discarded !== true
+    && writePayload.cancelled !== true
+    && writePayload.state !== 'draft'
+    && writePayload.state !== 'cancelled'
+  const undoState = memoryId !== undefined && undoEntry !== null && undoEntry.id === memoryId
+    ? undoEntry.status
+    : 'idle'
 
-  const handleUndo = () => {
+  let status: AvenloToolStatus = baseStatus
+  let statusLabel = lifecycleStatusLabel(locale, baseStatus)
+  let errorText: string | undefined
+
+  if (baseStatus === 'error' || baseStatus === 'stopped') {
+    const fallbackKey = baseStatus === 'stopped' ? 'stoppedDetailFallback' : 'errorDetailFallback'
+    errorText = extractToolErrorMessage(block, translateToolView(locale, fallbackKey))
+  } else if (baseStatus === 'done') {
+    if (writePayload.discarded === true) {
+      status = 'stopped'
+      statusLabel = translateToolView(locale, 'statusDiscarded')
+    } else if (writePayload.cancelled === true) {
+      status = 'stopped'
+      statusLabel = translateToolView(locale, 'statusCancelled')
+    } else if (writePayload.state === 'draft') {
+      statusLabel = t('memoryChipDraft')
+    } else if (writePayload.duplicate === true) {
+      statusLabel = t('memoryChipDuplicate')
+    } else if (canUndo && undoState === 'undone') {
+      statusLabel = t('memoryChipUndone')
+    }
+  }
+
+  const handleUndo = (): void => {
     if (!canUndo || undoState === 'busy' || undoState === 'undone') return
     controllerRef.current?.abort()
     const controller = new AbortController()
     controllerRef.current = controller
-    setUndoState('busy')
-    void undoMemoryWrite(sessionId, memoryId, controller.signal).then(() => {
-      if (!controller.signal.aborted) setUndoState('undone')
+    const targetId = memoryId
+    setUndoEntry({ id: targetId, status: 'busy' })
+    void undoMemoryWrite(sessionId, targetId, controller.signal).then(() => {
+      if (!controller.signal.aborted) setUndoEntry({ id: targetId, status: 'undone' })
     }, () => {
-      if (!controller.signal.aborted) setUndoState('failed')
+      if (!controller.signal.aborted) setUndoEntry({ id: targetId, status: 'failed' })
     })
   }
 
-  return <div className={css.chip} data-memory-tool={toolName}>
-    <span className={css.label}>{t(actionKey)}</span>
-    {summary !== '' && <span className={css.text} title={summary}>{summary}</span>}
-    {payload.state === 'draft' && <span className={css.status}>{t('memoryChipDraft')}</span>}
-    {payload.duplicate === true && <span className={css.status}>{t('memoryChipDuplicate')}</span>}
-    {canUndo && undoState !== 'undone' && <button type="button" className={css.undoButton} disabled={undoState === 'busy'} onClick={handleUndo}>
-      {t('memoryChipUndo')}
-    </button>}
-    {undoState === 'undone' && <span className={css.status}>{t('memoryChipUndone')}</span>}
-    {undoState === 'failed' && <span className={css.status} role="alert">{t('memoryChipUndoFailed')}</span>}
-  </div>
-}
+  const showUndoButton = canUndo && undoState !== 'undone'
+  const inlineActions = showUndoButton || undoState === 'failed'
+    ? (
+      <>
+        {showUndoButton && (
+          <button
+            type="button"
+            className={css.undoButton}
+            disabled={undoState === 'busy'}
+            onClick={handleUndo}
+          >
+            {t('memoryChipUndo')}
+          </button>
+        )}
+        {undoState === 'failed' && <span className={css.status} role="alert">{t('memoryChipUndoFailed')}</span>}
+      </>
+    )
+    : undefined
+
+  let detailBody: ReactNode = null
+  if (baseStatus === 'done') {
+    if (isForget) {
+      if (writePayload.cancelled === true) {
+        detailBody = <p className={css.detailNote}>{translateToolView(locale, 'memoryForgetCancelledDetail')}</p>
+      } else if (forgetCount !== undefined && forgetCount > 0) {
+        detailBody = (
+          <p className={css.detailNote}>
+            {translateToolView(locale, 'memoryForgetDetailCount', { count: forgetCount })}
+          </p>
+        )
+      }
+    } else if (writePayload.discarded === true) {
+      const reasonText = writePayload.reasons !== undefined && writePayload.reasons.length > 0
+        ? writePayload.reasons.join(' · ')
+        : translateToolView(locale, 'memoryDiscardedDetail')
+      detailBody = <p className={css.detailNote}>{reasonText}</p>
+    } else if (writePayload.cancelled === true) {
+      detailBody = <p className={css.detailNote}>{translateToolView(locale, 'memoryCancelledDetail')}</p>
+    } else {
+      const catLabel = formatCategoryLabel(writePayload.category ?? readToolArgString(block, 'category'), locale)
+      const scopeLabel = formatScopeLabel(writePayload.scope ?? readToolArgString(block, 'scope'), locale)
+      const isTruncated = summary !== undefined && effectiveText.length > summary.length
+      if (isTruncated || catLabel.length > 0 || scopeLabel.length > 0) {
+        detailBody = (
+          <dl className={css.detailList}>
+            {effectiveText.length > 0 && (
+              <div className={css.detailRow}>
+                <dt className={css.detailLabel}>{translateToolView(locale, 'memoryContentLabel')}</dt>
+                <dd className={css.detailValue}>{effectiveText}</dd>
+              </div>
+            )}
+            {catLabel.length > 0 && (
+              <div className={css.detailRow}>
+                <dt className={css.detailLabel}>{translateToolView(locale, 'memoryCategoryLabel')}</dt>
+                <dd className={css.detailValue}>{catLabel}</dd>
+              </div>
+            )}
+            {scopeLabel.length > 0 && (
+              <div className={css.detailRow}>
+                <dt className={css.detailLabel}>{translateToolView(locale, 'memoryScopeLabel')}</dt>
+                <dd className={css.detailValue}>{scopeLabel}</dd>
+              </div>
+            )}
+          </dl>
+        )
+      }
+    }
+  }
+
+  return (
+    <AvenloActionChip
+      toolName={toolName}
+      icon={renderMemoryIcon(toolName)}
+      title={actionTitle}
+      summary={summary}
+      status={status}
+      statusLabel={statusLabel}
+      actions={inlineActions}
+      errorText={errorText}
+      open={disclosure.expanded}
+      onToggle={disclosure.toggle}
+      inspect={inspect}
+      inspectLabel={inspectLabel}
+    >
+      {detailBody}
+    </AvenloActionChip>
+  )
+})

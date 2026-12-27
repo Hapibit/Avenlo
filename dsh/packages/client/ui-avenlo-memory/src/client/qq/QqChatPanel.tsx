@@ -1,7 +1,7 @@
 import type React from 'react'
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type SyntheticEvent } from 'react'
 import { Button, Input } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import { isImeComposing } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
+import { isImeComposing, useAvenloVirtualizer } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import { HomeCard } from '../HomeCard.tsx'
 import { translateQqErrorCode, type QqLocale } from './locales.ts'
 import {
@@ -21,6 +21,17 @@ import chatCss from './QqChatPanel.module.css'
 import qqCss from './QqCompanionPane.module.css'
 
 const MESSAGE_FETCH_LIMIT = 60
+const CONVERSATION_VIRTUAL_THRESHOLD = 40
+const CONVERSATION_ROW_ESTIMATE_PX = 88
+const CONVERSATION_VIEWPORT_HEIGHT_PX = 430
+const MESSAGE_VIRTUAL_THRESHOLD = 40
+const MESSAGE_ROW_ESTIMATE_PX = 74
+const MESSAGE_VIEWPORT_HEIGHT_PX = 380
+
+interface VirtualPosition {
+  readonly index: number
+  readonly start: number
+}
 
 function SelectChevron(): React.JSX.Element {
   return (
@@ -95,6 +106,8 @@ export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
   const selectedScopeKeyRef = useRef<string | null>(null)
   selectedScopeKeyRef.current = selectedScopeKey
   const prevScopeKeyRef = useRef<string | null>(null)
+  const conversationScrollRef = useRef<HTMLDivElement | null>(null)
+  const messageScrollRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     mountedRef.current = true
@@ -202,6 +215,60 @@ export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
       || item.lastMessage.toLowerCase().includes(q),
     )
   }, [conversations, searchQuery])
+
+  const selectedConversationIndices = useMemo<readonly number[]>(() => {
+    if (selectedScopeKey === null) return []
+    const idx = filteredConversations.findIndex(item => item.scopeKey === selectedScopeKey)
+    return idx >= 0 ? [idx] : []
+  }, [filteredConversations, selectedScopeKey])
+
+  const getConversationScrollElement = useCallback(() => conversationScrollRef.current, [])
+  const estimateConversationSize = useCallback(() => CONVERSATION_ROW_ESTIMATE_PX, [])
+  const conversationVirtualizer = useAvenloVirtualizer({
+    count: filteredConversations.length,
+    getScrollElement: getConversationScrollElement,
+    estimateSize: estimateConversationSize,
+    threshold: CONVERSATION_VIRTUAL_THRESHOLD,
+    overscan: 8,
+    initialViewportHeight: CONVERSATION_VIEWPORT_HEIGHT_PX,
+    keepMountedIndices: selectedConversationIndices,
+  })
+  const rawMeasureConversation = conversationVirtualizer.measureElement
+  const measureConversationRow = useCallback((node: Element | null): void => {
+    if (node !== null && node.getBoundingClientRect().height <= 0) return
+    rawMeasureConversation(node)
+  }, [rawMeasureConversation])
+
+  const getMessageScrollElement = useCallback(() => messageScrollRef.current, [])
+  const estimateMessageSize = useCallback(() => MESSAGE_ROW_ESTIMATE_PX, [])
+  const messageVirtualizer = useAvenloVirtualizer({
+    count: messages.length,
+    getScrollElement: getMessageScrollElement,
+    estimateSize: estimateMessageSize,
+    threshold: MESSAGE_VIRTUAL_THRESHOLD,
+    overscan: 8,
+    initialViewportHeight: MESSAGE_VIEWPORT_HEIGHT_PX,
+  })
+  const rawMeasureMessage = messageVirtualizer.measureElement
+  const measureMessageRow = useCallback((node: Element | null): void => {
+    if (node !== null && node.getBoundingClientRect().height <= 0) return
+    rawMeasureMessage(node)
+  }, [rawMeasureMessage])
+
+  const lastMessageId = messages.length > 0 ? (messages[messages.length - 1]?.id ?? null) : null
+  const scrollMessagesToIndex = messageVirtualizer.scrollToIndex
+  const messagesVirtualized = messageVirtualizer.enabled
+  useEffect(() => {
+    if (messages.length === 0 || lastMessageId === null) return
+    if (messagesVirtualized) {
+      scrollMessagesToIndex(messages.length - 1, { align: 'end' })
+      return
+    }
+    const scrollEl = messageScrollRef.current
+    if (scrollEl !== null) {
+      scrollEl.scrollTop = scrollEl.scrollHeight
+    }
+  }, [lastMessageId, messages.length, messagesVirtualized, scrollMessagesToIndex, selectedScopeKey])
 
   const derivedCounts = useMemo(() => {
     if (syncCounts) return syncCounts
@@ -381,14 +448,214 @@ export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
   }, [])
 
   const gatewayDisconnected = gatewayStatus !== 'connected' && !isLoggedIn
-  const testPushText = testPushReceipt
-    ? (testPushReceipt.delivered
+  let testPushText: string | null = null
+  if (testPushReceipt !== null) {
+    testPushText = testPushReceipt.delivered
       ? copy.testPushDelivered(testPushReceipt.targetQq, formatQqChatTime(testPushReceipt.sentAt))
       : copy.testPushSkipped(
         translateTestPushReason(testPushReceipt.reason, locale),
         formatQqChatTime(testPushReceipt.sentAt),
-      ))
-    : null
+      )
+  }
+
+  const renderConversationItem = (
+    item: QqConversationSummary,
+    virtualRow?: VirtualPosition,
+  ): React.JSX.Element => {
+    const selected = item.scopeKey === selectedScopeKey
+    const trustBusy = busyTrustScopes.has(item.scopeKey)
+    const timeLabel = formatQqChatTime(item.lastAt)
+    const itemClassName = virtualRow !== undefined
+      ? `${chatCss.conversationItem ?? ''} ${chatCss.conversationItemVirtual ?? ''}`
+      : chatCss.conversationItem
+    let dataLast: 'true' | 'false' | undefined
+    if (virtualRow !== undefined) {
+      dataLast = virtualRow.index === filteredConversations.length - 1 ? 'true' : 'false'
+    }
+    return (
+      <li
+        key={item.scopeKey}
+        className={itemClassName}
+        data-selected={selected ? 'true' : 'false'}
+        data-index={virtualRow?.index}
+        data-last={dataLast}
+        ref={virtualRow !== undefined ? measureConversationRow : undefined}
+        style={virtualRow !== undefined ? { transform: `translateY(${String(virtualRow.start)}px)` } : undefined}
+      >
+        <button
+          type="button"
+          className={chatCss.conversationTrigger}
+          aria-pressed={selected}
+          onClick={() => { selectScopeKey(item.scopeKey) }}
+        >
+          <span className={chatCss.conversationTopRow}>
+            <span className={chatCss.conversationName} title={item.displayName}>
+              {item.displayName}
+            </span>
+            {timeLabel && <span className={chatCss.conversationTime}>{timeLabel}</span>}
+          </span>
+          <span className={chatCss.dotMeta}>
+            <span>{item.targetType === 'group' ? copy.targetGroup : copy.targetPrivate}</span>
+            {item.isOwner === true && <span className={chatCss.ownerInk}>{copy.ownerMarker}</span>}
+            {item.messageCount > 0 && <span>{copy.messageCountMeta(item.messageCount)}</span>}
+          </span>
+          <span className={chatCss.conversationPreview} title={item.lastMessage || copy.noPreviewMessage}>
+            {item.lastMessage || copy.noPreviewMessage}
+          </span>
+        </button>
+
+        <div className={chatCss.conversationControls}>
+          <span className={chatCss.selectWrap}>
+            <select
+              className={chatCss.trustSelect}
+              aria-label={copy.trustSelectAria(item.displayName)}
+              data-trust={item.trustStatus}
+              value={item.trustStatus}
+              disabled={!remote || trustBusy || item.isOwner === true}
+              onChange={(e) => {
+                const next = normalizeTrustValue(e.currentTarget.value)
+                if (next) void handleTrustChange(item, next)
+              }}
+            >
+              <option value="known">{copy.trustKnown}</option>
+              <option value="allowlisted">{copy.trustAllowlisted}</option>
+              <option value="blocked">{copy.trustBlocked}</option>
+            </select>
+            <SelectChevron />
+          </span>
+        </div>
+      </li>
+    )
+  }
+
+  const renderMessageItem = (
+    msg: QqChatMessageItem,
+    virtualRow?: VirtualPosition,
+  ): React.JSX.Element => {
+    const sender = msg.senderName.trim()
+      || (msg.direction === 'out' ? copy.selfSenderFallback : copy.peerSenderFallback)
+    const clock = formatQqChatTime(msg.createdAt)
+    const quote = msg.quoteText?.trim()
+    const itemClassName = virtualRow !== undefined
+      ? `${chatCss.messageItem ?? ''} ${chatCss.messageItemVirtual ?? ''}`
+      : chatCss.messageItem
+    return (
+      <li
+        key={msg.id}
+        className={itemClassName}
+        data-direction={msg.direction}
+        data-index={virtualRow?.index}
+        ref={virtualRow !== undefined ? measureMessageRow : undefined}
+        style={virtualRow !== undefined ? { transform: `translateY(${String(virtualRow.start)}px)` } : undefined}
+      >
+        <div className={chatCss.messageMeta}>
+          <span>{sender}</span>
+          {clock && <span>{clock}</span>}
+        </div>
+        <div className={chatCss.messageBubble}>
+          {quote && (
+            <blockquote className={chatCss.quoteBlock}>
+              {copy.quotePrefix} {quote}
+            </blockquote>
+          )}
+          <p className={chatCss.messageText}>{msg.text}</p>
+        </div>
+      </li>
+    )
+  }
+
+  let contactsBody: React.JSX.Element
+  if (loadingConversations && conversations.length === 0) {
+    contactsBody = (
+      <div className={chatCss.railEmpty}>
+        <p className={chatCss.railEmptyCopy}>{copy.loadingConversations}</p>
+      </div>
+    )
+  } else if (conversations.length === 0) {
+    contactsBody = (
+      <div className={chatCss.railEmpty}>
+        <h3 className={chatCss.railEmptyTitle}>
+          {gatewayDisconnected ? copy.emptyNotConnectedTitle : copy.emptyNoConversationsTitle}
+        </h3>
+        <p className={chatCss.railEmptyCopy}>
+          {gatewayDisconnected ? copy.emptyNotConnectedBody : copy.emptyNoConversationsBody}
+        </p>
+      </div>
+    )
+  } else if (filteredConversations.length === 0) {
+    contactsBody = (
+      <div className={chatCss.railEmpty}>
+        <p className={chatCss.railEmptyCopy}>{copy.emptySearchBody}</p>
+        <Button size="sm" variant="outline" onClick={handleClearSearch}>
+          {copy.clearSearchButton}
+        </Button>
+      </div>
+    )
+  } else if (conversationVirtualizer.enabled) {
+    contactsBody = (
+      <div ref={conversationScrollRef} className={chatCss.conversationScroll}>
+        <ul
+          className={chatCss.conversationListVirtual}
+          role="list"
+          aria-label={copy.contactsListAria}
+          style={{ height: conversationVirtualizer.totalSize, position: 'relative' }}
+        >
+          {conversationVirtualizer.virtualItems.map((virtualRow) => {
+            const item = filteredConversations[virtualRow.index]
+            if (!item) return null
+            return renderConversationItem(item, virtualRow)
+          })}
+        </ul>
+      </div>
+    )
+  } else {
+    contactsBody = (
+      <ul className={chatCss.conversationList} role="list" aria-label={copy.contactsListAria}>
+        {filteredConversations.map(item => renderConversationItem(item))}
+      </ul>
+    )
+  }
+
+  let messagesBody: React.JSX.Element
+  if (!selectedConversation) {
+    messagesBody = (
+      <div className={chatCss.threadEmpty}>
+        <p>{gatewayDisconnected ? copy.emptyNotConnectedBody : copy.emptySelectConversation}</p>
+      </div>
+    )
+  } else if (loadingMessages && messages.length === 0) {
+    messagesBody = (
+      <div className={chatCss.threadEmpty}>
+        <p>{copy.loadingMessages}</p>
+      </div>
+    )
+  } else if (messages.length === 0) {
+    messagesBody = (
+      <div className={chatCss.threadEmpty}>
+        <p>{copy.emptyMessagesNote}</p>
+      </div>
+    )
+  } else if (messageVirtualizer.enabled) {
+    messagesBody = (
+      <ol
+        className={chatCss.messageListVirtual}
+        aria-label={copy.messagesListAria}
+        style={{ height: messageVirtualizer.totalSize, position: 'relative' }}
+      >
+        {messageVirtualizer.virtualItems.map((virtualRow) => {
+          const msg = messages[virtualRow.index]
+          if (!msg) return null
+          return renderMessageItem(msg, virtualRow)
+        })}
+      </ol>
+    )
+  } else {
+    messagesBody = (
+      <ol className={chatCss.messageList} aria-label={copy.messagesListAria}>
+        {messages.map(msg => renderMessageItem(msg))}
+      </ol>
+    )
+  }
 
   return (
     <div id={panelId} role="tabpanel" aria-labelledby={tabId} className={chatCss.chatHost}>
@@ -457,85 +724,7 @@ export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
               </div>
             </div>
 
-            {loadingConversations && conversations.length === 0 ? (
-              <div className={chatCss.railEmpty}>
-                <p className={chatCss.railEmptyCopy}>{copy.loadingConversations}</p>
-              </div>
-            ) : conversations.length === 0 ? (
-              <div className={chatCss.railEmpty}>
-                <h3 className={chatCss.railEmptyTitle}>
-                  {gatewayDisconnected ? copy.emptyNotConnectedTitle : copy.emptyNoConversationsTitle}
-                </h3>
-                <p className={chatCss.railEmptyCopy}>
-                  {gatewayDisconnected ? copy.emptyNotConnectedBody : copy.emptyNoConversationsBody}
-                </p>
-              </div>
-            ) : filteredConversations.length === 0 ? (
-              <div className={chatCss.railEmpty}>
-                <p className={chatCss.railEmptyCopy}>{copy.emptySearchBody}</p>
-                <Button size="sm" variant="outline" onClick={handleClearSearch}>
-                  {copy.clearSearchButton}
-                </Button>
-              </div>
-            ) : (
-              <ul className={chatCss.conversationList} role="list" aria-label={copy.contactsListAria}>
-                {filteredConversations.map((item) => {
-                  const selected = item.scopeKey === selectedScopeKey
-                  const trustBusy = busyTrustScopes.has(item.scopeKey)
-                  const timeLabel = formatQqChatTime(item.lastAt)
-                  return (
-                    <li
-                      key={item.scopeKey}
-                      className={chatCss.conversationItem}
-                      data-selected={selected ? 'true' : 'false'}
-                    >
-                      <button
-                        type="button"
-                        className={chatCss.conversationTrigger}
-                        aria-pressed={selected}
-                        onClick={() => { selectScopeKey(item.scopeKey) }}
-                      >
-                        <span className={chatCss.conversationTopRow}>
-                          <span className={chatCss.conversationName} title={item.displayName}>
-                            {item.displayName}
-                          </span>
-                          {timeLabel && <span className={chatCss.conversationTime}>{timeLabel}</span>}
-                        </span>
-                        <span className={chatCss.dotMeta}>
-                          <span>{item.targetType === 'group' ? copy.targetGroup : copy.targetPrivate}</span>
-                          {item.isOwner === true && <span className={chatCss.ownerInk}>{copy.ownerMarker}</span>}
-                          {item.messageCount > 0 && <span>{copy.messageCountMeta(item.messageCount)}</span>}
-                        </span>
-                        <span className={chatCss.conversationPreview} title={item.lastMessage || copy.noPreviewMessage}>
-                          {item.lastMessage || copy.noPreviewMessage}
-                        </span>
-                      </button>
-
-                      <div className={chatCss.conversationControls}>
-                        <span className={chatCss.selectWrap}>
-                          <select
-                            className={chatCss.trustSelect}
-                            aria-label={copy.trustSelectAria(item.displayName)}
-                            data-trust={item.trustStatus}
-                            value={item.trustStatus}
-                            disabled={!remote || trustBusy || item.isOwner === true}
-                            onChange={(e) => {
-                              const next = normalizeTrustValue(e.currentTarget.value)
-                              if (next) void handleTrustChange(item, next)
-                            }}
-                          >
-                            <option value="known">{copy.trustKnown}</option>
-                            <option value="allowlisted">{copy.trustAllowlisted}</option>
-                            <option value="blocked">{copy.trustBlocked}</option>
-                          </select>
-                          <SelectChevron />
-                        </span>
-                      </div>
-                    </li>
-                  )
-                })}
-              </ul>
-            )}
+            {contactsBody}
           </div>
 
           <div className={chatCss.threadPane} role="region" aria-label={copy.messagesRegionLabel}>
@@ -603,49 +792,8 @@ export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
               </div>
             )}
 
-            <div className={chatCss.messageScroll}>
-              {!selectedConversation ? (
-                <div className={chatCss.threadEmpty}>
-                  <p>{gatewayDisconnected ? copy.emptyNotConnectedBody : copy.emptySelectConversation}</p>
-                </div>
-              ) : loadingMessages && messages.length === 0 ? (
-                <div className={chatCss.threadEmpty}>
-                  <p>{copy.loadingMessages}</p>
-                </div>
-              ) : messages.length === 0 ? (
-                <div className={chatCss.threadEmpty}>
-                  <p>{copy.emptyMessagesNote}</p>
-                </div>
-              ) : (
-                <ol className={chatCss.messageList} aria-label={copy.messagesListAria}>
-                  {messages.map((msg) => {
-                    const sender = msg.senderName.trim()
-                      || (msg.direction === 'out' ? copy.selfSenderFallback : copy.peerSenderFallback)
-                    const clock = formatQqChatTime(msg.createdAt)
-                    const quote = msg.quoteText?.trim()
-                    return (
-                      <li
-                        key={msg.id}
-                        className={chatCss.messageItem}
-                        data-direction={msg.direction}
-                      >
-                        <div className={chatCss.messageMeta}>
-                          <span>{sender}</span>
-                          {clock && <span>{clock}</span>}
-                        </div>
-                        <div className={chatCss.messageBubble}>
-                          {quote && (
-                            <blockquote className={chatCss.quoteBlock}>
-                              {copy.quotePrefix} {quote}
-                            </blockquote>
-                          )}
-                          <p className={chatCss.messageText}>{msg.text}</p>
-                        </div>
-                      </li>
-                    )
-                  })}
-                </ol>
-              )}
+            <div ref={messageScrollRef} className={chatCss.messageScroll}>
+              {messagesBody}
             </div>
 
             <div className={chatCss.composerDock}>

@@ -1,4 +1,5 @@
 .root {
+  position: relative;
   box-sizing: border-box;
   display: inline-flex;
   align-items: center;
@@ -11,6 +12,7 @@
 
 /* Keep the call button beside dictation. Optional call controls grow toward the left. */
 .trigger {
+  position: relative;
   order: 1;
   box-sizing: border-box;
   display: inline-flex;
@@ -40,7 +42,21 @@
 
 .icon, .inlineOrb { width: 20px; height: 20px; display: block; flex: none; }
 .icon { color: var(--dsw-alias-state-business-primary); }
-.trigger[data-error] .icon { color: var(--dsw-alias-state-error-primary); }
+.trigger[data-error] .icon { color: var(--dsw-alias-label-secondary); }
+
+.trigger[data-error]::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--dsw-alias-state-error-primary);
+  box-shadow: 0 0 0 1.5px var(--dsw-specific-input-major, var(--dsw-alias-bg-layer-1));
+  pointer-events: none;
+}
 
 .announcedStatus {
   position: absolute;
@@ -51,7 +67,57 @@
   white-space: nowrap;
 }
 
-.errorNoticeMessage,
+.errorPopover {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 10px);
+  z-index: 30;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: max-content;
+  max-width: min(320px, calc(100vw - 32px));
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--dsw-elevation-panel);
+  color: var(--dsw-alias-label-primary);
+}
+
+.errorPopoverBody {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  min-width: 0;
+}
+
+.errorDot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-top: 6px;
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--dsw-alias-state-error-primary);
+}
+
+.errorPopoverActions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.errorPopoverActions .callAction {
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--dsw-radius-md);
+  color: var(--dsw-alias-label-secondary);
+}
+
 .error {
   max-width: 100%;
   color: var(--dsw-alias-state-error-primary);
@@ -61,6 +127,10 @@
 
 .errorNoticeMessage {
   min-width: 0;
+  max-width: 100%;
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+  line-height: 18px;
   overflow-wrap: anywhere;
   white-space: normal;
 }
@@ -163,6 +233,31 @@
 }
 
 .trigger:focus-visible { background: var(--dsw-alias-interactive-bg-hover); }
+
+@media (max-width: 688px), (pointer: coarse) {
+  .trigger {
+    width: 40px;
+    height: 40px;
+    min-width: 40px;
+    min-height: 40px;
+  }
+
+  .trigger[data-error]::after {
+    top: 7px;
+    right: 7px;
+  }
+
+  .callAction,
+  .errorPopoverActions .callAction {
+    min-width: 40px;
+    min-height: 40px;
+    height: 40px;
+  }
+
+  .errorPopover {
+    max-width: min(300px, calc(100vw - 24px));
+  }
+}
 
 @media (hover: hover) and (pointer: fine) {
   .trigger:hover:not(:disabled) {

@@ -1,7 +1,7 @@
 /** Top graph toolbar, hierarchy breadcrumbs, switcher/overflow menus, rename modal, and version recovery bars. */
 import type { GraphSummaryItem } from '@deepseek-ai/dsh-avenlo-graph/types'
 import { MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import type * as React from 'react'
 import { createPortal } from 'react-dom'
 import type { EdgeRoutingMode } from './edge-path.ts'
@@ -93,7 +93,7 @@ export interface GraphToolbarProps {
  * @param props - Toolbar actions, navigation state, and localized lookup callback.
  * @returns Toolbar header element.
  */
-export function GraphToolbar(props: GraphToolbarProps): React.JSX.Element {
+export const GraphToolbar = memo(function GraphToolbar(props: GraphToolbarProps): React.JSX.Element {
   const {
     t, selection, workspaceFilePath, displayTitle, dirty, graphMenuOpen, exportMenuOpen, moreMenuOpen,
     shapeMenuOpen = false, layoutMenuOpen = false, sendMenuOpen = false, searchOpen = false,
@@ -325,7 +325,7 @@ export function GraphToolbar(props: GraphToolbarProps): React.JSX.Element {
       </div>
     </header>
   )
-}
+})
 
 /** Props for {@link GraphBreadcrumb}. */
 export interface GraphBreadcrumbProps {

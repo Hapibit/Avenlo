@@ -410,7 +410,8 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
     })
     expect(setControlEnabled).toHaveBeenCalledWith(false, expect.any(AbortSignal))
     expect(controlSwitch.getAttribute('aria-checked')).toBe('false')
-    expect(controlCard?.textContent).toContain('已关闭')
+    expect(controlCard?.textContent).not.toContain('已开启')
+    expect(controlCard?.textContent).not.toContain('已关闭')
     expect(container.querySelector('[data-avenlo-active-control-count="0"]')).not.toBeNull()
     expect(container.querySelector('[data-avenlo-active-observe-count="3"]')).not.toBeNull()
 
@@ -420,7 +421,9 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
     })
     expect(setAmbientEnabled).toHaveBeenCalledWith(false, expect.any(AbortSignal))
     expect(ambientSwitch.getAttribute('aria-checked')).toBe('false')
-    expect(ambientCard?.textContent).toContain(zh.settingsAmbientBadgeOff)
+    expect(ambientCard?.textContent).not.toContain(zh.settingsAmbientBadgeOn)
+    expect(ambientCard?.textContent).not.toContain(zh.settingsAmbientBadgePaused)
+    expect(ambientCard?.textContent).not.toContain('已关闭')
     expect(ambientCard?.querySelector('[data-avenlo-ambient-status]')).toBeNull()
 
     await act(async () => {
@@ -627,12 +630,12 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
       )
     })
 
-    // While initial getSettings is still pending, do NOT render fake control/overview cards ("已关闭", 0 active sessions).
+    // While initial getSettings is still pending, do NOT render fake control/overview cards (0 active sessions).
     expect(container.querySelector('[role="status"]')?.textContent).toBe(zh.settingsLoading)
     expect(container.querySelector('[data-avenlo-settings-card="control"]')).toBeNull()
     expect(container.querySelector('[data-avenlo-settings-card="overview"]')).toBeNull()
     expect(container.querySelector('button[role="switch"]')).toBeNull()
-    expect(container.textContent).not.toContain(zh.settingsControlBadgeOff)
+    expect(container.textContent).not.toContain(zh.settingsControlBadgeOn)
     expect(container.textContent).not.toContain(zh.settingsOverviewNone)
 
     // When initial load fails, keep fake default cards hidden underneath the error banner.
@@ -645,7 +648,7 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
     expect(container.querySelector('[data-avenlo-settings-card="control"]')).toBeNull()
     expect(container.querySelector('[data-avenlo-settings-card="overview"]')).toBeNull()
     expect(container.querySelector('button[role="switch"]')).toBeNull()
-    expect(container.textContent).not.toContain(zh.settingsControlBadgeOff)
+    expect(container.textContent).not.toContain(zh.settingsControlBadgeOn)
     expect(container.textContent).not.toContain(zh.settingsOverviewNone)
 
     // Retry loads authoritative settings cleanly.
@@ -1376,5 +1379,158 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
     expect(refreshedSwitch?.disabled).toBe(false)
     // Late resolution of stale mutation must remain harmless.
     resolvePendingControl?.({ ...baseSettings, enableControl: true })
+  })
+
+  it.each(['light', 'dark'] as const)(
+    'renders unavailable, grounding draft/discard, and saved states cleanly under %s theme',
+    async (scheme) => {
+      const prevScheme = document.documentElement.style.colorScheme
+      document.documentElement.style.colorScheme = scheme
+      try {
+        // 1. Unavailable state (initial settings fetch rejected)
+        root = createRoot(container)
+        await act(async () => {
+          root!.render(
+            <ObservationSettingsPage
+              t={formatZh as SettingsProps['t']}
+              getSettings={async () => { throw new Error('service offline') }}
+              setControlEnabled={async () => { throw new Error('offline') }}
+              revokeAllGlobal={async () => { throw new Error('offline') }}
+            />,
+          )
+        })
+        await vi.waitFor(() => {
+          expect(container.querySelector('[role="alert"]')?.textContent).toContain(zh.settingsLoadFailed)
+        })
+        expect(container.querySelector('[data-avenlo-settings-card="grounding"]')).toBeNull()
+
+        // 2. Draft + Discard + Saved states under active theme
+        let state = {
+          enableControl: true,
+          ambientEnabled: false,
+          ambientCategory: 'idle' as const,
+          ambientPaused: true,
+          activeObserveSessions: 0,
+          activeControlSessions: 0,
+          groundingEndpoint: 'http://127.0.0.1:8000/v1/chat/completions',
+          groundingModel: 'UI-TARS-1.5-7B',
+          coDriveEnabled: true,
+          spotlightEnabled: true,
+        }
+        const setFeatureSettings = vi.fn(async (patch: Partial<typeof state>) => {
+          state = { ...state, ...patch }
+          return { ...state }
+        })
+        await act(async () => {
+          root!.render(
+            <ObservationSettingsPage
+              key={`theme-${scheme}`}
+              t={formatZh as SettingsProps['t']}
+              getSettings={async () => ({ ...state })}
+              setControlEnabled={async () => ({ ...state })}
+              revokeAllGlobal={async () => ({ ...state })}
+              setFeatureSettings={setFeatureSettings}
+            />,
+          )
+        })
+        const groundingCard = container.querySelector('[data-avenlo-settings-card="grounding"]')
+        const endpointInput = groundingCard?.querySelector<HTMLInputElement>('[data-avenlo-grounding-endpoint]')
+        const modelInput = groundingCard?.querySelector<HTMLInputElement>('[data-avenlo-grounding-model]')
+        const saveBtn = groundingCard?.querySelector<HTMLButtonElement>('[data-avenlo-grounding-save]')
+        assert(groundingCard && endpointInput && modelInput && saveBtn)
+        expect(groundingCard.querySelector('[data-avenlo-grounding-discard]')).toBeNull()
+
+        const valueDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')
+        const valueSetter: unknown = valueDesc !== undefined ? Reflect.get(valueDesc, 'set') : undefined
+        assert(typeof valueSetter === 'function')
+        await act(async () => {
+          Reflect.apply(valueSetter as (this: HTMLInputElement, val: string) => void, modelInput, ['UI-TARS-2-7B'])
+          modelInput.dispatchEvent(new Event('input', { bubbles: true }))
+        })
+        expect(groundingCard.querySelector('[data-avenlo-grounding-draft]')?.textContent).toBe(zh.settingsGroundingDraft)
+        const discardBtn = groundingCard.querySelector<HTMLButtonElement>('[data-avenlo-grounding-discard]')
+        assert(discardBtn)
+        expect(discardBtn.textContent).toBe(zh.settingsGroundingDiscardButton)
+
+        // Discarding reverts input value and removes draft indicator/button.
+        await act(async () => { discardBtn.click() })
+        expect(modelInput.value).toBe('UI-TARS-1.5-7B')
+        expect(groundingCard.querySelector('[data-avenlo-grounding-draft]')).toBeNull()
+        expect(groundingCard.querySelector('[data-avenlo-grounding-discard]')).toBeNull()
+
+        // Re-edit and save -> transitions cleanly from draft to saved.
+        await act(async () => {
+          Reflect.apply(
+            valueSetter as (this: HTMLInputElement, val: string) => void,
+            endpointInput,
+            ['http://127.0.0.1:9010/v1/chat/completions'],
+          )
+          endpointInput.dispatchEvent(new Event('input', { bubbles: true }))
+        })
+        expect(groundingCard.querySelector('[data-avenlo-grounding-discard]')).not.toBeNull()
+        await act(async () => { saveBtn.click() })
+        expect(setFeatureSettings).toHaveBeenCalledWith(
+          {
+            groundingEndpoint: 'http://127.0.0.1:9010/v1/chat/completions',
+            groundingModel: 'UI-TARS-1.5-7B',
+          },
+          expect.any(AbortSignal),
+        )
+        expect(groundingCard.querySelector('[data-avenlo-grounding-discard]')).toBeNull()
+        expect(groundingCard.textContent).toContain(zh.settingsGroundingSavedNotice)
+      } finally {
+        document.documentElement.style.colorScheme = prevScheme
+      }
+    },
+  )
+
+  it('renders platform-aware shortcut keycaps without mixing Ctrl and ⌘', async () => {
+    const baseSettings: ObservationSettingsView = {
+      enableControl: false,
+      ambientEnabled: false,
+      ambientCategory: 'blind',
+      ambientPaused: true,
+      activeObserveSessions: 0,
+      activeControlSessions: 0,
+    }
+    const platformDesc = Object.getOwnPropertyDescriptor(window.navigator, 'platform')
+    const uaDesc = Object.getOwnPropertyDescriptor(window.navigator, 'userAgent')
+    const setPlatform = (platform: string, userAgent: string): void => {
+      Object.defineProperty(window.navigator, 'platform', { value: platform, configurable: true })
+      Object.defineProperty(window.navigator, 'userAgent', { value: userAgent, configurable: true })
+    }
+    root = createRoot(container)
+    try {
+      setPlatform('MacIntel', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)')
+      await act(async () => {
+        root!.render(
+          <ObservationSettingsPage
+            key="mac-shortcut"
+            t={formatZh as SettingsProps['t']}
+            getSettings={async () => baseSettings}
+            setControlEnabled={async () => baseSettings}
+            revokeAllGlobal={async () => baseSettings}
+          />,
+        )
+      })
+      expect(container.querySelector('header kbd')?.textContent).toBe('⌘ + Shift + Space')
+
+      setPlatform('Win32', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)')
+      await act(async () => {
+        root!.render(
+          <ObservationSettingsPage
+            key="win-shortcut"
+            t={formatZh as SettingsProps['t']}
+            getSettings={async () => baseSettings}
+            setControlEnabled={async () => baseSettings}
+            revokeAllGlobal={async () => baseSettings}
+          />,
+        )
+      })
+      expect(container.querySelector('header kbd')?.textContent).toBe('Ctrl + Shift + Space')
+    } finally {
+      if (platformDesc !== undefined) Object.defineProperty(window.navigator, 'platform', platformDesc)
+      if (uaDesc !== undefined) Object.defineProperty(window.navigator, 'userAgent', uaDesc)
+    }
   })
 })

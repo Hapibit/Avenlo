@@ -593,6 +593,10 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
   })
 
   const syncEdgePeekSuppression = (): void => {
+    if (dom.menu.open) container.dataset.menuOpen = 'true'
+    else delete container.dataset.menuOpen
+    if (!dom.composer.hidden || !dom.callPanel.hidden) container.dataset.panelOpen = 'true'
+    else delete container.dataset.panelOpen
     const shape = state.current
     const peekActive = edgePeek.isActive()
     edgePeek.setSuppressed(

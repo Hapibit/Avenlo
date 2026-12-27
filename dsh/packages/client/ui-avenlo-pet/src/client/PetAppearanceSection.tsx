@@ -1,5 +1,6 @@
 /** Pet appearance summary, video preview, built-in fallback, Stage-2/custom import, and growth stage controls. */
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -615,7 +616,7 @@ export function usePetAppearanceController({
  * @param props Active pet identity, view, appearance controller, feedback state, and owner callbacks.
  * @returns Growth and appearance import cards.
  */
-export function PetAppearanceSection({
+export const PetAppearanceSection = memo(function PetAppearanceSection({
   petId,
   fieldId,
   data,
@@ -1018,4 +1019,4 @@ export function PetAppearanceSection({
       </div>
     </details>
   </>
-}
+})

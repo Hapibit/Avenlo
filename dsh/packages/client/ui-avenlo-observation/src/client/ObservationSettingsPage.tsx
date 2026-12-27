@@ -41,6 +41,11 @@ function resolveAmbientSceneKey(category: AmbientActivityCategory): ObservationU
   return parsed === undefined ? 'settingsAmbientSceneOther' : AMBIENT_SCENE_KEYS[parsed]
 }
 
+function isApplePlatform(): boolean {
+  return typeof navigator !== 'undefined'
+    && /Mac|iPhone|iPad/iu.test(navigator.platform || navigator.userAgent)
+}
+
 function logOptionalSettingsFallback(signal: AbortSignal, scope: string, error: unknown): void {
   if (signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) return
   console.debug(`[ui-avenlo-observation] ${scope}:`, error)
@@ -311,8 +316,12 @@ export function ObservationSettingsPage({
     settingsResource.refresh()
   }, [settingsResource])
 
-  const groundingEndpointDraft = groundingDraft?.endpoint ?? settings?.groundingEndpoint ?? ''
-  const groundingModelDraft = groundingDraft?.model ?? settings?.groundingModel ?? ''
+  const savedGroundingEndpoint = settings?.groundingEndpoint ?? ''
+  const savedGroundingModel = settings?.groundingModel ?? ''
+  const groundingEndpointDraft = groundingDraft?.endpoint ?? savedGroundingEndpoint
+  const groundingModelDraft = groundingDraft?.model ?? savedGroundingModel
+  const isGroundingDirty = groundingDraft !== null
+    && (groundingDraft.endpoint !== savedGroundingEndpoint || groundingDraft.model !== savedGroundingModel)
 
   const handleToggleCoDrive = useCallback((next: boolean): void => {
     handleUpdateFeatures({ coDriveEnabled: next })
@@ -331,6 +340,11 @@ export function ObservationSettingsPage({
     setFeatureSavedDone(false)
     setGroundingDraft({ endpoint: groundingEndpointDraft, model: e.target.value })
   }, [groundingEndpointDraft])
+
+  const handleDiscardGrounding = useCallback((): void => {
+    setGroundingDraft(null)
+    setFeatureSavedDone(false)
+  }, [])
 
   const handleSaveGrounding = useCallback((): void => {
     handleUpdateFeatures({
@@ -358,7 +372,11 @@ export function ObservationSettingsPage({
         <div className={css.headerText}>
           <h2>{t('settingsPageTitle')}</h2>
         </div>
-        {!loadFailed && <span className={css.shortcut}>{t('settingsShortcutLabel')} <kbd>{t('settingsShortcutKeys')}</kbd></span>}
+        {!loadFailed && (
+          <span className={css.shortcut}>
+            {t('settingsShortcutLabel')} <kbd>{t(isApplePlatform() ? 'settingsShortcutKeysMac' : 'settingsShortcutKeysWin')}</kbd>
+          </span>
+        )}
         {loadFailed && (
           <Button variant="outline" size="sm" onClick={handleRetryLoad} disabled={loading || pendingOp !== null}>
             {t('settingsRetryButton')}
@@ -367,7 +385,7 @@ export function ObservationSettingsPage({
       </header>
 
       {loading && (
-        <p role="status" className={css.notice}>{t('settingsLoading')}</p>
+        <p role="status" className={css.loadingNotice}>{t('settingsLoading')}</p>
       )}
       {loadFailed && (
         <p role="alert" className={css.errorNotice}>{t('settingsLoadFailed')}</p>
@@ -383,9 +401,11 @@ export function ObservationSettingsPage({
               <div className={css.rowMain}>
                 <div className={css.titleGroup}>
                   <h3>{t('settingsControlTitle')}</h3>
-                  <span className={css.statusMeta} data-tone={settings.enableControl ? 'warning' : 'neutral'}>
-                    <span>{settings.enableControl ? t('settingsControlBadgeOn') : t('settingsControlBadgeOff')}</span>
-                  </span>
+                  {settings.enableControl && (
+                    <span className={css.statusMeta} data-tone="warning">
+                      <span>{t('settingsControlBadgeOn')}</span>
+                    </span>
+                  )}
                 </div>
                 <p className={css.description}>{t('settingsControlDesc')}</p>
               </div>
@@ -457,18 +477,18 @@ export function ObservationSettingsPage({
               <div className={css.rowMain}>
                 <div className={css.titleGroup}>
                   <h3>{t('settingsAmbientTitle')}</h3>
-                  <span
-                    className={css.statusMeta}
-                    data-tone={!settings.ambientEnabled ? 'neutral' : settings.ambientPaused ? 'warning' : 'success'}
-                  >
-                    <span>
-                      {!settings.ambientEnabled
-                        ? t('settingsAmbientBadgeOff')
-                        : settings.ambientPaused
+                  {settings.ambientEnabled && (
+                    <span
+                      className={css.statusMeta}
+                      data-tone={settings.ambientPaused ? 'warning' : 'success'}
+                    >
+                      <span>
+                        {settings.ambientPaused
                           ? t('settingsAmbientBadgePaused')
                           : t('settingsAmbientBadgeOn')}
+                      </span>
                     </span>
-                  </span>
+                  )}
                 </div>
                 <p className={css.description}>{t('settingsAmbientDesc')}</p>
                 {settings.ambientEnabled && (
@@ -546,7 +566,7 @@ export function ObservationSettingsPage({
                   <summary>
                     <span>{t('settingsGroundingTitle')}</span>
                     <span className={css.statusMeta}>
-                      {t(groundingDraft !== null ? 'settingsGroundingDraft' : hasGroundingService ? 'settingsGroundingConfigured' : 'settingsGroundingUnconfigured')}
+                      {t(isGroundingDirty ? 'settingsGroundingDraft' : hasGroundingService ? 'settingsGroundingConfigured' : 'settingsGroundingUnconfigured')}
                     </span>
                   </summary>
                   <p className={css.description}>{t('settingsGroundingDesc')}</p>
@@ -584,6 +604,22 @@ export function ObservationSettingsPage({
                     >
                       {t('settingsGroundingSaveButton')}
                     </Button>
+                    {isGroundingDirty && (
+                      <>
+                        <span className={css.statusMeta} role="status" data-avenlo-grounding-draft="">
+                          {t('settingsGroundingDraft')}
+                        </span>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={loading || pendingOp !== null}
+                          data-avenlo-grounding-discard=""
+                          onClick={handleDiscardGrounding}
+                        >
+                          {t('settingsGroundingDiscardButton')}
+                        </Button>
+                      </>
+                    )}
                     {featureSavedDone && (
                       <span role="status" className={css.notice}>{t('settingsGroundingSavedNotice')}</span>
                     )}

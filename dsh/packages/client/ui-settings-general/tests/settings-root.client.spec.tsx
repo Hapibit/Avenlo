@@ -419,13 +419,27 @@ describe('SettingsPanel navigation', () => {
     expect(glyphs[5]).toBe(glyphs[0])
   })
 
-  it('switches the rendered section on nav click', () => {
+  it('switches the rendered section on nav click and scrolls the active tab into view', () => {
     mount()
     openPanel()
-    fireEvent.click(screen.getByRole('button', { name: 'Models' }))
-    expect(screen.getByRole('button', { name: 'Models' }).getAttribute('aria-current')).toBe('true')
+    scrollIntoView.mockClear()
+    const modelsButton = screen.getByRole('button', { name: 'Models' })
+    fireEvent.click(modelsButton)
+    expect(modelsButton.getAttribute('aria-current')).toBe('true')
     expect(screen.getByTestId('section-models')).toBeTruthy()
     expect(screen.queryByTestId('section-general')).toBeNull()
+    expect(scrollIntoView).toHaveBeenLastCalledWith({ block: 'nearest', inline: 'nearest' })
+    expect(scrollIntoView.mock.instances.at(-1)).toBe(modelsButton)
+  })
+
+  it('tolerates environments without Element.prototype.scrollIntoView when switching sections', () => {
+    Reflect.deleteProperty(Element.prototype, 'scrollIntoView')
+    mount()
+    openPanel()
+    expect(() => {
+      fireEvent.click(screen.getByRole('button', { name: 'Agent presets' }))
+    }).not.toThrow()
+    expect(screen.getByTestId('section-agent-presets')).toBeTruthy()
   })
 
   it('mounts onboarding steps in order and transfers ownership only on completion', () => {

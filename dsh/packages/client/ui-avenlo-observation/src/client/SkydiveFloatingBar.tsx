@@ -1,10 +1,10 @@
 /** Voice controls only. Captions are read-only and never become task input. */
-import { useEffect, useRef } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef } from 'react'
 import type * as React from 'react'
 import { createPortal } from 'react-dom'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { NS } from './locales.ts'
-import type { DesktopState } from './skydive-desktop.ts'
+import { quantizeVoiceLevel, type DesktopState, type SkydiveVoiceLevelChannel, type SkydiveVoicePhase } from './skydive-desktop.ts'
 import { VoiceCloud } from './SkydiveCloudGlyph.tsx'
 import css from './SkydiveFloatingBar.module.css'
 
@@ -13,38 +13,119 @@ export type { SkydiveVoicePhase } from './skydive-desktop.ts'
 export interface SkydiveFloatingBarProps extends PropsLocale<typeof NS> {
   readonly enabled: boolean
   readonly state: DesktopState
+  readonly voiceLevelChannel?: SkydiveVoiceLevelChannel | undefined
   readonly onMicrophone: () => void
   readonly onStop: () => void
   readonly onExit: () => void
 }
 
+const SkydiveCloudLeaf = memo(function SkydiveCloudLeaf({
+  voicePhase,
+  fallbackLevel,
+  voiceLevelChannel,
+  title,
+}: {
+  readonly voicePhase: SkydiveVoicePhase
+  readonly fallbackLevel: number
+  readonly voiceLevelChannel?: SkydiveVoiceLevelChannel | undefined
+  readonly title: string
+}): React.JSX.Element {
+  const spanRef = useRef<HTMLSpanElement>(null)
+  const phaseRef = useRef(voicePhase)
+  phaseRef.current = voicePhase
+  const initialLevel = quantizeVoiceLevel(
+    voicePhase,
+    voiceLevelChannel !== undefined ? voiceLevelChannel.get() : fallbackLevel,
+  )
+
+  useEffect(() => {
+    spanRef.current?.style.setProperty('--level', String(initialLevel))
+  }, [initialLevel])
+
+  useEffect(() => {
+    if (voiceLevelChannel === undefined) return
+    return voiceLevelChannel.subscribe((nextRaw) => {
+      const next = quantizeVoiceLevel(phaseRef.current, nextRaw)
+      spanRef.current?.style.setProperty('--level', String(next))
+    })
+  }, [voiceLevelChannel])
+
+  return (
+    <span ref={spanRef} className={css.cloud} aria-hidden="true" title={title}>
+      <VoiceCloud phase={voicePhase} level={initialLevel} voiceLevelChannel={voiceLevelChannel} />
+    </span>
+  )
+})
+
 /** Keep the call, mute and task states independent when rendering the web fallback. */
-export function SkydiveFloatingBar({
-  enabled, state, onMicrophone, onStop, onExit, t,
+export const SkydiveFloatingBar = memo(function SkydiveFloatingBar({
+  enabled, state, voiceLevelChannel, onMicrophone, onStop, onExit, t,
 }: SkydiveFloatingBarProps): React.JSX.Element | null {
   const pillRef = useRef<HTMLDivElement>(null)
   const offsetRef = useRef({ x: 0, y: 0 })
   const pendingOffsetRef = useRef<{ x: number; y: number } | null>(null)
   const dragRafRef = useRef(0)
   const origin = useRef<{ x: number; y: number; width: number; pointerId: number } | null>(null)
-  const applyOffset = (next: { x: number; y: number }): void => {
+  const applyOffset = useCallback((next: { x: number; y: number }): void => {
     offsetRef.current = next
     const el = pillRef.current
     if (!el) return
     el.style.setProperty('--dx', `${next.x}px`)
     el.style.setProperty('--dy', `${next.y}px`)
-  }
-  const flushDrag = (): void => {
+  }, [])
+  const flushDrag = useCallback((): void => {
     dragRafRef.current = 0
     const next = pendingOffsetRef.current
     if (!next) return
     pendingOffsetRef.current = null
     applyOffset(next)
-  }
+  }, [applyOffset])
   useEffect(() => () => {
     if (dragRafRef.current) cancelAnimationFrame(dragRafRef.current)
     dragRafRef.current = 0
   }, [])
+  const pillStyle = useMemo(
+    () => (enabled ? { '--dx': `${offsetRef.current.x}px`, '--dy': `${offsetRef.current.y}px` } as React.CSSProperties : undefined),
+    [enabled],
+  )
+  const startDrag = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || (event.target instanceof Element && event.target.closest('button'))) return
+    const rect = event.currentTarget.getBoundingClientRect()
+    origin.current = {
+      x: event.clientX - rect.left - rect.width / 2,
+      y: event.clientY - rect.top,
+      width: rect.width,
+      pointerId: event.pointerId,
+    }
+    event.currentTarget.setPointerCapture(event.pointerId)
+  }, [])
+  const drag = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    const from = origin.current
+    if (!from || from.pointerId !== event.pointerId) return
+    const limit = Math.max(0, (window.innerWidth - from.width) / 2 - 10)
+    pendingOffsetRef.current = {
+      x: Math.round(Math.max(-limit, Math.min(limit, event.clientX - from.x - window.innerWidth / 2))),
+      y: Math.round(Math.max(0, Math.min(window.innerHeight - 116, event.clientY - from.y - 8))),
+    }
+    if (!dragRafRef.current) dragRafRef.current = requestAnimationFrame(flushDrag)
+  }, [flushDrag])
+  const resetDrag = useCallback(() => {
+    if (dragRafRef.current) {
+      cancelAnimationFrame(dragRafRef.current)
+      dragRafRef.current = 0
+    }
+    if (pendingOffsetRef.current) flushDrag()
+    origin.current = null
+  }, [flushDrag])
+  const handleDoubleClick = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
+    if (event.target instanceof Element && event.target.closest('button')) return
+    if (dragRafRef.current) {
+      cancelAnimationFrame(dragRafRef.current)
+      dragRafRef.current = 0
+    }
+    pendingOffsetRef.current = null
+    applyOffset({ x: 0, y: 0 })
+  }, [applyOffset])
   if (!enabled || typeof document === 'undefined') return null
 
   const { voicePhase, running, controlling, questionPending, voiceLevel, feedback, feedbackKind, busy } = state
@@ -68,57 +149,19 @@ export function SkydiveFloatingBar({
           : undefined
   const phaseTitle = mediaLabel === undefined ? phase : `${phase} · ${mediaLabel}`
   const caption = !busy && !questionPending && !offline && !muted && feedbackKind !== 'error' ? state.caption : undefined
-  const rawLevel = voicePhase === 'listening' || voicePhase === 'speaking' ? voiceLevel : 0
-  const level = Number.isFinite(rawLevel) ? Math.round(Math.min(1, Math.max(0, rawLevel)) * 100) / 100 : 0
-  const style = { '--dx': `${offsetRef.current.x}px`, '--dy': `${offsetRef.current.y}px`, '--level': level } as React.CSSProperties
-
-  const startDrag = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0 || (event.target instanceof Element && event.target.closest('button'))) return
-    const rect = event.currentTarget.getBoundingClientRect()
-    origin.current = {
-      x: event.clientX - rect.left - rect.width / 2,
-      y: event.clientY - rect.top,
-      width: rect.width,
-      pointerId: event.pointerId,
-    }
-    event.currentTarget.setPointerCapture(event.pointerId)
-  }
-  const drag = (event: React.PointerEvent<HTMLDivElement>) => {
-    const from = origin.current
-    if (!from || from.pointerId !== event.pointerId) return
-    const limit = Math.max(0, (window.innerWidth - from.width) / 2 - 10)
-    pendingOffsetRef.current = {
-      x: Math.round(Math.max(-limit, Math.min(limit, event.clientX - from.x - window.innerWidth / 2))),
-      y: Math.round(Math.max(0, Math.min(window.innerHeight - 116, event.clientY - from.y - 8))),
-    }
-    if (!dragRafRef.current) dragRafRef.current = requestAnimationFrame(flushDrag)
-  }
-  const resetDrag = () => {
-    if (dragRafRef.current) {
-      cancelAnimationFrame(dragRafRef.current)
-      dragRafRef.current = 0
-    }
-    if (pendingOffsetRef.current) flushDrag()
-    origin.current = null
-  }
 
   return createPortal(
-    <div ref={pillRef} className={css.pill} style={style} role="region" aria-label={t('skydiveBarAria')}
+    <div ref={pillRef} className={css.pill} style={pillStyle} role="region" aria-label={t('skydiveBarAria')}
       data-avenlo-skydive-bar="" data-voice-phase={voicePhase} data-media-state={state.mediaState}
       onPointerDown={startDrag} onPointerMove={drag} onPointerUp={resetDrag}
       onPointerCancel={resetDrag} onLostPointerCapture={resetDrag}
-      onDoubleClick={(event) => {
-        if (event.target instanceof Element && event.target.closest('button')) return
-        if (dragRafRef.current) {
-          cancelAnimationFrame(dragRafRef.current)
-          dragRafRef.current = 0
-        }
-        pendingOffsetRef.current = null
-        applyOffset({ x: 0, y: 0 })
-      }}>
-      <span className={css.cloud} aria-hidden="true" title={t('skydiveMoveBar')}>
-        <VoiceCloud phase={voicePhase} level={level} />
-      </span>
+      onDoubleClick={handleDoubleClick}>
+      <SkydiveCloudLeaf
+        voicePhase={voicePhase}
+        fallbackLevel={voiceLevel}
+        voiceLevelChannel={voiceLevelChannel}
+        title={t('skydiveMoveBar')}
+      />
       <div className={css.controls}>
         <span className={css.phase} role="status" title={phaseTitle}>{phase}</span>
         <button type="button" data-avenlo-skydive-primary="" title={micLabel} aria-label={micLabel}
@@ -155,4 +198,4 @@ export function SkydiveFloatingBar({
     </div>,
     document.body,
   )
-}
+})

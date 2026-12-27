@@ -589,4 +589,122 @@ describe('UI, polarity, layout and copy regressions', () => {
     expect(zhArchitectBtn.getAttribute('aria-pressed')).toBe('true')
     view.unmount()
   })
+
+  it('auto-expands the growth/vitals overview panel on desktop viewports (>= 640px) while keeping mobile collapsed', () => {
+    const originalMatchMedia = window.matchMedia
+    try {
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        writable: true,
+        value: vi.fn((query: string) => ({
+          matches: query === '(min-width: 640px)',
+          media: query,
+          onchange: null,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+          addListener: vi.fn(),
+          removeListener: vi.fn(),
+          dispatchEvent: vi.fn(),
+        })),
+      })
+
+      const desktopView = render(<CompanionLifeHero t={t} persona={basePersona} current={baseCurrent} />)
+      const growthBtn = screen.getByRole('button', { name: zh.heroGrowthProgressSummary })
+      expect(growthBtn.getAttribute('aria-expanded')).toBe('true')
+      expect(screen.getByRole('meter', { name: '饱腹度' })).toBeTruthy()
+      expect(desktopView.container.querySelector('[data-expanded="true"]')).not.toBeNull()
+      desktopView.unmount()
+
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        writable: true,
+        value: vi.fn((query: string) => ({
+          matches: false,
+          media: query,
+          onchange: null,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+          addListener: vi.fn(),
+          removeListener: vi.fn(),
+          dispatchEvent: vi.fn(),
+        })),
+      })
+
+      const mobileView = render(<CompanionLifeHero t={t} persona={basePersona} current={baseCurrent} />)
+      expect(screen.getByRole('button', { name: zh.heroGrowthProgressSummary }).getAttribute('aria-expanded')).toBe('false')
+      expect(mobileView.container.querySelector('[data-expanded="false"]')).not.toBeNull()
+      mobileView.unmount()
+    } finally {
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        writable: true,
+        value: originalMatchMedia,
+      })
+    }
+  })
+
+  it('wraps CJK ambient location segments in nowrap spans and locks mobile/desktop hero polish CSS contracts', () => {
+    const view = render(
+      <CompanionLifeHero
+        t={t}
+        persona={basePersona}
+        current={baseCurrent}
+        initialSnapshot={{
+          name: '大肥鱼',
+          silent: false,
+          moodLabel: '平静',
+          vitals: { hunger: 45, thirst: 29, sleepiness: 22, label: '状态平稳' },
+          ambientNow: {
+            simulated: true,
+            activity: '晚间充电',
+            location: '阳台绿植角',
+            start: '20:00',
+            end: '22:00',
+            resting: 'awake',
+            duePromises: [],
+            timeline: [],
+            summary: '晚间充电 · 阳台绿植角',
+          },
+          relationship: {
+            stageId: 'acquaintance',
+            stageLabel: '初识',
+            toneHint: '',
+            score: 10,
+            progressPercent: 12,
+            companionDays: 1,
+            promisesKept: 0,
+            milestones: [],
+          },
+          autoScheduleEnabled: false,
+          diaryHour: 23,
+          vibePreset: 'normal-buddy',
+        }}
+      />,
+    )
+    const activity = view.container.querySelector<HTMLElement>('p[class*="activity"]')!
+    expect(activity.textContent).toBe('晚间充电 · 阳台绿植角')
+    const seg = activity.querySelector<HTMLElement>('span[class*="ambientSeg"]')
+    expect(seg?.textContent).toBe('· 阳台绿植角')
+    view.unmount()
+
+    const srcDir = resolve(__dirname, '../src/client')
+    const entryCss = readFileSync(resolve(srcDir, 'MemoryEntry.module.css'), 'utf8')
+    const heroCss = readFileSync(resolve(srcDir, 'CompanionLifeHero.module.css'), 'utf8')
+    const lifestyleCss = readFileSync(resolve(srcDir, 'LifestylePanels.module.css'), 'utf8')
+
+    expect(entryCss).toContain('.homeNavBar .homeHeaderActions > button { min-height: 40px; }')
+    expect(entryCss).toContain('.homeNavBar .homeHeaderActions .refreshButton { width: 40px; height: 40px; padding: 0; }')
+    expect(entryCss).toMatch(
+      /\.homeTabs\.studioTabs\s*\{[^}]*gap:\s*14px;[^}]*padding-inline-end:\s*20px;[^}]*mask-image:\s*linear-gradient/su,
+    )
+    expect(lifestyleCss).toContain(
+      '.meter[data-percent] { grid-template-columns: max-content minmax(0, 1fr) 4.2ch; gap: 10px; font-size: 13px; }',
+    )
+    expect(heroCss).toContain('.details .growthSummary > svg { display: none; }')
+    expect(heroCss).toContain('.vitalsCompact { gap: 8px 36px; }')
+    expect(heroCss).toContain('.milestoneStrip { grid-template-columns: repeat(4, minmax(0, 1fr)); }')
+    expect(heroCss).toContain('.milestoneChip[data-achieved="false"] { color: var(--dsw-alias-label-tertiary); }')
+    expect(heroCss).toContain('.ambientSeg { white-space: nowrap; }')
+    expect(heroCss).toMatch(/\.nameRow \.mood\s*\{[^}]*text-decoration:\s*none;[^}]*border-bottom:\s*0;[^}]*box-shadow:\s*none;/su)
+  })
 })

@@ -4360,9 +4360,9 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     slotInject: '',
     declaredBy: 'an entry in \'root\' (client-ui-layout), so it exists while that entry is mounted',
     occupants: [
-      'client-ui-avenlo-graph GraphPanel',
+      'client-ui-avenlo-graph GraphPanelEntry',
       'client-ui-avenlo-memory CompanionPage',
-      'client-ui-avenlo-memory TokenUsagePage',
+      'client-ui-avenlo-memory LazyTokenUsagePage',
       'client-ui-conversation ConversationPanel key \'conversation\'',
       'client-ui-plugin-manager PluginManagerPage',
       'client-ui-schedule TaskManagerPage',
@@ -6274,7 +6274,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
       'client-remote-connection RemoteConnectionSettings id \'remote-connection\'',
       'client-ui-agent-preset AgentPresetSection id \'agent-presets\'',
       'client-ui-avenlo-knowledge KnowledgeSettings id \'avenlo-knowledge\'',
-      'client-ui-avenlo-memory MemorySettingsPage id \'avenlo-memory\'',
+      'client-ui-avenlo-memory LazyMemorySettingsPage id \'avenlo-memory\'',
       'client-ui-avenlo-observation ObservationSettingsPage',
       'client-ui-avenlo-pet PetPage',
       'client-ui-settings-account AccountSection id \'account\'',
@@ -7051,7 +7051,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     slotInject: 'SidebarRightTabInjected',
     declaredBy: 'an entry in \'rightbar.session\' (client-ui-sidebar-right), so it exists while that entry is mounted',
     occupants: [
-      'client-ui-avenlo-graph GraphTab',
+      'client-ui-avenlo-graph GraphTabEntry',
       'client-ui-avenlo-graph ExecutionGraphTab',
       'client-ui-deliverables ReviewTab',
       'client-ui-plan PlanPreview',
@@ -8687,6 +8687,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     declaredBy: 'an entry in \'conversation.chat.node\' (client-ui-tool), so it exists while that entry is mounted',
     occupants: [
       'client-ui-avenlo-explain ExplainToolRow',
+      'client-ui-avenlo-explain ReadonlyPtcToolCard',
       'client-ui-deliverables PresentRow key \'present\'',
       'client-ui-skill SkillRow key \'skill\'',
       'client-ui-tool AskQuestionRow key \'ask_user_question\'',

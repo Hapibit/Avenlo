@@ -146,7 +146,9 @@ describe('Companion multi-nickname pool and Memory HCI upgrades', () => {
         }}
       />,
     )
-    expect(screen.getByText('已按 2 条记忆与习惯参考回答')).toBeTruthy()
+    const summaryTrigger = screen.getByRole('button', { name: '已按 2 条记忆与习惯参考回答' })
+    expect(summaryTrigger.getAttribute('aria-expanded')).toBe('false')
+    fireEvent.click(summaryTrigger)
     expect(screen.getByText('项目统一使用 pnpm')).toBeTruthy()
     expect(screen.queryByText(/CODE_DRIFTED/u)).toBeNull()
 

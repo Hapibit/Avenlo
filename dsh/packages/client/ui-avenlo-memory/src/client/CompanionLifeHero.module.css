@@ -47,7 +47,6 @@
 .identityHeader:has(.portrait[data-ready="true"]) {
   padding-block: 10px;
   padding-inline-start: 12px;
-  background: radial-gradient(ellipse 26% 105% at 10% 64%, color-mix(in srgb, var(--dsw-alias-state-business-primary) 8%, transparent), transparent);
 }
 .today .heroActionFeedback {
   margin: 6px 0 0;
@@ -77,7 +76,6 @@
 .briefingTitleGroup,
 .studyReviewStrip,
 .rhythmHeader,
-.milestoneStrip,
 .mindCompactRow,
 .mindTitleGroup,
 .mindHeader,
@@ -88,6 +86,7 @@
   flex-wrap: wrap;
   gap: 4px 12px;
 }
+.nameRow { align-items: baseline; }
 
 .lifeHero .companionHeading {
   text-decoration: none;
@@ -126,11 +125,15 @@
   line-height: 1.4;
   color: color-mix(in srgb, var(--avenlo-hue-mint) 58%, var(--dsw-alias-label-primary));
   font-weight: 500;
+  text-decoration: none;
+  border-bottom: 0;
+  box-shadow: none;
 }
 .statusLine[data-state="silent"] .mood { color: var(--dsw-alias-label-secondary); }
 .statusLine p { margin: 0; line-height: 1.6; text-wrap: pretty; }
 .statusLine .activity { margin-top: 9px; font-size: 16px; }
-.statusLine :is(.moodReasonLine, .recentReaction) { margin-top: 3px; color: var(--dsw-alias-label-secondary); font-size: 14px; }
+.ambientSeg { white-space: nowrap; }
+.statusLine :is(.moodReasonLine, .recentReaction) { margin-top: 3px; color: var(--dsw-alias-label-secondary); font-size: 14px; text-wrap: balance; }
 .schedulerStatusRow {
   margin-top: 2px;
   min-width: 0;
@@ -157,19 +160,25 @@
   min-height: 80px;
   height: auto;
   padding: 10px 6px;
+  border: 0.5px solid color-mix(in srgb, var(--action-color) 32%, var(--dsw-alias-border-l2));
   border-radius: var(--dsw-radius-md);
-  background: color-mix(in srgb, var(--action-color) 7%, transparent);
+  background: var(--dsw-alias-bg-layer-2);
   font-size: 14px;
   color: var(--dsw-alias-label-primary);
   line-height: 1.4;
   text-align: center;
+  transition: background-color 140ms ease, border-color 140ms ease;
 }
 .heroBtnIcon { flex: none; width: 23px; height: 23px; color: var(--action-color); }
 .heroActionButtons .heroActionBtn:is(:active, [aria-busy="true"]) {
-  background: color-mix(in srgb, var(--action-color) 18%, transparent);
+  background: color-mix(in srgb, var(--action-color) 20%, var(--dsw-alias-bg-layer-2));
+  border-color: color-mix(in srgb, var(--action-color) 56%, var(--dsw-alias-border-l2));
 }
 @media (hover: hover) {
-  .heroActionButtons .heroActionBtn:hover:enabled { background: color-mix(in srgb, var(--action-color) 13%, transparent); }
+  .heroActionButtons .heroActionBtn:hover:enabled {
+    background: color-mix(in srgb, var(--action-color) 14%, var(--dsw-alias-bg-layer-2));
+    border-color: color-mix(in srgb, var(--action-color) 48%, var(--dsw-alias-border-l2));
+  }
 }
 
 .lifeHero :is(.heroInlineLinkBtn, .consolidateBtn,
@@ -269,28 +278,6 @@
 .lifeHero .growthSummary[aria-expanded="true"] { color: var(--dsw-alias-link); }
 .lifeHero .growthSummary > svg { order: 1; }
 .details .growthSummary + [aria-hidden="false"] { padding: 4px 10px 10px; }
-@container (min-width: 640px) {
-  .details { display: flex; flex-wrap: wrap; padding: 6px; }
-  .details > .growthDetails,
-  .details > [data-open],
-  .growthDetails > [data-open] { display: contents; }
-  .details .growthSummary {
-    flex: 1 1 0;
-    min-width: 0;
-    min-height: 42px;
-    margin: 0;
-    padding-inline: 8px;
-    justify-content: center;
-    text-align: center;
-  }
-  .details .growthSummary[aria-expanded="true"] { background: color-mix(in srgb, currentColor 7%, transparent); }
-  .details .growthSummary + [aria-hidden] { flex: 0 0 100%; min-width: 0; box-sizing: border-box; order: 1; }
-  .details .growthSummary + [aria-hidden="false"] {
-    border-top: 0.5px solid var(--dsw-alias-border-l1);
-    margin-top: 6px;
-    padding: 8px 18px;
-  }
-}
 
 .vitalsCompact { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 24px; padding-block: 8px; }
 .mindEmpty { color: var(--dsw-alias-label-secondary); }
@@ -300,9 +287,19 @@
 .arcFill { display: block; height: 100%; transform-origin: left; background: var(--avenlo-hue-blush); }
 .arcBox { display: grid; gap: 6px; padding-block: 12px; }
 
-.milestoneStrip,
+.milestoneStrip {
+  margin-top: 6px;
+  padding: 10px 0;
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 16px;
+}
+
 .mindList { padding-bottom: 10px; }
 
+.milestoneChip { display: flex; align-items: baseline; gap: 5px; }
+.milestoneChip[data-achieved="false"] { color: var(--dsw-alias-label-tertiary); }
 .milestoneChip[data-achieved="true"],
 .rhythmSlot[aria-current="time"] { color: var(--dsw-alias-label-primary); font-weight: 500; }
 
@@ -360,6 +357,45 @@
   .lifeHero .briefingCheckBtn:hover .briefingCheckRing { border-color: var(--dsw-alias-link); }
 }
 
+@container (min-width: 640px) {
+  .details {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 0 6px;
+    padding: 6px;
+    width: fit-content;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+  .details[data-expanded="true"] { width: 100%; }
+  .details > .growthDetails,
+  .details > [data-open],
+  .growthDetails > [data-open] { display: contents; }
+  .details .growthSummary {
+    flex: 0 0 auto;
+    width: auto;
+    min-width: 0;
+    min-height: 40px;
+    margin: 0;
+    padding-inline: 14px;
+    justify-content: center;
+    text-align: center;
+    border-radius: var(--dsw-radius-md);
+  }
+  .details .growthSummary[aria-expanded="true"] { background: color-mix(in srgb, currentColor 7%, transparent); }
+  .details .growthSummary > svg { display: none; }
+  .details .growthSummary + [aria-hidden] { flex: 0 0 100%; min-width: 0; box-sizing: border-box; order: 1; }
+  .details[data-expanded="false"] .growthSummary + [aria-hidden="true"] { display: none; }
+  .details .growthSummary + [aria-hidden="false"] {
+    border-top: 0.5px solid var(--dsw-alias-border-l1);
+    margin-top: 6px;
+    padding: 8px 18px;
+  }
+  .vitalsCompact { gap: 8px 36px; }
+  .milestoneStrip { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+
 @container (max-width: 640px) {
   .settingRow,
   .vitalsCompact { grid-template-columns: minmax(0, 1fr); }
@@ -373,16 +409,13 @@
 
 @container (max-width: 724px) {
   .identityHeader { flex-wrap: wrap; gap: 12px; }
-  .identityHeader:has(.portrait[data-ready="true"]) {
-    padding: 12px 18px 18px;
-    background: radial-gradient(ellipse 54% 72% at 14% 30%, color-mix(in srgb, var(--dsw-alias-state-business-primary) 8%, transparent), transparent);
-  }
-  .portrait { width: clamp(108px, 31cqi, 150px); }
+  .identityHeader:has(.portrait[data-ready="true"]) { padding: 12px 18px 18px; }
+  .portrait { width: clamp(88px, 25cqi, 136px); }
   .heroActionButtons { width: 100%; }
   .heroActionButtons .heroActionBtn { flex-direction: row; min-height: 46px; }
   .heroBtnIcon { width: 18px; height: 18px; }
   .statusLine .activity { font-size: 15px; margin-top: 6px; }
-  .statusLine :is(.moodReasonLine, .recentReaction) { font-size: 13px; }
+  .statusLine :is(.moodReasonLine, .recentReaction) { font-size: 12px; text-wrap: balance; }
 }
 @container (max-width: 639px) {
   .lifeHero .growthSummary { margin: 0; padding-inline: 6px; justify-content: space-between; }

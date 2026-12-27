@@ -234,6 +234,26 @@
 .groupCount { color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1.4; font-variant-numeric: tabular-nums; }
 .list { list-style: none; margin: 0; padding: 0; }
 
+.virtualScroll {
+  max-height: min(560px, 65dvh);
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
+  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
+}
+
+.virtualList {
+  display: block;
+  position: relative;
+  width: 100%;
+}
+
+.virtualRow {
+  box-sizing: border-box;
+  margin-inline: 0;
+}
+
 .row {
   display: flex;
   align-items: flex-start;

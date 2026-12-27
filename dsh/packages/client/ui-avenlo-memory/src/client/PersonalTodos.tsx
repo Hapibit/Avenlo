@@ -1,7 +1,7 @@
 /** 个人待办界面，记录和写入均由桌宠 Host 持有。 */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Checkbox, IconChecklistOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import { isImeComposing } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
+import { isImeComposing, useAvenloVirtualizer } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import { detectDiaryLocale, translateDiary } from './companion-diary-locales.ts'
 import type { MemoryKey } from './locales.ts'
 import type { MemoryChangeSubscription, PersonalTodo, PersonalTodoActions } from './types.ts'
@@ -49,8 +49,15 @@ export function sortPendingTodos(items: readonly PersonalTodo[], nowMs: number =
   })
 }
 
-function TodoRow({
-  item, t, busy, editing, overdue, confirmingDelete, onToggle, onEdit, onRequestRemove, onCancelRemove, onConfirmRemove,
+const EMPTY_KEEP_MOUNTED_INDICES: readonly number[] = []
+const TODO_VIRTUAL_THRESHOLD = 40
+const TODO_ESTIMATED_ROW_HEIGHT = 48
+const TODO_VIRTUAL_OVERSCAN = 8
+const TODO_INITIAL_VIEWPORT_HEIGHT = 600
+
+const TodoRow = memo(function TodoRow({
+  item, t, busy, editing, overdue, confirmingDelete, virtualTop, virtualIndex, measureElement,
+  onToggle, onEdit, onRequestRemove, onCancelRemove, onConfirmRemove,
 }: {
   item: PersonalTodo
   t: Translate
@@ -58,6 +65,9 @@ function TodoRow({
   editing: boolean
   overdue: boolean
   confirmingDelete: boolean
+  virtualTop?: number | undefined
+  virtualIndex?: number | undefined
+  measureElement?: ((node: Element | null) => void) | undefined
   onToggle: (item: PersonalTodo, done: boolean) => void
   onEdit: (item: PersonalTodo) => void
   onRequestRemove: (id: string) => void
@@ -68,11 +78,25 @@ function TodoRow({
   const handleEdit = useCallback(() => { onEdit(item) }, [item, onEdit])
   const handleRequestRemove = useCallback(() => { onRequestRemove(item.id) }, [item.id, onRequestRemove])
   const handleConfirmRemove = useCallback(() => { onConfirmRemove(item) }, [item, onConfirmRemove])
+  const virtualStyle = useMemo(
+    () => (virtualTop === undefined
+      ? undefined
+      : { position: 'absolute' as const, top: 0, left: 0, width: '100%', transform: `translateY(${String(virtualTop)}px)` }),
+    [virtualTop],
+  )
   const dueAt = item.dueAt
   const due = dueAt === null ? null : new Date(dueAt).toLocaleString()
   const dueLabel = t('todoDue')
   const dueText = due === null ? null : (/[\u4e00-\u9fff]/.test(dueLabel) ? `${dueLabel}：${due}` : `${dueLabel}: ${due}`)
-  return <li className={css.row} data-done={item.done} data-editing={editing} data-overdue={overdue ? 'true' : undefined}>
+  return <li
+    ref={measureElement}
+    data-index={virtualIndex}
+    style={virtualStyle}
+    className={virtualTop === undefined ? css.row : `${css.row} ${css.virtualRow}`}
+    data-done={item.done}
+    data-editing={editing}
+    data-overdue={overdue ? 'true' : undefined}
+  >
     <Checkbox
       className={css.check}
       checked={item.done}
@@ -101,11 +125,12 @@ function TodoRow({
       </div>
     </div>
   </li>
-}
+})
 
 /** @param props 待办 Host 回调与页面可见状态。 @returns 同一份个人待办的用户界面。 */
 export function PersonalTodos({ active, t, actions, refreshKey, subscribeChanges }: Props) {
   const [items, setItems] = useState<readonly PersonalTodo[]>([])
+  const [nowMs, setNowMs] = useState(() => Date.now())
   const [state, setState] = useState<'loading' | 'ready' | 'unavailable' | 'error'>('loading')
   const [text, setText] = useState(''), [due, setDue] = useState(''), [editing, setEditing] = useState<string | null>(null)
   const [duePickerOpen, setDuePickerOpen] = useState(false)
@@ -127,6 +152,7 @@ export function PersonalTodos({ active, t, actions, refreshKey, subscribeChanges
 
   const applyLoadedList = useCallback((value: readonly PersonalTodo[]) => {
     setItems(value)
+    setNowMs(Date.now())
     setState('ready')
     const currentEditing = editingRef.current
     if (currentEditing !== null) {
@@ -265,22 +291,100 @@ export function PersonalTodos({ active, t, actions, refreshKey, subscribeChanges
     setDuePickerOpen(false)
     setWriteError(null)
   }, [])
+  useEffect(() => {
+    if (!active) return
+    const timer = setInterval(() => {
+      if (!document.hidden) setNowMs(Date.now())
+    }, 60_000)
+    return () => { clearInterval(timer) }
+  }, [active])
+  const diaryLocale = useMemo(() => detectDiaryLocale(t('close')), [t])
+  const pending = useMemo(
+    () => sortPendingTodos(items.filter(item => !item.done), nowMs),
+    [items, nowMs],
+  )
+  const overdueCount = useMemo(
+    () => pending.filter(item => item.dueAt !== null && item.dueAt < nowMs).length,
+    [pending, nowMs],
+  )
+  const done = useMemo(() => items.filter(item => item.done), [items])
+  const pendingScrollRef = useRef<HTMLDivElement | null>(null)
+  const doneScrollRef = useRef<HTMLDivElement | null>(null)
+  const getPendingScrollElement = useCallback(() => pendingScrollRef.current, [])
+  const getDoneScrollElement = useCallback(() => doneScrollRef.current, [])
+  const estimateTodoSize = useCallback(() => TODO_ESTIMATED_ROW_HEIGHT, [])
+  const pendingKeepMounted = useMemo(() => {
+    if (editing === null && confirmDeleteId === null) return EMPTY_KEEP_MOUNTED_INDICES
+    const indices: number[] = []
+    if (editing !== null) {
+      const idx = pending.findIndex(item => item.id === editing)
+      if (idx >= 0) indices.push(idx)
+    }
+    if (confirmDeleteId !== null && confirmDeleteId !== editing) {
+      const idx = pending.findIndex(item => item.id === confirmDeleteId)
+      if (idx >= 0) indices.push(idx)
+    }
+    return indices.length === 0 ? EMPTY_KEEP_MOUNTED_INDICES : indices
+  }, [pending, editing, confirmDeleteId])
+  const doneKeepMounted = useMemo(() => {
+    if (editing === null && confirmDeleteId === null) return EMPTY_KEEP_MOUNTED_INDICES
+    const indices: number[] = []
+    if (editing !== null) {
+      const idx = done.findIndex(item => item.id === editing)
+      if (idx >= 0) indices.push(idx)
+    }
+    if (confirmDeleteId !== null && confirmDeleteId !== editing) {
+      const idx = done.findIndex(item => item.id === confirmDeleteId)
+      if (idx >= 0) indices.push(idx)
+    }
+    return indices.length === 0 ? EMPTY_KEEP_MOUNTED_INDICES : indices
+  }, [done, editing, confirmDeleteId])
+  const pendingVirtual = useAvenloVirtualizer({
+    count: pending.length,
+    getScrollElement: getPendingScrollElement,
+    estimateSize: estimateTodoSize,
+    threshold: TODO_VIRTUAL_THRESHOLD,
+    overscan: TODO_VIRTUAL_OVERSCAN,
+    initialViewportHeight: TODO_INITIAL_VIEWPORT_HEIGHT,
+    keepMountedIndices: pendingKeepMounted,
+  })
+  const doneVirtual = useAvenloVirtualizer({
+    count: done.length,
+    getScrollElement: getDoneScrollElement,
+    estimateSize: estimateTodoSize,
+    threshold: TODO_VIRTUAL_THRESHOLD,
+    overscan: TODO_VIRTUAL_OVERSCAN,
+    initialViewportHeight: TODO_INITIAL_VIEWPORT_HEIGHT,
+    keepMountedIndices: doneKeepMounted,
+  })
+  const measurePendingElement = useCallback((node: Element | null): void => {
+    if (node !== null && node.getBoundingClientRect().height <= 0) return
+    pendingVirtual.measureElement(node)
+  }, [pendingVirtual.measureElement])
+  const measureDoneElement = useCallback((node: Element | null): void => {
+    if (node !== null && node.getBoundingClientRect().height <= 0) return
+    doneVirtual.measureElement(node)
+  }, [doneVirtual.measureElement])
   if (!active) return null
   if (state === 'unavailable') return <section className={css.card}><p role="status" className={css.status}>{t('todoUnavailable')}</p></section>
-  const nowMs = Date.now()
-  const diaryLocale = detectDiaryLocale(t('close'))
-  const pending = sortPendingTodos(items.filter(item => !item.done), nowMs)
-  const overdueCount = pending.filter(item => item.dueAt !== null && item.dueAt < nowMs).length
-  const done = items.filter(item => item.done)
-  const row = (item: PersonalTodo) => (
+  const rowBusy = busy || state !== 'ready'
+  const renderRow = (
+    item: PersonalTodo,
+    virtualTop?: number,
+    virtualIndex?: number,
+    measureElement?: (node: Element | null) => void,
+  ) => (
     <TodoRow
       key={item.id}
       item={item}
       t={t}
-      busy={busy || state !== 'ready'}
+      busy={rowBusy}
       editing={editing === item.id}
       overdue={!item.done && item.dueAt !== null && item.dueAt < nowMs}
       confirmingDelete={confirmDeleteId === item.id}
+      virtualTop={virtualTop}
+      virtualIndex={virtualIndex}
+      measureElement={measureElement}
       onToggle={handleToggleTodo}
       onEdit={handleEditTodo}
       onRequestRemove={handleRequestRemove}
@@ -382,11 +486,41 @@ export function PersonalTodos({ active, t, actions, refreshKey, subscribeChanges
         </span>
         <span className={css.groupCount}>{pending.length}</span>
       </div>
-      <ul className={css.list}>{pending.map(row)}</ul>
+      {pendingVirtual.enabled ? (
+        <div ref={pendingScrollRef} className={css.virtualScroll} data-avenlo-virtual-list="pending">
+          <ul
+            className={`${css.list} ${css.virtualList}`}
+            style={{ height: pendingVirtual.totalSize, position: 'relative' }}
+          >
+            {pendingVirtual.virtualItems.map((vItem) => {
+              const item = pending[vItem.index]
+              if (item === undefined) return null
+              return renderRow(item, vItem.start, vItem.index, measurePendingElement)
+            })}
+          </ul>
+        </div>
+      ) : (
+        <ul className={css.list}>{pending.map(item => renderRow(item))}</ul>
+      )}
     </section>}
     {done.length > 0 && <section className={css.group} aria-label={t('lifeDone')}>
       <div className={css.groupHeader}><span className={css.groupLabel}>{t('lifeDone')}</span><span className={css.groupCount}>{done.length}</span></div>
-      <ul className={css.list}>{done.map(row)}</ul>
+      {doneVirtual.enabled ? (
+        <div ref={doneScrollRef} className={css.virtualScroll} data-avenlo-virtual-list="done">
+          <ul
+            className={`${css.list} ${css.virtualList}`}
+            style={{ height: doneVirtual.totalSize, position: 'relative' }}
+          >
+            {doneVirtual.virtualItems.map((vItem) => {
+              const item = done[vItem.index]
+              if (item === undefined) return null
+              return renderRow(item, vItem.start, vItem.index, measureDoneElement)
+            })}
+          </ul>
+        </div>
+      ) : (
+        <ul className={css.list}>{done.map(item => renderRow(item))}</ul>
+      )}
     </section>}
   </section>
 }

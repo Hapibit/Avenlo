@@ -11,19 +11,24 @@ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots/client'
+import { createElement, lazy, Suspense, type ComponentProps, type JSX } from 'react'
 import { ExecutionGraphButton, type ExecutionGraphButtonInjected } from './ExecutionGraphButton.tsx'
 import { ExecutionGraphTab, type ExecutionGraphTabInjected } from './ExecutionGraphTab.tsx'
 import { GraphButton, type GraphButtonInjected } from './GraphButton.tsx'
 import { GraphIcon } from './GraphIcon.tsx'
 import { GraphSelectionChip } from './GraphSelectionChip.tsx'
+import { GRAPH_TOOLVIEW_REGISTRATIONS } from './graph-toolviews.tsx'
 import { HotInjectDock, type HotInjectDockInjected } from './HotInjectDock.tsx'
-import { setEdgeViewLabels } from './GraphEdgeView.tsx'
-import { setFrameViewLabels } from './GraphFrameView.tsx'
-import { setNodeViewLabels } from './GraphNodeView.tsx'
-import { GraphPanel } from './GraphPanel.tsx'
+import type { GraphPanel as GraphPanelComponent } from './GraphPanel.tsx'
 import type { GraphSelectionRemote } from './selection-remote.ts'
 import { sendToSession, setSessionDrafter, setSessionSender } from './session-send.ts'
-import { GraphTab } from './GraphTab.tsx'
+import type { GraphTab as GraphTabComponent } from './GraphTab.tsx'
+import {
+  setEdgeViewLabels,
+  setFrameViewLabels,
+  setMathViewLabels,
+  setNodeViewLabels,
+} from './view-labels.ts'
 import {
   clearPendingDistillContextFromEvent,
   DISTILL_GRAPH_CLEAR_EVENT,
@@ -89,6 +94,15 @@ export {
 } from './execution-graph-model.ts'
 export { ExecutionGraphButton, type ExecutionGraphButtonInjected } from './ExecutionGraphButton.tsx'
 export { ExecutionGraphTab, type ExecutionGraphTabInjected, type ExecutionGraphTabProps } from './ExecutionGraphTab.tsx'
+export {
+  GRAPH_TOOLVIEW_REGISTRATIONS,
+  GraphPatchToolView,
+  GraphReadMaterialToolView,
+  GraphReadToolView,
+  GraphWriteToolView,
+  type GraphToolCallViewProps,
+  type GraphToolUseDisclosure,
+} from './graph-toolviews.tsx'
 export { HotInjectDock, type HotInjectDockInjected, type HotInjectDockProps } from './HotInjectDock.tsx'
 export {
   canSubmitHotInject,
@@ -112,6 +126,17 @@ const EXEC_TAB_ID = '@deepseek-ai/dsh-client-ui-avenlo-graph:execution-graph'
 export const EXEC_TAB_KIND = 'avenlo-execution-graph'
 const HOT_INJECT_SLOT_ID = 'avenlo-hot-inject'
 const PANEL_ID = 'avenlo-graph-panel'
+
+const LazyGraphTab = lazy(() => import('./GraphTab.tsx').then(mod => ({ default: mod.GraphTab })))
+const LazyGraphPanel = lazy(() => import('./GraphPanel.tsx').then(mod => ({ default: mod.GraphPanel })))
+
+function GraphTabEntry(props: ComponentProps<typeof GraphTabComponent>): JSX.Element {
+  return createElement(Suspense, { fallback: null }, createElement(LazyGraphTab, props))
+}
+
+function GraphPanelEntry(props: ComponentProps<typeof GraphPanelComponent>): JSX.Element {
+  return createElement(Suspense, { fallback: null }, createElement(LazyGraphPanel, props))
+}
 
 declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
@@ -340,6 +365,8 @@ function registerGraphUi(ctx: Context): void {
   setEdgeViewLabels({
     deleteEdge: () => t('deleteEdge'),
     deleteEdgeNamed: () => t('deleteEdgeNamed'),
+    editProperties: () => t('editProperties'),
+    doubleClickEditEdge: () => t('doubleClickEditEdge'),
   })
   setNodeViewLabels({
     verified: () => t('certaintyVerified'),
@@ -350,6 +377,14 @@ function registerGraphUi(ctx: Context): void {
     expand: () => t('expand'),
     subgraphBadge: () => t('subgraphBadge'),
     openSubgraph: () => t('openLinkedGraph'),
+  })
+  setMathViewLabels({
+    surfaceZRange: () => t('mathSurfaceZRange'),
+    dragOrbit3d: () => t('dragOrbit3d'),
+    plotAria: () => t('mathPlotAria'),
+    tangentReadout: () => t('mathTangentReadout'),
+    probReadout: () => t('mathProbReadout'),
+    tangentVar: () => t('mathTangentVar'),
   })
   ctx.effect(() => ctx.sidebarRightTabs.register({
     id: TAB_ID,
@@ -428,7 +463,7 @@ function registerGraphUi(ctx: Context): void {
   })
   ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
     name: 'sidebar.right.pane.tab', key: TAB_ID, locale: NS, inject: selectionInjected,
-  }, GraphTab))
+  }, GraphTabEntry))
   ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
     name: 'sidebar.right.pane.tab', key: EXEC_TAB_ID, locale: EXEC_GRAPH_NS, inject: executionGraphInjected,
   }, ExecutionGraphTab))
@@ -440,7 +475,7 @@ function registerGraphUi(ctx: Context): void {
   }
   ctx.slots.inject('main', () => ctx.slots.register({
     name: 'main', key: PANEL_ID, locale: NS, inject: () => ({ ...selectionInjected(), mountedSession }),
-  }, GraphPanel))
+  }, GraphPanelEntry))
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
     name: 'sidebar.panellist', id: PANEL_ID, order: 25, locale: NS, label: () => t('title'),
   }, GraphIcon))
@@ -469,4 +504,19 @@ function registerGraphUi(ctx: Context): void {
     name: 'conversation.composer.dock', id: HOT_INJECT_SLOT_ID, order: 10, locale: EXEC_GRAPH_NS,
     inject: hotInjectInjected,
   }, HotInjectDock))
+  const slotInject: unknown = Reflect.get(ctx.slots, 'inject')
+  const slotRegister: unknown = Reflect.get(ctx.slots, 'register')
+  if (typeof slotInject === 'function' && typeof slotRegister === 'function') {
+    Reflect.apply(slotInject, ctx.slots, [
+      'tool.call.toolview',
+      function* () {
+        for (const entry of GRAPH_TOOLVIEW_REGISTRATIONS) {
+          yield Reflect.apply(slotRegister, ctx.slots, [
+            { name: 'tool.call.toolview', key: entry.key, locale: NS },
+            entry.component,
+          ])
+        }
+      },
+    ])
+  }
 }

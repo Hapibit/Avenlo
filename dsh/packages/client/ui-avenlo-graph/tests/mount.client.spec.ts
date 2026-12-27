@@ -11,9 +11,7 @@ import { ExecutionGraphButton } from '../src/client/ExecutionGraphButton.tsx'
 import { ExecutionGraphTab } from '../src/client/ExecutionGraphTab.tsx'
 import { GraphButton } from '../src/client/GraphButton.tsx'
 import { GraphIcon } from '../src/client/GraphIcon.tsx'
-import { GraphPanel } from '../src/client/GraphPanel.tsx'
 import { GraphSelectionChip } from '../src/client/GraphSelectionChip.tsx'
-import { GraphTab } from '../src/client/GraphTab.tsx'
 import { HotInjectDock } from '../src/client/HotInjectDock.tsx'
 import * as graphUi from '../src/client/index.ts'
 import type { GraphSelectionRemote } from '../src/client/selection-remote.ts'
@@ -253,16 +251,18 @@ describe('ui-avenlo-graph Cordis mount and remote:avenloGraph injection', () => 
       expect(uninjectedError).toBeInstanceOf(Error)
       expect((uninjectedError as Error).message).toMatch(/cannot get property "remote[:.]avenloGraph" without inject/u)
 
-      // Verify GraphTab, GraphPanel, and GraphSelectionChip slot inject() callbacks succeed without throwing.
+      // Verify GraphTab (lazy), GraphPanel (lazy), and GraphSelectionChip slot inject() callbacks succeed without throwing.
       const tabEntry = f.ctx.slots.entriesOfSlot('sidebar.right.pane.tab')
-        .find(entry => entry.component === GraphTab)
+        .find(entry => entry.options.key === '@deepseek-ai/dsh-client-ui-avenlo-graph')
       expect(tabEntry).toBeDefined()
+      expect(typeof tabEntry?.component).toBe('function')
       const tabInjected: unknown = Reflect.apply(tabEntry!.inject!, undefined, [])
       assertSelectionInjected(tabInjected)
 
       const panelEntry = f.ctx.slots.entriesOfSlot('main')
-        .find(entry => entry.component === GraphPanel)
+        .find(entry => entry.options.key === 'avenlo-graph-panel')
       expect(panelEntry).toBeDefined()
+      expect(typeof panelEntry?.component).toBe('function')
       const panelInjected: unknown = Reflect.apply(panelEntry!.inject!, undefined, [])
       assertSelectionInjected(panelInjected)
 
@@ -317,9 +317,9 @@ describe('ui-avenlo-graph Cordis mount and remote:avenloGraph injection', () => 
 
       // Dispose plugin and verify reverse-order teardown and full slot withdrawal.
       await fiber.dispose()
-      expect(f.ctx.slots.entriesOfSlot('sidebar.right.pane.tab').some(entry => entry.component === GraphTab)).toBe(false)
+      expect(f.ctx.slots.entriesOfSlot('sidebar.right.pane.tab').some(entry => entry.options.key === '@deepseek-ai/dsh-client-ui-avenlo-graph')).toBe(false)
       expect(f.ctx.slots.entriesOfSlot('sidebar.right.pane.tab').some(entry => entry.component === ExecutionGraphTab)).toBe(false)
-      expect(f.ctx.slots.entriesOfSlot('main').some(entry => entry.component === GraphPanel)).toBe(false)
+      expect(f.ctx.slots.entriesOfSlot('main').some(entry => entry.options.key === 'avenlo-graph-panel')).toBe(false)
       expect(f.ctx.slots.entries('conversation.input.left').some(entry => entry.component === GraphSelectionChip)).toBe(false)
       expect(f.ctx.slots.entries('conversation.composer.dock').some(entry => entry.component === HotInjectDock)).toBe(false)
       expect(f.ctx.slots.entries('conversation.session.header.utilities').some(entry => entry.component === GraphButton)).toBe(false)

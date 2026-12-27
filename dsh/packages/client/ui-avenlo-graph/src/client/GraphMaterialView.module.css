@@ -132,9 +132,8 @@
   transition: opacity 140ms ease;
 }
 
-:global(.react-flow__node):hover .sourceHandle,
 :global(.react-flow__node):focus-visible .sourceHandle,
-:global(.react-flow__node):has(:focus-visible) .sourceHandle,
+:global(.react-flow__node):focus-within .sourceHandle,
 .sourceHandle:global(.connectingfrom) { opacity: 1; }
 
 .sourceHandle::after {
@@ -146,6 +145,7 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
+  :global(.react-flow__node):hover .sourceHandle { opacity: 1; }
   .node:hover { border-color: var(--dsw-alias-border-l4); box-shadow: var(--tdag-shadow-hover); transform: translateY(-1px); }
   .note:hover { border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 60%, transparent); }
   .selected:hover { border-color: var(--tdag-accent); }
@@ -153,5 +153,8 @@
 
 @media (prefers-reduced-motion: reduce) {
   .node { transition: none; }
+}
+
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: reduce) {
   .node:hover { transform: none; }
 }

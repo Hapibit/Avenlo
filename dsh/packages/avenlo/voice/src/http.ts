@@ -59,9 +59,24 @@ export function writeSse(res: ServerResponse, event: string, data: unknown): voi
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
 }
 
+/** Admitted peer passed by Host WebServer after authorization. */
+export interface VoiceRequestPeer {
+  readonly principal: { readonly kind: string }
+  readonly signal?: { readonly aborted: boolean }
+}
+
 /** Admit owner-only localhost requests for voice HTTP and WebSocket routes. */
-export function voiceRequestRejection(ctx: Context, req: IncomingMessage): 401 | 403 | 503 | undefined {
+export function voiceRequestRejection(
+  ctx: Context,
+  req: IncomingMessage,
+  peer?: VoiceRequestPeer,
+): 401 | 403 | 503 | undefined {
   if (!trustedRequest(req)) return 403
+  if (peer !== undefined) {
+    if (peer.signal?.aborted === true) return 401
+    const kind: string = peer.principal.kind
+    return kind === 'owner' ? undefined : 403
+  }
   const admission = ctx.get('connection')?.admit(req)
   if (admission === undefined) return 401
   if ('rejection' in admission) return admission.rejection

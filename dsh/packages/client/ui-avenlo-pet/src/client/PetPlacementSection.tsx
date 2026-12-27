@@ -1,5 +1,5 @@
 /** Collapsible desktop window placement coordinate editor for `PetPage`. */
-import { useCallback, type ChangeEvent } from 'react'
+import { memo, useCallback, type ChangeEvent } from 'react'
 import { Button, Input } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { PetPlacement, PetUpdate } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
@@ -69,7 +69,7 @@ function PlacementAxisField({
  * @param props Placement draft state, save action, and locale translator.
  * @returns Collapsible placement details section.
  */
-export function PetPlacementSection({
+export const PetPlacementSection = memo(function PetPlacementSection({
   fieldId,
   isWebCarrier,
   ready,
@@ -148,4 +148,4 @@ export function PetPlacementSection({
       </div>
     </details>
   )
-}
+})

@@ -1,5 +1,5 @@
 /** Read-only workspace knowledge status capsule and lightweight popover mounted in the Session header utilities. */
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type * as React from 'react'
 import { createPortal } from 'react-dom'
 import type { WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
@@ -15,7 +15,8 @@ import { useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitive
 import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { EmbeddingSettingsState } from './embedding-settings.ts'
 import css from './KnowledgeEntry.module.css'
-import { KnowledgeIndexSearch } from './KnowledgeIndexSearch.tsx'
+import { KnowledgeFileRows } from './KnowledgeFileRows.tsx'
+const LazyKnowledgeIndexSearch = lazy(() => import('./KnowledgeIndexSearch.tsx').then(m => ({ default: m.KnowledgeIndexSearch })))
 import { formatKnowledgeError, type KnowledgeUiKey, type NS } from './locales.ts'
 import type { OcrSettingsState } from './ocr-settings.ts'
 import type { KnowledgeEntryInjected } from './remote.ts'
@@ -204,6 +205,7 @@ function WorkspaceKnowledgeEntry({
   }, [blank, status, statusRevision, t, targetId, watchStatus])
 
   const retryStatus = useCallback(() => { setStatusRevision(current => current + 1) }, [])
+  const formatFileChunks = useCallback((count: number) => t('fileChunks', { count }), [t])
   useEffect(() => subscribeReset?.(retryStatus), [retryStatus, subscribeReset])
   useEffect(() => () => {
     syncRequest.current?.abort()
@@ -756,11 +758,13 @@ function WorkspaceKnowledgeEntry({
           {kbStatus.indexedFiles !== undefined && kbStatus.indexedFiles.length > 0 && (
             <details className={css.ocrSection}>
               <summary>{t('indexedFilesTitle', { count: indexedCount })}</summary>
-              <ul className={css.ocrList}>
-                {kbStatus.indexedFiles.map(file => <li key={`${file.libraryId ?? ''}:${file.path}`} className={css.ocrItem}>
-                  <code>{file.path}</code> · {t('fileChunks', { count: file.chunkCount })}
-                </li>)}
-              </ul>
+              <KnowledgeFileRows
+                kind="indexed"
+                files={kbStatus.indexedFiles}
+                formatChunks={formatFileChunks}
+                listClassName={css.ocrList}
+                itemClassName={css.ocrItem}
+              />
               {indexedCount > kbStatus.indexedFiles.length && <p className={css.notice}>
                 {t('indexedFilesLimit', { count: kbStatus.indexedFiles.length })}
               </p>}
@@ -769,7 +773,7 @@ function WorkspaceKnowledgeEntry({
 
           {searchIndex !== undefined && statusError === null
             && (remote?.state === 'ready' || (!remote && (kbStatus.lastSyncedAt !== null || kbStatus.indexedFileCount > 0 || (kbStatus.libraries?.length ?? 0) > 0))) && (
-            <KnowledgeIndexSearch
+            <Suspense fallback={null}><LazyKnowledgeIndexSearch
               key={kbStatus.workspaceHash}
               targetId={targetId}
               search={searchIndex}
@@ -793,7 +797,7 @@ function WorkspaceKnowledgeEntry({
               })}
               citationWorkspaceId={citationWorkspaceId ?? ''}
               sessionId={sessionId}
-            />
+            /></Suspense>
           )}
 
           {kbStatus.errorFiles.length > 0 && <div className={css.ocrSection}>
@@ -810,13 +814,7 @@ function WorkspaceKnowledgeEntry({
             {ocrFiles.length === 0 ? (
               <div className={css.notice}>{t('ocrEmpty')}</div>
             ) : (
-              <ul className={css.ocrList}>
-                {ocrFiles.map((item, index) => (
-                  <li key={`${index}:${item.path}`} className={css.ocrItem}>
-                    <code>{item.path}</code> — {item.diagnostic}
-                  </li>
-                ))}
-              </ul>
+              <KnowledgeFileRows kind="diagnostic" files={ocrFiles} listClassName={css.ocrList} itemClassName={css.ocrItem} />
             )}
           </div>}
 

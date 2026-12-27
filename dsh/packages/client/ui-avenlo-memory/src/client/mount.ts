@@ -21,8 +21,10 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { createMemoryEmbeddingSettings, type MemoryProfileConfig } from './embedding-settings.ts'
 import { MemoryEntry } from './MemoryEntry.tsx'
 import { firstPetFrame, readCompanionClip } from './companion-appearance.ts'
-import { MemorySettingsPage } from './MemorySettingsPage.tsx'
+import { LazyMemorySettingsPage } from './memory-lazy-panels.tsx'
 import { MemoryToolChip } from './MemoryToolChip.tsx'
+import { MEMORY_TOOLVIEW_MAP } from './memory-toolviews.tsx'
+import { COMPANION_QQ_TOOLVIEW_MAP } from './companion-qq-toolviews.tsx'
 import { createPanicController, handlePanicToggleEvent, PANIC_TOGGLE_EVENT } from './PanicSwitch.tsx'
 import { ownerMemoryResourceProvider, memoryResourceProvider, lifestyleResourceProvider } from './resource.ts'
 import { COMPANION_PANEL_ID, CompanionIcon, CompanionPage } from './CompanionPage.tsx'
@@ -412,9 +414,15 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
               name: 'tool.call.toolview',
               key,
               locale: NS,
-              inject: (sessionId: SessionId) => ({ t, undoMemoryWrite, muteMemoryForSession, openMemoryPanel, sessionId }),
+              inject: (sessionId: SessionId) => ({ undoMemoryWrite, muteMemoryForSession, openMemoryPanel, sessionId }),
             },
             MemoryToolChip,
+          ])
+        }
+        for (const [key, Component] of [...Object.entries(MEMORY_TOOLVIEW_MAP), ...Object.entries(COMPANION_QQ_TOOLVIEW_MAP)]) {
+          yield Reflect.apply(slotRegister, ctx.slots, [
+            { name: 'tool.call.toolview', key, locale: NS },
+            Component,
           ])
         }
       },
@@ -625,7 +633,7 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
           return { warmed: 0, skipped: true }
         },
       }),
-    }, MemorySettingsPage))
+    }, LazyMemorySettingsPage))
   })
 }
 

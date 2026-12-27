@@ -1,12 +1,12 @@
 /** Floating overlays, menus, banners, guide dialog, material reader, and canvas chrome for `GraphTab`. */
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
-import { useCallback, useMemo } from 'react'
+import { memo, useCallback, useMemo } from 'react'
 import type * as React from 'react'
 import type { PendingDistillContext } from './distill-context.ts'
 import { isMaterialNode, type AnyGraphNode, type EdgeKind, type GraphEdge, type NodeShape } from './graph.ts'
 import { buildSendTargetGroups, type BreadcrumbStep } from './graph-tab-helpers.ts'
-import { SelectionToolbar, ZoomBar } from './GraphChrome.tsx'
+import { GraphZoomControls, SelectionToolbar } from './GraphChrome.tsx'
 import { GraphEdgeInspector } from './GraphInspector.tsx'
 import { NodeMenu } from './GraphMenu.tsx'
 import { GraphReader, type ReaderMaterial } from './GraphReader.tsx'
@@ -173,9 +173,6 @@ export interface GraphCanvasChromeOverlaysProps {
   readonly onNextHit: () => void
   readonly onPreviousHit: () => void
   readonly onCloseSearch: () => void
-  readonly zoom: number
-  readonly onZoomIn: () => void
-  readonly onZoomOut: () => void
   readonly onFitView: () => void
   readonly selectedCount: number
   readonly selection?: GraphSelectionRemote | undefined
@@ -199,7 +196,7 @@ export interface GraphCanvasChromeOverlaysProps {
  * @param props - Search, zoom, and selection toolbar state and callbacks.
  * @returns Fragment mounted inside the `.canvas` container after `<ReactFlow>`.
  */
-export function GraphCanvasChromeOverlays({
+export const GraphCanvasChromeOverlays = memo(function GraphCanvasChromeOverlays({
   t,
   searchOpen,
   query,
@@ -209,9 +206,6 @@ export function GraphCanvasChromeOverlays({
   onNextHit,
   onPreviousHit,
   onCloseSearch,
-  zoom,
-  onZoomIn,
-  onZoomOut,
   onFitView,
   selectedCount,
   selection,
@@ -229,6 +223,13 @@ export function GraphCanvasChromeOverlays({
   onAlignTop,
   onDistribute,
 }: GraphCanvasChromeOverlaysProps): React.JSX.Element {
+  const zoomLabels = useMemo(() => ({
+    group: t('zoomGroup'),
+    zoomIn: t('zoomIn'),
+    zoomOut: t('zoomOut'),
+    fit: t('fit'),
+  }), [t])
+
   return (
     <>
       {searchOpen && (
@@ -250,18 +251,7 @@ export function GraphCanvasChromeOverlays({
           onClose={onCloseSearch}
         />
       )}
-      <ZoomBar
-        zoom={zoom}
-        labels={{
-          group: t('zoomGroup'),
-          zoomIn: t('zoomIn'),
-          zoomOut: t('zoomOut'),
-          fit: t('fit'),
-        }}
-        onZoomIn={onZoomIn}
-        onZoomOut={onZoomOut}
-        onFit={onFitView}
-      />
+      <GraphZoomControls labels={zoomLabels} onFit={onFitView} />
       <SelectionToolbar
         count={selectedCount}
         countLabel={t('selectedCount').replace('{count}', String(selectedCount))}
@@ -301,7 +291,7 @@ export function GraphCanvasChromeOverlays({
       />
     </>
   )
-}
+})
 
 /** Props for {@link GraphTopBanners}. */
 export interface GraphTopBannersProps {

@@ -290,4 +290,30 @@ describe('ObservationSkillsPanel', () => {
     expect(panel).not.toBeNull()
     expect(panel?.querySelector('[data-avenlo-skill-card="wechat-send-note"]')).not.toBeNull()
   })
+
+  it('uses neutral loading styling and unified 桌面流程 terminology while loading', async () => {
+    const deferred = Promise.withResolvers<readonly DesktopSkillRecipeView[]>()
+    root = createRoot(container)
+    await act(async () => {
+      root!.render(
+        <ObservationSkillsPanel
+          t={formatZh as SkillsPanelProps['t']}
+          listDesktopSkills={() => deferred.promise}
+        />,
+      )
+    })
+
+    const loadingStatus = container.querySelector('[role="status"]')
+    expect(loadingStatus?.textContent).toBe('正在读取已保存的桌面流程…')
+    expect(loadingStatus?.className).toContain('loadingNotice')
+    for (const [key, copy] of Object.entries(zh)) {
+      if (key.startsWith('skills')) {
+        expect(copy).not.toContain('配方')
+      }
+    }
+
+    await act(async () => {
+      deferred.resolve([])
+    })
+  })
 })

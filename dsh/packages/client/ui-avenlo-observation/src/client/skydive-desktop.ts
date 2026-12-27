@@ -4,7 +4,14 @@ import { useEffect, useRef, useState } from 'react'
 export type SkydiveVoicePhase = 'idle' | 'connecting' | 'listening' | 'working' | 'speaking' | 'muted' | 'error'
 export type SkydiveMediaState = 'live_video' | 'low_fps_video' | 'audio_only' | 'video_unavailable'
 
-function quantizeVoiceLevel(phase: SkydiveVoicePhase, level: number): number {
+/** Lightweight pub/sub channel delivering quantized 0–1 audio level frames without React re-renders. */
+export interface SkydiveVoiceLevelChannel {
+  readonly get: () => number
+  readonly subscribe: (listener: (level: number) => void) => () => void
+}
+
+/** Quantize a voice energy level to 2 decimal places when actively listening or speaking. */
+export function quantizeVoiceLevel(phase: SkydiveVoicePhase, level: number): number {
   if (phase !== 'listening' && phase !== 'speaking') return 0
   if (!Number.isFinite(level)) return 0
   return Math.round(Math.min(1, Math.max(0, level)) * 100) / 100
@@ -63,6 +70,7 @@ export function useSkydiveDesktop(
   state: DesktopState,
   onAction: (action: DesktopAction) => void,
   darkTheme?: boolean,
+  voiceLevelChannel?: SkydiveVoiceLevelChannel,
 ): { available: boolean; shortcut: boolean } {
   const [status, setStatus] = useState({ available: false, shortcut: false })
   const [nativePending, setNativePending] = useState(false)
@@ -72,6 +80,7 @@ export function useSkydiveDesktop(
   latestEnabled.current = state.enabled
   const handler = useRef(onAction)
   handler.current = onAction
+  const lastSyncedLevelRef = useRef(0)
   useEffect(() => {
     if (!bridge) return
     suspendedAtEnabled.current = null
@@ -103,7 +112,16 @@ export function useSkydiveDesktop(
   const current = state.enabled ? state : idle
   const { enabled, sessionId, running, voicePhase, voiceLevel, controlling, liveVision, mediaState,
     busy, feedback, feedbackKind, caption, questionPending } = current
-  const quantizedLevel = quantizeVoiceLevel(voicePhase, voiceLevel)
+  const rawLevel = voiceLevelChannel !== undefined ? voiceLevelChannel.get() : voiceLevel
+  const quantizedLevel = quantizeVoiceLevel(voicePhase, rawLevel)
+  const dark = darkTheme ?? (
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-color-scheme: dark)').matches
+      : false
+  )
+  const locale: 'en' | 'zh' = (document.documentElement.lang || navigator.language).startsWith('zh') ? 'zh' : 'en'
+  const latestSyncRef = useRef({ current, dark, locale, voicePhase, enabled })
+  latestSyncRef.current = { current, dark, locale, voicePhase, enabled }
   useEffect(() => {
     if (!bridge) return
     // Recover automatically once Skydive's enabled state transitions after a transient unavailable signal.
@@ -112,12 +130,7 @@ export function useSkydiveDesktop(
       suspendedAtEnabled.current = null
     }
     let disposed = false
-    const dark = darkTheme ?? (
-      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-        ? window.matchMedia('(prefers-color-scheme: dark)').matches
-        : false
-    )
-    const locale = (document.documentElement.lang || navigator.language).startsWith('zh') ? 'zh' : 'en'
+    lastSyncedLevelRef.current = quantizedLevel
     void bridge.sync({ ...current, voiceLevel: quantizedLevel, dark, locale }).then((next) => {
       if (!disposed && suspendedAtEnabled.current === null) setStatus(prev =>
         prev.available === next.available && prev.shortcut === next.shortcut ? prev : next)
@@ -128,7 +141,37 @@ export function useSkydiveDesktop(
       }
     })
     return () => { disposed = true }
-  }, [bridge, appearance, darkTheme, enabled, sessionId, running, voicePhase, quantizedLevel,
+  }, [bridge, appearance, darkTheme, dark, locale, enabled, sessionId, running, voicePhase, quantizedLevel,
     controlling, liveVision, mediaState, busy, feedback, feedbackKind, caption, questionPending])
+  useEffect(() => {
+    if (!bridge || !enabled || voiceLevelChannel === undefined) return
+    let disposed = false
+    const unsubscribe = voiceLevelChannel.subscribe((nextRawLevel) => {
+      if (disposed || suspendedAtEnabled.current !== null) return
+      const latest = latestSyncRef.current
+      if (!latest.enabled) return
+      const nextLevel = quantizeVoiceLevel(latest.voicePhase, nextRawLevel)
+      if (nextLevel === lastSyncedLevelRef.current) return
+      lastSyncedLevelRef.current = nextLevel
+      void bridge.sync({
+        ...latest.current,
+        voiceLevel: nextLevel,
+        dark: latest.dark,
+        locale: latest.locale,
+      }).then((next) => {
+        if (!disposed && suspendedAtEnabled.current === null) setStatus(prev =>
+          prev.available === next.available && prev.shortcut === next.shortcut ? prev : next)
+      }).catch(() => {
+        if (!disposed) {
+          setNativePending(false)
+          setStatus({ available: false, shortcut: false })
+        }
+      })
+    })
+    return () => {
+      disposed = true
+      unsubscribe()
+    }
+  }, [bridge, enabled, voiceLevelChannel])
   return { available: status.available && !nativePending, shortcut: status.shortcut }
 }

@@ -229,6 +229,7 @@ export function createPetContextMenuController(host: PetContextMenuHost): PetCon
 
   const closeMenu = (): void => {
     menu.open = false
+    delete container.dataset.menuOpen
     menuStack = []
     compactHoverOrigin = undefined
     menuKeepAlive = []
@@ -355,6 +356,7 @@ export function createPetContextMenuController(host: PetContextMenuHost): PetCon
     menuStack = []
     compactHoverOrigin = undefined
     menu.open = true
+    container.dataset.menuOpen = 'true'
     renderActions()
   }
 

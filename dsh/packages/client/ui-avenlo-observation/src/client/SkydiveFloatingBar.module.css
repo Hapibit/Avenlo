@@ -1,6 +1,7 @@
 .pill {
   --ink: var(--dsw-alias-label-primary);
   --glass: var(--dsw-alias-bg-layer-1);
+  --cloud-shadow: color-mix(in srgb, var(--dsw-alias-brand-primary) 42%, var(--dsw-alias-bg-presentation-stage));
   --danger: color-mix(in srgb, var(--dsw-alias-state-error-primary) 80%, var(--ink));
   --edge: min(145px, 50vw);
   --center: clamp(var(--edge), calc(50vw + var(--dx, 0px)), calc(100vw - var(--edge)));
@@ -39,7 +40,7 @@
   height: 48px;
   pointer-events: none;
 }
-.cloud canvas { filter: drop-shadow(0 1px 1px color-mix(in srgb, var(--dsw-static-blue-950) 20%, transparent)); }
+.cloud canvas { filter: drop-shadow(0 1px 1px color-mix(in srgb, var(--cloud-shadow) 20%, transparent)); }
 @media (prefers-reduced-motion: no-preference) {
   .cloud::before {
     content: "";
@@ -50,13 +51,13 @@
     border-radius: 50%;
     corner-shape: round;
     pointer-events: none;
-    background: radial-gradient(circle at 50% 52%, color-mix(in srgb, var(--dsw-static-blue-950) 24%, transparent) 0%, transparent 72%);
+    background: radial-gradient(circle at 50% 52%, color-mix(in srgb, var(--cloud-shadow) 24%, transparent) 0%, transparent 72%);
     opacity: min(1, calc(var(--level, 0) * 5));
     transform: translateY(1px);
   }
 }
 .cloud canvas:not([data-painted]) {
-  background: radial-gradient(var(--dsw-static-blue-300), var(--dsw-static-blue-500) 56%, transparent 58%);
+  background: radial-gradient(color-mix(in srgb, var(--avenlo-hue-sky) 68%, var(--dsw-alias-label-on-color)), var(--dsw-alias-brand-primary) 56%, transparent 58%);
 }
 .pill[data-voice-phase="muted"] .cloud canvas { filter: saturate(.35); opacity: .85; }
 .controls, .caption {
@@ -67,7 +68,7 @@
   border-radius: 99px;
   corner-shape: round;
   background: color-mix(in srgb, var(--glass) 95%, transparent);
-  box-shadow: 0 0 0 .5px var(--dsw-alias-border-l1), 0 3px 10px color-mix(in srgb, var(--dsw-static-blue-950) 14%, transparent);
+  box-shadow: 0 0 0 .5px var(--dsw-alias-border-l1), 0 3px 10px color-mix(in srgb, var(--cloud-shadow) 14%, transparent);
 }
 .controls { height: 34px; max-width: 100%; gap: 2px; padding: 0 4px 0 13px; }
 .phase, .caption span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -86,14 +87,18 @@
   cursor: pointer;
   background: transparent;
 }
-.controls button:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
 .controls button:focus-visible { outline: 2px solid var(--dsw-focus-ring-color); outline-offset: 1px; }
 .controls button:disabled { opacity: .55; cursor: default; }
-.controls button.stop, .controls button.stop:hover:not(:disabled) { background: var(--ink); color: var(--glass); }
-.controls button.stop:hover { opacity: .85; }
+.controls button.stop { background: var(--ink); color: var(--glass); }
 .controls button.exit { color: var(--dsw-alias-label-secondary); }
-.controls button.exit:hover:not(:disabled), .controls button[aria-pressed='true'] { color: var(--danger); }
+.controls button[aria-pressed='true'] { color: var(--danger); }
 .controls button[data-avenlo-skydive-primary]:not([aria-pressed]) { color: var(--dsw-alias-state-business-primary); }
+@media (hover: hover) {
+  .controls button:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
+  .controls button.stop:hover:not(:disabled) { background: var(--ink); color: var(--glass); }
+  .controls button.stop:hover { opacity: .85; }
+  .controls button.exit:hover:not(:disabled) { color: var(--danger); }
+}
 .caption {
   position: absolute;
   left: 50%;

@@ -14,7 +14,9 @@ import type { GraphExportDocument } from './graph-export.ts'
 import type { GraphKey } from './locales.ts'
 import type { SendTargetGroup } from './SendMenu.tsx'
 import type { GraphStatusNotice, PickedFileHandle } from './session-store.ts'
-import { reportStorageFallback } from './session-store-helpers.ts'
+import { friendlyGraphTitle, isLegacySessionSlug, reportStorageFallback, stripGraphExt } from './session-store-helpers.ts'
+
+export { friendlyGraphTitle, isLegacySessionSlug, stripGraphExt }
 
 /** Window extension for File System Access API pickers when running in Chromium/Electron. */
 export interface PickerWindow extends Window {
@@ -156,26 +158,6 @@ export function moveMenuFocus(
 }
 
 /**
- * Strip leading directories and `.graph.json`/`.json` suffixes from a graph filename or path.
- * @param raw - Raw filename or relative path.
- * @returns Trimmed stem without graph extensions.
- */
-export function stripGraphExt(raw: string): string {
-  return raw.replace(/^.*\//u, '').replace(/\.graph\.json$/iu, '').replace(/\.json$/iu, '').trim()
-}
-
-/**
- * Detect whether a stem is an auto-generated `session-*` or UUID identifier rather than a human title.
- * @param value - Candidate graph stem or name.
- * @returns `true` if `value` matches a legacy session slug or UUID.
- */
-export function isLegacySessionSlug(value: string): boolean {
-  const trimmed = value.trim()
-  return /^session-[a-z0-9_-]{8,}$/iu.test(trimmed)
-    || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(trimmed)
-}
-
-/**
  * Sanitize a display title into a filesystem-safe `.graph.json` file stem.
  * @param raw - User-entered title or stem.
  * @param fallback - Localized fallback stem when `raw` normalizes to empty or a legacy slug.
@@ -191,35 +173,6 @@ export function slugifyGraphStem(raw: string, fallback: string): string {
     .replace(/^-+|-+$/gu, '')
     .slice(0, 48)
   return stem !== '' && !isLegacySessionSlug(stem) ? stem : fallback
-}
-
-/**
- * Resolve a readable graph display title while hiding legacy UUID/session filenames.
- * @param metaName - Explicit `name` from graph metadata.
- * @param fileName - Current store filename.
- * @param filePath - Workspace-relative file path when bound.
- * @param sessionFallback - Localized fallback label.
- * @returns Display title suitable for headers, breadcrumbs, and menus.
- */
-export function friendlyGraphTitle(
-  metaName: string | undefined,
-  fileName: string,
-  filePath: string | undefined,
-  sessionFallback: string,
-): string {
-  const trimmedMeta = metaName?.trim()
-  if (trimmedMeta !== undefined && trimmedMeta !== '' && !isLegacySessionSlug(stripGraphExt(trimmedMeta))) {
-    return trimmedMeta
-  }
-  const fromFileName = stripGraphExt(fileName)
-  if (fromFileName !== '' && !isLegacySessionSlug(fromFileName)) {
-    return fromFileName
-  }
-  if (filePath !== undefined) {
-    const fromPath = stripGraphExt(filePath)
-    if (fromPath !== '' && !isLegacySessionSlug(fromPath)) return fromPath
-  }
-  return sessionFallback
 }
 
 /**
@@ -718,12 +671,13 @@ export function computeFlowHighlight(
 
 /**
  * Project canvas nodes for React Flow rendering: strip `parentId` (keeping absolute coordinates)
- * and attach search or flow-highlight CSS classes.
+ * and attach search highlight CSS classes. Flow highlight styling is pushed directly to subscribed
+ * nodes via `FlowHighlightStore` without cloning the node array.
  * @param projectedNodes - Nodes after collapsed-frame projection.
  * @param query - Active search query.
  * @param hitIds - Set of matching search hit node IDs.
  * @param activeHitId - Currently focused search hit ID.
- * @param flowHighlight - Current 2-hop flow-highlight state.
+ * @param _flowHighlight - Optional legacy parameter retained for caller compatibility.
  * @returns Render-ready React Flow node array.
  */
 export function computeViewNodes(
@@ -731,10 +685,10 @@ export function computeViewNodes(
   query: string,
   hitIds: ReadonlySet<string>,
   activeHitId: string | undefined,
-  flowHighlight: GraphFlowHighlight,
+  _flowHighlight?: GraphFlowHighlight,
 ): AnyGraphNode[] {
   const hasSearch = query.trim() !== ''
-  if (!hasSearch && !flowHighlight.active && !projectedNodes.some(node => node.parentId !== undefined)) {
+  if (!hasSearch && !projectedNodes.some(node => node.parentId !== undefined)) {
     return projectedNodes as AnyGraphNode[]
   }
   return projectedNodes.map((node) => {
@@ -744,9 +698,6 @@ export function computeViewNodes(
     if (hasSearch) {
       const hitCls = hitIds.has(node.id) ? (node.id === activeHitId ? 'avenlo-graph-hit' : 'avenlo-graph-match') : 'avenlo-graph-dim'
       return { ...base, className: hitCls }
-    }
-    if (flowHighlight.active && !isFrameNode(base)) {
-      return { ...base, className: flowHighlight.connectedNodes.has(node.id) ? 'avenlo-graph-flow-lit' : 'avenlo-graph-flow-dim' }
     }
     return base
   })

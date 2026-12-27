@@ -11,6 +11,12 @@ import type {
   SessionEventWindow,
 } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+import { truncateInline } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
+import {
+  IconCheckOutlineRegular,
+  IconCopyOutlineRegular,
+  useClipboardCopy,
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type * as React from 'react'
@@ -134,6 +140,90 @@ function categoryLabelOf(category: ExecutionToolNode['category'], tr: TranslateF
   return tr('drawerCategoryStandard')
 }
 
+const DRAWER_FOLD_MAX_CHARS = 400
+const DRAWER_FOLD_MAX_LINES = 8
+const DRAWER_MAX_FORMATTED_CHARS = 16_000
+
+function clipUtf16Safe(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text
+  let end = maxChars - 1
+  const code = text.charCodeAt(end - 1)
+  if (code >= 0xD800 && code <= 0xDBFF) end -= 1
+  return `${text.slice(0, end)}…`
+}
+
+function formatDrawerPayload(rawText: string | null): string {
+  if (rawText === null || rawText === '') return ''
+  const trimmed = rawText.trim()
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      if (typeof parsed === 'object' && parsed !== null) {
+        return clipUtf16Safe(JSON.stringify(parsed, null, 2), DRAWER_MAX_FORMATTED_CHARS)
+      }
+    } catch (error: unknown) {
+      if (!(error instanceof SyntaxError)) throw error
+    }
+  }
+  return clipUtf16Safe(rawText, DRAWER_MAX_FORMATTED_CHARS)
+}
+
+function DrawerPayloadBlock({
+  label,
+  rawText,
+  blockKind,
+  tr,
+  isError = false,
+}: {
+  readonly label: string
+  readonly rawText: string | null
+  readonly blockKind: 'args' | 'result' | 'error'
+  readonly tr: TranslateFn
+  readonly isError?: boolean
+}): React.JSX.Element {
+  const formattedText = useMemo(() => formatDrawerPayload(rawText), [rawText])
+  const hasPayload = formattedText.length > 0
+  const { copied, onCopy } = useClipboardCopy(formattedText)
+  const lineCount = hasPayload ? formattedText.split('\n').length : 0
+  const shouldFold = hasPayload && (formattedText.length > DRAWER_FOLD_MAX_CHARS || lineCount > DRAWER_FOLD_MAX_LINES)
+  const codeClass = isError ? `${css.drawerCode} ${css.drawerErrorCode}` : css.drawerCode
+
+  return (
+    <div className={css.drawerBlock} data-drawer-block={blockKind}>
+      <div className={css.drawerBlockHeader}>
+        <span className={css.drawerBlockLabel}>{label}</span>
+        {hasPayload && (
+          <button
+            type="button"
+            className={css.drawerCopyBtn}
+            aria-label={tr('drawerCopyAria', { label })}
+            title={copied ? tr('drawerCopied') : tr('drawerCopy')}
+            data-drawer-copy={blockKind}
+            data-copied={copied ? 'true' : 'false'}
+            onClick={onCopy}
+          >
+            {copied ? <IconCheckOutlineRegular size={13} /> : <IconCopyOutlineRegular size={13} />}
+            <span>{copied ? tr('drawerCopied') : tr('drawerCopy')}</span>
+          </button>
+        )}
+      </div>
+      {shouldFold ? (
+        <details className={css.drawerFold} data-drawer-fold={blockKind}>
+          <summary className={css.drawerFoldSummary}>
+            <span className={css.drawerFoldPreview}>{truncateInline(formattedText, 88)}</span>
+            <span className={css.drawerFoldHint}>
+              {tr('drawerFoldSummary', { lines: lineCount, chars: formattedText.length })}
+            </span>
+          </summary>
+          <pre className={codeClass}>{formattedText}</pre>
+        </details>
+      ) : (
+        <pre className={codeClass}>{hasPayload ? formattedText : tr('drawerNoPayload')}</pre>
+      )}
+    </div>
+  )
+}
+
 function ExecutionDetailDrawer({
   node,
   tr,
@@ -217,20 +307,27 @@ function ExecutionDetailDrawer({
 
       {node.kind === 'tool' && (
         <>
-          <div className={css.drawerBlock}>
-            <span className={css.drawerBlockLabel}>{tr('drawerArgsLabel')}</span>
-            <pre className={css.drawerCode}>{node.argsPreview !== '' ? node.argsPreview : tr('drawerNoPayload')}</pre>
-          </div>
+          <DrawerPayloadBlock
+            label={tr('drawerArgsLabel')}
+            rawText={node.argsPreview}
+            blockKind="args"
+            tr={tr}
+          />
           {node.errorReason !== null && (
-            <div className={css.drawerBlock}>
-              <span className={css.drawerBlockLabel}>{tr('drawerErrorLabel')}</span>
-              <pre className={`${css.drawerCode} ${css.drawerErrorCode}`}>{node.errorReason}</pre>
-            </div>
+            <DrawerPayloadBlock
+              label={tr('drawerErrorLabel')}
+              rawText={node.errorReason}
+              blockKind="error"
+              tr={tr}
+              isError
+            />
           )}
-          <div className={css.drawerBlock}>
-            <span className={css.drawerBlockLabel}>{tr('drawerResultLabel')}</span>
-            <pre className={css.drawerCode}>{node.resultPreview ?? tr('drawerNoPayload')}</pre>
-          </div>
+          <DrawerPayloadBlock
+            label={tr('drawerResultLabel')}
+            rawText={node.resultPreview}
+            blockKind="result"
+            tr={tr}
+          />
           {(node.argsTruncated || node.resultTruncated) && (
             <p className={css.drawerTruncated}>{tr('drawerTruncatedNotice')}</p>
           )}
